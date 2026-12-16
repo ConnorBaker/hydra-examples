@@ -1,0 +1,95 @@
+variable "deployment" {
+  description = "Topology to provision. Use a separate state/workspace for each deployment."
+  type        = string
+  validation {
+    condition     = contains(["nixos-ha", "eks", "managed"], var.deployment)
+    error_message = "Choose nixos-ha, eks or managed."
+  }
+}
+
+variable "region" {
+  type    = string
+  default = "us-east-2"
+}
+
+variable "name" {
+  description = "Short resource prefix. Use a distinct name in each workspace."
+  type        = string
+  default     = "hydra-example"
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{1,19}[a-z0-9]$", var.name))
+    error_message = "Use 3–21 lowercase letters, digits and hyphens, starting with a letter."
+  }
+}
+
+variable "ssh_public_key" {
+  description = "OpenSSH public key for the NixOS root login via Session Manager."
+  type        = string
+}
+
+variable "nixos_ami_id" {
+  description = "Optional x86_64 ext4 NixOS AMI override, such as a private baked AMI."
+  type        = string
+  default     = null
+}
+
+variable "nixos_ami_name" {
+  description = "Official NixOS AMI name filter used when nixos_ami_id is unset."
+  type        = string
+  default     = "nixos/26.11*"
+}
+
+variable "execution_instance_type" {
+  type    = string
+  default = "m7i.xlarge"
+}
+
+variable "service_instance_type" {
+  type    = string
+  default = "m7i.large"
+}
+
+variable "execution_disk_gib" {
+  type    = number
+  default = 100
+}
+
+variable "hydra_hostname" {
+  description = "Private ALB DNS name covered by the ACM certificate, required for EC2 frontend profiles."
+  type        = string
+  default     = null
+}
+
+variable "certificate_arn" {
+  description = "Issued, publicly trusted ACM certificate in the deployment region, required for EC2 frontend profiles."
+  type        = string
+  default     = null
+}
+
+variable "eks_admin_principal_arn" {
+  description = "IAM role or user ARN to administer EKS. Use the IAM role ARN for SSO or assumed roles."
+  type        = string
+  default     = null
+}
+
+variable "eks_admin_cidrs" {
+  description = "Operator CIDRs for the public Kubernetes API endpoint. Leave empty for private-only."
+  type        = list(string)
+  default     = []
+  validation {
+    condition = alltrue([
+      for cidr in var.eks_admin_cidrs : can(cidrhost(cidr, 0)) && !endswith(cidr, "/0")
+    ])
+    error_message = "Supply restricted operator CIDRs."
+  }
+}
+
+variable "eks_version" {
+  type    = string
+  default = "1.37"
+}
+
+variable "db_instance_class" {
+  type    = string
+  default = "db.m7g.large"
+}
