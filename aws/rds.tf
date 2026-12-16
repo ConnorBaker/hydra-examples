@@ -1,11 +1,11 @@
 resource "aws_db_subnet_group" "hydra" {
-  count      = local.patroni ? 0 : 1
+  count      = local.patroni || local.fleet ? 0 : 1
   name       = var.name
   subnet_ids = values(local.private_subnet)
 }
 
 resource "aws_db_instance" "hydra" {
-  count                       = local.patroni ? 0 : 1
+  count                       = local.patroni || local.fleet ? 0 : 1
   identifier                  = var.name
   engine                      = "postgres"
   engine_version              = "17"

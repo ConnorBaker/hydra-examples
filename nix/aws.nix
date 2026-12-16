@@ -73,7 +73,17 @@ in
   perSystem =
     { system, pkgs, ... }:
     {
+      packages = nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        eks-fleet-image = import ./eks-fleet-image.nix { inherit hydra pkgs; };
+      };
       checks = nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        eks-fleet-config =
+          pkgs.runCommand "hydra-eks-fleet-config" { nativeBuildInputs = [ pkgs.python3 ]; }
+            ''
+              export PYTHONDONTWRITEBYTECODE=1
+              python -m unittest discover -s ${../aws/eks-fleet}
+              touch "$out"
+            '';
         aws-config =
           let
             fleet = mkFleet fixture;

@@ -1,5 +1,6 @@
 locals {
-  eks            = var.deployment == "eks"
+  fleet          = var.deployment == "eks-fleet"
+  eks            = var.deployment == "eks" || local.fleet
   patroni        = var.deployment == "nixos-ha"
   delivery       = var.deployment == "managed"
   zones          = { for i, zone in slice(data.aws_availability_zones.available.names, 0, local.patroni ? 3 : 2) : tostring(i) => zone }
@@ -85,12 +86,12 @@ resource "aws_route_table_association" "private" {
 }
 
 locals {
-  security_groups = toset(concat(
+  security_groups = toset(local.fleet ? [] : concat(
     ["execution", "database"],
     local.eks ? [] : ["frontend", "alb"],
     local.delivery ? ["delivery"] : []
   ))
-  traffic = merge(
+  traffic = local.fleet ? {} : merge(
     {
       execution_database = { from = "execution", to = "database", port = 5432 }
     },

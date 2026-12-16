@@ -1,5 +1,5 @@
 data "aws_ami" "nixos" {
-  count       = var.nixos_ami_id == null ? 1 : 0
+  count       = !local.fleet && var.nixos_ami_id == null ? 1 : 0
   owners      = ["427812963091"]
   most_recent = true
 
@@ -37,27 +37,38 @@ data "aws_iam_policy_document" "ec2_assume" {
 }
 
 resource "aws_iam_role" "nixos" {
+  count              = local.fleet ? 0 : 1
   name               = "${var.name}-nixos"
   assume_role_policy = data.aws_iam_policy_document.ec2_assume.json
 }
 
 resource "aws_iam_role_policy_attachment" "ssm" {
-  role       = aws_iam_role.nixos.name
+  count      = local.fleet ? 0 : 1
+  role       = aws_iam_role.nixos[0].name
   policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
 }
 
 resource "aws_iam_instance_profile" "nixos" {
-  name = "${var.name}-nixos"
-  role = aws_iam_role.nixos.name
+  count = local.fleet ? 0 : 1
+  name  = "${var.name}-nixos"
+  role  = aws_iam_role.nixos[0].name
 }
 
 resource "aws_key_pair" "operator" {
+  count      = local.fleet ? 0 : 1
   key_name   = var.name
   public_key = trimspace(var.ssh_public_key)
+
+  lifecycle {
+    precondition {
+      condition     = trimspace(var.ssh_public_key) != ""
+      error_message = "Set ssh_public_key for the NixOS EC2 hosts."
+    }
+  }
 }
 
 locals {
-  hosts = merge(
+  hosts = local.fleet ? {} : merge(
     { execution = { role = "execution", az = "0", address = "10.42.0.20" } },
     local.eks ? {} : {
       front1 = { role = "frontend", az = "0", address = "10.42.0.21" }
@@ -79,8 +90,8 @@ resource "aws_instance" "nixos" {
   private_ip                  = each.value.address
   associate_public_ip_address = false
   vpc_security_group_ids      = [aws_security_group.role[each.value.role].id]
-  key_name                    = aws_key_pair.operator.key_name
-  iam_instance_profile        = aws_iam_instance_profile.nixos.name
+  key_name                    = aws_key_pair.operator[0].key_name
+  iam_instance_profile        = aws_iam_instance_profile.nixos[0].name
   monitoring                  = true
 
   metadata_options {

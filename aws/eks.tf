@@ -43,6 +43,10 @@ resource "aws_eks_cluster" "hydra" {
       condition     = var.eks_admin_principal_arn != null
       error_message = "Set eks_admin_principal_arn to a permanent IAM principal."
     }
+    precondition {
+      condition     = !local.fleet || var.eks_version == "1.37"
+      error_message = "The eks-fleet companion Cluster Autoscaler chart is pinned to Kubernetes 1.37."
+    }
   }
 
   depends_on = [aws_iam_role_policy_attachment.eks]
@@ -90,17 +94,25 @@ resource "aws_eks_node_group" "hydra" {
   ami_type        = "AL2023_x86_64_STANDARD"
   instance_types  = [var.service_instance_type]
 
+  dynamic "launch_template" {
+    for_each = local.fleet ? [1] : []
+    content {
+      id      = aws_launch_template.fleet[0].id
+      version = tostring(aws_launch_template.fleet[0].latest_version)
+    }
+  }
+
   scaling_config {
     desired_size = 1
     min_size     = 1
-    max_size     = 2
+    max_size     = local.fleet ? 1 : 2
   }
 
   depends_on = [aws_iam_role_policy_attachment.eks_node, aws_route_table_association.private]
 }
 
 resource "aws_vpc_security_group_ingress_rule" "eks_backend" {
-  for_each = local.eks ? {
+  for_each = var.deployment == "eks" ? {
     db     = { group = "database", port = 5432 }
     eval   = { group = "execution", port = 20060 }
     worker = { group = "execution", port = 20070 }

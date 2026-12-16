@@ -2,8 +2,8 @@ variable "deployment" {
   description = "Topology to provision. Use a separate state/workspace for each deployment."
   type        = string
   validation {
-    condition     = contains(["nixos-ha", "eks", "managed"], var.deployment)
-    error_message = "Choose nixos-ha, eks or managed."
+    condition     = contains(["nixos-ha", "eks", "eks-fleet", "managed"], var.deployment)
+    error_message = "Choose nixos-ha, eks, eks-fleet or managed."
   }
 }
 
@@ -25,6 +25,7 @@ variable "name" {
 variable "ssh_public_key" {
   description = "OpenSSH public key for the NixOS root login via Session Manager."
   type        = string
+  default     = ""
 }
 
 variable "nixos_ami_id" {

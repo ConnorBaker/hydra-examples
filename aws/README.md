@@ -1,5 +1,7 @@
 # Hydra on AWS
 
+For HiGHS, multiple evaluators and builders, EC2 autoscaling, and an S3 binary cache, use the [EKS fleet example](eks-fleet/README.md).
+
 All three profiles serve the branch’s private jobset API with the same pinned greeting workload. The NixOS roles come from Hydra’s [managed-cloud example](https://github.com/ConnorBaker/hydra/tree/682e5c068e424553db5899af3f57bc8cde0d9a57/examples/managed-cloud). The Kubernetes profile packages the same gateway and reconciler in a container and keeps build execution on NixOS, following the upstream division between gateways and host-managed workers.
 
 ## Provision AWS

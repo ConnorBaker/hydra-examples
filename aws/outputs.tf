@@ -4,8 +4,8 @@ output "deployment" {
     name           = var.name
     profile        = var.deployment
     region         = var.region
-    writer         = local.patroni ? "writer.hydra.internal" : aws_db_instance.hydra[0].address
-    execution      = local.hosts.execution.address
+    writer         = local.fleet ? null : local.patroni ? "writer.hydra.internal" : aws_db_instance.hydra[0].address
+    execution      = local.fleet ? null : local.hosts.execution.address
     ssh_public_key = trimspace(var.ssh_public_key)
     nodes = {
       for name, host in local.hosts : name => {
@@ -19,7 +19,7 @@ output "deployment" {
 }
 
 output "rds_admin_secret_arn" {
-  value = local.patroni ? null : aws_db_instance.hydra[0].master_user_secret[0].secret_arn
+  value = local.patroni || local.fleet ? null : aws_db_instance.hydra[0].master_user_secret[0].secret_arn
 }
 
 output "alb_dns_name" {
@@ -44,4 +44,17 @@ output "trigger_queue_url" {
 
 output "trigger_dlq_url" {
   value = local.delivery ? aws_sqs_queue.dead_letter[0].url : null
+}
+
+output "eks_fleet" {
+  value = local.fleet ? {
+    cluster      = aws_eks_cluster.hydra[0].name
+    version      = var.eks_version
+    endpoint     = aws_eks_cluster.hydra[0].endpoint
+    zones        = values(local.zones)
+    region       = var.region
+    repository   = aws_ecr_repository.hydra[0].repository_url
+    cache_bucket = aws_s3_bucket.fleet_cache[0].bucket
+    worker_group = { for name, group in aws_eks_node_group.builder : name => group.node_group_name }
+  } : null
 }

@@ -36,6 +36,14 @@ mock_provider "aws" {
       }]
     }
   }
+  mock_resource "aws_eks_node_group" {
+    defaults = {
+      resources = [{ autoscaling_groups = [{ name = "mock-builder-asg" }], remote_access_security_group_id = "" }]
+    }
+  }
+  mock_resource "aws_launch_template" {
+    defaults = { id = "lt-00000000000000001", latest_version = 1 }
+  }
 }
 
 variables {
@@ -100,5 +108,27 @@ run "managed" {
       aws_sqs_queue.triggers[0].visibility_timeout_seconds >= 6 * aws_lambda_function.delivery[0].timeout
     )
     error_message = "Expected a Multi-AZ database and retryable SQS delivery with per-message failures."
+  }
+}
+
+run "eks_fleet" {
+  command = plan
+  variables {
+    deployment              = "eks-fleet"
+    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
+  }
+
+  assert {
+    condition = (
+      length(aws_instance.nixos) == 0 &&
+      length(aws_db_instance.hydra) == 0 &&
+      length(aws_eks_node_group.hydra) == 2 &&
+      aws_eks_node_group.builder["worker-a"].scaling_config[0].min_size == 1 &&
+      aws_eks_node_group.builder["worker-b"].scaling_config[0].min_size == 0 &&
+      alltrue([for node in aws_eks_node_group.builder : node.scaling_config[0].max_size == 1]) &&
+      aws_s3_bucket_public_access_block.fleet_cache[0].block_public_policy &&
+      aws_s3_bucket_versioning.fleet_cache[0].versioning_configuration[0].status == "Enabled"
+    )
+    error_message = "Expected an in-cluster fleet with cold EC2 capacity and a private versioned cache."
   }
 }

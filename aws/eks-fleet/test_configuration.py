@@ -1,0 +1,52 @@
+"""Regression checks for the scaler, storage, and queue bindings."""
+
+import json
+import unittest
+
+from configuration import activation, builders, configuration, coordinator, foundation
+from runtime import EVALUATOR_NAMES, WORKER_NAMES, source_arguments
+
+
+class FleetConfigurationTest(unittest.TestCase):
+    def setUp(self):
+        self.image = "example.com/hydra@sha256:" + "0" * 64
+        self.pins = {"history": "a" * 32, "scope": "b" * 64}
+        self.authorities = ["hydra-journal-v1:" + digit * 64 for digit in "ab"]
+        self.endpoints = dict(zip(("queue", *EVALUATOR_NAMES, *WORKER_NAMES),
+                                  (f"10.0.0.{i}" for i in range(1, 6)), strict=True))
+
+    def test_queue_matches_realization_and_evaluation_routes(self):
+        data = configuration(self.endpoints, self.authorities, source_arguments("/nix/store/source"))
+        queue, gateway = data["queue.json"], data["gateway.json"]
+        named = gateway["remote"]["namedQueue"]
+        self.assertEqual(queue["remotePlanner"], {"host": "127.0.0.1", "port": 50080, "timeoutMs": 10000})
+        self.assertEqual(queue["resourceLimits"], named["resourceLimits"])
+        self.assertEqual(queue["realizationWorkers"], named["resultWorkers"])
+        self.assertEqual({r["authority"] for r in queue["evaluators"]}, set(self.authorities))
+        realizations = queue["materialization"]["selections"]
+        self.assertEqual(len(realizations), 4)
+        for rule in realizations:
+            self.assertEqual({p["claimant"] for p in rule["placements"]}, {"19", "20"})
+        self.assertEqual(len(coordinator(self.image, data)), 2)
+
+    def test_scaler_ownership_and_storage(self):
+        objects = foundation(self.image, ["zone-a", "zone-b"], "test-cluster")
+        claims = [obj for obj in objects if obj["kind"] == "PersistentVolumeClaim"]
+        self.assertEqual(len(claims), 3)
+        self.assertTrue(all(obj["spec"]["accessModes"] == ["ReadWriteOncePod"] for obj in claims))
+        deployed = builders(self.image, self.pins, self.endpoints["queue"], "bucket", "us-east-2")
+        workers = [obj for obj in deployed if obj["kind"] == "Deployment"]
+        self.assertEqual([d["spec"]["replicas"] for d in workers], [1, 0])
+        for worker in workers:
+            template = worker["spec"]["template"]
+            self.assertEqual(template["metadata"]["annotations"]["cluster-autoscaler.kubernetes.io/safe-to-evict"], "false")
+            self.assertEqual(worker["metadata"]["annotations"]["hydra.io/scope"], self.pins["scope"])
+            entry = template["spec"]["containers"][0]["env"][0]
+            self.assertEqual(entry["valueFrom"]["fieldRef"]["fieldPath"], "metadata.uid")
+        pool = json.loads(activation(self.pins, ["one", "two"])["data"]["pool.json"])
+        self.assertEqual([x["uid"] for x in pool["workers"]], ["one", "two"])
+        self.assertEqual([x["baseline"] for x in pool["workers"]], [True, False])
+
+
+if __name__ == "__main__":
+    unittest.main()

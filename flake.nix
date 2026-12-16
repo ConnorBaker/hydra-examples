@@ -34,6 +34,7 @@
               curl
               jq
               kubectl
+              kubernetes-helm
               openssl
               opentofu
               postgresql_17

@@ -2,13 +2,14 @@
 
 Runnable examples for [ConnorBaker’s Hydra denotational-design branch](https://github.com/ConnorBaker/hydra/tree/vibe-coding/denotational-design). The flake uses flake-parts and follows the Hydra input’s Nixpkgs and treefmt versions. The lock file pins the branch revision used by these examples.
 
-The first example provisions three AWS deployments of Hydra’s fixed `demo/hello` jobset.
+The AWS examples include three fixed `demo/hello` profiles and an elastic Kubernetes fleet.
 
 | Profile | Frontend and reconciliation | PostgreSQL | Execution and delivery |
 | --- | --- | --- | --- |
 | [`nixos-ha`](aws/README.md#nixos-ha) | Two NixOS frontends behind a private ALB | Patroni and etcd on three NixOS EC2 instances, with strict synchronous replication | NixOS evaluator and managed realization worker |
 | [`eks`](aws/README.md#eks) | Two gateway Pods across two EKS availability zones | RDS PostgreSQL Multi-AZ | NixOS evaluator and managed realization worker |
 | [`managed`](aws/README.md#managed) | Two NixOS frontends behind a private ALB | RDS PostgreSQL Multi-AZ | NixOS execution, with SQS and Lambda delivering trigger requests |
+| [`eks-fleet`](aws/eks-fleet/README.md) | EKS coordinator with HiGHS placement and Hydra's worker scaler | A single-writer SQLite queue on encrypted EBS | Two Iets evaluators, baseline and burst builders, EC2 node autoscaling, and a signed S3 binary cache |
 
 Start with the [AWS deployment guide](aws/README.md). Each profile retains one evaluator journal and one realization store on a single execution host. Gateway and PostgreSQL failover are the HA scope. Live AWS deployment and failure drills are unverified.
 
@@ -21,6 +22,7 @@ tofu -chdir=aws init -backend=false
 tofu -chdir=aws validate
 tofu -chdir=aws test
 python3 -m unittest discover -s aws/lambda
+python3 -m unittest discover -s aws/eks-fleet
 ```
 
-The Terraform tests mock AWS and check all three plans without provisioning resources. The Lambda test checks partial failures, durable receipts and replaying unchanged intent. Upstream references include the [EC2 profile and local recovery check](https://github.com/ConnorBaker/hydra/tree/682e5c068e424553db5899af3f57bc8cde0d9a57/examples/managed-cloud), the [Patroni VM fixtures](https://github.com/ConnorBaker/hydra/tree/682e5c068e424553db5899af3f57bc8cde0d9a57/examples/nixos-ha/automatic), and the [Kubernetes Helm guide and linked VM tests](https://github.com/ConnorBaker/hydra/tree/682e5c068e424553db5899af3f57bc8cde0d9a57/deploy/helm/hydra).
+The Terraform tests mock AWS and check all four plans without provisioning resources. The Lambda test checks partial failures, durable receipts and replaying unchanged intent. The fleet tests check the queue and scaler bindings. Upstream references include the [EC2 profile and local recovery check](https://github.com/ConnorBaker/hydra/tree/682e5c068e424553db5899af3f57bc8cde0d9a57/examples/managed-cloud), the [Patroni VM fixtures](https://github.com/ConnorBaker/hydra/tree/682e5c068e424553db5899af3f57bc8cde0d9a57/examples/nixos-ha/automatic), and the [Kubernetes Helm guide and linked VM tests](https://github.com/ConnorBaker/hydra/tree/682e5c068e424553db5899af3f57bc8cde0d9a57/deploy/helm/hydra).
