@@ -1,0 +1,8 @@
+terraform {
+  backend "s3" {
+    key                  = "deployment.tfstate"
+    workspace_key_prefix = "hydra-examples"
+    encrypt              = true
+    use_lockfile         = true
+  }
+}

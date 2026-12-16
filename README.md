@@ -13,16 +13,19 @@ The AWS examples include three fixed `demo/hello` profiles and an elastic Kubern
 
 Start with the [AWS deployment guide](aws/README.md). The three fixed profiles each keep one evaluator journal and one realization store on a single execution host. Their gateway and PostgreSQL tiers are redundant. `eks-fleet` distributes evaluation and builds across nodes, while a single coordinator and its EBS-backed SQLite state remain the point of failure for admission and dispatch. All four profiles are deployment examples with gaps for end-to-end high availability. Live AWS deployment and failure drills are unverified.
 
+All four profiles publish signed output closures to private S3 caches directly from their builders. See [Hydra work blocking production AWS examples](aws/hydra-readiness.md) for the upstream contracts, their status, and the acceptance cases.
+
 ## Local checks
 
 ```sh
 nix flake check
+nix fmt
 nix develop
-tofu -chdir=aws init -backend=false
+tofu -chdir=aws init -backend=false -input=false
 tofu -chdir=aws validate
 tofu -chdir=aws test
 python3 -m unittest discover -s aws/lambda
 python3 -m unittest discover -s aws/eks-fleet
 ```
 
-The Terraform tests mock AWS and check all four plans without provisioning resources. The Lambda test checks partial failures, durable receipts and replaying unchanged intent. The fleet tests check the queue and scaler bindings. Upstream references include the [EC2 profile and local recovery check](https://github.com/ConnorBaker/hydra/tree/682e5c068e424553db5899af3f57bc8cde0d9a57/examples/managed-cloud), the [Patroni VM fixtures](https://github.com/ConnorBaker/hydra/tree/682e5c068e424553db5899af3f57bc8cde0d9a57/examples/nixos-ha/automatic), and the [Kubernetes Helm guide and linked VM tests](https://github.com/ConnorBaker/hydra/tree/682e5c068e424553db5899af3f57bc8cde0d9a57/deploy/helm/hydra).
+Flake checks run treefmt, TFLint, Statix, and a Linux VM test for publication from the network-isolated managed build. Terraform's plan tests mock AWS and cover all four profiles. The Lambda test checks partial failures, durable receipts and replaying unchanged intent. The fleet tests check the queue and scaler bindings. Upstream references include the [EC2 profile and local recovery check](https://github.com/ConnorBaker/hydra/tree/682e5c068e424553db5899af3f57bc8cde0d9a57/examples/managed-cloud), the [Patroni VM fixtures](https://github.com/ConnorBaker/hydra/tree/682e5c068e424553db5899af3f57bc8cde0d9a57/examples/nixos-ha/automatic), and the [Kubernetes Helm guide and linked VM tests](https://github.com/ConnorBaker/hydra/tree/682e5c068e424553db5899af3f57bc8cde0d9a57/deploy/helm/hydra).

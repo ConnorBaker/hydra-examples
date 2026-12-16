@@ -108,7 +108,7 @@ resource "aws_eks_node_group" "hydra" {
     max_size     = local.fleet ? 1 : 2
   }
 
-  depends_on = [aws_iam_role_policy_attachment.eks_node, aws_route_table_association.private]
+  depends_on = [aws_iam_role_policy_attachment.eks_node]
 }
 
 resource "aws_vpc_security_group_ingress_rule" "eks_backend" {

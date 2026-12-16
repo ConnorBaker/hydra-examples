@@ -54,6 +54,24 @@ resource "aws_iam_instance_profile" "nixos" {
   role  = aws_iam_role.nixos[0].name
 }
 
+resource "aws_iam_role" "execution" {
+  count              = local.fleet ? 0 : 1
+  name               = "${var.name}-execution"
+  assume_role_policy = data.aws_iam_policy_document.ec2_assume.json
+}
+
+resource "aws_iam_role_policy_attachment" "execution_ssm" {
+  count      = local.fleet ? 0 : 1
+  role       = aws_iam_role.execution[0].name
+  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+resource "aws_iam_instance_profile" "execution" {
+  count = local.fleet ? 0 : 1
+  name  = "${var.name}-execution"
+  role  = aws_iam_role.execution[0].name
+}
+
 resource "aws_key_pair" "operator" {
   count      = local.fleet ? 0 : 1
   key_name   = var.name
@@ -91,7 +109,7 @@ resource "aws_instance" "nixos" {
   associate_public_ip_address = false
   vpc_security_group_ids      = [aws_security_group.role[each.value.role].id]
   key_name                    = aws_key_pair.operator[0].key_name
-  iam_instance_profile        = aws_iam_instance_profile.nixos[0].name
+  iam_instance_profile        = each.value.role == "execution" ? aws_iam_instance_profile.execution[0].name : aws_iam_instance_profile.nixos[0].name
   monitoring                  = true
 
   metadata_options {
@@ -117,5 +135,5 @@ resource "aws_instance" "nixos" {
   volume_tags = {
     Name = "${var.name}-${each.key}-root"
   }
-  depends_on = [aws_iam_role_policy_attachment.ssm, aws_route_table_association.private]
+  depends_on = [aws_iam_role_policy_attachment.ssm, aws_iam_role_policy_attachment.execution_ssm, aws_iam_role_policy.cache_writer]
 }

@@ -62,10 +62,14 @@ run "nixos_ha" {
   assert {
     condition = (
       length(aws_instance.nixos) == 6 &&
-      length(aws_nat_gateway.az) == 3 &&
-      length(aws_lb_target_group_attachment.frontend) == 2 &&
-      length(aws_db_instance.hydra) == 0 &&
-      output.deployment.writer == "writer.hydra.internal"
+      length(module.network.private_route_table_ids) == 3 &&
+      module.https_ingress[0].target_count == 2 &&
+      length(module.postgres) == 0 &&
+      output.deployment.writer == "writer.hydra.internal" &&
+      module.binary_cache.protection.versioning == "Enabled" &&
+      aws_iam_role_policy.cache_writer.role == aws_iam_role.execution[0].name &&
+      aws_instance.nixos["execution"].iam_instance_profile == aws_iam_instance_profile.execution[0].name &&
+      aws_instance.nixos["front1"].iam_instance_profile == aws_iam_instance_profile.nixos[0].name
     )
     error_message = "Expected the private three-AZ Patroni fleet and two ALB targets."
   }
@@ -82,8 +86,10 @@ run "eks" {
     condition = (
       length(aws_instance.nixos) == 1 &&
       length(aws_eks_node_group.hydra) == 2 &&
-      length(aws_lb.hydra) == 0 &&
-      aws_db_instance.hydra[0].multi_az &&
+      length(module.https_ingress) == 0 &&
+      module.postgres[0].multi_az &&
+      module.binary_cache.protection.block_public_policy &&
+      aws_iam_role_policy.cache_writer.role == aws_iam_role.execution[0].name &&
       aws_eks_cluster.hydra[0].vpc_config[0].endpoint_private_access &&
       !aws_eks_cluster.hydra[0].vpc_config[0].endpoint_public_access
     )
@@ -103,7 +109,9 @@ run "managed" {
     condition = (
       length(aws_instance.nixos) == 3 &&
       length(aws_eks_cluster.hydra) == 0 &&
-      aws_db_instance.hydra[0].multi_az &&
+      module.postgres[0].multi_az &&
+      module.binary_cache.protection.block_public_policy &&
+      aws_iam_role_policy.cache_writer.role == aws_iam_role.execution[0].name &&
       contains(aws_lambda_event_source_mapping.triggers[0].function_response_types, "ReportBatchItemFailures") &&
       aws_sqs_queue.triggers[0].visibility_timeout_seconds >= 6 * aws_lambda_function.delivery[0].timeout
     )
@@ -121,13 +129,14 @@ run "eks_fleet" {
   assert {
     condition = (
       length(aws_instance.nixos) == 0 &&
-      length(aws_db_instance.hydra) == 0 &&
+      length(module.postgres) == 0 &&
       length(aws_eks_node_group.hydra) == 2 &&
       aws_eks_node_group.builder["worker-a"].scaling_config[0].min_size == 1 &&
       aws_eks_node_group.builder["worker-b"].scaling_config[0].min_size == 0 &&
       alltrue([for node in aws_eks_node_group.builder : node.scaling_config[0].max_size == 1]) &&
-      aws_s3_bucket_public_access_block.fleet_cache[0].block_public_policy &&
-      aws_s3_bucket_versioning.fleet_cache[0].versioning_configuration[0].status == "Enabled"
+      module.binary_cache.protection.block_public_policy &&
+      module.binary_cache.protection.versioning == "Enabled" &&
+      aws_iam_role_policy.cache_writer.role == aws_iam_role.fleet["cache"].name
     )
     error_message = "Expected an in-cluster fleet with cold EC2 capacity and a private versioned cache."
   }

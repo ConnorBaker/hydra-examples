@@ -29,9 +29,24 @@ aws/deploy credentials
 
 Keep one state or workspace per profile. The examples use local state; configure a shared backend before team use. The EC2 data source selects an official NixOS 26.11 x86-64 EBS AMI. Set `nixos_ami_id` to pin one for a fresh stack or to use a compatible baked legacy-BIOS ext4 AMI with SSH, IMDSv2 and the SSM agent. Existing EC2 instances keep their launch AMI across Terraform runs. [Official NixOS AMIs](https://nixos.github.io/amis/)
 
+The root composes separate VPC, HTTPS ingress, RDS, and binary cache modules. Existing deployments can use their original workspace. Run `tofu init` before planning so the moved resource addresses are recognized. For shared state, copy `aws/backend.s3.tf.example` to `aws/backend.local.tf` and run `tofu -chdir=aws init -backend-config="bucket=$STATE_BUCKET" -backend-config="region=$STATE_REGION"` against a separately bootstrapped, private and versioned bucket. The template enables encryption and S3 state locking. Back up existing state before running `init -migrate-state` to move it. Keep deployment state out of the build cache bucket. [OpenTofu S3 state backend](https://opentofu.org/docs/language/settings/backends/s3/)
+
 Instances have private IPs and use SSH over SSM. The operator needs permission to start `AWS-StartSSHSession` sessions against these instances. Before accepting a first SSH host key, compare the fingerprint against the instance console output. Instance IDs are in `$local_dir/deployment.json`. The AMI writes host key fingerprints to the EC2 console. [Starting Session Manager SSH sessions](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-sessions-start.html)
 
-The installer uploads only each node’s credentials and switches to the flake-built system. The app password, local CA key, and private TLS key stay under `.aws-local/` or on the specific hosts that use them. Preserve that directory securely for this deployment. The managed PostgreSQL administrator password lives in Secrets Manager and is fetched for bootstrap only.
+The installer uploads only each node’s credentials and switches to the flake-built system. The app password, local CA key, and private TLS key stay under `.aws-local/` or on the specific hosts that use them. Preserve that directory securely for this deployment. The managed PostgreSQL administrator password lives in Secrets Manager and is fetched for bootstrap only. Drain the execution host before updating an existing running deployment so the old worker can finish its in-flight builds.
+
+## Signed binary cache
+
+`aws/deploy credentials` generates the cache key once and keeps it in `.aws-local/$HYDRA_PROFILE/cache-signing-key`. Back up that key securely. Install uploads it only to the NixOS execution host. Terraform creates a private, versioned, encrypted S3 bucket and grants its writer permissions only to the execution instance role. The isolated build passes its selected paths to a local Unix socket. A service on the same instance signs and copies those paths with their dependencies directly from the builder's Nix store to S3. Hydra receives the original build report after publication and signature verification. [Nix S3 binary cache](https://nix.dev/manual/nix/2.35/store/types/s3-binary-cache-store.html)
+
+After the HTTP smoke run succeeds, verify the reported output from a client that has permission to read the cache:
+
+```sh
+output=/nix/store/REPLACE-WITH-THE-REPORTED-OUTPUT
+aws/deploy cache-verify "$output"
+```
+
+Distribute `cache-signing-key.pub` to trusted Nix clients. Use the bucket from `tofu -chdir=aws output -json deployment` and the stack region in the `s3://` store URI. Cache consumers need only read access.
 
 ## nixos-ha
 
@@ -141,9 +156,9 @@ The two submissions should return the same `runId`, and the second should set `r
 
 ## State and teardown
 
-A reboot preserves the execution host’s EBS root with its SQLite evaluator journal, managed execution directory and Nix store. A replacement must recover the original state and exclude the former host before bringing that identity back online. Take coordinated backups for anything you want to keep. The fixed greeting bundle supplies the same known derivation and dependencies to evaluator and worker. Arbitrary remote workloads, artifact publication, execution host failover and end-to-end recovery after journal loss are outside these profiles.
+A reboot preserves the execution host’s EBS root with its SQLite evaluator journal, managed execution directory and Nix store. A replacement must recover the original state and exclude the former host before bringing that identity back online. Take coordinated backups for anything you want to keep. The fixed greeting bundle supplies the same known derivation and dependencies to evaluator and worker. Arbitrary remote workloads, execution host failover and end-to-end recovery after journal loss are outside these profiles. The [Hydra readiness tracker](hydra-readiness.md) lists the remaining contracts.
 
-Destroy only the intended profile’s workspace and use its variable file. The example retains the execution and Patroni root volumes on instance termination and requests an RDS final snapshot. Delete or archive those resources explicitly after teardown. Empty the ECR repository first for `eks`. RDS snapshot identifiers must be unique if you recreate and destroy a stack with the same name.
+Destroy only the intended profile’s workspace and use its variable file. The example retains the execution and Patroni root volumes on instance termination and requests an RDS final snapshot. Delete or archive those resources explicitly after teardown. Archive or empty the cache bucket, including S3 object versions and delete markers, before destroying the stack. Empty the ECR repository first for `eks`. RDS snapshot identifiers must be unique if you recreate and destroy a stack with the same name.
 
 ```sh
 tofu -chdir=aws workspace select "$HYDRA_PROFILE"

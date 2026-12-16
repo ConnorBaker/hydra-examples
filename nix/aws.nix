@@ -5,6 +5,8 @@ let
   pkgs = nixpkgs.legacyPackages.${system};
   fixture = {
     profile = "nixos-ha";
+    region = "us-east-2";
+    cache_bucket = "hydra-fixture-cache";
     writer = "writer.hydra.internal";
     execution = "10.42.0.20";
     ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII3HyM8AJ1OFj0dHKk7aE93WlAsKTPOGn5kAhyxnoR8b fixture";
@@ -77,6 +79,7 @@ in
         eks-fleet-image = import ./eks-fleet-image.nix { inherit hydra pkgs; };
       };
       checks = nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        builder-cache = import ./cache-publisher-test.nix { inherit hydra pkgs; };
         eks-fleet-config =
           pkgs.runCommand "hydra-eks-fleet-config" { nativeBuildInputs = [ pkgs.python3 ]; }
             ''
@@ -97,6 +100,10 @@ in
           assert database.services.patroni.settings.bootstrap.dcs.synchronous_mode_strict;
           assert database.services.etcd.enable;
           assert execution.systemd.services.hydra-cloud-worker.serviceConfig.ExecStart != "";
+          assert builtins.elem "hydra-cache-publish.socket"
+            execution.systemd.services.hydra-cloud-worker.requires;
+          assert execution.systemd.sockets.hydra-cache-publish.socketConfig.SocketMode == "0600";
+          assert !(frontend.systemd.sockets ? hydra-cache-publish);
           assert frontend.systemd.services.hydra-cloud-controller.serviceConfig.User == "hydra-cloud";
           assert (builtins.elem 8080 frontend.networking.firewall.allowedTCPPorts);
           assert (builtins.length objects.items == 4);

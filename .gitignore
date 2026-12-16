@@ -1,6 +1,7 @@
 /result*
 /.direnv/
 /.aws-local/
+/aws/backend.local.tf
 **/.terraform/
 **/*.tfstate
 **/*.tfstate.*

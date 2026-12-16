@@ -100,7 +100,7 @@ resource "aws_lambda_function" "delivery" {
 
   environment {
     variables = {
-      TRIGGER_URL = "https://${trimsuffix(aws_route53_record.hydra[0].fqdn, ".")}/api/v1/jobsets/demo/hello/trigger"
+      TRIGGER_URL = "https://${module.https_ingress[0].hostname}/api/v1/jobsets/demo/hello/trigger"
     }
   }
 
@@ -109,7 +109,7 @@ resource "aws_lambda_function" "delivery" {
     subnet_ids         = values(local.private_subnet)
   }
 
-  depends_on = [aws_iam_role_policy.delivery, aws_lb_listener.https]
+  depends_on = [aws_iam_role_policy.delivery]
 }
 
 resource "aws_lambda_event_source_mapping" "triggers" {

@@ -16,7 +16,6 @@ let
     pkgs.grpc-health-probe
     pkgs.bash
     pkgs.coreutils
-    pkgs.jq
     pkgs.python3
     pkgs.socat
   ];
@@ -46,37 +45,12 @@ let
     export HYDRA_INPUTS_COREUTILS=${builtins.unsafeDiscardStringContext (toString pkgs.coreutils)}
     exec ${lib.getExe pkgs.python3} ${../aws/eks-fleet/runtime.py} "$@"
   '';
-  publish = pkgs.writeShellApplication {
-    name = "hydra-nix-publish";
-    runtimeInputs = [
-      pkgs.nix
-      pkgs.jq
-    ];
-    text = ''
-      if [[ "''${5:-}" != build ]]; then
-        exec nix "$@"
-      fi
-
-      # The direct worker reads the original build JSON after this command
-      # returns. Keep it intact and finish publication before reporting success.
-      report=$(nix "$@")
-      outputs=$(jq -er '
-        [.[].outputs[]] |
-        select(length > 0 and all(.[]; type == "string" and test("^/nix/store/[a-z0-9]{32}-[^/]+$"))) |
-        unique[]
-      ' <<<"$report")
-      mapfile -t paths <<<"$outputs"
-      store=$2
-      nix --extra-experimental-features nix-command copy --from "$store" \
-        --to "''${HYDRA_BINARY_CACHE}&secret-key=/run/hydra-cache/signing-key" "''${paths[@]}" >&2
-      printf '%s\n' "$report"
-    '';
-  };
+  cache = import ./cache-publisher.nix { inherit lib pkgs; };
   root = pkgs.buildEnv {
     name = "hydra-fleet-root";
     paths = programs ++ [
       run
-      publish
+      cache.direct
       pkgs.dockerTools.fakeNss
       pkgs.dockerTools.caCertificates
     ];

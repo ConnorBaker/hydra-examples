@@ -27,7 +27,22 @@
           treefmt = {
             projectRootFile = "flake.nix";
             programs.nixfmt.enable = true;
+            programs.terraform = {
+              enable = true;
+              package = pkgs.opentofu;
+            };
           };
+          checks.terraform-lint =
+            pkgs.runCommand "hydra-terraform-lint" { nativeBuildInputs = [ pkgs.tflint ]; }
+              ''
+                cd ${./aws}
+                tflint --recursive --config "$PWD/.tflint.hcl"
+                touch "$out"
+              '';
+          checks.nix-lint = pkgs.runCommand "hydra-nix-lint" { nativeBuildInputs = [ pkgs.statix ]; } ''
+            statix check ${./.}
+            touch "$out"
+          '';
           devShells.default = pkgs.mkShell {
             packages = with pkgs; [
               awscli2
@@ -41,6 +56,8 @@
               python3
               skopeo
               ssm-session-manager-plugin
+              statix
+              tflint
             ];
           };
         };

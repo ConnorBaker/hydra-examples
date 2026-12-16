@@ -54,6 +54,27 @@ generate_password() {
   fi
 }
 
+cache_key="$local_dir/cache-signing-key"
+
+generate_cache_key() (
+  local temporary
+  temporary=$(mktemp "$local_dir/cache-key.XXXXXXXX")
+  trap 'rm -f "$temporary"' EXIT
+  if [[ ! -s "$cache_key" ]]; then
+    if [[ -e "$cache_key" || -e "$cache_key.pub" ]]; then
+      echo "Restore the original cache signing key before proceeding." >&2
+      exit 1
+    fi
+    nix --extra-experimental-features nix-command key generate-secret \
+      --key-name "$(jq -er .name "$settings")-cache-1" > "$temporary"
+    ln -- "$temporary" "$cache_key"
+    rm -- "$temporary"
+    temporary=$(mktemp "$local_dir/cache-public.XXXXXXXX")
+  fi
+  nix --extra-experimental-features nix-command key convert-secret-to-public < "$cache_key" > "$temporary"
+  mv -- "$temporary" "$cache_key.pub"
+)
+
 case "${1:-}" in
   ssh)
     host=$2
@@ -65,6 +86,7 @@ case "${1:-}" in
     ssh -F "$ssh_config" -o ExitOnForwardFailure=yes -N -L "127.0.0.1:$3:$4:$5" "$host"
     ;;
   credentials)
+    generate_cache_key
     generate_password "$local_dir/app-password"
     if [[ "$HYDRA_PROFILE" == nixos-ha ]]; then
       generate_password "$local_dir/admin"
@@ -106,8 +128,21 @@ case "${1:-}" in
     else
       files=(ca.pem pgpass)
     fi
+    if [[ "$role" == execution ]]; then
+      test -s "$cache_key"
+    fi
     tar -C "$local_dir" -cf - "${files[@]}" |
       connect "$node" 'umask 077; install -d -m 0700 /var/lib/hydra-secrets; tar --no-same-owner -xf - -C /var/lib/hydra-secrets'
+    if [[ "$role" == execution ]]; then
+      connect "$node" 'set -eu
+        umask 077
+        directory=/var/lib/hydra-secrets
+        key=$(mktemp "$directory/cache-key.XXXXXXXX")
+        trap '\''rm -f "$key"'\'' EXIT
+        cat > "$key"
+        test -s "$key"
+        mv -- "$key" "$directory/cache-signing-key"' < "$cache_key"
+    fi
     nix copy --to "ssh-ng://root@$host" "$closure"
     connect "$node" "nix-env -p /nix/var/nix/profiles/system --set '$closure' && '$closure/bin/switch-to-configuration' switch"
     ;;
@@ -153,8 +188,20 @@ case "${1:-}" in
       in flake.lib.aws.mkObjects { image = builtins.getEnv "HYDRA_IMAGE"; }
     '
     ;;
+  cache-verify)
+    shift
+    if (( $# == 0 )); then
+      echo "Supply at least one build output path." >&2
+      exit 2
+    fi
+    bucket=$(jq -er .cache_bucket "$settings")
+    nix --extra-experimental-features nix-command store verify \
+      --store "s3://$bucket?region=$region" --option trusted-public-keys "$(cat "$cache_key.pub")" \
+      --option narinfo-cache-positive-ttl 0 --option narinfo-cache-negative-ttl 0 \
+      --recursive --no-contents --sigs-needed 1 -- "$@"
+    ;;
   *)
-    echo "Usage: aws/deploy {fetch|ssh HOST [COMMAND]|tunnel HOST LOCAL_PORT DESTINATION REMOTE_PORT|credentials|install HOST|rds-bootstrap [PORT]|image|objects IMAGE}" >&2
+    echo "Usage: aws/deploy {fetch|ssh HOST [COMMAND]|tunnel HOST LOCAL_PORT DESTINATION REMOTE_PORT|credentials|install HOST|rds-bootstrap [PORT]|image|objects IMAGE|cache-verify PATH...}" >&2
     exit 2
     ;;
 esac

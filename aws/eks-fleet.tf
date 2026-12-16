@@ -66,7 +66,7 @@ resource "aws_eks_node_group" "builder" {
     ignore_changes = [scaling_config[0].desired_size]
   }
 
-  depends_on = [aws_iam_role_policy_attachment.eks_node, aws_route_table_association.private]
+  depends_on = [aws_iam_role_policy_attachment.eks_node]
 }
 
 locals {
