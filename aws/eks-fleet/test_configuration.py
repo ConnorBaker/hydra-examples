@@ -23,6 +23,7 @@ class FleetConfigurationTest(unittest.TestCase):
         self.assertEqual(queue["resourceLimits"], named["resourceLimits"])
         self.assertEqual(queue["realizationWorkers"], named["resultWorkers"])
         self.assertEqual({r["authority"] for r in queue["evaluators"]}, set(self.authorities))
+        self.assertTrue(all(job["evaluationArgs"][-2:] == ["--eval-store", "daemon"] for job in gateway["jobsets"]))
         realizations = queue["materialization"]["selections"]
         self.assertEqual(len(realizations), 4)
         for rule in realizations:

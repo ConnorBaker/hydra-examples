@@ -40,7 +40,9 @@ def source_arguments(directory):
     return {
         lane: {
             "source": str(Path(directory) / f"{lane}.nix"),
-            "evaluationArgs": ["--impure", "--workers", "1", "--force-recurse", "--eval-store", STORE],
+            # Iets accepts the bare local daemon socket here. The realization
+            # client separately uses STORE to see the physical host store.
+            "evaluationArgs": ["--impure", "--workers", "1", "--force-recurse", "--eval-store", "daemon"],
         }
         for lane in PROFILES
     }
