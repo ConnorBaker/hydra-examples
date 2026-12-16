@@ -8,6 +8,7 @@ Content-Type: text/x-shellscript; charset="us-ascii"
 set -euo pipefail
 umask 022
 
+dnf -y install tar xz
 install -d -m 0755 /nix /var/lib/hydra-nix /etc/nix
 cat > /etc/nix/nix.conf <<'CONFIG'
 experimental-features = nix-command flakes
