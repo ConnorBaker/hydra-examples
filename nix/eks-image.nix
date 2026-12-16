@@ -10,6 +10,9 @@ let
     inherit pkgs;
     inherit (settings) writer;
     executor = settings.execution;
+    # The NixOS executor carries the derivation and inputs. The gateway
+    # sends the paths in its profile without realizing them locally.
+    retainDerivation = false;
   };
   nginxConfig = pkgs.writeText "hydra-nginx.conf" ''
     daemon off;
