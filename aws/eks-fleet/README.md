@@ -90,6 +90,8 @@ The [upstream PostgreSQL warm-pool candidate](https://github.com/ConnorBaker/hyd
 
 This is a deployment example and acceptance drill. The pinned SQLite edition has a single coordinator and single writer per journal. During a sudden loss of a worker, the branch can deliberately keep its last charge held when execution cannot be excluded. Before serving production traffic, exercise controller and evaluator restart, restore from snapshots, worker loss during a charged build, and upgrade after a drain. Coordinate managed node-group upgrades with Hydra's drain so they do not interrupt a charged worker. The EKS and S3 failure drills require an AWS account and are separate from local image and VM checks.
 
+The pinned `kubernetes-warm-pool` VM passed wake, contraction, replacement fencing, and retained-charge checks. The larger `kubernetes-warm-jobset` run reached the replacement Pod and observed its direct Start rejection. The continuous consumer then retried with unconfirmed worker commands during the recovery check. Treat that path as an open liveness issue even though the direct stale-Start check passed.
+
 ### Teardown
 
 Stop submissions and drain both workers before tearing down the cluster. Archive or explicitly remove the EBS volumes retained by the StorageClass and the recovery points in the backup vault. Empty ECR and all S3 object versions and delete markers before Terraform destroys those resources. The S3 bucket and EBS data remain under your control until deliberately removed.
