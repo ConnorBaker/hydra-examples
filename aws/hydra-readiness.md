@@ -22,6 +22,12 @@ The named gateway binds the registration history to the capacity ledger and curr
 
 The fixed-worker PostgreSQL path exercises a different execution lifecycle. For the RDS migration, exercise the gateway, shared admission, scaler, and real worker launch and settlement against PostgreSQL in the same topology. Include coordinator and writer failover tests while work is held. [Managed-worker example](https://github.com/ConnorBaker/hydra/tree/43e26acc62f30e1e0cd35fb63ce53e2000ef46d9/examples/managed-warm-helm)
 
+### PostgreSQL review integration
+
+The Kubernetes review's `refresh-warm-worker` writes the executor directory using an expected revision. The fixed-host design branch separately requires the current holder term for updates to fleet epochs, intake, worker gates, and grants. The directory write in the review carries no such term. If both controllers share a leased fleet, a directory mutation can commit even when a later leased operation refuses the same actor. This is an integration finding from source review. [Kubernetes directory write](https://github.com/ConnorBaker/hydra/blob/26e081cb8f60f07a0e6d06c7d65c90a7782b3ae9/services/scheduler-postgres/HydraSchedulerPostgresMain.lean#L128-L162), [Fixed-host lease triggers](https://github.com/ConnorBaker/hydra/blob/83ede25475239a0cdf6c587d8fd287ce86c6b4db/packages/elasticity/implementations/postgres/HydraElasticityPostgres/Managed/Intake/Lease.lean#L79-L106)
+
+Keep the Kubernetes review on its own explicitly provisioned authority until shared mutations enforce the current term at commit. For shared ownership, delay a directory refresh across holder transfer and verify that a missing or superseded term leaves the directory and its revision intact. Test fixed-host controlled intake and Kubernetes cold reservation separately. A cold reservation can hold capacity before a worker is ready, with launch authorization withheld until enrollment succeeds.
+
 ## AWS example follow-ups
 
 These constraints come from deployment choices in this repo. Where an upstream capability is required, the corresponding acceptance case is listed above.
