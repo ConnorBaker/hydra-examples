@@ -46,6 +46,9 @@ class Cluster:
         if run("tofu", "-chdir=aws", "workspace", "show").strip() != "eks-fleet":
             raise RuntimeError("Select the eks-fleet Terraform workspace first.")
         self.settings = json.loads(run("tofu", "-chdir=aws", "output", "-json", "eks_fleet"))
+        self.worker_capacity = self.settings.get("worker_capacity")
+        if not self.worker_capacity or set(self.worker_capacity) != set(WORKER_NAMES):
+            raise RuntimeError("Apply the fleet Terraform configuration to publish the worker capacity settings.")
         self.context = context
         self.kubectl = ("kubectl", "--context", context, "-n", NAMESPACE)
         config = json.loads(run(*self.kubectl, "config", "view", "--minify", "-o", "json"))
@@ -133,21 +136,30 @@ class Cluster:
         pins = wait_for(pins_ready, "Queue did not provision its original pins.", 300)
         if set(pins) != {"scope", "history"} or not all(re.fullmatch(r"[0-9a-f]+", pin) for pin in pins.values()):
             raise RuntimeError("Invalid pins returned by the installed scheduler.")
-        self.create_once(builders(image, pins, endpoints[QUEUE], self.settings["cache_bucket"], self.settings["region"]))
+        warm_workers = tuple(name for name in WORKER_NAMES if self.worker_capacity[name]["min_size"])
+        self.create_once(builders(image, pins, endpoints[QUEUE], self.settings["cache_bucket"], self.settings["region"],
+                                  warm_workers=warm_workers))
         uids = [self.get("deployment", name)["metadata"]["uid"] for name in WORKER_NAMES]
-        self.create_once([activation(pins, uids)])
+        self.create_once([activation(pins, uids, warm_workers=warm_workers)])
         self.rollout("statefulset", QUEUE)
-        self.rollout("deployment", WORKER_NAMES[0])
+        for name in warm_workers:
+            self.rollout("deployment", name)
 
     def smoke(self, signing_key, port):
-        def burst_node():
-            return self.get("nodes", None, "-l", f"hydra.io/builder={WORKER_NAMES[1]}")["items"]
+        def nodes(name):
+            found = self.get("nodes", None, "-l", f"hydra.io/builder={name}")["items"]
+            expected = self.worker_capacity[name]["capacity_type"]
+            for node in found:
+                if node["metadata"]["labels"].get("eks.amazonaws.com/capacityType") != expected:
+                    raise RuntimeError(f"Node for {name} does not report the expected capacity type {expected}.")
+            return found
 
-        def burst_pod():
-            return self.get("deployment", WORKER_NAMES[1])["spec"]["replicas"]
+        def replicas(name):
+            return self.get("deployment", name)["spec"]["replicas"]
 
-        if burst_pod() or burst_node():
-            raise RuntimeError("Start the smoke test with the burst Pod and node both at zero.")
+        cold_workers = [name for name in WORKER_NAMES if not self.worker_capacity[name]["min_size"]]
+        if any(replicas(name) or nodes(name) for name in cold_workers):
+            raise RuntimeError("Start the smoke test with all elastic Pods and their nodes at zero.")
         tunnel = subprocess.Popen((*self.kubectl, "port-forward", f"service/{QUEUE}", f"{port}:8080"))
         base = f"http://127.0.0.1:{port}/api/v1/jobsets"
 
@@ -171,9 +183,16 @@ class Cluster:
             for name in jobs:
                 intent = json.dumps({"triggerId": str(uuid4()), "force": False}).encode()
                 receipts[name] = (intent, json_request(f"/demo/{name}/trigger", intent)["runId"])
-            wait_for(burst_pod, "Hydra did not wake the burst worker Deployment.", 180)
-            wait_for(burst_node, "Cluster Autoscaler did not launch a burst EC2 node.", 600)
-            print("Observed a burst worker replica and EC2 node.")
+            scaled = set()
+
+            def observe_scale_out():
+                for name in cold_workers:
+                    if name not in scaled and replicas(name) and nodes(name):
+                        scaled.add(name)
+                        print(f"Observed {name} scaling out onto {self.worker_capacity[name]['capacity_type']}.")
+                return len(scaled) == len(cold_workers)
+
+            wait_for(observe_scale_out, "Hydra and Cluster Autoscaler did not wake all elastic workers.", 600)
 
             def done():
                 builds = []
@@ -198,9 +217,11 @@ class Cluster:
                 replay = json_request(f"/demo/{name}/trigger", intent)
                 if replay["runId"] != run_id or replay["replayed"] is not True:
                     raise RuntimeError("A completed registration did not replay exactly.")
-            wait_for(lambda: not burst_pod(), "The burst worker did not drain to zero.", 300)
-            wait_for(lambda: not burst_node(), "The idle burst EC2 node did not scale to zero.", 720)
-            print("Two builds completed, signed S3 outputs verified, and the burst Pod and node returned to zero.")
+            wait_for(lambda: all(not replicas(name) for name in cold_workers),
+                     "The elastic workers did not drain to zero.", 300)
+            wait_for(lambda: all(not nodes(name) for name in cold_workers),
+                     "The idle elastic EC2 nodes did not scale to zero.", 720)
+            print("Two builds completed, signed S3 outputs verified, and all elastic Pods and nodes returned to zero.")
         finally:
             tunnel.terminate()
             tunnel.wait(timeout=10)

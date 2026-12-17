@@ -250,7 +250,7 @@ def coordinator(image, application):
     return [config_map("hydra-queue", application), workload("StatefulSet", QUEUE, pod)]
 
 
-def builders(image, pins, endpoint, cache_bucket, region):
+def builders(image, pins, endpoint, cache_bucket, region, *, warm_workers=(WORKER_NAMES[0],)):
     objects = []
     daemon_volumes, daemon_paths = nix_daemon()
     for i, name in enumerate(WORKER_NAMES):
@@ -285,7 +285,7 @@ def builders(image, pins, endpoint, cache_bucket, region):
         ])
         objects.append(config_map(name, {"worker.json": settings}))
         deployment = workload("Deployment", name, pod, selector=deployment_key(name, claimant),
-                              replicas=1 if i == 0 else 0,
+                              replicas=int(name in warm_workers),
                               annotations={"cluster-autoscaler.kubernetes.io/safe-to-evict": "false"})
         deployment["metadata"]["labels"] = deployment_key(name, claimant)
         deployment["metadata"]["annotations"] = {f"hydra.io/{key}": value for key, value in pins.items()}
@@ -293,12 +293,12 @@ def builders(image, pins, endpoint, cache_bucket, region):
     return objects
 
 
-def activation(pins, deployment_uids):
+def activation(pins, deployment_uids, *, warm_workers=(WORKER_NAMES[0],)):
     return config_map("hydra-activation", {"pool.json": pins | {
         "ledger": str(STATE / "ledger.sqlite"), "intervalMs": 1000, "graceMs": 30000, "parallelism": 2,
         "kubernetes": {"namespace": NAMESPACE, "kubectl": "/bin/kubectl", "kubeconfig": "/tmp/kubeconfig.json"},
         "workers": [
-            {"name": name, "uid": uid, "claimant": claimant, "baseline": i == 0}
-            for i, (name, uid, claimant) in enumerate(zip(WORKER_NAMES, deployment_uids, CLAIMANTS, strict=True))
+            {"name": name, "uid": uid, "claimant": claimant, "baseline": name in warm_workers}
+            for name, uid, claimant in zip(WORKER_NAMES, deployment_uids, CLAIMANTS, strict=True)
         ],
     }})

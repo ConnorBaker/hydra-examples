@@ -1,4 +1,12 @@
 mock_provider "aws" {
+  mock_data "aws_ec2_instance_type" {
+    defaults = {
+      default_vcpus           = 4
+      memory_size             = 16384
+      supported_architectures = ["x86_64"]
+    }
+  }
+
   mock_data "aws_availability_zones" {
     defaults = {
       names = ["us-east-2a", "us-east-2b", "us-east-2c"]
@@ -126,6 +134,16 @@ run "eks_fleet" {
     eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
   }
 
+  override_resource {
+    target = module.network.aws_subnet.private["0"]
+    values = { id = "subnet-00000000000000001" }
+  }
+
+  override_resource {
+    target = module.network.aws_subnet.private["1"]
+    values = { id = "subnet-00000000000000002" }
+  }
+
   assert {
     condition = (
       length(aws_instance.nixos) == 0 &&
@@ -133,11 +151,34 @@ run "eks_fleet" {
       length(aws_eks_node_group.hydra) == 2 &&
       aws_eks_node_group.builder["worker-a"].scaling_config[0].min_size == 1 &&
       aws_eks_node_group.builder["worker-b"].scaling_config[0].min_size == 0 &&
+      aws_eks_node_group.builder["worker-a"].capacity_type == "ON_DEMAND" &&
+      aws_eks_node_group.builder["worker-b"].capacity_type == "SPOT" &&
+      length(aws_eks_node_group.builder["worker-b"].instance_types) == 3 &&
+      length(aws_eks_node_group.builder["worker-b"].subnet_ids) == 2 &&
       alltrue([for node in aws_eks_node_group.builder : node.scaling_config[0].max_size == 1]) &&
       module.binary_cache.protection.block_public_policy &&
       module.binary_cache.protection.versioning == "Enabled" &&
       aws_iam_role_policy.cache_writer.role == aws_iam_role.fleet["cache"].name
     )
     error_message = "Expected an in-cluster fleet with cold EC2 capacity and a private versioned cache."
+  }
+}
+
+run "eks_fleet_cold_builders" {
+  command = plan
+  variables {
+    deployment                = "eks-fleet"
+    eks_admin_principal_arn   = "arn:aws:iam::123456789012:role/operator"
+    fleet_keep_on_demand_warm = false
+  }
+
+  assert {
+    condition = (
+      alltrue([for group in aws_eks_node_group.builder : group.scaling_config[0].desired_size == 0]) &&
+      alltrue([for group in aws_eks_node_group.builder : group.scaling_config[0].min_size == 0]) &&
+      alltrue([for worker in output.eks_fleet.worker_capacity : worker.min_size == 0]) &&
+      alltrue([for group in aws_eks_node_group.hydra : group.scaling_config[0].min_size == 1])
+    )
+    error_message = "Expected both builder groups to start at zero with a persistent service node in each zone."
   }
 }

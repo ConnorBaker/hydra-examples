@@ -48,6 +48,13 @@ class FleetConfigurationTest(unittest.TestCase):
         self.assertEqual([x["uid"] for x in pool["workers"]], ["one", "two"])
         self.assertEqual([x["baseline"] for x in pool["workers"]], [True, False])
 
+    def test_all_builders_can_start_cold(self):
+        configured = builders(self.image, self.pins, "10.0.0.1", "test", "us-east-2", warm_workers=())
+        deployments = [obj for obj in configured if obj["kind"] == "Deployment"]
+        self.assertEqual([obj["spec"]["replicas"] for obj in deployments], [0, 0])
+        pool = json.loads(activation(self.pins, ["uid-a", "uid-b"], warm_workers=())["data"]["pool.json"])
+        self.assertEqual([item["baseline"] for item in pool["workers"]], [False, False])
+
 
 if __name__ == "__main__":
     unittest.main()

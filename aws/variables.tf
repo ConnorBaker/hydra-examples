@@ -45,6 +45,34 @@ variable "execution_instance_type" {
   default = "m7i.xlarge"
 }
 
+variable "fleet_keep_on_demand_warm" {
+  description = "Keep one On-Demand builder ready. Disable to scale both builder groups down to zero."
+  type        = bool
+  default     = true
+}
+
+variable "fleet_burst_capacity_type" {
+  description = "Capacity type of the elastic EKS builder group."
+  type        = string
+  default     = "SPOT"
+
+  validation {
+    condition     = contains(["SPOT", "ON_DEMAND"], var.fleet_burst_capacity_type)
+    error_message = "Choose SPOT or ON_DEMAND for the burst builder group."
+  }
+}
+
+variable "fleet_burst_instance_types" {
+  description = "Interchangeable x86-64 burst instance types with the same vCPU and memory sizes."
+  type        = list(string)
+  default     = ["m7i.xlarge", "m7a.xlarge", "m6i.xlarge"]
+
+  validation {
+    condition     = length(var.fleet_burst_instance_types) > 0 && length(distinct(var.fleet_burst_instance_types)) == length(var.fleet_burst_instance_types)
+    error_message = "Supply at least one instance type and avoid duplicates."
+  }
+}
+
 variable "service_instance_type" {
   type    = string
   default = "m7i.large"

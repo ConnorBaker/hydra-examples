@@ -1,7 +1,17 @@
 locals {
   fleet_workers = local.fleet ? {
-    "worker-a" = { az = "0", minimum = 1 }
-    "worker-b" = { az = "1", minimum = 0 }
+    "worker-a" = {
+      minimum        = var.fleet_keep_on_demand_warm ? 1 : 0
+      subnet_ids     = [local.private_subnet["0"]]
+      capacity_type  = "ON_DEMAND"
+      instance_types = [var.execution_instance_type]
+    }
+    "worker-b" = {
+      minimum        = 0
+      subnet_ids     = values(local.private_subnet)
+      capacity_type  = var.fleet_burst_capacity_type
+      instance_types = var.fleet_burst_instance_types
+    }
   } : {}
   fleet_roles = local.fleet ? {
     ebs        = { namespace = "kube-system", account = "ebs-csi-controller-sa" }
@@ -34,15 +44,20 @@ resource "aws_launch_template" "fleet" {
   }
 }
 
+data "aws_ec2_instance_type" "fleet_burst" {
+  for_each      = local.fleet ? toset(var.fleet_burst_instance_types) : []
+  instance_type = each.key
+}
+
 resource "aws_eks_node_group" "builder" {
   for_each        = local.fleet_workers
   cluster_name    = aws_eks_cluster.hydra[0].name
   node_group_name = "${var.name}-${each.key}"
   node_role_arn   = aws_iam_role.eks_node[0].arn
-  subnet_ids      = [local.private_subnet[each.value.az]]
+  subnet_ids      = each.value.subnet_ids
   ami_type        = "AL2023_x86_64_STANDARD"
-  instance_types  = [var.execution_instance_type]
-  capacity_type   = "ON_DEMAND"
+  instance_types  = each.value.instance_types
+  capacity_type   = each.value.capacity_type
   labels          = { "hydra.io/builder" = each.key }
 
   taint {
@@ -64,6 +79,14 @@ resource "aws_eks_node_group" "builder" {
 
   lifecycle {
     ignore_changes = [scaling_config[0].desired_size]
+
+    precondition {
+      condition = each.key != "worker-b" || (
+        alltrue([for instance in data.aws_ec2_instance_type.fleet_burst : contains(instance.supported_architectures, "x86_64")]) &&
+        length(distinct([for instance in data.aws_ec2_instance_type.fleet_burst : [instance.default_vcpus, instance.memory_size]])) == 1
+      )
+      error_message = "Burst instance types must support x86_64 and have matching vCPU and memory sizes for Cluster Autoscaler."
+    }
   }
 
   depends_on = [aws_iam_role_policy_attachment.eks_node]

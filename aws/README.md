@@ -4,6 +4,8 @@ For HiGHS, multiple evaluators and builders, EC2 autoscaling, and an S3 binary c
 
 All three profiles serve the branch’s private jobset API with the same pinned greeting workload. The NixOS roles come from Hydra’s [managed-cloud example](https://github.com/ConnorBaker/hydra/tree/682e5c068e424553db5899af3f57bc8cde0d9a57/examples/managed-cloud). The Kubernetes profile packages the same gateway and reconciler in a container and keeps build execution on NixOS, following the upstream division between gateways and host-managed workers.
 
+These three profiles have a fixed execution address. Their evaluator journal, managed worker execution files, and live Nix store reside on that host. PostgreSQL holds the registration and reservation state. The `eks` and `managed` profiles already use RDS Multi-AZ for PostgreSQL. `nixos-ha` keeps the database on NixOS with Patroni to exercise its self-managed topology. Cloud-managed EC2 Auto Scaling can create and terminate instances. Hydra still needs an adapter that registers each new execution identity, wakes a host on a grant, and retires an old worker's charge only after establishing that its attempt stopped. See the [Hydra readiness tracker](hydra-readiness.md).
+
 ## Provision AWS
 
 Use AWS credentials in a sandbox account and an SSH key loaded into your agent. The flake’s dev shell provides OpenTofu, AWS CLI, the Session Manager plugin, PostgreSQL tools, and the Kubernetes and image tools. Build NixOS closures and the container on x86-64 Linux or with an x86-64 Linux Nix builder. Each stack incurs charges for EC2 and per-zone NAT gateways. RDS, EKS and the ALB add charges where selected.

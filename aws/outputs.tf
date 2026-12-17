@@ -57,5 +57,11 @@ output "eks_fleet" {
     repository   = aws_ecr_repository.hydra[0].repository_url
     cache_bucket = module.binary_cache.bucket
     worker_group = { for name, group in aws_eks_node_group.builder : name => group.node_group_name }
+    worker_capacity = {
+      for name, worker in local.fleet_workers : name => {
+        min_size      = worker.minimum
+        capacity_type = worker.capacity_type
+      }
+    }
   } : null
 }
