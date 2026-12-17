@@ -48,7 +48,7 @@ The design branch now checks the admitted actor and directory revision in a sing
 Two VM checks can extend the available evidence before the end-to-end AWS trial.
 
 - In the leased fixed-host fixture, keep a stock worker occurrence executing across a fenced PostgreSQL promotion. Lose the holder-transfer reply, confirm the retained transfer, and settle the original occurrence once.
-- Extend the passing PostgreSQL jobset VM with fenced writer promotion while the real Pod's grant is held. Preserve the retained registration and HiGHS decision, reject a stale Pod or coordinator effect, and recover the exact receipt through the same ingress. The older scaler promotion fixture seeds its grant and uses a route responder. [Earlier scaler fixture](https://github.com/ConnorBaker/hydra/blob/26e081cb8f60f07a0e6d06c7d65c90a7782b3ae9/nixos-tests/kubernetes-warm-postgres-scaler.py#L213-L231)
+- The Hydra agent working on EKS owns two extensions to the passing PostgreSQL jobset VM. Promote the protected writer while the stock Pod is building, then test elected-scaler replacement during a held build in a separate run. Preserve the retained registration and HiGHS decision, reject stale effects at the receiving authority, and recover the exact receipt through the same ingress. Scaler takeover covers the workload actuator. Full coordinator failover also has to cover admission, dispatch, and settlement. The earlier scaler-promotion fixture uses a seeded grant and a route responder. [Earlier scaler fixture](https://github.com/ConnorBaker/hydra/blob/26e081cb8f60f07a0e6d06c7d65c90a7782b3ae9/nixos-tests/kubernetes-warm-postgres-scaler.py#L213-L231)
 
 ## AWS example follow-ups
 
