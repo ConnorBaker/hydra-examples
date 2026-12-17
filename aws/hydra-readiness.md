@@ -51,10 +51,13 @@ Keep the Kubernetes review on its own explicitly provisioned authority until sha
 
 The design branch now checks the admitted actor and directory revision in a single writer transaction. A leased deployment must supply the current owner's ordered writer to this adapter. The delayed-refresh check still has to exercise that writer and the Kubernetes integration. [Guarded directory refresh](https://github.com/ConnorBaker/hydra/blob/d674b92ac/packages/elasticity/implementations/postgres/HydraElasticityPostgres/Managed/Registration.lean#L23-L36)
 
-Two VM checks can extend the available evidence before the end-to-end AWS trial.
+The VM fault checks cover separate paths to recovery.
 
 - In the leased fixed-host fixture, keep a stock worker occurrence executing across a fenced PostgreSQL promotion. Lose the holder-transfer reply, confirm the retained transfer, and settle the original occurrence once.
-- The elected-scaler takeover VM passed at `7a6752ad5` with a claimed stock Pod build in flight. It refused stale PostgreSQL and Kubernetes effects, recovered the exact result, and completed a fresh stock build through the same ingress. The protected-writer promotion check with a real Pod still running is a separate test. Scaler takeover covers the workload actuator. Full coordinator failover also has to cover admission, dispatch, and settlement. [Fault review](https://github.com/ConnorBaker/hydra/tree/vibe-coding/eks-postgres-pod-faults)
+- The elected-scaler takeover VM passed at `7a6752ad5` with a claimed stock Pod build in flight. It refused a stale PostgreSQL scaler operation and a test-crafted stale Kubernetes compare-and-swap, recovered the exact result, and completed a fresh stock build through the same ingress. The same PostgreSQL writer stayed live.
+- The writer-promotion VM passed separately at `53814227c`. PostgreSQL 17.12 promoted a standby after it applied the charged history and the old writer was fenced. The same Pod and libpq profile reconnected, the exact occurrence settled once, and a fresh build completed through the same ingress after the gateway restarted. The original K3s host, evaluator, and scaler stayed live during promotion. [Published fault evidence](https://github.com/ConnorBaker/hydra/blob/c877bf76afa41b94d30fb43bb9991a6b49da5fb0/docs/manual/HydraDocs/Verification/Completion.lean#L297-L299)
+
+Full coordinator failover still has to cover admission, dispatch, settlement, and outstanding effects across replicas. The VM checks establish recovery across the distinct writer and scaler failures they injected.
 
 ## AWS example follow-ups
 
