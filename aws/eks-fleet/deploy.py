@@ -14,8 +14,8 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from configuration import (
-    EVALUATOR_NAMES, NAMESPACE, QUEUE, WORKER_NAMES, activation, builders,
-    configuration, coordinator, foundation,
+    EVALUATOR_NAMES, NAMESPACE, PLANNER, QUEUE, WORKER_NAMES, activation, builders,
+    configuration, coordinator, foundation, planner,
 )
 
 REPO = Path(__file__).resolve().parents[2]
@@ -103,12 +103,13 @@ class Cluster:
         repository = self.settings["repository"]
         if not re.fullmatch(re.escape(repository) + r"@sha256:[0-9a-f]{64}", image):
             raise RuntimeError("Use an immutable digest from this stack's ECR repository.")
-        self.create_once(foundation(image, self.settings["zones"], self.settings["cluster"]))
+        self.create_once(foundation(image, self.settings["zones"], self.settings["cluster"]) + planner(image))
         secret = json.loads(run(*self.kubectl, "create", "secret", "generic", "hydra-cache-key",
                                 f"--from-file=signing-key={signing_key}", "--dry-run=client", "-o", "json"))
         secret["immutable"] = True
         self.create_once([secret])
         self.install_autoscaler()
+        self.rollout("deployment", PLANNER)
         for evaluator in EVALUATOR_NAMES:
             self.rollout("statefulset", evaluator)
         authorities = [
@@ -123,7 +124,7 @@ class Cluster:
             raise RuntimeError("The evaluator Pods carry different job sources.")
         endpoints = {
             name: str(IPv4Address(self.get("service", name)["spec"]["clusterIP"]))
-            for name in (QUEUE, *WORKER_NAMES, *EVALUATOR_NAMES)
+            for name in (QUEUE, PLANNER, *WORKER_NAMES, *EVALUATOR_NAMES)
         }
         self.create_once(coordinator(image, configuration(endpoints, authorities, sources[0])))
 

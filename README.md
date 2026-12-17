@@ -9,7 +9,7 @@ The AWS examples include three fixed `demo/hello` profiles and an elastic Kubern
 | [`nixos-ha`](aws/README.md#nixos-ha) | Two NixOS frontends behind a private ALB | Patroni and etcd on three NixOS EC2 instances, with strict synchronous replication | NixOS evaluator and managed realization worker |
 | [`eks`](aws/README.md#eks) | Two gateway Pods across two EKS availability zones | RDS PostgreSQL Multi-AZ | NixOS evaluator and managed realization worker |
 | [`managed`](aws/README.md#managed) | Two NixOS frontends behind a private ALB | RDS PostgreSQL Multi-AZ | NixOS execution, with SQS and Lambda delivering trigger requests |
-| [`eks-fleet`](aws/eks-fleet/README.md) | EKS coordinator with HiGHS placement and Hydra's worker scaler | A single-writer SQLite queue on encrypted EBS | Two Iets evaluators, On-Demand and Spot builders, EC2 node autoscaling, and a signed S3 binary cache |
+| [`eks-fleet`](aws/eks-fleet/README.md) | EKS coordinator, replicated HiGHS gRPC planners, and Hydra's worker scaler | A single-writer SQLite queue on encrypted EBS | Two Iets evaluators, On-Demand and Spot builders, EC2 node autoscaling, and a signed S3 binary cache |
 
 Start with the [AWS deployment guide](aws/README.md). The three fixed profiles each keep one evaluator journal and one realization store on a single execution host. Their gateway and PostgreSQL tiers are redundant. `eks-fleet` distributes evaluation and builds across nodes, while a single coordinator and its EBS-backed SQLite state remain the point of failure for admission and dispatch. All four profiles are deployment examples with gaps for end-to-end high availability. Live AWS deployment and failure drills are unverified.
 

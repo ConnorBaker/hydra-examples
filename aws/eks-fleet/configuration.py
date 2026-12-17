@@ -10,6 +10,8 @@ from runtime import (
 NAMESPACE = "hydra-fleet"
 STORAGE = "hydra-fleet-gp3"
 QUEUE = "queue"
+PLANNER = "highs"
+PLANNER_PORT = 50080
 
 
 def resource(kind, name, api="v1", *, namespaced=True, **rest):
@@ -65,7 +67,7 @@ def container(image, name, args, volumes, cpu="250m", memory="512Mi"):
     }
 
 
-def workload(kind, name, pod, *, selector=None, replicas=1, annotations=None):
+def workload(kind, name, pod, *, selector=None, replicas=1, annotations=None, strategy=None):
     identity = selector or labels(name)
     meta = {"labels": identity}
     if annotations:
@@ -78,7 +80,7 @@ def workload(kind, name, pod, *, selector=None, replicas=1, annotations=None):
         spec["serviceName"] = name
         meta.setdefault("annotations", {})["cluster-autoscaler.kubernetes.io/safe-to-evict"] = "false"
     else:
-        spec["strategy"] = {"type": "Recreate"}
+        spec["strategy"] = strategy or {"type": "Recreate"}
     return resource(kind, name, "apps/v1", spec=spec)
 
 
@@ -144,6 +146,8 @@ def foundation(image, zones, cluster):
         ]),
         service(QUEUE, {"api": 8080, "authority-a": AUTHORITY_PORTS[0], "authority-b": AUTHORITY_PORTS[1]}),
         claim(QUEUE, "30Gi"),
+        service(PLANNER, {"grpc": PLANNER_PORT}),
+        network_policy(PLANNER, labels(PLANNER), [([labels(QUEUE)], [PLANNER_PORT])]),
     ]
     daemon_volumes, daemon_mounts = nix_daemon()
     for name, zone in zip(EVALUATOR_NAMES, zones, strict=True):
@@ -167,6 +171,25 @@ def foundation(image, zones, cluster):
             network_policy(name, key, [([labels(QUEUE)], [20070])]),
         ])
     return objects
+
+
+def planner(image):
+    solver = container(image, "planner", [f"0.0.0.0:{PLANNER_PORT}"], [mount("tmp", "/tmp")])
+    solver["command"] = ["/bin/hydra-scheduler-highs"]
+    solver["readinessProbe"] = {"grpc": {"port": PLANNER_PORT}}
+    solver["securityContext"].update({"runAsUser": 1000, "runAsGroup": 1000, "runAsNonRoot": True})
+    pod = base_pod([solver], [volume("tmp", emptyDir={})], topologySpreadConstraints=[{
+        "maxSkew": 1, "topologyKey": "topology.kubernetes.io/zone",
+        "whenUnsatisfiable": "ScheduleAnyway", "labelSelector": {"matchLabels": labels(PLANNER)},
+    }])
+    return [
+        workload("Deployment", PLANNER, pod, replicas=2, strategy={
+            "type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 0},
+        }),
+        resource("PodDisruptionBudget", PLANNER, "policy/v1", spec={
+            "minAvailable": 1, "selector": {"matchLabels": labels(PLANNER)},
+        }),
+    ]
 
 
 def configuration(endpoints, authorities, sources):
@@ -195,7 +218,7 @@ def configuration(endpoints, authorities, sources):
     ]
     queue = capacity | {
         "sqlite": "/bin/sqlite3", "ledger": ledger, "registrations": registry,
-        "remotePlanner": {"host": "127.0.0.1", "port": 50080, "timeoutMs": 10000},
+        "remotePlanner": {"host": endpoints[PLANNER], "port": PLANNER_PORT, "timeoutMs": 10000},
         "evaluationScopes": [json.dumps(["demo", lane], separators=(",", ":")) for lane in PROFILES],
         "evaluators": [
             route | {"claimant": claimant, "enablePrelaunch": True, "trustDirectSuccess": True}

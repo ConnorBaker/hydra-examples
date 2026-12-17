@@ -1,10 +1,11 @@
 # EKS fleet with HiGHS, elastic builders, and an S3 binary cache
 
-This is the all-in-Kubernetes example. Terraform creates an EKS cluster, ECR repository, private S3 binary cache, and managed node groups. One group per availability zone runs the coordinator and evaluator Pods. Dedicated tainted groups back the On-Demand and Spot builder Deployments. All Hydra processes run in Pods. The Amazon Linux nodes provide a local Nix daemon with sandboxing, no delegated builders, and one build slot per daemon.
+This is the all-in-Kubernetes example. Terraform creates an EKS cluster, ECR repository, private S3 binary cache, and managed node groups. One service node group per availability zone runs the coordinator, planners, and evaluators. Dedicated tainted groups back the On-Demand and Spot builder Deployments. All Hydra processes run in Pods. The Amazon Linux nodes provide a local Nix daemon with sandboxing, no delegated builders, and one build slot per daemon.
 
 | Part | Deployment and ownership |
 | --- | --- |
-| Gateway, registration, placement and dispatch | One EKS coordinator StatefulSet with an encrypted single-Pod EBS claim. The admission loop asks a colocated HiGHS server for placement. The named ledger owns capacity and dispatch. |
+| Gateway, registration and dispatch | One EKS coordinator StatefulSet with an encrypted single-Pod EBS claim. The registration database records trigger and materialization history. The named ledger holds grants, launches, and worker gates. |
+| Placement | Two stateless HiGHS replicas behind a private gRPC Service, with preference for separate AZs. The coordinator submits placement problems and commits the selected grants in the named ledger. |
 | Evaluation | Two Iets evaluators in different AZs. Each StatefulSet has one journal on its own encrypted EBS claim, its own authority, and one evaluation slot. Each jobset can use either journal for a fresh run. An admitted invocation stays with its original journal. |
 | Builds | One On-Demand and one Spot worker slot. A held grant can wake either cold worker. The scaler binds launches to the Ready Pod UID and protects the charge until settlement. |
 | EC2 capacity | Each elastic builder group scales between zero and one node. The Spot group can allocate from either AZ using interchangeable x86-64 instance types. Cluster Autoscaler launches a node for an unschedulable builder Pod and removes idle capacity after Hydra drains and removes that Pod. |
@@ -47,7 +48,7 @@ aws/eks-fleet/deploy.py --context "$cluster" install \
   --image "$repo@$(cat "$fleet/image.digest")" --signing-key "$fleet/signing-key"
 ```
 
-The installer verifies the API endpoint against Terraform, installs a checksum-pinned Cluster Autoscaler chart, provisions two evaluator journals, creates the named queue and records its history and scope, and binds the scaler to the actual Deployment UIDs. It creates worker Deployments once so the Hydra scaler retains exclusive control of their replica counts and launch-gate annotations. Repeat with the same image digest and signing key after an interrupted install. A changed digest, evaluator binding, key, or Deployment UID requires a controlled migration. Store the signing key securely. The application receives it as an immutable Kubernetes Secret. [EKS Pod Identity](https://docs.aws.amazon.com/eks/latest/userguide/pod-id-how-it-works.html)
+The installer verifies the API endpoint against Terraform, installs a checksum-pinned Cluster Autoscaler chart, waits for the HiGHS Deployment, provisions two evaluator journals, creates the named queue and records its history and scope, and binds the scaler to the actual Deployment UIDs. It creates worker Deployments once so the Hydra scaler retains exclusive control of their replica counts and launch-gate annotations. Repeat with the same image digest and signing key after an interrupted install. A changed digest, evaluator binding, key, or Deployment UID requires a controlled migration. Moving an existing installation from the embedded planner to the HiGHS Service changes its pinned queue configuration and also requires a controlled migration. Store the signing key securely. The application receives it as an immutable Kubernetes Secret. [EKS Pod Identity](https://docs.aws.amazon.com/eks/latest/userguide/pod-id-how-it-works.html)
 
 ## Choose idle capacity
 
@@ -70,6 +71,7 @@ Inspect the scheduler and scaler with the workload running.
 ```sh
 kubectl --context "$cluster" -n hydra-fleet get pods,deployments
 kubectl --context "$cluster" get nodes -L hydra.io/builder
+kubectl --context "$cluster" -n hydra-fleet get endpointslices -l kubernetes.io/service-name=highs
 kubectl --context "$cluster" -n hydra-fleet logs queue-0
 kubectl --context "$cluster" -n hydra-fleet exec queue-0 -- \
   hydra-scheduler warm-pool /etc/hydra-pool/pool.json --inspect

@@ -193,7 +193,6 @@ def control():
         }})
         authorities.append(["hydra-realization-worker", "--serve-named-authority", path, f"{BIND}:{port}"])
     supervise([
-        ["hydra-scheduler-highs", "127.0.0.1:50080"],
         *authorities,
         ["hydra-scheduler", "warm-pool", str(ACTIVATION)],
         ["hydra-scheduler", "reconcile", str(CONFIG / "queue.json")],

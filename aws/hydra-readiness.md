@@ -11,3 +11,15 @@ The examples pin Hydra at `682e5c068`. The [PostgreSQL warm-pool review](https:/
 | Durable, worker-side publication receipt | All examples publish signed closures directly from builders. The example adapter plugs into the pinned Nix invocation and verifies the cache signature before returning successful build output. Hydra's durable provider receipt remains open. | Persist a receipt binding the exact grant and output to the signed S3 closure. Recover after a lost upload reply or worker disappearance, and verify the closure from a fresh client without consulting the coordinator's Nix store. |
 
 The deployment itself still needs live AWS tests for the configured failure boundaries, node replacement, and S3 access through the instance role and EKS Pod Identity.
+
+For the named EKS queue, the gateway currently opens the trigger and materialization source through SQLite and the warm Pod launch endpoint requires the named SQLite ledger. The fixed-worker PostgreSQL path exercises a different execution lifecycle. For the RDS migration, exercise the gateway, shared admission, scaler, and real worker launch and settlement against PostgreSQL in the same topology. Include coordinator and writer failover tests while work is held. [Gateway backend selection](https://github.com/ConnorBaker/hydra/blob/43e26acc62f30e1e0cd35fb63ce53e2000ef46d9/packages/web/gateway/HydraWeb/Jobsets/Remote.lean#L1227-L1231), [Worker launch authority](https://github.com/ConnorBaker/hydra/blob/43e26acc62f30e1e0cd35fb63ce53e2000ef46d9/services/worker/HydraWorkerMain.lean#L276-L277)
+
+The AWS examples make these additional deployment choices.
+
+| Choice | Operational effect |
+| --- | --- |
+| `eks-fleet` pre-instantiates the two smoke derivations on each eligible node and uses the node's Nix daemon. | The demo exercises placement and realization from a cold worker. It still needs the signed input-staging path for new job sources. |
+| `eks-fleet` renders two fixed builder slots and two evaluator authorities. | It can wake either registered builder. Adding builder slots or replacing an evaluator journal requires changing the admitted topology. |
+| The fixed AWS profiles put evaluation and realization on one execution host. | A host outage interrupts both roles. These profiles have no workload autoscaler. |
+| The builder publication adapter wraps the pinned Nix invocation. | The worker signs and verifies its S3 publication before returning success. Hydra still needs a durable receipt tied to the exact output and grant. |
+| The `eks-fleet` installer pins the image, queue configuration, evaluator authorities, and Deployment identities. Operator access is through port-forwarding. | Repeating an install with the original settings is supported. Rollouts that change a pin require a migration, and serving users requires an ingress. |

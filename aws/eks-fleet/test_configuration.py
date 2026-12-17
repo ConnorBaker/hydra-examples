@@ -3,7 +3,7 @@
 import json
 import unittest
 
-from configuration import activation, builders, configuration, coordinator, foundation
+from configuration import PLANNER, PLANNER_PORT, activation, builders, configuration, coordinator, foundation, planner
 from runtime import EVALUATOR_NAMES, WORKER_NAMES, source_arguments
 
 
@@ -12,14 +12,16 @@ class FleetConfigurationTest(unittest.TestCase):
         self.image = "example.com/hydra@sha256:" + "0" * 64
         self.pins = {"history": "a" * 32, "scope": "b" * 64}
         self.authorities = ["hydra-journal-v1:" + digit * 64 for digit in "ab"]
-        self.endpoints = dict(zip(("queue", *EVALUATOR_NAMES, *WORKER_NAMES),
-                                  (f"10.0.0.{i}" for i in range(1, 6)), strict=True))
+        self.endpoints = dict(zip(("queue", PLANNER, *EVALUATOR_NAMES, *WORKER_NAMES),
+                                  (f"10.0.0.{i}" for i in range(1, 7)), strict=True))
 
     def test_queue_matches_realization_and_evaluation_routes(self):
         data = configuration(self.endpoints, self.authorities, source_arguments("/nix/store/source"))
         queue, gateway = data["queue.json"], data["gateway.json"]
         named = gateway["remote"]["namedQueue"]
-        self.assertEqual(queue["remotePlanner"], {"host": "127.0.0.1", "port": 50080, "timeoutMs": 10000})
+        self.assertEqual(queue["remotePlanner"], {
+            "host": self.endpoints[PLANNER], "port": PLANNER_PORT, "timeoutMs": 10000,
+        })
         self.assertEqual(queue["resourceLimits"], named["resourceLimits"])
         self.assertEqual(queue["realizationWorkers"], named["resultWorkers"])
         self.assertEqual({r["authority"] for r in queue["evaluators"]}, set(self.authorities))
@@ -54,6 +56,19 @@ class FleetConfigurationTest(unittest.TestCase):
         self.assertEqual([obj["spec"]["replicas"] for obj in deployments], [0, 0])
         pool = json.loads(activation(self.pins, ["uid-a", "uid-b"], warm_workers=())["data"]["pool.json"])
         self.assertEqual([item["baseline"] for item in pool["workers"]], [False, False])
+
+    def test_planner_has_an_independent_stateless_rollout(self):
+        foundation_objects = foundation(self.image, ["zone-a", "zone-b"], "test-cluster")
+        endpoint = next(obj for obj in foundation_objects if obj["kind"] == "Service" and
+                        obj["metadata"]["name"] == PLANNER)
+        deployment, disruption = planner(self.image)
+        pod = deployment["spec"]["template"]
+        self.assertEqual(endpoint["spec"]["selector"], pod["metadata"]["labels"])
+        self.assertEqual(endpoint["spec"]["ports"][0]["targetPort"], PLANNER_PORT)
+        self.assertEqual(deployment["spec"]["replicas"], 2)
+        self.assertEqual(disruption["spec"]["minAvailable"], 1)
+        self.assertEqual(pod["spec"]["volumes"], [{"name": "tmp", "emptyDir": {}}])
+        self.assertEqual(pod["spec"]["containers"][0]["readinessProbe"], {"grpc": {"port": PLANNER_PORT}})
 
 
 if __name__ == "__main__":
