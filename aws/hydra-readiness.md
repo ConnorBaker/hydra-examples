@@ -4,6 +4,8 @@ The examples pin Hydra at `682e5c068`. The PostgreSQL warm-pool and EC2 host-cap
 
 ## Hydra interfaces and adapter follow-ups
 
+At design-branch commit `a13c14ae5`, Hydra has exact-scope lazy gateway opening, injectable scaler storage, guarded PostgreSQL directory refresh, typed cold reservation, and an exact retained-source guard for named cache publication. The managed PostgreSQL portfolio still needs to use the lazy gateway interface, and Helm readiness still needs to isolate a failing jobset. The PostgreSQL Kubernetes CLI and its composed VM check remain on the review path. The publication guard protects the retained source, while the signed S3 receipt and its recovery still need evidence. [Design-branch integration](https://github.com/ConnorBaker/hydra/compare/83ede25475239a0cdf6c587d8fd287ce86c6b4db...a13c14ae5)
+
 | Dependency | Upstream status | Acceptance for the AWS examples |
 | --- | --- | --- |
 | Named queue backend selection | The named gateway opens the registration and capacity histories through SQLite, and the direct worker authority opens the SQLite launch journal. The pinned binaries reject PostgreSQL for these roles. The worker Pods already call the authority through gRPC. | Use the same jobset and worker contracts with a PostgreSQL adapter in the elastic deployment. Recover the exact registration, grant, Pod-bound launch permission, and settlement across retries and writer replacement. |
@@ -27,6 +29,8 @@ The fixed-worker PostgreSQL path exercises a different execution lifecycle. For 
 The Kubernetes review's `refresh-warm-worker` writes the executor directory using an expected revision. The fixed-host design branch separately requires the current holder term for updates to fleet epochs, intake, worker gates, and grants. The directory write in the review carries no such term. If both controllers share a leased fleet, a directory mutation can commit even when a later leased operation refuses the same actor. This is an integration finding from source review. [Kubernetes directory write](https://github.com/ConnorBaker/hydra/blob/26e081cb8f60f07a0e6d06c7d65c90a7782b3ae9/services/scheduler-postgres/HydraSchedulerPostgresMain.lean#L128-L162), [Fixed-host lease triggers](https://github.com/ConnorBaker/hydra/blob/83ede25475239a0cdf6c587d8fd287ce86c6b4db/packages/elasticity/implementations/postgres/HydraElasticityPostgres/Managed/Intake/Lease.lean#L79-L106)
 
 Keep the Kubernetes review on its own explicitly provisioned authority until shared mutations enforce the current term at commit. For shared ownership, delay a directory refresh across holder transfer and verify that a missing or superseded term leaves the directory and its revision intact. Test fixed-host controlled intake and Kubernetes cold reservation separately. A cold reservation can hold capacity before a worker is ready, with launch authorization withheld until enrollment succeeds.
+
+The design branch now checks the admitted actor and directory revision in a single writer transaction. A leased deployment must supply the current owner's ordered writer to this adapter. The delayed-refresh check still has to exercise that writer and the Kubernetes integration. [Guarded directory refresh](https://github.com/ConnorBaker/hydra/blob/d674b92ac/packages/elasticity/implementations/postgres/HydraElasticityPostgres/Managed/Registration.lean#L23-L36)
 
 Two VM checks can extend the available evidence before the end-to-end AWS trial.
 
