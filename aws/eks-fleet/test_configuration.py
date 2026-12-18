@@ -12,8 +12,8 @@ class FleetConfigurationTest(unittest.TestCase):
         self.image = "example.com/hydra@sha256:" + "0" * 64
         self.pins = {"history": "a" * 32, "scope": "b" * 64}
         self.authorities = ["hydra-journal-v1:" + digit * 64 for digit in "ab"]
-        self.endpoints = dict(zip(("queue", *EVALUATOR_NAMES, *WORKER_NAMES),
-                                  (f"10.0.0.{i}" for i in range(1, 6)), strict=True))
+        self.endpoints = dict(zip(("queue", *WORKER_NAMES),
+                                  (f"10.0.0.{i}" for i in range(1, 4)), strict=True))
 
     def test_queue_matches_realization_and_evaluation_routes(self):
         data = configuration(self.endpoints, self.authorities, source_arguments("/nix/store/source"))
@@ -25,6 +25,8 @@ class FleetConfigurationTest(unittest.TestCase):
         self.assertEqual(queue["resourceLimits"], named["resourceLimits"])
         self.assertEqual(queue["realizationWorkers"], named["resultWorkers"])
         self.assertEqual({r["authority"] for r in queue["evaluators"]}, set(self.authorities))
+        self.assertEqual([r["host"] for r in queue["evaluators"]],
+                         [f"{name}.hydra-fleet.svc.cluster.local" for name in EVALUATOR_NAMES])
         self.assertTrue(all(job["evaluationArgs"][-2:] == ["--eval-store", "daemon"] for job in gateway["jobsets"]))
         realizations = queue["materialization"]["selections"]
         self.assertEqual(len(realizations), 4)

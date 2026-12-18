@@ -200,7 +200,7 @@ def configuration(endpoints, authorities, sources):
     capacity = {"pool": "eks-fleet", "resourceLimits": limits}
     ledger, registry = str(STATE / "ledger.sqlite"), str(STATE / "registrations.sqlite")
     eval_routes = [
-        {"host": endpoints[name], "port": 20060, "authority": authority}
+        {"host": f"{name}.{NAMESPACE}.svc.cluster.local", "port": 20060, "authority": authority}
         for name, authority in zip(EVALUATOR_NAMES, authorities, strict=True)
     ]
     eval_offers = [

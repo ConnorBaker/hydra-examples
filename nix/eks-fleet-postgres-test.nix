@@ -54,7 +54,8 @@ let
   '';
   driver = pkgs.writeScript "eks-fleet-pg-driver.py" ''
     #!${pkgs.python3}/bin/python3
-    """Verify the pinned Hydra cold-grouped PostgreSQL fleet with HiGHS over DNS and elected scaler."""
+    """Verify Hydra 45e3ed02c: DNS evaluator+planner, demo/a+demo/b sharing one
+    cold PostgreSQL grouped fleet, elected scaler wake-up, and Spot-to-On-Demand replanning."""
 
     import json
     import os
@@ -108,7 +109,7 @@ let
         raise RuntimeError(msg)
 
 
-    # 1. Provision PostgreSQL evaluator journal and start evaluator listener.
+    # 1. Provision PostgreSQL evaluator journal serving both lane-a and lane-b profiles.
     release = work / "release.nix"
     release.write_text("placeholder\n")
     eval_cfg_path = work / "evaluator.json"
@@ -116,7 +117,10 @@ let
         "postgresJournal": {"service": "journal", "serviceFile": service_file, "epoch": 0},
         "psql": psql,
         "iets": producer_bin,
-        "profiles": [{"key": "fleet", "source": str(release)}],
+        "profiles": [
+            {"key": "lane-a", "source": str(release)},
+            {"key": "lane-b", "source": str(release)},
+        ],
     }
     eval_cfg_path.write_text(json.dumps(eval_cfg))
     env = dict(os.environ)
@@ -128,91 +132,161 @@ let
     eval_cfg["prelaunchAuthority"] = authority
     eval_cfg_path.write_text(json.dumps(eval_cfg))
 
-    # 2. Provision cold grouped PostgreSQL fleet with per-worker limits (worker-a, worker-b) and elected scaler.
-    setup_path = work / "setup.json"
-    setup_cfg = {
-        "source": svc("source"),
-        "ledger": svc("ledger"),
-        "managed": svc("managed"),
-        "host": "127.0.0.1",
-        "port": eval_port,
-        "project": "demo",
-        "jobset": "fleet",
-        "groupedManaged": True,
-        "reserveWhileCold": True,
-        "scalerElection": True,
-        "evaluationResourceLimits": [{"name": "cpu", "maximum": 2}],
-        "realizationResourceLimits": [
-            {"name": "worker-a", "maximum": 1},
-            {"name": "worker-b", "maximum": 1},
-        ],
-        "evaluationPlacement": {
-            "worker": "eval",
-            "operation": "3",
-            "claimant": "4",
-            "demand": [{"name": "cpu", "units": 1}],
+    # 2. Provision demo/a and attach demo/b onto the SAME shared cold grouped PostgreSQL fleet.
+    ranges = [
+        {"authority": "lane-a", "first": 1, "last": 1000},
+        {"authority": "lane-b", "first": 1001, "last": 2000},
+    ]
+    dest_limits = [
+        {"name": "worker-a", "maximum": 1},
+        {"name": "worker-b", "maximum": 1},
+    ]
+    placements = [
+        {
+            "id": "worker-a",
+            "worker": "worker-a",
+            "operation": "81",
+            "claimant": "19",
+            "profile": "builder",
+            "targetStore": "local",
+            "demand": [{"name": "worker-a", "units": 1}],
         },
-        "rule": {
-            "authority": authority,
-            "profile": "fleet",
-            "name": ["ci", "job"],
-            "output": "out",
-            "originStore": "local",
-            "storeDir": "/nix/store",
-            "placements": [
-                {
-                    "id": "worker-a",
-                    "worker": "worker-a",
-                    "operation": "81",
-                    "claimant": "19",
-                    "profile": "builder",
-                    "targetStore": "local",
-                    "demand": [{"name": "worker-a", "units": 1}],
-                },
-                {
-                    "id": "worker-b",
-                    "worker": "worker-b",
-                    "operation": "82",
-                    "claimant": "20",
-                    "profile": "builder",
-                    "targetStore": "local",
-                    "demand": [{"name": "worker-b", "units": 1}],
-                },
-            ],
+        {
+            "id": "worker-b",
+            "worker": "worker-b",
+            "operation": "82",
+            "claimant": "20",
+            "profile": "builder",
+            "targetStore": "local",
+            "demand": [{"name": "worker-b", "units": 1}],
         },
+    ]
+    eval_placement = {
+        "worker": "eval",
+        "operation": "3",
+        "claimant": "4",
+        "demand": [{"name": "cpu", "units": 1}],
     }
-    setup_path.write_text(json.dumps(setup_cfg))
-    receipt = json.loads(run([setup_bin, str(setup_path)]))
-    assert receipt["groupedManaged"] and receipt["reserveWhileCold"] and receipt["scalerElection"]
-    receipt_path = work / "receipt.json"
-    receipt_path.write_text(json.dumps(receipt))
 
-    run([reconciler_bin, "--install-roster", str(receipt_path)])
+    setup_a = work / "setup-a.json"
+    setup_a.write_text(
+        json.dumps(
+            {
+                "source": svc("source_a"),
+                "ledger": svc("ledger_a"),
+                "managed": svc("managed"),
+                "host": "localhost",
+                "port": eval_port,
+                "project": "demo",
+                "jobset": "a",
+                "groupedManaged": True,
+                "reserveWhileCold": True,
+                "scalerElection": True,
+                "realizationResourceLimits": dest_limits,
+                "invocationRange": {"owner": "lane-a", "ranges": ranges},
+                "evaluationPlacement": eval_placement,
+                "rule": {
+                    "authority": authority,
+                    "profile": "lane-a",
+                    "name": ["ci", "job"],
+                    "output": "out",
+                    "originStore": "local",
+                    "storeDir": "/nix/store",
+                    "placements": placements,
+                },
+            }
+        )
+    )
+    receipt_a = json.loads(run([setup_bin, str(setup_a)]))
+    receipt_a_path = work / "receipt-a.json"
+    receipt_a_path.write_text(json.dumps(receipt_a))
 
-    # 3. Start evaluator, HiGHS planner (resolved via DNS "localhost"), and web-gateway.
+    qa = receipt_a["managedWarmQueue"]
+    da = qa["destination"]
+    setup_b = work / "setup-b.json"
+    setup_b.write_text(
+        json.dumps(
+            {
+                "source": svc("source_b"),
+                "ledger": svc("ledger_b"),
+                "managed": svc("managed"),
+                "host": "localhost",
+                "port": eval_port,
+                "project": "demo",
+                "jobset": "b",
+                "groupedManaged": True,
+                "reserveWhileCold": True,
+                "scalerElection": True,
+                "invocationRange": {"owner": "lane-b", "ranges": ranges},
+                "existingManaged": {
+                    "evaluationOrigin": da["evaluationOrigin"],
+                    "realizationOrigin": da["realizationOrigin"],
+                    "ledgerHistory": da["ledgerHistory"],
+                    "pool": da["pool"],
+                    "resourceLimits": da["resourceLimits"],
+                    "wireHistory": qa["wireHistory"],
+                    "scope": qa["scope"],
+                },
+                "evaluationPlacement": eval_placement,
+                "rule": {
+                    "authority": authority,
+                    "profile": "lane-b",
+                    "name": ["ci", "job"],
+                    "output": "out",
+                    "originStore": "local",
+                    "storeDir": "/nix/store",
+                    "placements": placements,
+                },
+            }
+        )
+    )
+    receipt_b = json.loads(run([setup_bin, "--attach-group", str(setup_b)]))
+    receipt_b_path = work / "receipt-b.json"
+    receipt_b_path.write_text(json.dumps(receipt_b))
+    qb = receipt_b["managedWarmQueue"]
+
+    run([reconciler_bin, "--install-roster", str(receipt_a_path)])
+    run([reconciler_bin, "--install-roster", str(receipt_b_path)])
+
+    # 3. Start evaluator, HiGHS (DNS "localhost"), and ONE portfolio web-gateway (DNS evaluator "localhost")!
     highs_port = free_port()
     gw_port = free_port()
+
+    def member(jobset, prof, src_svc, queue):
+        return {
+            "project": "demo",
+            "jobset": jobset,
+            "groupedManaged": True,
+            "reserveWhileCold": True,
+            "remote": {
+                "registry": {"backend": "postgres", "executable": psql, "postgres": svc(src_svc)},
+                "managedWarmQueue": queue,
+                "evaluator": {
+                    "authority": authority,
+                    "host": "localhost",
+                    "port": eval_port,
+                    "iets": producer_bin,
+                },
+                "profiles": [{"project": "demo", "jobset": jobset, "profile": prof}],
+            },
+        }
+
     gw_cfg = {
-        "groupedManaged": True,
-        "reserveWhileCold": True,
         "jobsets": [
             {
                 "project": "demo",
-                "name": "fleet",
+                "name": name,
                 "source": str(release),
                 "selections": [{"name": ["ci", "job"], "output": "out"}],
             }
+            for name in ("a", "b")
         ],
         "remote": {
-            "registry": {"backend": "postgres", "executable": psql, "postgres": svc("source")},
-            "managedWarmQueue": receipt["managedWarmQueue"],
-            "evaluator": {
-                "authority": authority,
-                "host": "127.0.0.1",
-                "port": eval_port,
-                "iets": producer_bin,
-            },
-            "profiles": [{"project": "demo", "jobset": "fleet", "profile": "fleet"}],
+            "managedWarmQueues": [
+                member("a", "lane-a", "source_a", qa),
+                member("b", "lane-b", "source_b", qb),
+            ],
+            "readinessBudgetMs": 300,
         },
     }
     gw_cfg_path = work / "gateway.json"
@@ -224,7 +298,6 @@ let
         subprocess.Popen([gateway_bin, str(gw_cfg_path), str(gw_port)]),
     ]
     try:
-        # Verify /api/v1/ready and submit two concurrent triggers over HTTP.
         def gw_ready():
             try:
                 with urlopen(f"http://127.0.0.1:{gw_port}/api/v1/ready", timeout=2) as r:
@@ -232,26 +305,24 @@ let
             except Exception:
                 return False
 
-        wait_for(gw_ready, "web-gateway /api/v1/ready did not return 200")
+        wait_for(gw_ready, "portfolio web-gateway /api/v1/ready did not return 200")
 
-        for tid in ("burst-1", "burst-2"):
+        for lane, tid, expected_id in (("a", "burst-a", 1), ("b", "burst-b", 1001)):
             req = Request(
-                f"http://127.0.0.1:{gw_port}/api/v1/jobsets/demo/fleet/trigger",
+                f"http://127.0.0.1:{gw_port}/api/v1/jobsets/demo/{lane}/trigger",
                 data=json.dumps({"triggerId": tid, "force": True}).encode(),
                 headers={"Content-Type": "application/json"},
             )
             with urlopen(req, timeout=5) as resp:
                 body = json.load(resp)
-                assert resp.status == 202 and not body["replayed"], body
+                assert resp.status == 202 and body["runId"] == expected_id, body
 
-        # Reconcile both triggers so both evaluations transfer their realization placements.
-        for tid in ("burst-1", "burst-2"):
+        for path, tid in ((receipt_a_path, "burst-a"), (receipt_b_path, "burst-b")):
             wait_for(
-                lambda t=tid: run([reconciler_bin, str(receipt_path), t]).strip() == "transferred",
+                lambda p=path, t=tid: run([reconciler_bin, str(p), t]).strip() == "transferred",
                 f"reconciler did not transfer {tid}",
             )
 
-        # Wait until HiGHS accepts TCP connections on localhost (DNS resolution!).
         def highs_open():
             try:
                 with socket.create_connection(("localhost", highs_port), timeout=1):
@@ -261,29 +332,33 @@ let
 
         wait_for(highs_open, "HiGHS planner did not listen")
 
-        # Run schedule-managed-warm-group --once with BOTH workers cold and HiGHS addressed by DNS "localhost"!
-        sched_cfg = dict(receipt)
-        sched_cfg.update(
-            {
-                "routes": [
-                    {"claimant": "19", "host": "127.0.0.1", "port": free_port()},
-                    {"claimant": "20", "host": "127.0.0.1", "port": free_port()},
-                ],
-                "admissionBatch": 2,
-                "realizationBatch": 2,
-                "remotePlanner": {"host": "localhost", "port": highs_port, "timeoutMs": 10000},
-            }
+        routes = [
+            {"claimant": "19", "host": "localhost", "port": free_port()},
+            {"claimant": "20", "host": "localhost", "port": free_port()},
+        ]
+        shared_sched = work / "shared-schedule.json"
+        shared_sched.write_text(
+            json.dumps(
+                {
+                    "groupedManaged": True,
+                    "reserveWhileCold": True,
+                    "lanes": [
+                        {"project": "demo", "jobset": "a", "managedWarmQueue": qa},
+                        {"project": "demo", "jobset": "b", "managedWarmQueue": qb},
+                    ],
+                    "routes": routes,
+                    "admissionBatch": 2,
+                    "realizationBatch": 2,
+                    "remotePlanner": {"host": "localhost", "port": highs_port, "timeoutMs": 10000},
+                }
+            )
         )
-        sched_path = work / "schedule.json"
-        sched_path.write_text(json.dumps(sched_cfg))
-        run([scheduler_bin, "schedule-managed-warm-group", str(sched_path), "--once"])
+        run([scheduler_bin, "schedule-managed-warm-shared-group", str(shared_sched), "--once"])
 
-        # Prepare two zero-replica Kubernetes Deployments (worker-a, worker-b) and run the elected PostgreSQL scaler!
+        # 4. Run elected PostgreSQL scaler and verify BOTH cold Deployments wake from zero!
         (work / "kubeconfig").write_text("apiVersion: v1\nkind: Config\n")
         k8s_dir = work / "k8s"
         k8s_dir.mkdir(exist_ok=True)
-        q = receipt["managedWarmQueue"]
-        dest = q["destination"]
         for name, claimant, uid in (("worker-a", "19", "uid-a"), ("worker-b", "20", "uid-b")):
             labels = {
                 "hydra.io/worker": name,
@@ -301,8 +376,8 @@ let
                     "generation": 1,
                     "labels": dict(labels),
                     "annotations": {
-                        "hydra.io/history": q["wireHistory"],
-                        "hydra.io/scope": q["scope"],
+                        "hydra.io/history": qa["wireHistory"],
+                        "hydra.io/scope": qa["scope"],
                     },
                 },
                 "spec": {
@@ -316,11 +391,11 @@ let
 
         scaler_cfg = {
             "postgres": svc("managed"),
-            "history": dest["ledgerHistory"],
-            "wireHistory": q["wireHistory"],
-            "scope": q["scope"],
-            "pool": dest["pool"],
-            "resourceLimits": dest["resourceLimits"],
+            "history": da["ledgerHistory"],
+            "wireHistory": qa["wireHistory"],
+            "scope": qa["scope"],
+            "pool": da["pool"],
+            "resourceLimits": da["resourceLimits"],
             "parallelism": 2,
             "intervalMs": 50,
             "graceMs": 500,
@@ -337,7 +412,6 @@ let
         }
         scaler_path = work / "scaler.json"
         scaler_path.write_text(json.dumps(scaler_cfg))
-        # Run elected scaler continuously until both zero-replica Deployments are scaled to 1!
         scaler_proc = subprocess.Popen([scaler_bin, str(scaler_path)])
         try:
             def both_woke():
@@ -349,7 +423,38 @@ let
             scaler_proc.terminate()
             scaler_proc.wait(timeout=10)
 
-        print("PostgreSQL cold-grouped fleet burst woke both worker-a and worker-b via HiGHS (DNS) and elected scaler!")
+        # 5. Exercise Item #3 (Spot no-show -> retire unused & replan onto On-Demand at assignment 1)!
+        # Find which trigger (burst-a or burst-b) got worker-a (19) and which got worker-b (20).
+        sched_a = work / "sched-a.json"
+        sched_a.write_text(json.dumps(receipt_a | {"routes": routes, "admissionBatch": 2, "realizationBatch": 2}))
+        sched_b = work / "sched-b.json"
+        sched_b.write_text(json.dumps(receipt_b | {"routes": routes, "admissionBatch": 2, "realizationBatch": 2}))
+
+        # Retire worker-a's unused grant first so worker-a has free capacity for Spot fallback!
+        out_a_retire = subprocess.run(
+            [scheduler_bin, "replan-unused-managed-warm-group", str(sched_a), "burst-a", "19"],
+            text=True, capture_output=True,
+        )
+        if out_a_retire.returncode == 0:
+            assert out_a_retire.stdout.strip() == "retired-unused", out_a_retire.stdout
+            spot_cfg, spot_tid = sched_b, "burst-b"
+        else:
+            res_b = run([scheduler_bin, "replan-unused-managed-warm-group", str(sched_b), "burst-b", "19"]).strip()
+            assert res_b == "retired-unused", res_b
+            spot_cfg, spot_tid = sched_a, "burst-a"
+
+        # Now Spot (worker-b, claimant 20) never arrives -> retire unused & replan onto On-Demand (claimant 19) at assignment 1!
+        replanned = json.loads(
+            run([scheduler_bin, "replan-unused-managed-warm-group", str(spot_cfg), spot_tid, "20", "19"])
+        )
+        assert replanned == {
+            "action": "replanned",
+            "assignment": 1,
+            "claimant": "19",
+            "operation": "81",
+        }, replanned
+
+        print("Verified Items #1-#3: DNS evaluator+planner, demo/a+demo/b shared cold fleet, elected scaler wake-up, and Spot-to-On-Demand replanning!")
     finally:
         (work / "release.nix.done").write_text("done\n")
         for proc in procs:
@@ -372,7 +477,7 @@ pkgs.runCommand "hydra-eks-fleet-postgres" { } ''
   printf "listen_addresses = '%s'\nunix_socket_directories = '%s'\nport = %s\n" \
     "" "$PGHOST" "$PGPORT" >> "$PGDATA/postgresql.conf"
   ${timeout} --kill-after=5s 20s ${postgres}/bin/pg_ctl -w -l "$TMPDIR/pg.log" start
-  for db in source ledger managed journal; do
+  for db in source_a ledger_a source_b ledger_b managed journal; do
     ${postgres}/bin/createdb "$db"
     printf '[%s]\nhost=%s\nport=%s\nuser=%s\ndbname=%s\n' \
       "$db" "$PGHOST" "$PGPORT" "$PGUSER" "$db" >> "$TMPDIR/services.conf"
