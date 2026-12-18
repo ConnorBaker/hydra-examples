@@ -28,6 +28,10 @@ let
       scgi_temp_path /tmp/scgi;
       server {
         listen 8080;
+        location = /api/v1/ready {
+          proxy_pass http://127.0.0.1:8089;
+          proxy_next_upstream off;
+        }
         location /api/v1/jobsets {
           proxy_pass http://127.0.0.1:8089;
           proxy_next_upstream off;

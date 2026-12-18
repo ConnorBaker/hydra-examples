@@ -122,8 +122,20 @@ def provision_queue():
             raise RuntimeError("Observed ledger pins differ from the activated fleet.")
     if pins_file.exists() and read_json(pins_file) != pins:
         raise RuntimeError("Observed queue pins differ from the original history.")
-    # Bind the queue source, evaluator authorities, cache profile and image contract.
-    fingerprint = hashlib.sha256(configuration.read_bytes() + (CONFIG / "gateway.json").read_bytes()).hexdigest()
+    # Bind only the safety-critical history, limits, authorities and selections;
+    # transport timeouts and planner DNS can roll without migrating the queue.
+    gateway = read_json(CONFIG / "gateway.json")
+    safety_contract = {
+        "pool": queue["pool"],
+        "resourceLimits": queue["resourceLimits"],
+        "evaluationScopes": queue["evaluationScopes"],
+        "evaluatorAuthorities": [e["authority"] for e in queue["evaluators"]],
+        "materialization": queue["materialization"],
+        "jobsets": [{"project": j["project"], "name": j["name"], "selections": j["selections"]}
+                    for j in gateway["jobsets"]],
+        "profiles": gateway["remote"]["profiles"],
+    }
+    fingerprint = hashlib.sha256(json.dumps(safety_contract, sort_keys=True).encode()).hexdigest()
     contract = STATE / "fleet-contract.json"
     if contract.exists() and read_json(contract) != fingerprint:
         raise RuntimeError("Changed queue configuration requires an operator-managed migration.")

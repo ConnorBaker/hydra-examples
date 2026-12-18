@@ -1,6 +1,29 @@
 # Hydra work blocking production AWS examples
 
-The examples pin Hydra at `682e5c068`. The PostgreSQL warm-pool and EC2 host-capacity changes are separate upstream reviews. The updated Blueprint maps the AWS failure cases to the corresponding Hydra contracts. [PostgreSQL warm-pool review](https://github.com/ConnorBaker/hydra/tree/vibe-coding/eks-warm-postgres-upstream), [Host-capacity review](https://github.com/ConnorBaker/hydra/tree/a66ac0710f1f5f4328459dea6caccc814b722a1f), [Blueprint checklist](https://github.com/ConnorBaker/hydra/blob/868bebeadbd250b8d487ab91b894ba7203b77ad3/docs/manual/HydraDocs/Roadmap.lean#L388-L397)
+The examples now pin Hydra at `0bfb997b5` on `vibe-coding/denotational-design`.
+
+## Integrated at `0bfb997b5` (verified locally)
+
+The separate EKS review branches (packaged stock worker Pod OCI image, create-once Helm worker bootstrap, private S3 `PrivateS3Cache` receiver recovery, and authenticated cold-Pod live input staging + proof) are now integrated on `vibe-coding/denotational-design`, alongside cold grouped PostgreSQL reservations (`groupedManaged: true` + `reserveWhileCold: true` + per-worker `realizationResourceLimits`) and grouped cold lanes in `hydra-web-gateway` scoped portfolios.
+
+In this repo:
+- `.#eks-fleet-worker-image` exposes Hydra's packaged stock PostgreSQL Pod worker OCI image (`hydra-managed-warm-worker-postgres-pod-image`), and `.#eks-fleet-image` bundles the PostgreSQL managed-warm control-plane binaries (`hydra-managed-warm-{setup,scaler,issuer}-postgres`, `hydra-scheduler-postgres`, `hydra-evaluation-reconciler-postgres`, `postgresql_17`).
+- `aws/eks-fleet` now addresses HiGHS via Kubernetes Service DNS (`highs.hydra-fleet.svc.cluster.local`), probes `/api/v1/ready` on both `eks` and `eks-fleet` gateways, and excludes replaceable transport/planner settings from the queue contract fingerprint.
+- `nix flake check` runs `checks.x86_64-linux.eks-fleet-postgres`, verifying PostgreSQL 17 cold-grouped setup (`worker-a`/`worker-b` per-worker limits), `/api/v1/ready`, HTTP triggers, HiGHS placement over DNS (`localhost`), and elected scaler wake-up of both cold Deployments from zero.
+
+## Remaining upstream blockers uncovered during migration
+
+1. **Web gateway evaluator endpoint still requires numeric IPv4**: `RemotePlanner`, `hydra-managed-warm-setup-postgres`, and `hydra-scheduler-postgres` all accept DNS hostnames, but `packages/web/gateway/HydraWeb/Jobsets/Remote.lean` still validates `remote.evaluator.host` with `Std.Net.IPv4Addr.ofString` (forcing a numeric ClusterIP for the evaluator Service in `gateway.json`).
+2. **Multi-jobset sharing of one PostgreSQL worker fleet**: In `0bfb997b5`, `managedWarmQueue` binds one jobset per destination `managed` database (`report_policy` singleton) and `openPortfolio` (`remote.managedWarmQueues`) requires distinct `destination.ledgerHistory` and `wireHistory` across lanes. One grouped jobset with `evaluationResourceLimits` > 1 can burst concurrently across `worker-a` and `worker-b`, whereas two separate jobsets (`demo/a` and `demo/b`) cannot yet share the same pair of PostgreSQL worker Deployments.
+3. **Spot no-show / unused cold-grant replanning across assignments**: PostgreSQL `Launch.lean` supports atomic `retired-unused` fencing and slot release, but `ManagedObservation.PlacementSet`, `ManagedWarm.Group`, `Dispatch`, and `GroupIssue` fix `assignment = 0`. Retiring an unused Spot cold reservation cannot yet issue replacement assignment `1` onto On-Demand for the same grouped request.
+4. **Automatic worker-side durable S3 publication custody**: `hydra-managed-warm-worker-postgres-pod-image` runs stock sandboxed Nix (`store = local`) without an integrated durable S3 uploader. `PrivateS3Cache` covers receiver recovery after upload, while automatic uploader custody (replacing `aws/cache/publish.py`) and hosted AWS IAM / EKS Pod Identity verification remain open.
+5. **Charged worker Pod loss before durable join, automatic in-flight Iets successor routing, and live AWS drills**: Vanished Pods before a durable join still hold capacity until verified quiescence/retirement; automatic in-flight evaluation routing after evaluator host+disk loss, pending multi-guest coordinator-loss VM runs, and live AWS failover drills (RDS Multi-AZ, EKS Pod Identity + S3 TLS, Cluster Autoscaler + Spot reclamation, ALB ingress failover) remain open.
+
+---
+
+### Historical review notes (from earlier `682e5c068` pin)
+
+Earlier examples pinned Hydra at `682e5c068`. The PostgreSQL warm-pool and EC2 host-capacity changes are separate upstream reviews. The updated Blueprint maps the AWS failure cases to the corresponding Hydra contracts. [PostgreSQL warm-pool review](https://github.com/ConnorBaker/hydra/tree/vibe-coding/eks-warm-postgres-upstream), [Host-capacity review](https://github.com/ConnorBaker/hydra/tree/a66ac0710f1f5f4328459dea6caccc814b722a1f), [Blueprint checklist](https://github.com/ConnorBaker/hydra/blob/868bebeadbd250b8d487ab91b894ba7203b77ad3/docs/manual/HydraDocs/Roadmap.lean#L388-L397)
 
 ## Hydra interfaces and adapter follow-ups
 

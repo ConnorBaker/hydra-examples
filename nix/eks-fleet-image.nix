@@ -5,12 +5,18 @@ let
   packages = hydra.packages.${system};
   programs = [
     packages.hydra-scheduler
+    packages.hydra-scheduler-postgres
     packages.hydra-scheduler-highs
     packages.hydra-evaluator-worker
+    packages.hydra-evaluation-reconciler-postgres
+    packages.hydra-managed-warm-setup-postgres
+    packages.hydra-managed-warm-scaler-postgres
+    packages.hydra-managed-warm-issuer-postgres
     hydra.inputs.iets.packages.${system}.default
     packages.hydra-realization-worker
     packages.hydra-lean-runtime.components.hydra-web-gateway
     pkgs.nix
+    pkgs.postgresql_17
     pkgs.sqlite
     pkgs.kubectl
     pkgs.grpc-health-probe

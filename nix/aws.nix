@@ -77,9 +77,11 @@ in
     {
       packages = nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
         eks-fleet-image = import ./eks-fleet-image.nix { inherit hydra pkgs; };
+        eks-fleet-worker-image = hydra.packages.${system}.hydra-managed-warm-worker-postgres-pod-image;
       };
       checks = nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
         builder-cache = import ./cache-publisher-test.nix { inherit hydra pkgs; };
+        eks-fleet-postgres = import ./eks-fleet-postgres-test.nix { inherit hydra pkgs; };
         eks-fleet-config =
           pkgs.runCommand "hydra-eks-fleet-config" { nativeBuildInputs = [ pkgs.python3 ]; }
             ''

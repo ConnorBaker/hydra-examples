@@ -38,7 +38,7 @@ let
     );
   };
   probe.httpGet = {
-    path = "/api/v1/jobsets";
+    path = "/api/v1/ready";
     port = 8080;
   };
 in

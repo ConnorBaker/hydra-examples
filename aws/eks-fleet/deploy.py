@@ -124,7 +124,7 @@ class Cluster:
             raise RuntimeError("The evaluator Pods carry different job sources.")
         endpoints = {
             name: str(IPv4Address(self.get("service", name)["spec"]["clusterIP"]))
-            for name in (QUEUE, PLANNER, *WORKER_NAMES, *EVALUATOR_NAMES)
+            for name in (QUEUE, *WORKER_NAMES, *EVALUATOR_NAMES)
         }
         self.create_once(coordinator(image, configuration(endpoints, authorities, sources[0])))
 

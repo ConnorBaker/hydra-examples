@@ -11,6 +11,7 @@ NAMESPACE = "hydra-fleet"
 STORAGE = "hydra-fleet-gp3"
 QUEUE = "queue"
 PLANNER = "highs"
+PLANNER_HOST = f"{PLANNER}.{NAMESPACE}.svc.cluster.local"
 PLANNER_PORT = 50080
 
 
@@ -218,7 +219,7 @@ def configuration(endpoints, authorities, sources):
     ]
     queue = capacity | {
         "sqlite": "/bin/sqlite3", "ledger": ledger, "registrations": registry,
-        "remotePlanner": {"host": endpoints[PLANNER], "port": PLANNER_PORT, "timeoutMs": 10000},
+        "remotePlanner": {"host": PLANNER_HOST, "port": PLANNER_PORT, "timeoutMs": 10000},
         "evaluationScopes": [json.dumps(["demo", lane], separators=(",", ":")) for lane in PROFILES],
         "evaluators": [
             route | {"claimant": claimant, "enablePrelaunch": True, "trustDirectSuccess": True}
@@ -267,7 +268,7 @@ def coordinator(image, application):
     control["securityContext"]["runAsUser"] = 1000
     control["securityContext"]["runAsGroup"] = 1000
     control["securityContext"]["runAsNonRoot"] = True
-    control["readinessProbe"] = {"httpGet": {"path": "/api/v1/jobsets", "port": 8080}}
+    control["readinessProbe"] = {"httpGet": {"path": "/api/v1/ready", "port": 8080}}
     pod = base_pod([control], data, serviceAccountName="hydra-queue")
     pod["securityContext"]["fsGroup"] = 1000
     return [config_map("hydra-queue", application), workload("StatefulSet", QUEUE, pod)]
