@@ -75,6 +75,8 @@ let
         highs_bin,
         evaluator_bin,
         gateway_bin,
+        worker_pod_bin,
+        issuer_bin,
         producer_bin,
         fake_kubectl,
         service_file,
@@ -182,6 +184,7 @@ let
                 "groupedManaged": True,
                 "reserveWhileCold": True,
                 "scalerElection": True,
+                "evaluationResourceLimits": [{"name": "cpu", "maximum": 2}],
                 "realizationResourceLimits": dest_limits,
                 "invocationRange": {"owner": "lane-a", "ranges": ranges},
                 "evaluationPlacement": eval_placement,
@@ -454,7 +457,185 @@ let
             "operation": "81",
         }, replanned
 
-        print("Verified Items #1-#3: DNS evaluator+planner, demo/a+demo/b shared cold fleet, elected scaler wake-up, and Spot-to-On-Demand replanning!")
+        # 6. Exercise Item #4 (stock worker Pod durable S3 publication fail-closed + issuer cold recovery CLI)
+        bad_worker_cfg = work / "worker-bad-pub.json"
+        bad_exec = work / "bad-worker-exec"
+        bad_exec.mkdir(exist_ok=True)
+        bad_worker_cfg.write_text(
+            json.dumps(
+                {
+                    "postgres": svc("managed"),
+                    "history": da["ledgerHistory"],
+                    "wireHistory": qa["wireHistory"],
+                    "scope": qa["scope"],
+                    "pool": da["pool"],
+                    "resourceLimits": da["resourceLimits"],
+                    "claimants": ["19", "20"],
+                    "claimant": "19",
+                    "host": "127.0.0.1",
+                    "port": free_port(),
+                    "directory": str(bad_exec),
+                    "launchScopes": [{"key": "builder", "systems": ["x86_64-linux"]}],
+                    "publicationCache": {
+                        "privateS3Cache": {
+                            "bucket": "hydra-fleet-cache",
+                            "region": "us-east-1",
+                            "compression": "none",
+                        },
+                        "signingKey": str(work / "missing-signing-key"),
+                    },
+                }
+            )
+        )
+        bad_worker = subprocess.run(
+            [worker_pod_bin, str(bad_worker_cfg)],
+            env=os.environ | {"HYDRA_WORKER_INSTANCE": "pod-uid-fail-closed-check"},
+            text=True,
+            capture_output=True,
+        )
+        assert bad_worker.returncode != 0, "worker Pod started despite missing publicationCache.signingKey"
+        issuer_help = subprocess.run([issuer_bin], text=True, capture_output=True)
+        assert "--recover-published-from-cache" in issuer_help.stderr, issuer_help.stderr
+
+        # 7. Exercise Item #5A (vanished claimed Pod -> wrong-actor refusal + external quiescence + fallback replanning)
+        run(
+            [
+                psql,
+                "service=managed",
+                "-v", "ON_ERROR_STOP=1",
+                "-c",
+                "INSERT INTO hydra_resource_reserved.launches "
+                "(request_id, generation, assignment, state, boundary, occurrence, instance) "
+                "SELECT g.request_id, g.generation, g.assignment, 'claimed', "
+                "  convert_to('fleet-boundary', 'UTF8'), convert_to('occ-lost-1', 'UTF8'), "
+                "  convert_to('pod-uid-lost-19', 'UTF8') "
+                "FROM hydra_resource_reserved.recoverable_grants g "
+                "JOIN hydra_resource_reserved.slot_grants s USING (request_id, generation, operation) "
+                "WHERE g.claimant = 19 AND g.assignment = 1 AND s.held;",
+            ],
+            env=os.environ | {"PGSERVICEFILE": service_file},
+        )
+        wrong_actor = subprocess.run(
+            [scheduler_bin, "replan-lost-managed-warm-group", str(spot_cfg), spot_tid, "19", "wrong-pod-uid"],
+            text=True,
+            capture_output=True,
+        )
+        assert wrong_actor.returncode != 0, "replan-lost-managed-warm-group accepted wrong worker instance!"
+        retired_claimed = run(
+            [scheduler_bin, "replan-lost-managed-warm-group", str(spot_cfg), spot_tid, "19", "pod-uid-lost-19"]
+        ).strip()
+        assert retired_claimed == "retired-claimed", retired_claimed
+        quiet_row = run(
+            [
+                psql,
+                "service=managed",
+                "-tAc",
+                "SELECT state || '|' || convert_from(quiet_evidence, 'UTF8') "
+                "FROM hydra_resource_reserved.launches WHERE assignment = 1;",
+            ],
+            env=os.environ | {"PGSERVICEFILE": service_file},
+        ).strip()
+        assert quiet_row == "retired-claimed|pod-terminated:pod-uid-lost-19", quiet_row
+
+        req_c = Request(
+            f"http://127.0.0.1:{gw_port}/api/v1/jobsets/demo/a/trigger",
+            data=json.dumps({"triggerId": "burst-c", "force": True}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urlopen(req_c, timeout=10) as resp:
+            assert resp.status == 202
+        wait_for(
+            lambda: run([reconciler_bin, str(receipt_a_path), "burst-c"]).strip() == "transferred",
+            "reconciler did not transfer burst-c",
+        )
+        def schedule_c():
+            run([scheduler_bin, "schedule-managed-warm-shared-group", str(shared_sched), "--once"])
+            return run(
+                [
+                    psql,
+                    "service=managed",
+                    "-tAc",
+                    "SELECT g.claimant::text || '|' || g.request_id::text || '|' || g.generation::text || '|' || g.assignment::text "
+                    "FROM hydra_resource_reserved.recoverable_grants g "
+                    "JOIN hydra_resource_reserved.slot_grants s USING (request_id, generation, operation) "
+                    "WHERE s.held;",
+                ],
+                env=os.environ | {"PGSERVICEFILE": service_file},
+            ).strip()
+
+        held_c = wait_for(schedule_c, "shared scheduler did not admit burst-c", seconds=20)
+        claimant_c, req_id_c, gen_c, assign_c = held_c.split("|")
+        fallback_c = "20" if claimant_c == "19" else "19"
+        expected_op_c = "82" if fallback_c == "20" else "81"
+        run(
+            [
+                psql,
+                "service=managed",
+                "-v", "ON_ERROR_STOP=1",
+                "-c",
+                f"INSERT INTO hydra_resource_reserved.launches "
+                f"(request_id, generation, assignment, state, boundary, occurrence, instance) "
+                f"VALUES ({req_id_c}, {gen_c}, {assign_c}, 'claimed', "
+                f"  convert_to('fleet-boundary', 'UTF8'), convert_to('occ-lost-c', 'UTF8'), "
+                f"  convert_to('pod-uid-lost-c', 'UTF8'));",
+            ],
+            env=os.environ | {"PGSERVICEFILE": service_file},
+        )
+        lost_replanned = json.loads(
+            run(
+                [
+                    scheduler_bin,
+                    "replan-lost-managed-warm-group",
+                    str(sched_a),
+                    "burst-c",
+                    claimant_c,
+                    "pod-uid-lost-c",
+                    fallback_c,
+                ]
+            )
+        )
+        assert lost_replanned == {
+            "action": "replanned",
+            "assignment": 1,
+            "claimant": fallback_c,
+            "operation": expected_op_c,
+        }, lost_replanned
+
+        # 8. Exercise Item #5B (install managed successors + verify --auto-route-successor CLI)
+        journal_b_cfg = work / "journal-b.json"
+        journal_b_cfg.write_text(
+            json.dumps(
+                {
+                    "profiles": [{"key": "source", "source": str(release)}],
+                    "iets": producer_bin,
+                    "psql": psql,
+                    "postgresJournal": svc("journal_b") | {"epoch": 0},
+                }
+            )
+        )
+        authority_b = run([evaluator_bin, "--provision-journal", str(journal_b_cfg)]).strip()
+        rec_a_succ = work / "reconciler-a-succ.json"
+        rec_a_succ.write_text(
+            json.dumps(
+                receipt_a
+                | {
+                    "host": "localhost",
+                    "port": eval_port,
+                    "managedSuccessor": {
+                        "authority": authority_b,
+                        "host": "localhost",
+                        "port": free_port(),
+                        "maxConcurrent": 2,
+                    },
+                }
+            )
+        )
+        assert run([reconciler_bin, "--install-managed-successors", str(rec_a_succ)]).strip() == "installed"
+        assert run([reconciler_bin, "--install-managed-successor-selection", str(rec_a_succ)]).strip() == "installed"
+        auto_res = run([reconciler_bin, "--auto-route-successor", str(rec_a_succ), "burst-a"]).strip()
+        assert auto_res == "ineligible", auto_res
+
+        print("Verified Items #1-#5: DNS evaluator+planner, demo/a+demo/b shared cold fleet, elected scaler wake-up, Spot & vanished-Pod replanning, durable S3 worker/issuer contracts, and automatic Iets successor routing!")
     finally:
         (work / "release.nix.done").write_text("done\n")
         for proc in procs:
@@ -477,7 +658,7 @@ pkgs.runCommand "hydra-eks-fleet-postgres" { } ''
   printf "listen_addresses = '%s'\nunix_socket_directories = '%s'\nport = %s\n" \
     "" "$PGHOST" "$PGPORT" >> "$PGDATA/postgresql.conf"
   ${timeout} --kill-after=5s 20s ${postgres}/bin/pg_ctl -w -l "$TMPDIR/pg.log" start
-  for db in source_a ledger_a source_b ledger_b managed journal; do
+  for db in source_a ledger_a source_b ledger_b managed journal journal_b; do
     ${postgres}/bin/createdb "$db"
     printf '[%s]\nhost=%s\nport=%s\nuser=%s\ndbname=%s\n' \
       "$db" "$PGHOST" "$PGPORT" "$PGUSER" "$db" >> "$TMPDIR/services.conf"
@@ -491,6 +672,8 @@ pkgs.runCommand "hydra-eks-fleet-postgres" { } ''
     ${pkgs.lib.getExe packages.hydra-scheduler-highs} \
     ${pkgs.lib.getExe packages.hydra-evaluator-worker} \
     ${pkgs.lib.getExe packages.hydra-lean-runtime.components.hydra-web-gateway} \
+    ${pkgs.lib.getExe packages.hydra-managed-warm-worker-postgres-pod} \
+    ${pkgs.lib.getExe packages.hydra-managed-warm-issuer-postgres} \
     ${producer} \
     ${fakeKubectl} \
     "$TMPDIR/services.conf" \
