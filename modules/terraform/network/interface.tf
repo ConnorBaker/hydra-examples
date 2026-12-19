@@ -29,6 +29,11 @@ output "vpc_id" {
   value       = aws_vpc.hydra.id
 }
 
+output "vpc_cidr" {
+  description = "CIDR block of the VPC."
+  value       = aws_vpc.hydra.cidr_block
+}
+
 output "zones" {
   description = "Availability zone names keyed by subnet index."
   value       = local.zones

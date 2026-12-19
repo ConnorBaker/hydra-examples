@@ -16,7 +16,7 @@ FROM (VALUES
 WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = r)
 \gexec
 GRANT hydra_managed_owner TO hydra_control, hydra_worker;
-GRANT hydra_control, hydra_worker, hydra_managed_owner, hydra_eval_a, hydra_eval_b TO hydra_admin WITH SET TRUE;
+GRANT hydra_control, hydra_worker, hydra_managed_owner, hydra_eval_a, hydra_eval_b TO hydra_admin WITH INHERIT TRUE, SET TRUE;
 SELECT format('CREATE DATABASE %I OWNER %I', db, owner)
 FROM (VALUES
   ('source_a', 'hydra_control'),
@@ -47,4 +47,5 @@ ALTER DEFAULT PRIVILEGES GRANT ALL ON SEQUENCES TO hydra_managed_owner;
 ALTER DEFAULT PRIVILEGES GRANT ALL ON FUNCTIONS TO hydra_managed_owner;
 RESET ROLE;
 \connect postgres
-REVOKE hydra_control, hydra_worker, hydra_managed_owner, hydra_eval_a, hydra_eval_b FROM hydra_admin;
+REVOKE INHERIT OPTION FOR hydra_control, hydra_worker, hydra_managed_owner, hydra_eval_a, hydra_eval_b FROM hydra_admin;
+REVOKE SET OPTION FOR hydra_control, hydra_worker, hydra_managed_owner, hydra_eval_a, hydra_eval_b FROM hydra_admin;

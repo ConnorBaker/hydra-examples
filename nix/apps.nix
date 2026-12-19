@@ -56,7 +56,7 @@ let
 
       [[ -f "$TF_DIR/main.tf" ]] || { echo "Run from the repository root." >&2; exit 1; }
       SETTINGS=$(tofu -chdir="$TF_DIR" output -json eks_fleet)
-      jq -e '.writer and .rds_admin_secret_arn and .worker_capacity["worker-a"] and .worker_capacity["worker-b"]' <<< "$SETTINGS" >/dev/null \
+      jq -e '.writer and .rds_admin_secret_arn and .vpc_cidr and .worker_capacity["worker-a"] and .worker_capacity["worker-b"]' <<< "$SETTINGS" >/dev/null \
         || { echo "Apply $TF_DIR with OpenTofu first." >&2; exit 1; }
 
       CLUSTER=$(jq -er .cluster <<< "$SETTINGS")
@@ -66,6 +66,7 @@ let
       BUCKET=$(jq -er .cache_bucket <<< "$SETTINGS")
       ENDPOINT=$(jq -er .endpoint <<< "$SETTINGS")
       VPC_ID=$(jq -er .vpc_id <<< "$SETTINGS")
+      VPC_CIDR=$(jq -er .vpc_cidr <<< "$SETTINGS")
 
       STATE_DIR=$(realpath -m "$STATE_DIR")
       mkdir -p "$STATE_DIR"
@@ -112,22 +113,22 @@ let
 
       run_helper() {
         local name=$1 image=$2 sa=$3 root=$4 mode=$5 pg_sec=$6; shift 6
-        local sec='{"runAsNonRoot":true,"runAsUser":1000,"runAsGroup":1000,"fsGroup":1000}'
-        local ro=true
+        local sec='{"runAsNonRoot":true,"runAsUser":1000,"runAsGroup":1000,"fsGroup":1000,"seccompProfile":{"type":"RuntimeDefault"}}'
+        local csec='{"readOnlyRootFilesystem":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}'
         if [[ "$root" == "root" ]]; then
           sec='{"runAsUser":0}'
-          ro=false
+          csec='{"readOnlyRootFilesystem":false}'
         fi
         local with_stdin=true
         if [[ "$mode" == "nostdin" ]]; then with_stdin=false; fi
         local ov
-        ov=$(jq -n --arg n "$name" --arg img "$image" --arg sa "$sa" --arg pgsec "$pg_sec" --argjson sec "$sec" --argjson ro "$ro" --argjson si "$with_stdin" --argjson args "$(printf '%s\n' "$@" | jq -R . | jq -s .)" '
+        ov=$(jq -n --arg n "$name" --arg img "$image" --arg sa "$sa" --arg pgsec "$pg_sec" --argjson sec "$sec" --argjson csec "$csec" --argjson si "$with_stdin" --argjson args "$(printf '%s\n' "$@" | jq -R . | jq -s .)" '
           { spec: ({
               automountServiceAccountToken: false,
               securityContext: $sec,
               containers: [{
                 name: $n, image: $img, args: $args, stdin: $si, stdinOnce: $si,
-                securityContext: { readOnlyRootFilesystem: $ro },
+                securityContext: $csec,
                 volumeMounts: [
                   { name: "tmp", mountPath: "/tmp" },
                   { name: "pg", mountPath: "/run/hydra/postgres", readOnly: true }
@@ -138,15 +139,23 @@ let
                 { name: "pg", secret: { secretName: $pgsec, defaultMode: 288 } }
               ]
             } + (if $sa != "" then { serviceAccountName: $sa } else {} end)) }')
+        "''${KCTL[@]}" delete pod "$name" --ignore-not-found >/dev/null 2>&1 || true
         if [[ "$mode" == "nostdin" ]]; then
-          "''${KCTL[@]}" delete pod "$name" --ignore-not-found >/dev/null 2>&1 || true
           "''${KCTL[@]}" run "$name" --restart=Never "--image=$image" "--overrides=$ov" >/dev/null
           local phase=""
-          while [[ "$phase" != "Succeeded" && "$phase" != "Failed" ]]; do
+          for _ in $(seq 1 300); do
+            phase=$("''${KCTL[@]}" get pod "$name" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+            if [[ "$phase" == "Succeeded" || "$phase" == "Failed" ]]; then break; fi
             sleep 1
-            phase=$("''${KCTL[@]}" get pod "$name" -o jsonpath='{.status.phase}')
           done
-          "''${KCTL[@]}" logs "$name"
+          if [[ "$phase" != "Succeeded" && "$phase" != "Failed" ]]; then
+            "''${KCTL[@]}" describe pod "$name" >&2 || true
+            "''${KCTL[@]}" logs "$name" >&2 || true
+            "''${KCTL[@]}" delete pod "$name" --ignore-not-found >/dev/null 2>&1 || true
+            echo "Helper pod $name timed out in phase: ''${phase:-unknown}" >&2
+            return 1
+          fi
+          "''${KCTL[@]}" logs "$name" || true
           "''${KCTL[@]}" delete pod "$name" --ignore-not-found >/dev/null 2>&1 || true
           [[ "$phase" == "Succeeded" ]]
         else
@@ -174,6 +183,7 @@ let
           TMP_SECRET=hydra-rds-bootstrap-tmp
           cleanup_rds() {
             rm -rf "$tmp"
+            "''${KCTL[@]}" delete pod hydra-rds-bootstrap --ignore-not-found >/dev/null 2>&1 || true
             "''${KCTL[@]}" delete secret "$TMP_SECRET" --ignore-not-found >/dev/null 2>&1 || true
           }
           trap cleanup_rds EXIT
@@ -214,6 +224,7 @@ let
                   { name: "tmp", emptyDir: {} }
                 ]
               } }')
+          "''${KCTL[@]}" delete pod hydra-rds-bootstrap --ignore-not-found >/dev/null 2>&1 || true
           "''${KCTL[@]}" run hydra-rds-bootstrap --rm -i --quiet --restart=Never "--image=$IMAGE" "--overrides=$ov" < "$TF_DIR/bootstrap-rds.sql"
           echo "Bootstrapped least-privilege roles (hydra_control, hydra_worker, hydra_eval_a, hydra_eval_b) and all 7 PostgreSQL databases on RDS."
           ;;
@@ -242,7 +253,7 @@ let
           CERT_ARN=$(jq -r '.certificate_arn // ""' <<< "$SETTINGS")
           ZONE_ID=$(jq -r '.route53_zone_id // ""' <<< "$SETTINGS")
           ALB_CIDR="null"
-          if [[ -n "$HOSTNAME" && -n "$CERT_ARN" ]]; then ALB_CIDR='"10.42.0.0/16"'; fi
+          if [[ -n "$HOSTNAME" && -n "$CERT_ARN" ]]; then ALB_CIDR=$(jq -n --arg c "$VPC_CIDR" '$c'); fi
           BUILTIN_STAGING=true
           if [[ -n "$STAGING_URL" ]]; then BUILTIN_STAGING=false; fi
 
@@ -380,8 +391,14 @@ let
             }")
           jq -c '.items[]' <<< "$WORKERS_JSON" | while IFS= read -r obj; do
             kind=$(jq -er .kind <<< "$obj"); name=$(jq -er .metadata.name <<< "$obj")
-            if ! "''${KCTL[@]}" get "$kind" "$name" >/dev/null 2>&1; then
+            if ! live=$("''${KCTL[@]}" get "$kind" "$name" -o json 2>/dev/null); then
               "''${KCTL[@]}" create -f - <<< "$obj"
+            elif [[ "$kind" == "Deployment" ]]; then
+              key_filter='{image:.spec.template.spec.containers[0].image,env:((.spec.template.spec.containers[0].env//[])|map(if .valueFrom?.fieldRef? then .valueFrom.fieldRef |= del(.apiVersion) else . end)|sort_by(.name)),cm:([.spec.template.spec.volumes[]|.configMap.name//empty]|sort),secrets:([.spec.template.spec.volumes[]|.secret.secretName//empty]|sort)}'
+              if [[ "$(jq -cS "$key_filter" <<< "$live")" != "$(jq -cS "$key_filter" <<< "$obj")" ]]; then
+                patch=$(jq -c '{spec:{template:{spec:.spec.template.spec}}}' <<< "$obj")
+                "''${KCTL[@]}" patch deployment "$name" --type=merge -p "$patch" >/dev/null
+              fi
             fi
           done
 
@@ -403,6 +420,7 @@ let
               warmWorkers = builtins.fromJSON (builtins.getEnv \"HYDRA_WARM\");
               hostname = $HN_EXPR;
               certificateArn = $CA_EXPR;
+              albVpcCidr = $ALB_CIDR;
             }" | kubectl --context "$CONTEXT" apply -f -
 
           for dep in scaler coordinator gateway; do
@@ -417,17 +435,26 @@ let
               sleep 5
             done
             [[ -n "$ALB_DNS" ]] || { echo "Timed out waiting for ALB Ingress hostname." >&2; exit 1; }
-            CHANGE=$(jq -n --arg name "$HOSTNAME" --arg target "$ALB_DNS" '{
+            ALB_ZONE_ID=$(aws --region "$REGION" elbv2 describe-load-balancers \
+              --query "LoadBalancers[?DNSName=='$ALB_DNS'].CanonicalHostedZoneId | [0]" \
+              --output text)
+            [[ -n "$ALB_ZONE_ID" && "$ALB_ZONE_ID" != "None" ]] \
+              || { echo "Could not resolve ALB canonical hosted zone ID for $ALB_DNS." >&2; exit 1; }
+            CHANGE=$(jq -n --arg name "$HOSTNAME" --arg target "$ALB_DNS" --arg alb_zone "$ALB_ZONE_ID" '{
               Changes: [{
                 Action: "UPSERT",
                 ResourceRecordSet: {
-                  Name: $name, Type: "CNAME", TTL: 60,
-                  ResourceRecords: [{ Value: $target }]
+                  Name: $name, Type: "A",
+                  AliasTarget: {
+                    HostedZoneId: $alb_zone,
+                    DNSName: $target,
+                    EvaluateTargetHealth: true
+                  }
                 }
               }]
             }')
             aws --region "$REGION" route53 change-resource-record-sets --hosted-zone-id "$ZONE_ID" --change-batch "$CHANGE" >/dev/null
-            echo "Upserted private Route 53 CNAME $HOSTNAME -> $ALB_DNS"
+            echo "Upserted private Route 53 A alias $HOSTNAME -> $ALB_DNS"
           fi
           ;;
 
@@ -492,6 +519,7 @@ let
           done
           OUTPUTS=()
           for lane in a b; do
+            lane_ok=false
             for _ in $(seq 1 300); do
               latest=$(curl -fsS "$BASE_URL/api/v1/jobsets/demo/$lane" | jq '.jobset.latest // {}')
               rid=$(jq -r '.id // ""' <<< "$latest")
@@ -504,19 +532,22 @@ let
                 if [[ "$st" == "succeeded" ]]; then
                   mapfile -t lane_outs < <(jq -er '.builds[].reportedPath' <<< "$latest")
                   OUTPUTS+=("''${lane_outs[@]}")
+                  lane_ok=true
                   break
                 fi
               fi
               sleep 3
             done
+            [[ "$lane_ok" == "true" ]] || { echo "Build demo/$lane did not succeed before timeout." >&2; exit 1; }
           done
-          [[ ''${#OUTPUTS[@]} -ge 2 ]] || { echo "Builds did not succeed before timeout." >&2; exit 1; }
+          [[ ''${#OUTPUTS[@]} -ge 2 ]] || { echo "Expected outputs from both builds." >&2; exit 1; }
           PUB=$(nix --extra-experimental-features nix-command key convert-secret-to-public < "$SIGNING_KEY")
           nix --extra-experimental-features nix-command store verify \
+            --recursive \
             --store "s3://$BUCKET?region=$REGION" \
             --option trusted-public-keys "$PUB" \
             --option narinfo-cache-positive-ttl 0 --option narinfo-cache-negative-ttl 0 \
-            --sigs-needed 1 "''${OUTPUTS[@]}"
+            --sigs-needed 1 -- "''${OUTPUTS[@]}"
           for lane in a b; do
             curl -fsS --json "{\"triggerId\":\"''${TIDS[$lane]}\",\"force\":false}" "$BASE_URL/api/v1/jobsets/demo/$lane/trigger" \
               | jq -e --argjson id "''${RUNS[$lane]}" '.runId == $id and .replayed == true' >/dev/null

@@ -2,7 +2,7 @@
   description = "Deployable examples for the Hydra denotational-design branch";
 
   inputs = {
-    hydra.url = "github:ConnorBaker/hydra/2c9b49ecc53b0cefa017657caee61f8d8ec3e99a";
+    hydra.url = "github:ConnorBaker/hydra/32859458738c9223fad08d9379d67ae4549f64db";
     nixpkgs.follows = "hydra/nixpkgs";
     flake-parts.url = "github:hercules-ci/flake-parts";
     flake-parts.inputs.nixpkgs-lib.follows = "nixpkgs";
@@ -385,13 +385,17 @@
                     ];
                     hostname = "hydra.example.internal";
                     certificateArn = "arn:aws:acm:us-east-2:123456789012:certificate/abc";
+                    albVpcCidr = "10.42.0.0/16";
                   };
                   findBy = kind: name: lib.findFirst (o: o.kind == kind && o.metadata.name == name) null;
                   stagingDep = findBy "Deployment" "staging-cache" found.items;
                   evalADep = findBy "Deployment" "eval-a" evals.items;
                   evalBDep = findBy "Deployment" "eval-b" evals.items;
                   workerADep = findBy "Deployment" "worker-a" blds.items;
-                  workerACfg = builtins.fromJSON (findBy "ConfigMap" "worker-a" blds.items).data."worker.json";
+                  workerACm = lib.findFirst (
+                    o: o.kind == "ConfigMap" && lib.hasPrefix "worker-a-" o.metadata.name
+                  ) null blds.items;
+                  workerACfg = builtins.fromJSON workerACm.data."worker.json";
                   scalerDep = findBy "Deployment" "scaler" cp.items;
                   gwDep = findBy "Deployment" "gateway" cp.items;
                   gwCm = lib.findFirst (
@@ -421,7 +425,8 @@
                 assert gwIngress.spec.ingressClassName == "alb";
                 assert
                   gwIngress.metadata.annotations."alb.ingress.kubernetes.io/healthcheck-path" == "/api/v1/ready";
-                assert coordDep.spec.template.spec.serviceAccountName == "hydra-cache-reader";
+                assert gwIngress.metadata.annotations."alb.ingress.kubernetes.io/inbound-cidrs" == "10.42.0.0/16";
+                assert !(coordDep.spec.template.spec ? serviceAccountName);
                 assert builtins.length coordDep.spec.template.spec.containers == 4;
                 assert pgVolSecret evalADep == "hydra-postgres-eval-a";
                 assert pgVolSecret evalBDep == "hydra-postgres-eval-b";

@@ -310,7 +310,7 @@ locals {
   workers = {
     "worker-a" = {
       minimum        = var.fleet_keep_on_demand_warm ? 1 : 0
-      subnet_ids     = [module.network.private_subnet_ids["0"]]
+      subnet_ids     = values(module.network.private_subnet_ids)
       capacity_type  = "ON_DEMAND"
       instance_types = [var.execution_instance_type]
     }
@@ -464,13 +464,17 @@ resource "aws_iam_role_policy" "pod" {
             "acm:DescribeCertificate", "acm:ListCertificates",
             "ec2:DescribeAccountAttributes", "ec2:DescribeAddresses", "ec2:DescribeAvailabilityZones",
             "ec2:DescribeCoipPools", "ec2:DescribeInstances", "ec2:DescribeInternetGateways",
-            "ec2:DescribeNetworkInterfaces", "ec2:DescribeSecurityGroups", "ec2:DescribeSubnets",
-            "ec2:DescribeTags", "ec2:DescribeVpcPeeringConnections", "ec2:DescribeVpcs", "ec2:GetCoipPoolUsage",
+            "ec2:DescribeIpamPools", "ec2:DescribeNetworkInterfaces", "ec2:DescribeRouteTables",
+            "ec2:DescribeSecurityGroupRules", "ec2:DescribeSecurityGroups", "ec2:DescribeSubnets",
+            "ec2:DescribeTags", "ec2:DescribeVpcPeeringConnections", "ec2:DescribeVpcs",
+            "ec2:GetCoipPoolUsage", "ec2:GetSecurityGroupsForVpc", "ec2:ValidateSecurityGroupQuotasForInterface",
+            "elasticloadbalancing:DescribeCapacityReservation", "elasticloadbalancing:DescribeListenerAttributes",
             "elasticloadbalancing:DescribeListenerCertificates", "elasticloadbalancing:DescribeListeners",
             "elasticloadbalancing:DescribeLoadBalancerAttributes", "elasticloadbalancing:DescribeLoadBalancers",
             "elasticloadbalancing:DescribeRules", "elasticloadbalancing:DescribeSSLPolicies",
             "elasticloadbalancing:DescribeTags", "elasticloadbalancing:DescribeTargetGroupAttributes",
-            "elasticloadbalancing:DescribeTargetGroups", "elasticloadbalancing:DescribeTargetHealth"
+            "elasticloadbalancing:DescribeTargetGroups", "elasticloadbalancing:DescribeTargetHealth",
+            "elasticloadbalancing:DescribeTrustStores"
           ]
           Resource = "*"
         },
@@ -507,8 +511,8 @@ resource "aws_iam_role_policy" "pod" {
             "ec2:AuthorizeSecurityGroupIngress", "ec2:RevokeSecurityGroupIngress",
             "ec2:DeleteSecurityGroup", "ec2:CreateTags", "ec2:DeleteTags",
             "elasticloadbalancing:AddTags", "elasticloadbalancing:RemoveTags",
-            "elasticloadbalancing:CreateListener", "elasticloadbalancing:DeleteListener", "elasticloadbalancing:ModifyListener",
-            "elasticloadbalancing:CreateRule", "elasticloadbalancing:DeleteRule", "elasticloadbalancing:ModifyRule",
+            "elasticloadbalancing:ModifyListener", "elasticloadbalancing:ModifyListenerAttributes",
+            "elasticloadbalancing:ModifyRule", "elasticloadbalancing:SetRulePriorities",
             "elasticloadbalancing:DeleteLoadBalancer", "elasticloadbalancing:ModifyLoadBalancerAttributes",
             "elasticloadbalancing:SetIpAddressType", "elasticloadbalancing:SetSecurityGroups", "elasticloadbalancing:SetSubnets",
             "elasticloadbalancing:DeleteTargetGroup", "elasticloadbalancing:ModifyTargetGroup",
@@ -521,8 +525,24 @@ resource "aws_iam_role_policy" "pod" {
         {
           Effect = "Allow"
           Action = [
+            "elasticloadbalancing:CreateListener", "elasticloadbalancing:DeleteListener",
+            "elasticloadbalancing:CreateRule", "elasticloadbalancing:DeleteRule"
+          ]
+          Resource = "*"
+        },
+        {
+          Effect = "Allow"
+          Action = ["elasticloadbalancing:AddTags", "elasticloadbalancing:RemoveTags"]
+          Resource = [
+            "arn:${data.aws_partition.current.partition}:elasticloadbalancing:${var.region}:*:listener/app/*/*/*",
+            "arn:${data.aws_partition.current.partition}:elasticloadbalancing:${var.region}:*:listener-rule/app/*/*/*/*"
+          ]
+        },
+        {
+          Effect = "Allow"
+          Action = [
             "elasticloadbalancing:CreateLoadBalancer", "elasticloadbalancing:CreateTargetGroup",
-            "elasticloadbalancing:CreateListener", "elasticloadbalancing:CreateRule", "elasticloadbalancing:AddTags"
+            "elasticloadbalancing:AddTags"
           ]
           Resource  = "*"
           Condition = { StringEquals = { "aws:RequestTag/elbv2.k8s.aws/cluster" = var.name } }
@@ -536,8 +556,11 @@ resource "aws_iam_role_policy" "pod" {
 }
 
 resource "aws_eks_addon" "pod_identity" {
-  cluster_name = aws_eks_cluster.hydra.name
-  addon_name   = "eks-pod-identity-agent"
+  cluster_name                = aws_eks_cluster.hydra.name
+  addon_name                  = "eks-pod-identity-agent"
+  resolve_conflicts_on_create = "OVERWRITE"
+  resolve_conflicts_on_update = "OVERWRITE"
+  depends_on                  = [aws_eks_node_group.service]
 }
 
 resource "aws_eks_pod_identity_association" "pod" {
@@ -586,6 +609,7 @@ output "eks_fleet" {
     version              = var.eks_version
     endpoint             = aws_eks_cluster.hydra.endpoint
     vpc_id               = module.network.vpc_id
+    vpc_cidr             = module.network.vpc_cidr
     zones                = values(module.network.zones)
     region               = var.region
     repository           = aws_ecr_repository.hydra.repository_url

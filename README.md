@@ -1,6 +1,6 @@
 # Hydra examples
 
-Runnable AWS deployment examples for [ConnorBaker’s Hydra denotational-design branch](https://github.com/ConnorBaker/hydra/tree/vibe-coding/denotational-design), pinned at `c8d8afae9`.
+Runnable AWS deployment examples for [ConnorBaker’s Hydra denotational-design branch](https://github.com/ConnorBaker/hydra/tree/vibe-coding/denotational-design) (see `flake.nix` and `flake.lock` for the locked Hydra revision).
 
 Each example under `examples/` is a self-contained OpenTofu root composing shared Terraform and NixOS modules under `modules/`. Deployment and verification helpers are exposed as `nix run` apps with pinned dependencies and automatic `shellcheck` verification.
 

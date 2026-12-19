@@ -85,7 +85,7 @@ let
 
   driver = pkgs.writeScript "eks-fleet-pg-driver.py" ''
     #!${pkgs.python3}/bin/python3
-    """End-to-end check driving Hydra 2c9b49ecc + PostgreSQL 18 with JSONs rendered
+    """End-to-end check driving the locked Hydra input + PostgreSQL 18 with JSONs rendered
     directly from examples/eks-fleet/config.nix (zero duplicated schemas)."""
 
     import json

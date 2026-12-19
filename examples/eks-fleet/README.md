@@ -5,7 +5,7 @@ High-availability Kubernetes deployment with zero EBS PVCs. OpenTofu creates an 
 | Part | Deployment and ownership |
 | --- | --- |
 | State and journals | RDS PostgreSQL 18 Multi-AZ (`sslmode=verify-full` with AWS RDS CA bundle) hosting 7 databases isolated across 4 least-privilege roles (`hydra_control`, `hydra_worker` for `managed`-only privileged workers/scaler, `hydra_eval_a` for `journal_a`, `hydra_eval_b` for `journal_b`; `REVOKE ALL ON DATABASE ... FROM PUBLIC`). Zero EBS PVCs. |
-| Gateway and ingress | Two non-root `gateway` Pods spread across AZs (`PodDisruptionBudget`, `/api/v1/ready`, portfolio `managedWarmQueues`). When `hydra_hostname` and `certificate_arn` are set, OpenTofu provisions a private Route 53 hosted zone and `deploy-eks-fleet install` installs the checksum-pinned `aws-load-balancer-controller` Helm chart, creates the internal HTTPS ALB `Ingress`, and upserts the private Route 53 CNAME record. |
+| Gateway and ingress | Two non-root `gateway` Pods spread across AZs (`PodDisruptionBudget`, `/api/v1/ready`, portfolio `managedWarmQueues`). When `hydra_hostname` and `certificate_arn` are set, OpenTofu provisions a private Route 53 hosted zone and `deploy-eks-fleet install` installs the checksum-pinned `aws-load-balancer-controller` Helm chart, creates the internal HTTPS ALB `Ingress`, and upserts the private Route 53 A alias record. |
 | Coordination | Two active-active non-root `coordinator` Pods spread across AZs (serializing safely through PostgreSQL; occasional transient contention retries in logs are expected) running `schedule-managed-warm-shared-group` (HiGHS over DNS), `advertise-managed-warm-group` (worker DNS route observation), and per-lane `hydra-evaluation-reconciler-postgres --poll-roster` (`trustDirectSuccess: true`, mutual `auto-select-group`). |
 | Placement & scaling | Two non-root HiGHS gRPC replicas behind `highs.hydra-fleet.svc.cluster.local:50080` and two non-root leader-elected `hydra-managed-warm-scaler-postgres` replicas with minimal RBAC. |
 | Evaluation | Two PostgreSQL-journal Iets evaluator Deployments (`eval-a` preferring AZ 0, `eval-b` preferring AZ 1 with soft peer anti-affinity so either can reschedule onto the surviving AZ on AZ loss), configured as mutual automatic in-flight successors (`auto-select-group`). |
@@ -52,7 +52,7 @@ nix run .#deploy-eks-fleet -- --context "$cluster" install \
   --signing-key "$fleet/signing-key"
 ```
 
-Rolling upgrades of control-plane images or transport settings re-run `install` safely: `deploy-eks-fleet` verifies `safetyFingerprint` against saved `fleet-receipts.json`, uses content-hashed immutable ConfigMaps for rolling workloads, and leaves scaler-owned `worker-a` and `worker-b` Deployments untouched.
+Rolling upgrades of control-plane, evaluation, or worker settings re-run `install` safely: `deploy-eks-fleet` verifies `safetyFingerprint` against saved `fleet-receipts.json`, uses content-hashed immutable ConfigMaps for all workloads (including `worker-a` and `worker-b`), and only patches changed worker Pod templates while preserving `spec.replicas` and `metadata.uid`.
 
 ## Observe a burst and run live AWS drills
 

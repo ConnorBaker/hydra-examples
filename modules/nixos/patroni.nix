@@ -30,10 +30,16 @@ let
     set -eu
     password=$(cat /run/hydra-db/app-password)
     case "$password" in *[!0-9a-f]*|"") exit 1;; esac
-    {
-      printf "CREATE ROLE hydra LOGIN PASSWORD '%s';\n" "$password"
-      printf "CREATE DATABASE hydra OWNER hydra;\n"
-    } | ${pkgs.postgresql}/bin/psql -X -q -v ON_ERROR_STOP=1 "$1"
+    HYDRA_APP_PASSWORD="$password" ${pkgs.postgresql}/bin/psql -X -q -v ON_ERROR_STOP=1 "$1" <<'SQL'
+    \getenv app_password HYDRA_APP_PASSWORD
+    SELECT format('CREATE ROLE hydra LOGIN PASSWORD %L', :'app_password')
+    WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'hydra')
+    \gexec
+    SELECT 'CREATE DATABASE hydra OWNER hydra'
+    WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'hydra')
+    \gexec
+    REVOKE ALL ON DATABASE hydra FROM PUBLIC;
+    SQL
   '';
 in
 {

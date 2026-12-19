@@ -87,11 +87,10 @@ let
     {
       name,
       data,
-      hashed ? true,
     }:
     let
       rendered = builtins.mapAttrs (_: v: if builtins.isString v then v else builtins.toJSON v) data;
-      cmName = if hashed then "${name}-${shortHash rendered}" else name;
+      cmName = "${name}-${shortHash rendered}";
     in
     {
       name = cmName;
@@ -642,7 +641,6 @@ let
             sel = workerSel name claimant;
             cm = mkCm {
               inherit name;
-              hashed = false;
               data."worker.json" = cfg.workerConfig {
                 inherit
                   receiptA
@@ -774,7 +772,10 @@ let
                     env = [
                       {
                         name = "HYDRA_WORKER_INSTANCE";
-                        valueFrom.fieldRef.fieldPath = "metadata.uid";
+                        valueFrom.fieldRef = {
+                          apiVersion = "v1";
+                          fieldPath = "metadata.uid";
+                        };
                       }
                       {
                         name = "AWS_CA_BUNDLE";
@@ -866,6 +867,7 @@ let
       warmWorkers ? [ ],
       hostname ? null,
       certificateArn ? null,
+      albVpcCidr ? null,
     }:
     let
       configs = cfg.fleetConfigs { inherit receiptA receiptB sources; };
@@ -1049,7 +1051,6 @@ let
           pod = mkPod {
             nonRoot = true;
             spreadLabel = labels coordinatorName;
-            extra.serviceAccountName = "hydra-cache-reader";
             volumes = [
               {
                 name = "config";
@@ -1193,6 +1194,11 @@ let
           "alb.ingress.kubernetes.io/certificate-arn" = certificateArn;
           "alb.ingress.kubernetes.io/healthcheck-path" = "/api/v1/ready";
           "alb.ingress.kubernetes.io/success-codes" = "200";
+          "alb.ingress.kubernetes.io/load-balancer-attributes" =
+            "routing.http.drop_invalid_header_fields.enabled=true";
+        }
+        // lib.optionalAttrs (albVpcCidr != null) {
+          "alb.ingress.kubernetes.io/inbound-cidrs" = albVpcCidr;
         };
         extra.spec = {
           ingressClassName = "alb";

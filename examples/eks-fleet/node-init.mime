@@ -8,17 +8,11 @@ Content-Type: text/x-shellscript; charset="us-ascii"
 set -euo pipefail
 umask 022
 
+export HOME=/root
+export USER=root
+
 dnf -y install tar xz
 install -d -m 0755 /nix /var/lib/hydra-nix /etc/nix
-cat > /etc/nix/nix.conf <<'CONFIG'
-experimental-features = nix-command flakes
-sandbox = true
-require-sigs = true
-allowed-users = root
-trusted-users = root
-max-jobs = 1
-builders =
-CONFIG
 
 version=2.35.6
 archive="nix-$version-x86_64-linux.tar.xz"
@@ -28,6 +22,16 @@ cd "$work"
 curl --fail --silent --show-error --retry 4 --remote-name "https://releases.nixos.org/nix/nix-$version/$archive"
 printf '%s  %s\n' b12ab64a291e41846b9da37b7f56eafa7683deaa267bafb2ed43440ab2f45f13 "$archive" | sha256sum --check
 tar -xf "$archive"
-"./nix-$version-x86_64-linux/install" --daemon --yes --no-channel-add
+cat > "$work/nix.conf" <<'CONFIG'
+experimental-features = nix-command flakes
+sandbox = true
+require-sigs = true
+allowed-users = root
+trusted-users = root
+max-jobs = 1
+builders =
+CONFIG
+"./nix-$version-x86_64-linux/install" --daemon --yes --no-channel-add --nix-extra-conf-file "$work/nix.conf"
 systemctl enable --now nix-daemon.socket
+systemctl try-restart nix-daemon.service || true
 --hydra-fleet--
