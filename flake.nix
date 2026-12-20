@@ -2,7 +2,7 @@
   description = "Deployable examples for the Hydra denotational-design branch";
 
   inputs = {
-    hydra.url = "github:ConnorBaker/hydra/32859458738c9223fad08d9379d67ae4549f64db";
+    hydra.url = "github:ConnorBaker/hydra/f7c522c14117d0cbbf04af8d3f5d2983e7486ea4";
     nixpkgs.follows = "hydra/nixpkgs";
     flake-parts.url = "github:hercules-ci/flake-parts";
     flake-parts.inputs.nixpkgs-lib.follows = "nixpkgs";

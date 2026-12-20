@@ -161,17 +161,17 @@
         "tribuchet": "tribuchet"
       },
       "locked": {
-        "lastModified": 1797707148,
-        "narHash": "sha256-Nni2BuDTbEoOOTcj1jetBL9sguDiRRHTHPCZAEs+G5U=",
+        "lastModified": 1797809056,
+        "narHash": "sha256-7HwBIwdS5maziA5wEcU3y6qKXF93uaIfcqLC/AJpVs4=",
         "owner": "ConnorBaker",
         "repo": "hydra",
-        "rev": "32859458738c9223fad08d9379d67ae4549f64db",
+        "rev": "f7c522c14117d0cbbf04af8d3f5d2983e7486ea4",
         "type": "github"
       },
       "original": {
         "owner": "ConnorBaker",
         "repo": "hydra",
-        "rev": "32859458738c9223fad08d9379d67ae4549f64db",
+        "rev": "f7c522c14117d0cbbf04af8d3f5d2983e7486ea4",
         "type": "github"
       }
     },
