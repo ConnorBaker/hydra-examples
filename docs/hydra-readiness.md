@@ -1,6 +1,6 @@
 # Hydra integration & production AWS examples
 
-The examples lock Hydra on `vibe-coding/denotational-design` in both `flake.nix` and `flake.lock` (including fixes for Items #1–#5 plus `LEAN_GRPC_ZLIB_HELPER`, PostgreSQL 18 default, `importPreloadedSignatures` null-row filtering, and `IetsJournal.Reader` terminal decoding), and all Hydra-coupled checks (`eks-fleet-postgres`, `eks-fleet-k3s`, `builder-cache`, `ec2-config`, and `eks-fleet-config`) pass against the locked input.
+The examples lock Hydra on `vibe-coding/denotational-design` in both `flake.nix` and `flake.lock` (including fixes for Items #1–#5 plus `LEAN_GRPC_ZLIB_HELPER`, Nixpkgs default PostgreSQL, `importPreloadedSignatures` null-row filtering, and `IetsJournal.Reader` terminal decoding), and all Hydra-coupled checks (`eks-fleet-postgres`, `eks-fleet-k3s`, `builder-cache`, `ec2-config`, and `eks-fleet-config`) pass against the locked input.
 
 ## Integrated, wired into `examples/eks-fleet`, and verified
 
@@ -21,7 +21,7 @@ The examples lock Hydra on `vibe-coding/denotational-design` in both `flake.nix`
 
 1. **Grouped assignment-1 successor transfer authentication (`unconfirmed grouped evaluator grant`)**
    - **Fix in Hydra**:
-     - `Group.authenticateTransfer` (`packages/control/queue/implementations/postgres/HydraQueuePostgres/RegistrationAdmission/ManagedWarm/Group.lean`), `hydra-scheduler-postgres` (`services/scheduler-postgres/HydraSchedulerPostgresMain.lean`), and `hydra-managed-warm-issuer-postgres` (`services/managed-warm-issuer-postgres/HydraManagedWarmIssuerPostgresMain.lean`) call `Successor.Observation.inspectAnyGroup` (`packages/control/queue/implementations/postgres/HydraQueuePostgres/NamedEvaluationMaterialization/Successor/GroupObservation.lean`).
+     - `Group.authenticateTransfer` (`packages/control/queue/implementations/postgres/HydraQueuePostgres/RegistrationAdmission/ManagedWarm.lean`), `hydra-scheduler-postgres` (`services/scheduler-postgres/HydraSchedulerPostgresMain.lean`), and `hydra-managed-warm-issuer-postgres` (`services/managed-warm-issuer-postgres/HydraManagedWarmIssuerPostgresMain.lean`) call `Successor.Observation.inspectAnyGroup` (`packages/control/queue/implementations/postgres/HydraQueuePostgres/NamedEvaluationMaterialization/Successor/Observation.lean`).
      - In addition, `services/managed-warm-worker-postgres/package.nix` pins native `LEAN_GRPC_ZLIB_HELPER` from `packaging/lean/zlib-helper.nix` in `hydra-managed-warm-worker-postgres-pod`.
    - **Verification**: Verified via `nix build --no-link .#checks.x86_64-linux.eks-fleet-postgres` (`examples/eks-fleet/test.nix` test #8 schedules and grants the rescued `eval-loss-1` assignment-1 transfer via `schedule-managed-warm-shared-group` and verifies `hydra-managed-warm-issuer-postgres --recover-published-from-cache` authenticates `eval-loss-1` past `inspectAnyGroup`, failing only with `"missing successful grouped realization receipt"` since `test.nix` runs no worker realization) and `nix build --no-link .#checks.x86_64-linux.eks-fleet-k3s` (end-to-end assignment-1 rescue realization, gateway observation via `managedSuccessor`, and S3 `recover-cache`).
 
