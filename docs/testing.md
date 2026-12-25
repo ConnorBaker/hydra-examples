@@ -31,6 +31,27 @@ nix-store --check-validity "$result" && test "$(nix-store -q --deriver "$result"
 nix log "$drv"                       # where the build log is retained
 ```
 
+### Refactor baseline
+
+Run `python3 -IB tests/baseline/compare.py` at the root to check the [plan](../PLAN.md), ledger card coverage, synthetic paired/shared/legacy configurations, identities, refusals and serialized resources. The [receipt inputs](../tests/baseline/receipts.json) were captured before refactoring. Do **not** update snapshots to make a change pass. The restricted renderer's store path is reported separately; check its allowlist on packaging moves.
+
+For the full interface and derivation comparison, in a clean checkout with the original Git objects, evaluate each revision separately. These evaluations include nine NixOS systems and require substantial RAM. Neither evaluates a live inventory or builds guests.
+
+```sh
+set -eo pipefail
+umask 077
+out=$(mktemp -d)
+for rev in a1859a791e242a97aaa49de66d4771616bdbebed HEAD; do
+  ref="git+file://$PWD?rev=$(git rev-parse "$rev")"
+  BASE_REF="$ref" nice -n19 nix eval --offline --no-write-lock-file --builders '' --max-jobs 0 --cores 1 \
+    --impure --json --expr 'import ./tests/baseline/outputs.nix (builtins.getFlake (builtins.getEnv "BASE_REF"))' \
+    > "$out/$rev.json"
+done
+python3 -IB tests/baseline/compare.py "$out/a1859a791e242a97aaa49de66d4771616bdbebed.json" "$out/HEAD.json"
+```
+
+Removed targets, changed interfaces and fixed systems fail the comparison. Added checks and changed package, program or check paths require review; a diff is **not** evidence of a built output. Verify each exact derivation as above. Recheck all four operator CLIs without arguments (exit 2, stderr usage, no stdout) in an empty directory. Exercise `test-terraform` only in a disposable checkout with isolated provider state.
+
 ### Configuration and controller checks
 
 - [Mocked plan driver](../nix/apps.nix): both EC2 roots, the shared EC2 module and EKS. [EC2 cross-check](../tests/ec2/plan.nix) substitutes distinct synthetic instance and disk IDs for repeated mock values. It evaluates complete NixOS derivations for the fresh 9/12-host and compact 8/11-host layouts, checks addresses, firewall, service selection and proxy syntax on controllers and workers, and checks refusal by the wrong installer. Evaluation does not build, import or boot an AMI.

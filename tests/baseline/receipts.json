@@ -1,0 +1,250 @@
+{
+  "receiptA": {
+    "groupedManaged": true,
+    "host": "eval-a.hydra-fleet.svc.cluster.local",
+    "jobset": "a",
+    "managedWarmQueue": {
+      "destination": {
+        "evaluationOrigin": "3333333333333333333333333333333333333333333333333333333333333333",
+        "ledger": {
+          "service": "managed",
+          "serviceFile": "/run/hydra/postgres/pg_service.conf"
+        },
+        "ledgerHistory": "cccccccccccccccccccccccccccccccc",
+        "pool": "managed-pool",
+        "realizationOrigin": "4444444444444444444444444444444444444444444444444444444444444444",
+        "registry": {
+          "service": "managed",
+          "serviceFile": "/run/hydra/postgres/pg_service.conf"
+        },
+        "resourceLimits": [
+          {
+            "maximum": 1,
+            "name": "worker-a"
+          },
+          {
+            "maximum": 1,
+            "name": "worker-b"
+          }
+        ]
+      },
+      "evaluationPlacement": {
+        "claimant": "4",
+        "demand": [
+          {
+            "name": "cpu",
+            "units": 1
+          }
+        ],
+        "operation": "3",
+        "worker": "eval"
+      },
+      "evaluator": {
+        "evaluationOrigin": "1111111111111111111111111111111111111111111111111111111111111111",
+        "invocationRange": {
+          "owner": "lane-a",
+          "ranges": [
+            {
+              "authority": "lane-a",
+              "first": 1,
+              "last": 1000
+            },
+            {
+              "authority": "lane-b",
+              "first": 1001,
+              "last": 2000
+            }
+          ]
+        },
+        "ledger": {
+          "service": "ledger_a",
+          "serviceFile": "/run/hydra/postgres/pg_service.conf"
+        },
+        "ledgerHistory": "dddddddddddddddddddddddddddddddd",
+        "pool": "eval-pool",
+        "realizationOrigin": "2222222222222222222222222222222222222222222222222222222222222222",
+        "registry": {
+          "service": "source_a",
+          "serviceFile": "/run/hydra/postgres/pg_service.conf"
+        },
+        "resourceLimits": [
+          {
+            "maximum": 4,
+            "name": "cpu"
+          }
+        ]
+      },
+      "rule": {
+        "authority": "hydra-journal-v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "name": [
+          "ci",
+          "job"
+        ],
+        "originStore": "local",
+        "output": "out",
+        "placements": [
+          {
+            "claimant": "19",
+            "demand": [
+              {
+                "name": "worker-a",
+                "units": 1
+              }
+            ],
+            "id": "worker-a",
+            "operation": "81",
+            "profile": "builder",
+            "targetStore": "local",
+            "worker": "worker-a"
+          },
+          {
+            "claimant": "20",
+            "demand": [
+              {
+                "name": "worker-b",
+                "units": 1
+              }
+            ],
+            "id": "worker-b",
+            "operation": "82",
+            "profile": "builder",
+            "targetStore": "local",
+            "worker": "worker-b"
+          }
+        ],
+        "profile": "lane-a",
+        "storeDir": "/nix/store"
+      },
+      "scope": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "wireHistory": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "port": 20060,
+    "project": "demo",
+    "reserveWhileCold": true,
+    "scalerElection": true
+  },
+  "receiptB": {
+    "groupedManaged": true,
+    "host": "eval-b.hydra-fleet.svc.cluster.local",
+    "jobset": "b",
+    "managedWarmQueue": {
+      "destination": {
+        "evaluationOrigin": "3333333333333333333333333333333333333333333333333333333333333333",
+        "ledger": {
+          "service": "managed",
+          "serviceFile": "/run/hydra/postgres/pg_service.conf"
+        },
+        "ledgerHistory": "cccccccccccccccccccccccccccccccc",
+        "pool": "managed-pool",
+        "realizationOrigin": "4444444444444444444444444444444444444444444444444444444444444444",
+        "registry": {
+          "service": "managed",
+          "serviceFile": "/run/hydra/postgres/pg_service.conf"
+        },
+        "resourceLimits": [
+          {
+            "maximum": 1,
+            "name": "worker-a"
+          },
+          {
+            "maximum": 1,
+            "name": "worker-b"
+          }
+        ]
+      },
+      "evaluationPlacement": {
+        "claimant": "4",
+        "demand": [
+          {
+            "name": "cpu",
+            "units": 1
+          }
+        ],
+        "operation": "3",
+        "worker": "eval"
+      },
+      "evaluator": {
+        "evaluationOrigin": "1111111111111111111111111111111111111111111111111111111111111111",
+        "invocationRange": {
+          "owner": "lane-b",
+          "ranges": [
+            {
+              "authority": "lane-a",
+              "first": 1,
+              "last": 1000
+            },
+            {
+              "authority": "lane-b",
+              "first": 1001,
+              "last": 2000
+            }
+          ]
+        },
+        "ledger": {
+          "service": "ledger_b",
+          "serviceFile": "/run/hydra/postgres/pg_service.conf"
+        },
+        "ledgerHistory": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "pool": "eval-pool",
+        "realizationOrigin": "2222222222222222222222222222222222222222222222222222222222222222",
+        "registry": {
+          "service": "source_b",
+          "serviceFile": "/run/hydra/postgres/pg_service.conf"
+        },
+        "resourceLimits": [
+          {
+            "maximum": 4,
+            "name": "cpu"
+          }
+        ]
+      },
+      "rule": {
+        "authority": "hydra-journal-v1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "name": [
+          "ci",
+          "job"
+        ],
+        "originStore": "local",
+        "output": "out",
+        "placements": [
+          {
+            "claimant": "19",
+            "demand": [
+              {
+                "name": "worker-a",
+                "units": 1
+              }
+            ],
+            "id": "worker-a",
+            "operation": "81",
+            "profile": "builder",
+            "targetStore": "local",
+            "worker": "worker-a"
+          },
+          {
+            "claimant": "20",
+            "demand": [
+              {
+                "name": "worker-b",
+                "units": 1
+              }
+            ],
+            "id": "worker-b",
+            "operation": "82",
+            "profile": "builder",
+            "targetStore": "local",
+            "worker": "worker-b"
+          }
+        ],
+        "profile": "lane-b",
+        "storeDir": "/nix/store"
+      },
+      "scope": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "wireHistory": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "port": 20060,
+    "project": "demo",
+    "reserveWhileCold": true,
+    "scalerElection": true
+  }
+}
