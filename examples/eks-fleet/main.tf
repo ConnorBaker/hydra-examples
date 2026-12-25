@@ -55,8 +55,74 @@ variable "eks_version" {
 }
 
 variable "service_instance_type" {
-  type    = string
-  default = "m7i.large"
+  description = "Each service node must fit the full service fleet, rollout surge, and system reserve."
+  type        = string
+  default     = "c7i.2xlarge"
+}
+
+variable "shared_evaluation" {
+  description = "New installations only: use eval-a for all initial evaluations and eval-b for authorized successors. Never change routing on an existing fleet."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "control_cpu_targets" {
+  description = "New installations only: enable three independent autoscaling/v2 controllers. Percent of requested CPU per Pod; requires a resource metrics API and larger service nodes. Null retains fixed replicas."
+  type        = map(number)
+  default     = null
+  validation {
+    condition = var.control_cpu_targets == null ? true : (
+      toset(keys(var.control_cpu_targets)) == toset(["gateway", "highs", "coordinator"]) &&
+      alltrue([for target in var.control_cpu_targets : try(target == floor(target) && target >= 40 && target <= 90, false)])
+    )
+    error_message = "Supply integer CPU utilization percentages between 40 and 90 for gateway, highs and coordinator."
+  }
+}
+
+variable "manage_metrics_server" {
+  description = "Fresh elastic fleet only: ask EKS to install metrics-server. Leave off for an externally managed metrics API. Do not change owners on a live fleet."
+  type        = bool
+  default     = false
+  nullable    = false
+  validation {
+    condition     = !var.manage_metrics_server || var.control_cpu_targets != null
+    error_message = "The example installs metrics-server only with control autoscaling."
+  }
+}
+
+variable "listener_cpu_targets" {
+  description = "Fresh elastic installation with external staging only. Grow listeners within a protected journal; never scale a producer down automatically."
+  type        = map(number)
+  default     = null
+  validation {
+    condition = var.listener_cpu_targets == null ? true : (
+      var.control_cpu_targets != null &&
+      toset(keys(var.listener_cpu_targets)) == toset(["eval-a", "eval-b"]) &&
+      alltrue([for target in var.listener_cpu_targets : try(target == floor(target) && target >= 40 && target <= 90, false)])
+    )
+    error_message = "Supply integer CPU utilization percentages between 40 and 90 for both journal pools and enable control autoscaling."
+  }
+}
+
+locals {
+  service_budget = var.control_cpu_targets == null ? "service-capacity.json" : "control-capacity.json"
+  service_node   = jsondecode(file("${path.module}/${local.service_budget}")).node
+}
+
+data "aws_ec2_instance_type" "service" {
+  instance_type = var.service_instance_type
+
+  lifecycle {
+    postcondition {
+      condition = (
+        contains(self.supported_architectures, "x86_64") &&
+        self.default_vcpus >= local.service_node.vcpus &&
+        self.memory_size >= local.service_node.memoryMiB
+      )
+      error_message = "Each x86_64 service node needs at least ${local.service_node.vcpus} vCPUs and ${local.service_node.memoryMiB} MiB to sustain a zone loss."
+    }
+  }
 }
 
 variable "execution_instance_type" {
@@ -74,6 +140,46 @@ variable "db_instance_class" {
   default = "db.m7g.large"
 }
 
+variable "builder_pools" {
+  description = "Stable pool and slot identities for a NEW fleet. Omit only for the original worker-a/worker-b installation. Zone indexes select the two private subnets."
+  type = map(object({
+    id             = number
+    capacity_type  = string
+    instance_types = list(string)
+    zone_indexes   = optional(set(number), [0, 1])
+    min_nodes      = number
+    max_nodes      = number
+    worker_slots   = number
+    warm_workers   = number
+  }))
+  default = null
+  validation {
+    condition = var.builder_pools == null ? true : try(
+      length(distinct([for p in var.builder_pools : p.id])) == length(var.builder_pools) &&
+      # Required hostname anti-affinity: two logical slots on one possible
+      # node cannot provide two independently running workers.
+      sum([for p in var.builder_pools : p.max_nodes]) >= 2 &&
+      sum([for p in var.builder_pools : p.worker_slots]) <= 32 &&
+      anytrue([for p in var.builder_pools : p.capacity_type == "ON_DEMAND" && length(p.zone_indexes) == 2]) &&
+      alltrue([for name, p in var.builder_pools : (
+        can(regex("^[a-z][a-z0-9-]{0,29}[a-z0-9]$", name)) &&
+        alltrue([for n in [p.id, p.worker_slots, p.min_nodes, p.max_nodes, p.warm_workers] : n == floor(n)]) &&
+        p.id >= 1 && p.id <= 999 &&
+        p.min_nodes >= 0 && p.min_nodes <= p.max_nodes &&
+        p.max_nodes >= 1 && p.max_nodes <= p.worker_slots &&
+        p.warm_workers >= 0 && p.warm_workers <= p.max_nodes &&
+        (p.warm_workers < p.max_nodes || p.max_nodes == p.worker_slots) &&
+        contains(["ON_DEMAND", "SPOT"], p.capacity_type) &&
+        length(p.zone_indexes) > 0 && alltrue([for z in p.zone_indexes : contains([0, 1], z)]) &&
+        length(p.instance_types) >= 1 && length(p.instance_types) <= 20 &&
+        length(distinct(p.instance_types)) == length(p.instance_types) &&
+        alltrue([for t in p.instance_types : length(trimspace(t)) > 0])
+    )]), false)
+    error_message = "Allow at least two nodes in total. Use 2–32 total slots, unique IDs 1–999, 2–31 character lowercase DNS labels, unique instance types and an On-Demand pool spanning both zones. Use integer 0 <= min_nodes, warm_workers <= max_nodes <= worker_slots and keep room for cold slots."
+  }
+}
+
+# Legacy settings are only consulted when builder_pools is omitted.
 variable "fleet_keep_on_demand_warm" {
   type    = bool
   default = true
@@ -290,7 +396,7 @@ resource "aws_eks_node_group" "service" {
   node_role_arn   = aws_iam_role.eks_node.arn
   subnet_ids      = [module.network.private_subnet_ids[each.key]]
   ami_type        = "AL2023_x86_64_STANDARD"
-  instance_types  = [var.service_instance_type]
+  instance_types  = [data.aws_ec2_instance_type.service.instance_type]
 
   launch_template {
     id      = aws_launch_template.service.id
@@ -307,20 +413,30 @@ resource "aws_eks_node_group" "service" {
 }
 
 locals {
-  workers = {
+  # Preserve the resource addresses, labels and grants of old installations.
+  legacy_pools = {
     "worker-a" = {
-      minimum        = var.fleet_keep_on_demand_warm ? 1 : 0
-      subnet_ids     = values(module.network.private_subnet_ids)
+      id             = 1
+      min_nodes      = var.fleet_keep_on_demand_warm ? 1 : 0
+      max_nodes      = 1
+      worker_slots   = 1
+      warm_workers   = var.fleet_keep_on_demand_warm ? 1 : 0
+      zone_indexes   = toset([0, 1])
       capacity_type  = "ON_DEMAND"
       instance_types = [var.execution_instance_type]
     }
     "worker-b" = {
-      minimum        = 0
-      subnet_ids     = values(module.network.private_subnet_ids)
+      id             = 2
+      min_nodes      = 0
+      max_nodes      = 1
+      worker_slots   = 1
+      warm_workers   = 0
+      zone_indexes   = toset([0, 1])
       capacity_type  = var.fleet_burst_capacity_type
       instance_types = var.fleet_burst_instance_types
     }
   }
+  pools = var.builder_pools == null ? tomap(local.legacy_pools) : var.builder_pools
   pod_roles = {
     autoscaler   = { namespace = "kube-system", account = "hydra-node-autoscaler" }
     alb          = { namespace = "kube-system", account = "aws-load-balancer-controller" }
@@ -328,29 +444,29 @@ locals {
     cache_reader = { namespace = "hydra-fleet", account = "hydra-cache-reader" }
   }
   builder_asg_tags = merge([
-    for worker, _ in local.workers : {
+    for pool, _ in local.pools : {
       for key, value in {
         "HydraBuilderGroup"                                              = "true"
         "k8s.io/cluster-autoscaler/enabled"                              = "true"
         "k8s.io/cluster-autoscaler/${var.name}"                          = "owned"
-        "k8s.io/cluster-autoscaler/node-template/label/hydra.io/builder" = worker
-        "k8s.io/cluster-autoscaler/node-template/taint/hydra.io/builder" = "${worker}:NoSchedule"
-      } : "${worker}/${key}" => { worker = worker, key = key, value = value }
+        "k8s.io/cluster-autoscaler/node-template/label/hydra.io/builder" = pool
+        "k8s.io/cluster-autoscaler/node-template/taint/hydra.io/builder" = "${pool}:NoSchedule"
+      } : "${pool}/${key}" => { pool = pool, key = key, value = value }
     }
   ]...)
 }
 
-data "aws_ec2_instance_type" "burst" {
-  for_each      = toset(var.fleet_burst_instance_types)
+data "aws_ec2_instance_type" "builder" {
+  for_each      = toset(flatten([for p in local.pools : p.instance_types]))
   instance_type = each.key
 }
 
 resource "aws_eks_node_group" "builder" {
-  for_each        = local.workers
+  for_each        = local.pools
   cluster_name    = aws_eks_cluster.hydra.name
   node_group_name = "${var.name}-${each.key}"
   node_role_arn   = aws_iam_role.eks_node.arn
-  subnet_ids      = each.value.subnet_ids
+  subnet_ids      = [for z in each.value.zone_indexes : module.network.private_subnet_ids[tostring(z)]]
   ami_type        = "AL2023_x86_64_STANDARD"
   instance_types  = each.value.instance_types
   capacity_type   = each.value.capacity_type
@@ -368,19 +484,20 @@ resource "aws_eks_node_group" "builder" {
   }
 
   scaling_config {
-    desired_size = each.value.minimum
-    min_size     = each.value.minimum
-    max_size     = 1
+    desired_size = each.value.min_nodes
+    min_size     = each.value.min_nodes
+    max_size     = each.value.max_nodes
   }
 
   lifecycle {
     ignore_changes = [scaling_config[0].desired_size]
     precondition {
-      condition = each.key != "worker-b" || (
-        alltrue([for i in data.aws_ec2_instance_type.burst : contains(i.supported_architectures, "x86_64")]) &&
-        length(distinct([for i in data.aws_ec2_instance_type.burst : [i.default_vcpus, i.memory_size]])) == 1
+      condition = (
+        alltrue([for t in each.value.instance_types : contains(data.aws_ec2_instance_type.builder[t].supported_architectures, "x86_64") &&
+        data.aws_ec2_instance_type.builder[t].default_vcpus >= 2 && data.aws_ec2_instance_type.builder[t].memory_size >= 4096]) &&
+        length(distinct([for t in each.value.instance_types : [data.aws_ec2_instance_type.builder[t].default_vcpus, data.aws_ec2_instance_type.builder[t].memory_size]])) == 1
       )
-      error_message = "Burst instance types must support x86_64 and have matching vCPU and memory sizes."
+      error_message = "Within each pool, use x86_64 types with matching sizes and at least 2 vCPUs and 4096 MiB."
     }
   }
 
@@ -389,7 +506,7 @@ resource "aws_eks_node_group" "builder" {
 
 resource "aws_autoscaling_group_tag" "builder" {
   for_each               = local.builder_asg_tags
-  autoscaling_group_name = aws_eks_node_group.builder[each.value.worker].resources[0].autoscaling_groups[0].name
+  autoscaling_group_name = aws_eks_node_group.builder[each.value.pool].resources[0].autoscaling_groups[0].name
   tag {
     key                 = each.value.key
     value               = each.value.value
@@ -555,6 +672,17 @@ resource "aws_iam_role_policy" "pod" {
   policy = each.value
 }
 
+# Fresh clusters only. Unlike the default CNI, do not adopt or overwrite
+# a pre-existing installation. The installer also requires live CPU samples.
+resource "aws_eks_addon" "metrics" {
+  count                       = var.manage_metrics_server ? 1 : 0
+  cluster_name                = aws_eks_cluster.hydra.name
+  addon_name                  = "metrics-server"
+  resolve_conflicts_on_create = "NONE"
+  resolve_conflicts_on_update = "NONE"
+  depends_on                  = [aws_eks_node_group.service, aws_eks_addon.cni]
+}
+
 resource "aws_eks_addon" "pod_identity" {
   cluster_name                = aws_eks_cluster.hydra.name
   addon_name                  = "eks-pod-identity-agent"
@@ -620,12 +748,32 @@ output "eks_fleet" {
     hostname             = var.hydra_hostname
     certificate_arn      = var.certificate_arn
     route53_zone_id      = try(aws_route53_zone.hydra[0].zone_id, null)
+    builder_pools        = var.builder_pools
+    shared_evaluation    = var.shared_evaluation
+    control_cpu_targets  = var.control_cpu_targets
+    listener_cpu_targets = var.listener_cpu_targets
+    service_groups       = { for k, g in aws_eks_node_group.service : g.node_group_name => module.network.zones[k] }
     worker_group         = { for name, g in aws_eks_node_group.builder : name => g.node_group_name }
     worker_capacity = {
-      for name, w in local.workers : name => {
-        min_size      = w.minimum
+      for name, w in local.pools : name => {
+        min_size      = w.min_nodes
+        max_size      = w.max_nodes
+        warm_workers  = w.warm_workers
+        worker_slots  = w.worker_slots
         capacity_type = w.capacity_type
       }
+    }
+  }
+}
+
+# Plan-visible even before AWS assigns resource names. Does not include
+# service nodes, transient managed upgrades, NAT, RDS or object storage.
+output "builder_budget" {
+  value = {
+    for kind in ["ON_DEMAND", "SPOT"] : kind => {
+      max_nodes    = sum(concat([0], [for p in local.pools : p.max_nodes if p.capacity_type == kind]))
+      idle_nodes   = sum(concat([0], [for p in local.pools : max(p.min_nodes, p.warm_workers) if p.capacity_type == kind]))
+      max_root_gib = var.execution_disk_gib * sum(concat([0], [for p in local.pools : p.max_nodes if p.capacity_type == kind]))
     }
   }
 }

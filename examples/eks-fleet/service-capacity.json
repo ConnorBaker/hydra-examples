@@ -1,0 +1,4 @@
+{
+  "node": { "vcpus": 8, "memoryMiB": 16384 },
+  "reserve": { "cpuMillis": 1200, "memoryMiB": 3072 }
+}

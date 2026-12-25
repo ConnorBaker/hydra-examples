@@ -50,6 +50,47 @@ variable "nixos_ami_name" {
   default = "nixos/26.11*"
 }
 
+variable "static_fleet" {
+  description = "For fresh grouped installations choose 2, 4, 6 or 8 evaluator listeners (4 recommended), equally divided between two journals. Explicit null retains the legacy fixed layout. Do not change layouts in place."
+  type        = any
+  validation {
+    condition = var.static_fleet == null ? true : try(
+      toset(keys(var.static_fleet)) == toset(["control", "evaluator", "worker"]) &&
+      alltrue([for pool in values(var.static_fleet) : (
+        toset(keys(pool)) == toset(["count", "disk_gib", "instance_type"]) &&
+        pool.count == tonumber(pool.count) && pool.disk_gib == tonumber(pool.disk_gib)
+    )]), false)
+    error_message = "Set count, disk_gib and instance_type for exactly control, evaluator and worker."
+  }
+}
+
+variable "shared_evaluation" {
+  description = "For fresh grouped deployments only. Share one journal for initial evaluations and reserve the second for authorized successors. Never change this on an existing installation."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "fleet_history" {
+  description = "Verified wireHistory. Keep null until admissions and the canary have been checked."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.fleet_history == null || can(regex("^[0-9a-f]{64}$", var.fleet_history))
+    error_message = "Expected the 64-digit lowercase executor history."
+  }
+}
+
+variable "warm_workers" {
+  description = "Minimum running grouped workers under operator control. Does not reduce initial provisioning or retained disks."
+  type        = number
+  default     = 1
+  validation {
+    condition     = var.warm_workers >= 0 && var.warm_workers <= 32 && floor(var.warm_workers) == var.warm_workers
+    error_message = "Expected a nonnegative integer worker floor up to 32."
+  }
+}
+
 variable "execution_instance_type" {
   type    = string
   default = "m7i.xlarge"
@@ -104,21 +145,10 @@ module "hosts" {
   service_instance_type   = var.service_instance_type
   execution_disk_gib      = var.execution_disk_gib
   cache_writer_policy     = module.binary_cache.writer_policy
-  security_groups         = toset(["execution", "database", "frontend", "alb", "delivery"])
-  hosts = {
-    execution = { role = "execution", az = "0", address = "10.42.0.20" }
-    front1    = { role = "frontend", az = "0", address = "10.42.0.21" }
-    front2    = { role = "frontend", az = "1", address = "10.42.1.21" }
-  }
-  traffic = {
-    execution_database = { from = "execution", to = "database", port = 5432 }
-    frontend_db        = { from = "frontend", to = "database", port = 5432 }
-    frontend_eval      = { from = "frontend", to = "execution", port = 20060 }
-    frontend_worker    = { from = "frontend", to = "execution", port = 20070 }
-    alb_http           = { from = "alb", to = "frontend", port = 8080 }
-    admin_https        = { from = "frontend", to = "alb", port = 443 }
-    lambda_https       = { from = "delivery", to = "alb", port = 443 }
-  }
+  profile                 = "managed-ec2"
+  zones                   = module.network.zones
+  vpc_cidr                = module.network.vpc_cidr
+  static_fleet            = var.static_fleet
 }
 
 resource "aws_vpc_security_group_egress_rule" "delivery" {
@@ -145,19 +175,36 @@ module "https_ingress" {
   security_group_id  = module.hosts.security_group_ids["alb"]
   hydra_hostname     = var.hydra_hostname
   certificate_arn    = var.certificate_arn
-  targets            = module.hosts.frontend_instance_ids
+  targets            = var.static_fleet == null || var.fleet_history != null ? module.hosts.frontend_instance_ids : {}
+  gateway_port       = var.static_fleet == null ? 8080 : 8082
+  health_path        = var.static_fleet == null ? "/api/v1/jobsets" : "/api/v1/ready"
 }
 
 output "deployment" {
-  value = {
+  value = merge({
     name           = var.name
     profile        = "managed-ec2"
     region         = var.region
     cache_bucket   = module.binary_cache.bucket
     writer         = module.postgres.writer
-    execution      = "10.42.0.20"
+    execution      = var.static_fleet == null ? "10.42.0.20" : null
     ssh_public_key = trimspace(var.ssh_public_key)
     nodes          = module.hosts.nodes
+    }, var.static_fleet == null ? {} : { static_fleet = var.static_fleet },
+    var.shared_evaluation ? { shared_evaluation = true } : {},
+    var.static_fleet == null ? {} : { ami = module.hosts.ami },
+  var.static_fleet == null ? {} : { warm_workers = var.warm_workers })
+  precondition {
+    condition     = !var.shared_evaluation || var.static_fleet != null
+    error_message = "Shared evaluation requires a fresh grouped deployment."
+  }
+  precondition {
+    condition     = var.fleet_history == null || var.static_fleet != null
+    error_message = "A fixed deployment has no grouped history."
+  }
+  precondition {
+    condition     = var.static_fleet == null ? true : try(var.warm_workers <= var.static_fleet.worker.count, true)
+    error_message = "Worker floor exceeds the installed worker count."
   }
 }
 

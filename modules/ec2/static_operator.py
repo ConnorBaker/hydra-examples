@@ -1,0 +1,798 @@
+"""Provision already booted static roles. Single operator; explicit first registration only.
+
+The inventory is evaluated by Nix. Pin SSH host keys independently; PostgreSQL
+observations are local to the operator, never delegated to a fleet member.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+from host_identity import capture, pending_first, unique_object
+
+
+REGISTRATION = 'registration-v2'
+LEDGERS = ('managed', 'ledger_a', 'ledger_b')
+DELIVERY = (*LEDGERS, 'journal_a', 'journal_b', 'source_a', 'source_b')
+DATABASES = ('managed', 'source_a', 'source_b', 'ledger_a', 'ledger_b', 'journal_a', 'journal_b')
+
+
+def decode(raw):
+    # A conflicting earlier member must not disappear when re-encoding a
+    # saved request, an observation or a reply for the next machine.
+    return json.loads(raw, object_pairs_hook=unique_object)
+
+
+def canonical(value):
+    # Python equality conflates False with 0 and True with 1. Preserve JSON
+    # types and array order, but not object order or formatting.
+    return json.dumps(value, sort_keys=True, allow_nan=False)
+
+
+def matches(left, right):
+    return canonical(left) == canonical(right)
+
+
+def digest(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def private(path, directory=False):
+    info = path.lstat()
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    require(expected(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+            f'expected a private operator-owned {"directory" if directory else "file"}: {path.name}')
+
+
+def read(path):
+    private(path)
+    value = path.read_text()
+    require(value, f'empty operator file: {path.name}')
+    return value
+
+
+def publish(path, value, *, advance=False):
+    """Only the independently checked progress floor can advance in place."""
+    with tempfile.TemporaryDirectory(dir=path.parent) as work:
+        tmp = Path(work) / 'pending'
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as temp:
+            json.dump(value, temp, sort_keys=True, allow_nan=False)
+            temp.flush()
+            os.fsync(temp.fileno())
+        if advance:
+            os.replace(tmp, path)
+        else:
+            os.link(tmp, path)
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def initial_progress(saved):
+    # A checkpoint consumes this pre-roster reservation by atomic replacement.
+    # Missing files can never authorize a new floor, even on an empty ledger.
+    raw = canonical(saved).encode()
+    return {'initial': hashlib.sha256(raw).hexdigest()}
+
+
+def progress_witness(completed, facts):
+    # Detect a damaged file, wrong installation or incompatible version.
+    # As with the roster, authenticate the backup separately.
+    raw = canonical([completed, facts]).encode()
+    return {'format': 2, 'binding': hashlib.sha256(raw).hexdigest(), 'facts': facts}
+
+
+def journal_routes(record):
+    """Physical journals for assignments 0 and 1, never inferred from attempts."""
+    require(isinstance(record, dict) and type(record.get('version')) is int and record['version'] in (1, 2),
+            'unsupported installation record')
+    if 'evaluationRouting' not in record:
+        routes = {'a': ('a', 'b'), 'b': ('b', 'a')}
+    else:
+        require(record['evaluationRouting'] == 'shared-v1', 'unsupported evaluation routing')
+        routes = {'a': ('a', 'b'), 'b': ('a', 'b')}
+    require(record.get('successors') == {lane: peer for lane, (_, peer) in routes.items()},
+            'wrong successor routing')
+    authorities = record.get('authorities')
+    require(isinstance(authorities, list) and len(authorities) == 2 and authorities[0] != authorities[1]
+            and all(isinstance(a, str) and re.fullmatch('hydra-journal-v1:[0-9a-f]{64}', a) for a in authorities),
+            'invalid journal authorities')
+    physical = dict(zip('ab', authorities, strict=True))
+    for lane, (primary, _) in routes.items():
+        receipt = record['receipt_' + lane]
+        rule = receipt['managedWarmQueue']['rule']
+        require(receipt['groupedManaged'] is True and receipt['jobset'] == lane and rule['profile'] == 'lane-' + lane
+                and rule['authority'] == physical[primary], 'wrong evaluator binding: ' + lane)
+    return routes
+
+
+def registration_receipt(result, model, invocation):
+    require(result['status'] == 'registered' and result['elected'] is True and
+            type(result['epoch']) is int and result['epoch'] > 0 and
+            result['claimant'] == model['claimant'] and result['admitted'] == invocation and
+            result['pool'] == model['pool'] and result['history'] == model['history'] and
+            result['directoryUpdated'] is False and type(result['directoryRevision']) is int and
+            result['directoryRevision'] == 0 and result['reopened'] is True,
+            'unexpected registration receipt; keep dispatch disabled and reconcile')
+
+
+def public_key(secret):
+    cmd = ['nix', '--extra-experimental-features', 'nix-command', 'key', 'convert-secret-to-public']
+    return subprocess.run(cmd, input=secret, text=True, capture_output=True, check=True).stdout.strip()
+
+
+def password(path):
+    value = read(path)
+    require(value.strip() == value and not any(c in value for c in ('\n', '\r', '\0')),
+            f'invalid password format: {path.name}')
+    return value
+
+
+class Transport:
+    def __init__(self, inventory, state, fixture):
+        self.state = state
+        self.inventory = inventory
+        self.fixture = fixture
+        self.targets = {name: name if fixture else host['instance_id']
+                        for name, host in inventory['hosts'].items()}
+        self.proxy = []
+        if not fixture:
+            region = inventory['region']
+            require(re.fullmatch(r'[a-z]+-[a-z-]+-[0-9]+', region), 'invalid region')
+            self.proxy = ['-o', f'ProxyCommand=aws --region {region} ssm start-session --target %h '
+                          '--document-name AWS-StartSSHSession --parameters portNumber=%p']
+        private(state / 'identity')
+        # Exactly one independently pinned, distinct key per inventory target.
+        pins = self.pins = sorted(line.split() for line in read(state / 'known_hosts').splitlines())
+        require(all(len(row) == 3 and row[1] == 'ssh-ed25519' for row in pins)
+                and sorted(row[0] for row in pins) == sorted(self.targets.values())
+                and len({row[2] for row in pins}) == len(self.targets), 'invalid SSH host pins')
+
+    def database_env(self):
+        # Never take a second route from a backup, service file, or the
+        # caller's environment. Use exactly the same CA as the role clients.
+        inputs = self.state / 'inputs'
+        private(inputs, directory=True)
+        ca = inputs / 'ca.pem'
+        require('-----BEGIN CERTIFICATE-----' in read(ca), 'missing PostgreSQL trust anchor')
+        writer = self.inventory['writer']
+        require(re.fullmatch(r'[a-zA-Z0-9.-]+', writer), 'invalid database writer')
+        return dict(PATH=os.environ['PATH'], PGHOST=writer, PGPORT='5432', PGSSLMODE='verify-full',
+                    PGSSLROOTCERT=str(ca), PGCONNECT_TIMEOUT='10', PGPASSFILE='/dev/null')
+
+    def bootstrap(self):
+        # The administrative login is a one-time input, never transferred over SSH.
+        env = self.database_env()
+        inputs = self.state / 'inputs'
+        roles = {'control': 'source_a', 'worker': 'managed', 'eval-a': 'journal_a', 'eval-b': 'journal_b'}
+        passwords = {role.replace('-', '_'): password(inputs / f'password-{role}') for role in roles}
+        params = {f'HYDRA_{name.upper()}_PASSWORD': value for name, value in passwords.items()}
+        cmd = ['psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1']
+        # Do not expose a failed CREATE ROLE statement or its env in logs.
+        result = subprocess.run([*cmd, '-U', 'hydra_admin', '-d', 'postgres', '-f', os.environ['HYDRA_STATIC_BOOTSTRAP']],
+                                env=dict(env, **params, PGPASSWORD=password(self.state / 'admin-password')),
+                                text=True, capture_output=True, timeout=180)
+        require(result.returncode == 0, 'bootstrap failed; check TLS, admin access and partial database state')
+        require(result.stdout.splitlines()[-1:] == ['initialized'], 'database or role already present; do not repeat bootstrap')
+        for role, db in roles.items():
+            name = role.replace('-', '_')
+            login = subprocess.run([*cmd, '-U', 'hydra_' + name, '-d', db, '-c', 'SELECT 1'],
+                                   env=dict(env, PGPASSWORD=passwords[name]), capture_output=True, timeout=20)
+            require(login.returncode == 0, 'database initialized but role login failed: ' + name)
+        self.observe('fresh')
+
+    def run(self, name, command, payload=None):
+        args = ['ssh', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+                '-o', 'IdentityAgent=none', '-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=yes',
+                '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'UpdateHostKeys=no',
+                '-o', 'UserKnownHostsFile=known_hosts', '-i', 'identity', *self.proxy,
+                'root@' + self.targets[name], command]
+        result = subprocess.run(args, cwd=self.state, text=True, input='' if payload is None else json.dumps(payload, allow_nan=False),
+                                stdout=subprocess.PIPE, timeout=240)
+        require(result.returncode == 0, f'{name}: {command} failed; check host and operator checkpoints')
+        return result.stdout.strip()
+
+    def observe(self, phase='live'):
+        env = self.database_env()
+        inputs = self.state / 'inputs'
+        # A recovery operator can use an independent SELECT-only login in
+        # place of the evaluator credentials needed during first installation.
+        observer = inputs / 'observer-password'
+        readonly = observer.exists()
+        require(phase not in ('progress', 'balances', 'delivery') or readonly, f'{phase} requires the independent observer')
+        with tempfile.NamedTemporaryFile(mode='w', dir=self.state) as services:
+            for db in DATABASES:
+                role = 'eval-' + db[-1] if db.startswith('journal_') else 'control'
+                name = 'hydra_observer' if readonly else 'hydra_' + role.replace('-', '_')
+                pw = password(observer if readonly else inputs / f'password-{role}')
+                services.write(f'[{db}]\ndbname={db}\nuser={name}\npassword={pw}\n')
+            services.flush()
+            env['PGSERVICEFILE'] = services.name
+            if phase in ('balances', 'delivery'):
+                databases = LEDGERS if phase == 'balances' else DELIVERY
+                env['PGOPTIONS'] = '-c default_transaction_read_only=on -c statement_timeout=10000'
+                sql = f'SELECT row_to_json(b) FROM fleet_evidence.{phase} b'
+                return {db: decode(subprocess.check_output(
+                    ['psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-d', f'service={db}', '-c', sql],
+                    text=True, env=env, timeout=30)) for db in databases}
+            output = subprocess.check_output(['observe-static-fleet', phase], text=True, env=env, timeout=120)
+        if phase != 'fresh':
+            return decode(output)
+
+    def describe(self, name):
+        expected = {k: self.inventory[k] for k in ('endpoints', 'writer', 'cache', 'staging')}
+        expected.update(name=name, registration=REGISTRATION, host=self.inventory['hosts'][name])
+        if 'shared_evaluation' in self.inventory:
+            require(self.inventory['shared_evaluation'] is True, 'invalid shared evaluation inventory')
+            expected['shared_evaluation'] = True
+        actual = decode(self.run(name, 'hydra-fleet-install describe'))
+        require(matches(actual, expected), f'{name}: wrong installed host, route or deployment')
+
+    def ready(self, name):
+        self.run(name, 'hydra-fleet-install enable')
+        self.run(name, 'hydra-fleet-ready')
+
+
+class Operator:
+    # Set only after checking the installation, roster and progress together.
+    # A lower-bound comparison alone (e.g. a capacity replica) cannot set it.
+    _verified_progress = None
+
+    def __init__(self, transport, state):
+        self.io = transport
+        self.state = state
+        self.hosts = transport.inventory['hosts']
+        self.controls = sorted(n for n, h in self.hosts.items() if h['role'] == 'control')
+        self.evaluators = {h['lane']: n for n, h in self.hosts.items() if h['role'] == 'evaluator'}
+        self.primary = self.controls[0]
+        self.preparing = state / 'preparing.json'
+        self.steps = {phase: state / f'{phase}-started.json' for phase in ('journal-a', 'journal-b', 'setup-a', 'setup-b')}
+        self.pending = state / 'pending.json'
+        self.started = state / 'roster-started.json'
+        self.completed = state / 'completed.json'
+        self.progress = state / 'progress.json'
+
+    def plan(self, *, renderer=None, **params):
+        return decode(self.io.run(renderer or self.primary, 'hydra-fleet-plan installation', params))
+
+    def inputs(self, names):
+        # Read and check *every* required file before the first transfer. A
+        # controller restore needs neither artifact private key nor worker DB password.
+        secrets = self.state / 'inputs'
+        private(secrets, directory=True)
+        keys = decode(read(self.state / 'public.json'))
+        require(set(keys) == {'staging', 'artifact'} and sorted(keys['staging']) == self.controls,
+                'public trust does not cover the inventory')
+        ca = read(secrets / 'ca.pem')
+        roles = {}
+        for name in names:
+            host = self.hosts[name]
+            role = host['role']
+            login = 'eval-' + host['lane'] if role == 'evaluator' else role
+            if role == 'worker':
+                require((secrets / 'artifacts').exists(), 'missing artifact signing key')
+            files = {'ca.pem': ca, 'password': password(secrets / f'password-{login}')}
+            if role == 'control':
+                files['input-key'] = read(secrets / f'staging-{name}')
+                require(public_key(files['input-key']) == keys['staging'][name], 'wrong staging key: ' + name)
+            if role == 'worker':
+                files['signing'] = read(secrets / 'artifacts')
+                require(public_key(files['signing']) == keys['artifact'], 'wrong artifact signing key')
+                files['trusted'] = ' '.join(keys['staging'][n] for n in self.controls)
+                if self.io.fixture:
+                    files['aws'] = read(secrets / 'garage')
+            roles[name] = files
+        return keys, roles
+
+    def check_inputs(self, roles, config=None):
+        # An observer login cannot vouch for application passwords or for
+        # existing host checkpoints. Send only each host's own inputs over
+        # pinned SSH. Never accept an empty or interrupted response as proof.
+        for name, files in roles.items():
+            probe = dict(credentials=files, config=config)
+            require(self.io.run(name, 'hydra-fleet-install check-inputs', probe) == 'validated',
+                    f'{name}: invalid host input check')
+
+    def require_new(self, *, resuming=False):
+        paths = [self.pending, self.started, self.completed, self.progress]
+        if not resuming:
+            paths += [self.preparing, *self.steps.values()]
+        require(not any(p.exists() or p.is_symlink() for p in paths), 'operator state exists; do not provision again')
+
+    def prepare(self, *, resuming=False):
+        self.require_new(resuming=resuming)
+        keys, roles = self.inputs(self.hosts)
+        # Credentials themselves never belong in the non-secret request.
+        # Pin the *original* hosts here: this is not replacement or rotation.
+        request = dict(format=1, registration=REGISTRATION, keys=keys, hosts=self.io.pins, inventory=self.io.inventory)
+        started = [k for k, p in self.steps.items() if p.exists() or p.is_symlink()]
+        if resuming:
+            require(matches(decode(read(self.preparing)), request), 'changed preparation; restore the original inputs')
+            require(started == list(self.steps)[:len(started)], 'noncontiguous preparation intents')
+        if not started:
+            self.io.observe('fresh')
+        for name in roles:
+            self.io.describe(name)
+        require(decode(self.io.run(self.primary, 'hydra-fleet-plan validKeys', keys)) is True,
+                'expected independent staging and artifact signing keys')
+        if not started:
+            self.check_inputs(roles)
+        if not resuming:
+            publish(self.preparing, request)
+        transfer = 'match-credentials' if started else 'receive credentials'
+        for name, files in roles.items():
+            self.io.run(name, 'hydra-fleet-install ' + transfer, files)
+
+        # A started command is never sent again. Gather its durable receipt
+        # from the original host. Each next intent pins the complete prefix.
+        # Validate the *latest* prefix against the live databases before any
+        # new invocation: a stale backup must fail even on matching SSH pins.
+        boot = {'authorities': []}
+        for index, (stage, path) in enumerate(self.steps.items()):
+            operation, lane = stage.split('-')
+            retrieving = stage in started
+            intent = dict(request=request, stage=stage, before=boot)
+            if retrieving:
+                require(matches(decode(read(path)), intent), f'{stage}: conflicting request or earlier receipt')
+            else:
+                publish(path, intent)
+            verb = 'hydra-fleet-install ' + operation + ('-receipt' if retrieving else '')
+            if operation == 'journal':
+                authority = self.io.run(self.evaluators[lane], verb)
+                require(re.fullmatch('hydra-journal-v1:[a-f0-9]{64}', authority), f'{stage}: invalid authority')
+                boot['authorities'].append(authority)
+            else:
+                authorities = dict(zip(('a', 'b'), boot['authorities'], strict=True))
+                boot['receipt_' + lane] = decode(self.io.run(self.primary, verb + ' ' + lane, authorities))
+            if index + 1 < len(started):
+                continue
+            live = self.io.observe(stage)
+            if stage != 'setup-b':
+                valid = self.io.run(self.primary, 'hydra-fleet-plan preparing', dict(boot=boot, live=live))
+                require(decode(valid) is True, f'{stage}: receipt or live binding mismatch')
+            else:
+                publish(self.pending, self.plan(boot=boot, keys=keys, live=live))
+
+    def check_progress(self, completed, *, advance=False):
+        # A retained, independently backed-up lower bound; NOT the current
+        # count of busy workers or a timestamp. A valid transition may add
+        # grants and results, but must never replace an observed fact.
+        def validate(facts):
+            require(isinstance(facts, dict) and set(facts) == {*DATABASES, 'directory'}, 'incomplete progress observations')
+            for db in DATABASES:
+                rows = facts[db]
+                require(isinstance(rows, list) and all(map(digest, rows)) and len(rows) == len(set(rows)),
+                        'invalid evidence: ' + db)
+            routes = facts['directory']
+            require(isinstance(routes, dict) and all(
+                digest(key) and isinstance(entry, list) and len(entry) == 2 and isinstance(entry[0], str)
+                and re.fullmatch('[1-9][0-9]*', entry[0]) and digest(entry[1]) for key, entry in routes.items()),
+                'invalid directory evidence')
+
+        current = self.io.observe('progress')
+        validate(current)
+        missing = 'missing progress witness; restore the latest backup'
+        require(self.progress.exists(), missing)
+        old = decode(read(self.progress))
+        if old == initial_progress(completed['record']):
+            require(advance and not any(current.values()), missing)
+            require(matches(decode(read(self.pending)), completed['record']) and
+                    matches(decode(read(self.started)), completed['record']),
+                    'initial checkpoint requires original activation records')
+        else:
+            previous = old['facts']
+            validate(previous)
+            require(matches(old, progress_witness(completed, previous)), 'damaged or foreign progress witness')
+            for db in DATABASES:
+                require(set(previous[db]).issubset(current[db]), 'progress regressed: ' + db)
+            for role, before in previous['directory'].items():
+                now = current['directory'].get(role)
+                # Decimal strings: revision is an unbounded PostgreSQL numeric,
+                # not a machine integer or an exactly representable jq number.
+                require(now and (now == before or (len(now[0]), now[0]) > (len(before[0]), before[0])),
+                        'progress regressed: executor directory')
+        if advance:
+            old = progress_witness(completed, current)
+            publish(self.progress, old, advance=True)
+        return completed, old['binding']
+
+    def verified(self, completed, *, advance=False, renderer=None):
+        self._verified_progress = None
+        data = decode(read(self.completed if completed else self.pending))
+        saved = data['record'] if completed else data
+        keys = decode(read(self.state / 'public.json'))
+        live = self.io.observe()
+        checked = self.plan(saved=saved, live=live, keys=keys, renderer=renderer)
+        require(matches(checked, saved), 'record differs from live installation')
+        if completed:
+            require(matches(data, {'record': saved, 'roster': self.io.observe('roster')}), 'roster checkpoint mismatch')
+            self._verified_progress = self.check_progress(data, advance=advance)
+        return saved, live
+
+    def projections(self, names, saved, live):
+        # A good primary does not prove the last replacement was built
+        # against the same model. Force every role's own pure renderer
+        # before sending *any* credentials, even on a blank machine.
+        required = {'worker': 'worker.json', 'evaluator': 'evaluator.json', 'control': 'shared-schedule.json'}
+        remote = [n for n in names if self.hosts[n]['role'] != 'control']
+        expected = {}
+        if remote:
+            expected = decode(self.io.run(self.primary, 'hydra-fleet-plan expected',
+                                              dict(names=remote, saved=saved, live=live)))
+            require(isinstance(expected, dict) and set(expected) == set(remote), 'incomplete reference projections')
+        reference = None
+        for name in names:
+            files = decode(self.io.run(name, 'hydra-fleet-plan files', dict(saved=saved, live=live)))
+            role = self.hosts[name]['role']
+            require(isinstance(files, dict) and isinstance(files.get(required[role]), dict)
+                    and files[required[role]], f'{name}: missing {role} projection')
+            if role == 'control':
+                # A rolling release can change cadence, not routes, worker
+                # identities, jobsets or placement policy between replicas.
+                for filename in ('shared-schedule.json', 'lane-a-schedule.json', 'lane-b-schedule.json'):
+                    interval = files[filename].pop('interval')
+                    require(type(interval) is int and 250 <= interval <= 60_000,
+                            f'{name}: invalid controller cadence')
+                encoded = canonical(files)
+                if reference is not None:
+                    require(encoded == reference, f'{name}: controller projections disagree')
+                reference = encoded
+            else:
+                require(matches(files, expected[name]),
+                        f'{name}: {role} projection disagrees with provisioning controller')
+
+    def require_released(self):
+        # Count charges independently of terminal requests: an acknowledged
+        # child does not imply its evaluator's slot grants have been released.
+        # This is a read-only maintenance check, not a drain or a fence.
+        balances = self.io.observe('balances')
+        require(isinstance(balances, dict) and set(balances) == set(LEDGERS) and all(
+            isinstance(row, dict) and set(row) == {'unfinished', 'held', 'unpaired'} and
+            all(type(n) is int and n >= 0 for n in row.values()) for row in balances.values()),
+            'incomplete or invalid ledger balances')
+        if any(any(row.values()) for row in balances.values()):
+            raise SystemExit('outstanding ledger obligations: ' + json.dumps(balances, sort_keys=True))
+
+    def require_delivery(self):
+        # Use the exact verified record, including any EKS roster witness.
+        # Neither an edited floor nor a second read of completed.json may
+        # select a different route after the live installation check.
+        require(self._verified_progress is not None, 'delivery requires verified installation and progress')
+        completed, binding = self._verified_progress
+
+        # These are separate observations; require quiescent writers. A
+        # registration can be durable before any ledger holds a reservation.
+        rows = self.io.observe('delivery')
+        require(isinstance(rows, dict) and set(rows) == set(DELIVERY), 'incomplete delivery evidence')
+        seen = {}
+        for db in DELIVERY:
+            row = rows[db]
+            invalid = 'invalid or unsuccessful delivery evidence: ' + db
+            # Require all assignment links, retirements and cursors. A v5
+            # view can miss a pending selection on the winning transfer.
+            require(isinstance(row, dict) and set(row) == {'format', 'invalid', 'tokens'} and
+                    type(row['format']) is int and row['format'] == 7 and
+                    type(row['invalid']) is int and row['invalid'] == 0 and isinstance(row['tokens'], list), invalid)
+            observed = {}
+            ledger = db.startswith('ledger_')
+            journal = db.startswith('journal_')
+            source = db.startswith('source_')
+            for token in row['tokens']:
+                require(isinstance(token, list) and len(token) == 5, invalid)
+                identity, enrollment, selection, pages, extra = token
+                require(digest(identity) and identity not in observed and
+                        (digest(enrollment) if ledger or source else enrollment is None) and
+                        (digest(selection) if ledger or db == 'managed' else selection is None) and
+                        (digest(pages) if ledger or journal else pages is None), invalid)
+                if journal:
+                    require(isinstance(extra, list) and len(extra) == 4 and type(extra[0]) is int and
+                            extra[0] in (0, 1) and type(extra[1]) is bool and type(extra[2]) is int and
+                            extra[2] > 0 and digest(extra[3]), invalid)
+                elif ledger and extra is not None:
+                    require(isinstance(extra, list) and len(extra) == 4 and
+                            extra[1] in ('external-termination', 'journal-quiescent') and
+                            all(digest(extra[i]) for i in (0, 2, 3)), invalid)
+                else:
+                    require(digest(extra) if source else extra is None, invalid)
+                observed[identity] = enrollment, selection, pages, extra
+            seen[db] = observed
+
+        # check_progress has already checked that this independently saved
+        # lower bound is a subset. Require coverage of every registration
+        # and retirement, not just equality of the current row counts.
+        progress = decode(read(self.progress))
+        floor = progress['facts']
+        require(progress['binding'] == binding and matches(progress, progress_witness(completed, floor)),
+                'changed progress witness')
+        routes = journal_routes(completed['record'])
+        selected = {}
+        journals = {lane: dict(seen['journal_' + lane]) for lane in 'ab'}
+        for lane in 'ab':
+            ledger = seen['ledger_' + lane]
+            source = seen['source_' + lane]
+            require(source.keys() == ledger.keys() and all(source[k][0] == v[0] for k, v in ledger.items()),
+                    'accepted triggers and successful evaluations differ: ' + lane)
+            require(selected.keys().isdisjoint(ledger), 'overlapping invocation ranges')
+            selected.update({k: (None, v[1], None, None) for k, v in ledger.items()})
+        require(seen['managed'] == selected, 'accepted triggers and successful builds differ')
+
+        for lane, (primary, peer) in routes.items():
+            mismatch = 'sealed journal and successful evaluations differ: ' + lane
+            for key, (_, _, pages, transfer) in seen['ledger_' + lane].items():
+                original = journals[primary].pop(key, None)
+                require(original and original[3][0] == 0, mismatch)
+                if transfer is None:
+                    require(original[2] == pages and original[3][1], mismatch)
+                    continue
+                trigger, mode, prefix, retirement = transfer
+                require(trigger == seen['source_' + lane][key][3], 'transfer does not match trigger: ' + lane)
+                require(retirement in floor['ledger_' + lane], 'unwitnessed evaluator retirement: ' + lane)
+                # An original that returned may have different late bytes.
+                # Compare only the frozen prefix, never select that suffix.
+                # An external exit requires the exact, unsealed prefix.
+                other = journals[peer].pop(key, None)
+                require(other and other[2] == pages and other[3][:3] == [1, True, 2] and
+                        original[3][3] == prefix, mismatch)
+                if mode == 'external-termination':
+                    require(original[2] == prefix and original[3][1:3] == [False, 1], mismatch)
+                else:
+                    require(original[3][1:3] == [True, 2], mismatch)
+        for lane in 'ab':
+            require(not journals[lane], 'unexpected journal attempt: ' + lane)
+            db = 'source_' + lane
+            require(len(floor[db]) == len(seen[db]), 'unwitnessed trigger registrations: ' + db)
+        return progress
+
+    def preflight(self):
+        names = sorted(self.hosts)
+        for name in names:
+            self.io.describe(name)
+        saved, live = self.verified(True)
+        self.projections(names, saved, live)
+
+    def configure(self, action):
+        controllers_only = action == 'restore-controllers'
+        configured = action in ('activate', 'reinstall', 'restore-controllers', 'restore-services')
+        names = self.controls if controllers_only else sorted(self.hosts)
+        if action == 'restore-services':
+            names = sorted([*self.controls, *self.evaluators.values()])
+        if not configured:
+            require(action in ('configure', 'finalize'), 'unknown installation action')
+            require(not (self.completed.exists() or self.completed.is_symlink()),
+                    'use reinstall for a completed installation')
+        keys, roles = self.inputs(names)
+        for name in names:
+            self.io.describe(name)
+        saved, live = self.verified(configured)
+        require(saved['bindings']['keys'] == keys, 'changed installation trust')
+        if action == 'activate':
+            require(matches(decode(read(self.pending)), saved) and matches(decode(read(self.started)), saved),
+                    'initial activation requires the original intent; use reinstall for recovery')
+        started = self.started.exists() or self.started.is_symlink()
+        reserved = self.progress.exists() or self.progress.is_symlink()
+        if not configured:
+            if reserved:
+                require(decode(read(self.progress)) == initial_progress(saved),
+                        'expected an initial progress reservation; restore the completed installation')
+            else:
+                require(not started, 'missing progress witness after roster intent; reconcile before retry')
+        # A lost roster reply is NOT a new request. Reconcile it without
+        # mutating even one role, or fail if the host lacks a final receipt.
+        if not configured and started:
+            require(action == 'finalize', 'roster already started; reconcile with finalize')
+            require(matches(decode(read(self.started)), saved), 'changed pending installation')
+            result = self.io.run(self.primary, 'hydra-fleet-install receipt')
+        else:
+            if not configured:
+                # An old operator backup may lack the intent even after a
+                # partial commit. Check both live ledgers before any transfer.
+                require(self.io.observe('unrostered') == {'unrostered': True}, 'cannot confirm absence of roster')
+            self.projections(names, saved, live)
+            config = {'record.json': json.dumps(saved), 'live.json': json.dumps(live)}
+            self.check_inputs(roles, config)
+            for name in names:
+                self.io.run(name, 'hydra-fleet-install receive credentials', roles[name])
+                self.io.run(name, 'hydra-fleet-install receive config', config)
+            if action == 'finalize':
+                if not reserved:
+                    publish(self.progress, initial_progress(saved))
+                publish(self.started, saved)
+                result = self.io.run(self.primary, 'hydra-fleet-install roster', self.io.observe())
+        if not configured:
+            if action == 'finalize':
+                require(matches(decode(result), saved), 'unexpected roster result')
+                publish(self.completed, {'record': saved, 'roster': self.io.observe('roster')})
+            # The observer views depend on the roster tables. Do not open
+            # ingress while a DBA is granting access and before the first
+            # verified progress floor is durable.
+            return
+        # No startup path bypasses verified(True). Never enable workers.
+        if not controllers_only:
+            for name in self.evaluators.values():
+                self.io.ready(name)
+        for name in self.controls:
+            self.io.ready(name)
+
+    def worker_context(self, worker, renderer):
+        require(not self.io.fixture and worker in self.hosts and self.hosts[worker]['role'] == 'worker',
+                'select an EC2 worker for admission or registration')
+        account = read(self.state / 'expected-account')
+        require(re.fullmatch(r'[0-9]{12}', account), 'invalid expected owner')
+        self.io.describe(renderer)
+        self.io.describe(worker)
+        saved, live = self.verified(True, renderer=renderer)
+        payload = dict(saved=saved, live=live)
+        expected = decode(self.io.run(renderer, 'hydra-fleet-plan expected', dict(names=[worker], **payload)))
+        files = decode(self.io.run(worker, 'hydra-fleet-plan files', payload))
+        require(matches(expected, {worker: files}), 'worker projection disagrees with controller')
+        return account, files['worker.json'], payload
+
+    def inspect(self, renderer):
+        raw = self.io.run(renderer, 'hydra-scheduler-postgres inspect-managed-host-group /run/hydra-fleet/host-group.json')
+        return decode(raw)
+
+    def actor(self, worker):
+        return self.io.run(worker, 'systemctl is-active --quiet hydra-worker && systemctl show -p InvocationID --value hydra-worker')
+
+    def admission(self, worker, renderer):
+        # Read only. Never infer a lost invocation from a replacement route.
+        account, model, _ = self.worker_context(worker, renderer)
+        first = self.actor(worker)
+        report = self.inspect(renderer)
+        require(first == self.actor(worker), 'worker restarted during inspection')
+        return capture(self.io.inventory, worker, model, account, first, report)
+
+    def register_initial(self, worker, renderer, invocation):
+        # An operator-supplied ID plus a pinned SSH observation, never an
+        # identity learned by probing an untrusted route. No worker start,
+        # directory advertisement, post-drain reopening or loss recovery.
+        require(isinstance(invocation, str) and re.fullmatch('[a-f0-9]{32}', invocation),
+                'supply the exact systemd invocation for first registration')
+        account, model, payload = self.worker_context(worker, renderer)
+        claimant = model['claimant']
+        require(isinstance(claimant, str) and re.fullmatch('[1-9][0-9]*', claimant), 'invalid claimant')
+        actual = decode(self.io.run(worker, 'cat /run/hydra-fleet/worker.json'))
+        require(matches(actual, model), 'running worker configuration differs from projection')
+        # Serialize all operators and quiesce ingress externally. A sequence
+        # of reads cannot fence concurrent fleet or machine administration.
+        check = ('for u in hydra-gateway hydra-scheduler hydra-host-group.timer hydra-host-group; do '
+                 'test "$(systemctl show -p LoadState --value "$u")" = loaded && '
+                 'test "$(systemctl show -p ActiveState --value "$u")" = inactive || exit 1; done')
+        expected = decode(self.io.run(renderer, 'hydra-fleet-plan files', payload))['host-group.json']
+        require(expected['allowReopen'] is False, 'initial registration requires reopening disabled')
+        require(all('expectedWorker' not in m for m in expected['members']),
+                'first registration requires unbound worker policies')
+        for ctl in self.controls:
+            if ctl != renderer:
+                self.io.describe(ctl)
+            self.io.run(ctl, check)
+            group = decode(self.io.run(ctl, 'cat /run/hydra-fleet/host-group.json'))
+            require(matches(group, expected), 'controller policy differs from initial installation: ' + ctl)
+        facts = self.io.observe('progress')
+        require(facts == ({db: [] for db in DATABASES} | {'directory': {}}), 'not a fresh fleet; cannot register')
+
+        # A no-work admission followed by closeIdle need not leave any
+        # directory or progress facts. Preserve the original attempt before
+        # crossing SSH. A closed gate after intent is never permission to retry.
+        raw = canonical([account, self.io.inventory, self.io.pins, payload['saved'], expected]).encode()
+        binding = hashlib.sha256(raw).hexdigest()
+
+        def routes(members):
+            # The earlier intent pins the entire policy, but its worker
+            # name alone does not bind this inspection to the same port.
+            return sorted((m['claimant'], m['host'], m['port']) for m in members)
+
+        def pending():
+            require(self.actor(worker) == invocation, 'worker invocation mismatch')
+            report = self.inspect(renderer)
+            needs_write = pending_first(self.io.inventory, worker, model, invocation, report)
+            require(self.actor(worker) == invocation, 'worker restarted during inspection')
+            require(all(type(m['port']) is int for m in report['members']) and
+                    routes(report['members']) == routes(expected['members']), 'changed inspected routes')
+            for m in report['members']:
+                who = m['claimant']
+                require(re.fullmatch('[1-9][0-9]*', who), 'invalid roster claimant')
+                path = self.state / f'register-{who}.json'
+                if m['admitted'] is None:
+                    require(not (path.exists() or path.is_symlink()),
+                            'registration intent with a closed gate; reconcile before proceeding')
+                else:
+                    require(path.exists() and decode(read(path)) ==
+                            dict(binding=binding, claimant=who, worker=m['host'], invocation=m['admitted']),
+                            'missing or incompatible registration intent')
+            return needs_write
+
+        issued = pending()
+        if issued:
+            publish(self.state / f'register-{claimant}.json',
+                    dict(binding=binding, claimant=claimant, worker=worker, invocation=invocation))
+            # From this point an error may mean a lost acknowledgement.
+            # An identical retry verifies the already-open gate by inspection.
+            # The v2 CLI requires allowReopen even for an empty gate. Bind
+            # this one elected call to the verified actor. Never change the
+            # installed timer policy or store a reusable reopening config.
+            members = [dict(m, expectedWorker=invocation) if m['claimant'] == claimant else m
+                       for m in expected['members']]
+            once = dict(expected, allowReopen=True, members=members)
+            cmd = ('umask 077; cfg=$(mktemp /run/hydra-register.XXXXXXXX) || exit 1; '
+                   "trap 'rm -f -- \"$cfg\"' EXIT; cat > \"$cfg\" && "
+                   'hydra-scheduler-postgres register-managed-host-group '
+                   f'"$cfg" {claimant} {invocation} --no-advertise --once')
+            result = decode(self.io.run(renderer, cmd, once))
+            registration_receipt(result, model, invocation)
+            require(not pending(), 'registration not confirmed; keep dispatch disabled and reconcile')
+        return dict(account=account, region=self.io.inventory['region'], instanceId=self.hosts[worker]['instance_id'],
+                    claimant=claimant, invocation=invocation, issued=issued, status='awaiting-advertisement')
+
+    def apply(self, action, *, renderer=None, worker=None, invocation=None):
+        require((action in ('admission', 'register-initial')) == (worker is not None),
+                'use --worker only with admission or register-initial')
+        require((action == 'register-initial') == (invocation is not None),
+                'use --invocation only with register-initial')
+        if renderer is not None:
+            require(action in ('checkpoint', 'verify', 'verify-released', 'verify-settled', 'admission', 'register-initial') and renderer in self.controls,
+                    'select a pinned controller for checkpoint, verify, verify-released, verify-settled, admission or initial registration only')
+        if action == 'register-initial':
+            return self.register_initial(worker, renderer or self.primary, invocation)
+        if action == 'admission':
+            return self.admission(worker, renderer or self.primary)
+        if action == 'bootstrap':
+            self.require_new()
+            self.io.bootstrap()
+        elif action in ('prepare', 'resume-prepare'):
+            self.prepare(resuming=action == 'resume-prepare')
+        elif action == 'preflight':
+            self.preflight()
+        elif action in ('verify', 'verify-released', 'verify-settled', 'checkpoint'):
+            self.io.describe(renderer or self.primary)
+            self.verified(True, advance=action == 'checkpoint', renderer=renderer)
+            if action in ('verify-released', 'verify-settled'):
+                self.require_released()
+            if action == 'verify-settled':
+                self.require_delivery()
+        else:
+            self.configure(action)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('transport', choices=['ec2', 'fixture'])
+    parser.add_argument('state', type=Path)
+    parser.add_argument('action', choices=['bootstrap', 'prepare', 'resume-prepare', 'configure', 'finalize', 'activate', 'checkpoint', 'verify', 'verify-released', 'verify-settled', 'admission', 'register-initial', 'preflight', 'reinstall', 'restore-controllers', 'restore-services'])
+    parser.add_argument('--controller', help='pinned controller for read-only checks, checkpoint or first registration, never provisioning')
+    parser.add_argument('--worker', help='EC2 worker for admission or register-initial')
+    parser.add_argument('--invocation', help='independently verified invocation ID for register-initial')
+    args = parser.parse_args()
+    os.umask(0o077)
+    private(args.state, directory=True)
+    state = args.state.resolve()
+    fd = os.open(state, os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        transport = Transport(decode(sys.stdin.read()), state, args.transport == 'fixture')
+        result = Operator(transport, state).apply(args.action, renderer=args.controller, worker=args.worker, invocation=args.invocation)
+        if args.action in ('admission', 'register-initial'):
+            print(json.dumps(result, sort_keys=True))
+    finally:
+        os.close(fd)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f'operator failed ({type(exc).__name__}); reconcile durable state before retry') from None

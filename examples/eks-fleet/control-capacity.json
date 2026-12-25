@@ -1,0 +1,7 @@
+{
+  "node": { "vcpus": 16, "memoryMiB": 32768 },
+  "reserve": { "cpuMillis": 2400, "memoryMiB": 6144 },
+  "pods": 27,
+  "maxReplicas": { "gateway": 3, "highs": 3, "coordinator": 3 },
+  "listenerMax": { "eval-a": 3, "eval-b": 3 }
+}

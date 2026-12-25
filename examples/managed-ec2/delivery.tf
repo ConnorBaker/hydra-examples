@@ -1,3 +1,8 @@
+locals {
+  # Exercise the same delivery limits in the offline controller-loss drill.
+  trigger_queue = jsondecode(file("${path.module}/queue-policy.json"))
+}
+
 resource "aws_sqs_queue" "dead_letter" {
   name                      = "${var.name}-trigger-dlq"
   sqs_managed_sse_enabled   = true
@@ -11,7 +16,7 @@ resource "aws_sqs_queue" "triggers" {
   message_retention_seconds  = 345600
   redrive_policy = jsonencode({
     deadLetterTargetArn = aws_sqs_queue.dead_letter.arn
-    maxReceiveCount     = 5
+    maxReceiveCount     = local.trigger_queue.maxReceiveCount
   })
 }
 
@@ -72,8 +77,15 @@ resource "aws_iam_role_policy" "delivery" {
 }
 
 data "archive_file" "delivery" {
-  type        = "zip"
-  source_file = "${path.module}/lambda/trigger.py"
+  type = "zip"
+  source {
+    content  = file("${path.module}/lambda/trigger.py")
+    filename = "trigger.py"
+  }
+  source {
+    content  = file("${path.module}/grouped.py")
+    filename = "grouped.py"
+  }
   output_path = "${path.module}/.hydra-trigger.zip"
 }
 
@@ -81,15 +93,18 @@ resource "aws_lambda_function" "delivery" {
   function_name    = "${var.name}-trigger"
   role             = aws_iam_role.delivery.arn
   runtime          = "python3.13"
-  handler          = "trigger.handler"
+  handler          = var.static_fleet == null ? "trigger.handler" : "grouped.handler"
   filename         = data.archive_file.delivery.output_path
   source_code_hash = data.archive_file.delivery.output_base64sha256
   timeout          = 30
 
   environment {
-    variables = {
+    variables = var.static_fleet == null ? tomap({
       TRIGGER_URL = "https://${module.https_ingress.hostname}/api/v1/jobsets/demo/hello/trigger"
-    }
+      }) : tomap({
+      JOBSETS       = "https://${module.https_ingress.hostname}/api/v1/jobsets/demo"
+      FLEET_HISTORY = var.fleet_history == null ? "inactive" : var.fleet_history
+    })
   }
 
   vpc_config {
@@ -101,9 +116,11 @@ resource "aws_lambda_function" "delivery" {
 }
 
 resource "aws_lambda_event_source_mapping" "triggers" {
+  # A new grouped deployment must pass a canary before consuming any queue.
+  enabled                 = var.static_fleet == null || var.fleet_history != null
   event_source_arn        = aws_sqs_queue.triggers.arn
   function_name           = aws_lambda_function.delivery.arn
-  batch_size              = 3
+  batch_size              = local.trigger_queue.batchSize
   function_response_types = ["ReportBatchItemFailures"]
   scaling_config {
     maximum_concurrency = 4

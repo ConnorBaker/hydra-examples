@@ -1,0 +1,604 @@
+diff --git a/examples/eks-fleet/helper.sh b/examples/eks-fleet/helper.sh
+index 7ef726c..49bb124 100644
+--- a/examples/eks-fleet/helper.sh
++++ b/examples/eks-fleet/helper.sh
+@@ -9,23 +9,27 @@ run_helper() {
+   local with_stdin=true
+   if [[ "$mode" == "nostdin" ]]; then with_stdin=false; fi
+   local ov
+-  ov=$(jq -n --arg n "$name" --arg img "$image" --arg sa "$sa" --arg pgsec "$pg_sec" --argjson sec "$sec" --argjson csec "$csec" --argjson si "$with_stdin" --argjson args "$(printf '%s\n' "$@" | jq -R . | jq -s .)" '
++  ov=$(jq -n --argjson private "$PG_PRIVATE" --arg n "$name" --arg img "$image" --arg sa "$sa" --arg pgsec "$pg_sec" --argjson sec "$sec" --argjson csec "$csec" --argjson si "$with_stdin" --argjson args "$(printf '%s\n' "$@" | jq -R . | jq -s .)" '
+     { spec: ({
+         automountServiceAccountToken: false,
+         securityContext: $sec,
+         containers: [{
+           name: $n, image: $img, args: $args, stdin: $si, stdinOnce: $si,
+           securityContext: $csec,
+-          volumeMounts: [
+-            { name: "tmp", mountPath: "/tmp" },
+-            { name: "pg", mountPath: "/run/hydra/postgres", readOnly: true }
+-          ]
++          volumeMounts: [{ name: "tmp", mountPath: "/tmp" }]
+         }],
+-        volumes: [
+-          { name: "tmp", emptyDir: {} },
+-          { name: "pg", secret: { secretName: $pgsec, defaultMode: 288 } }
+-        ]
+-      } + (if $sa != "" then { serviceAccountName: $sa } else {} end)) }')
++        volumes: [{ name: "tmp", emptyDir: {} }]
++      } + (if $sa != "" then { serviceAccountName: $sa } else {} end)) }
++    | if $args[0] == "sources" then . else
++        ($sec.runAsUser == 0) as $root
++        | .spec.volumes += [{name: "postgres", secret: {secretName: $pgsec, defaultMode: (if $root then 256 else 288 end)}}]
++        | .spec.containers[0].volumeMounts += [{name: (if $root then "postgres" else $private.volume.name end),
++                                              mountPath: "/run/hydra/postgres", readOnly: true}]
++        | if $root then . else
++            .spec.volumes += [$private.volume]
++            | .spec.initContainers = [$private.init + {image: $img}]
++          end
++      end')
+   if [[ $mode == once ]]; then
+     # Keep the create-only Pod and Kubernetes termination receipt across a
+     # lost attachment or operator restart. Never delete a previous writer.
+diff --git a/examples/eks-fleet/k3s-test.nix b/examples/eks-fleet/k3s-test.nix
+index 61f14d3..1706e45 100644
+--- a/examples/eks-fleet/k3s-test.nix
++++ b/examples/eks-fleet/k3s-test.nix
+@@ -87,6 +87,7 @@ let
+       SOURCES=$(cat /tmp/sources.json)
+       ADOPT_LEGACY=false
+       nix_eval() { render-eks-fleet-manifest "$1"; }
++      PG_PRIVATE=${pkgs.lib.escapeShellArg (builtins.toJSON (import ./private-postgres.nix))}
+       ${builtins.readFile ./helper.sh}
+       ${builtins.readFile ./installation.sh}
+       if [[ $1 == create-workers ]]; then
+@@ -345,8 +346,7 @@ in
+             "securityContext": {"readOnlyRootFilesystem": not root},
+             "volumeMounts": [
+                 {"name": "tmp", "mountPath": "/tmp"},
+-                {"name": "pg", "mountPath": "/run/hydra/postgres", "readOnly": True},
+-            ] + (extra_mounts or []),
++            ] + ([{"name": "pg", "mountPath": "/run/hydra/postgres", "readOnly": True}] if root else []) + (extra_mounts or []),
+         }
+         if extra_env:
+             container["env"] = extra_env
+@@ -356,8 +356,7 @@ in
+             "containers": [container],
+             "volumes": [
+                 {"name": "tmp", "emptyDir": {}},
+-                {"name": "pg", "secret": {"secretName": pg_sec, "defaultMode": 288}},
+-            ] + (extra_vols or []),
++            ] + ([{"name": "pg", "secret": {"secretName": pg_sec, "defaultMode": 256}}] if root else []) + (extra_vols or []),
+         }
+         if sa:
+             spec["serviceAccountName"] = sa
+@@ -555,6 +554,27 @@ in
+         for dep in ["scaler", "coordinator", "gateway"]:
+             rollout(dep, 120)
+
++    with subtest("Only the non-root database clients can read the private tmpfs copies"):
++        for dep, clients in {"gateway": ["gateway"], "scaler": ["scaler"],
++                             "coordinator": ["scheduler", "observer", "reconciler-a", "reconciler-b"]}.items():
++            items = json.loads(kube1.succeed(f"{k} get pods -l app.kubernetes.io/name={dep} -o json"))["items"]
++            assert len(items) == 2
++            for pod in items:
++                assert any(v["name"] == "pg-private" and v["emptyDir"]["medium"] == "Memory"
++                           for v in pod["spec"]["volumes"])
++                for c in pod["spec"]["containers"]:
++                    mounts = {v["name"]: v for v in c.get("volumeMounts", [])}
++                    assert "postgres" not in mounts
++                    if c["name"] not in clients:
++                        assert "pg-private" not in mounts
++                        continue
++                    assert mounts["pg-private"]["readOnly"]
++                    command = f"{k} exec {pod['metadata']['name']} -c {c['name']} --"
++                    assert kube1.succeed(f"{command} /bin/id -u").strip() == "1000"
++                    mode = kube1.succeed(f"{command} /bin/stat -c %u:%a /run/hydra/postgres/pg_service.conf")
++                    assert mode.strip() == "1000:400", mode
++                assert {c["name"] for c in pod["spec"]["containers"]} >= set(clients)
++
+     with subtest("Verify NetworkPolicy enforcement and gateway /api/v1/ready"):
+         # Unlabeled pod must be blocked from gateway:8080 by NetworkPolicy.
+         blocked = kube1.execute(
+diff --git a/examples/eks-fleet/manifests.nix b/examples/eks-fleet/manifests.nix
+index 3d1031f..3218d30 100644
+--- a/examples/eks-fleet/manifests.nix
++++ b/examples/eks-fleet/manifests.nix
+@@ -896,17 +896,40 @@ let
+           value = "/tmp";
+         }
+       ];
++      private = import ./private-postgres.nix;
++      dbPod =
++        secretName: spec:
++        mkPod (
++          spec
++          // {
++            nonRoot = true;
++            volumes = spec.volumes ++ [
++              {
++                name = "postgres";
++                secret = {
++                  inherit secretName;
++                  defaultMode = 288;
++                };
++              }
++              private.volume
++            ];
++            extra = (spec.extra or { }) // {
++              initContainers = [ (private.init // { inherit image; }) ];
++            };
++          }
++        );
++      pgMount = {
++        name = private.volume.name;
++        mountPath = pgDir;
++        readOnly = true;
++      };
+       stdMounts = [
+         {
+           name = "config";
+           mountPath = "/run/hydra/config";
+           readOnly = true;
+         }
+-        {
+-          name = "postgres";
+-          mountPath = pgDir;
+-          readOnly = true;
+-        }
++        pgMount
+         {
+           name = "tmp";
+           mountPath = "/tmp";
+@@ -985,8 +1008,7 @@ let
+           name = scalerName;
+           replicas = 2;
+           rolling = true;
+-          pod = mkPod {
+-            nonRoot = true;
++          pod = dbPod pgSecretWorker {
+             spreadLabel = labels scalerName;
+             extra.serviceAccountName = "hydra-scaler";
+             volumes = [
+@@ -1016,13 +1038,6 @@ let
+                   ];
+                 };
+               }
+-              {
+-                name = "postgres";
+-                secret = {
+-                  secretName = pgSecretWorker;
+-                  defaultMode = 288;
+-                };
+-              }
+               {
+                 name = "tmp";
+                 emptyDir = { };
+@@ -1042,11 +1057,7 @@ let
+                     mountPath = "/run/hydra/scaler";
+                     readOnly = true;
+                   }
+-                  {
+-                    name = "postgres";
+-                    mountPath = pgDir;
+-                    readOnly = true;
+-                  }
++                  pgMount
+                   {
+                     name = "tmp";
+                     mountPath = "/tmp";
+@@ -1063,21 +1074,13 @@ let
+           name = coordinatorName;
+           replicas = 2;
+           rolling = true;
+-          pod = mkPod {
+-            nonRoot = true;
++          pod = dbPod pgSecretControl {
+             spreadLabel = labels coordinatorName;
+             volumes = [
+               {
+                 name = "config";
+                 configMap.name = coordCm.name;
+               }
+-              {
+-                name = "postgres";
+-                secret = {
+-                  secretName = pgSecretControl;
+-                  defaultMode = 288;
+-                };
+-              }
+               {
+                 name = "tmp";
+                 emptyDir = { };
+@@ -1110,21 +1113,13 @@ let
+           name = gatewayName;
+           replicas = 2;
+           rolling = true;
+-          pod = mkPod {
+-            nonRoot = true;
++          pod = dbPod pgSecretControl {
+             spreadLabel = labels gatewayName;
+             volumes = [
+               {
+                 name = "config";
+                 configMap.name = gwCm.name;
+               }
+-              {
+-                name = "postgres";
+-                secret = {
+-                  secretName = pgSecretControl;
+-                  defaultMode = 288;
+-                };
+-              }
+               {
+                 name = "tmp";
+                 emptyDir = { };
+diff --git a/examples/eks-fleet/operator-test.sh b/examples/eks-fleet/operator-test.sh
+index 63e3c98..f06b301 100644
+--- a/examples/eks-fleet/operator-test.sh
++++ b/examples/eks-fleet/operator-test.sh
+@@ -31,7 +31,9 @@ kubectl() {
+     'create secret generic hydra-postgres-bootstrap '*)
+       # Reuse the real generated inputs to check all seven rendered services.
+       cp "${5#--from-file=pg_service.conf=}" operator.conf ;;
+-    'run hydra-fleet-sources '*) ;;
++    'run hydra-fleet-sources '*)
++      jq -e '[.spec.volumes[] | select(.secret)] == [] and (.spec.initContainers == null)' \
++        <<< "${5#--overrides=}" > /dev/null ;;
+     'get pod hydra-fleet-sources '*) echo Succeeded ;;
+     'logs hydra-fleet-sources') echo '{"a":{},"b":{}}' ;;
+     'get deployments -o json') echo '{"items":[{}]}' ;;
+diff --git a/examples/eks-fleet/private-postgres.nix b/examples/eks-fleet/private-postgres.nix
+new file mode 100644
+index 0000000..b476125
+--- /dev/null
++++ b/examples/eks-fleet/private-postgres.nix
+@@ -0,0 +1,47 @@
++# fsGroup makes a projected Secret group-readable even when its requested
++# mode is 0400. Only the non-root init container sees that projection. Hydra
++# reads the UID-owned private copy on tmpfs, mounted read-only. The source
++# Secret is immutable; changing credentials requires a new Pod.
++{
++  volume = {
++    name = "pg-private";
++    emptyDir = {
++      medium = "Memory";
++      sizeLimit = "1Mi";
++    };
++  };
++  init = {
++    name = "prepare-postgres";
++    command = [
++      "/bin/install"
++      "-m"
++      "0400"
++      "/source/pg_service.conf"
++      "/source/ca.pem"
++      "/target/"
++    ];
++    volumeMounts = [
++      {
++        name = "postgres";
++        mountPath = "/source";
++        readOnly = true;
++      }
++      {
++        name = "pg-private";
++        mountPath = "/target";
++      }
++    ];
++    securityContext = {
++      allowPrivilegeEscalation = false;
++      readOnlyRootFilesystem = true;
++      capabilities.drop = [ "ALL" ];
++      runAsNonRoot = true;
++      runAsUser = 1000;
++      runAsGroup = 1000;
++    };
++    resources.requests = {
++      cpu = "10m";
++      memory = "16Mi";
++    };
++  };
++}
+diff --git a/modules/nixos/fleet.nix b/modules/nixos/fleet.nix
+index cfc451e..2ed2eef 100644
+--- a/modules/nixos/fleet.nix
++++ b/modules/nixos/fleet.nix
+@@ -11,7 +11,7 @@
+   configDir ? "/run/hydra-fleet",
+ }:
+ let
+-  service = command: {
++  unit = command: {
+     after = [ "network-online.target" ];
+     wants = [ "network-online.target" ];
+     environment.LEAN_NUM_THREADS = "2";
+@@ -25,6 +25,15 @@ let
+       ExecStart = command;
+     };
+   };
++  service =
++    command:
++    lib.recursiveUpdate (unit command) {
++      serviceConfig = {
++        # Root commands retain their own pg.conf. The unit sees a read-only
++        # bind of a 0400 file whose source directory only root can traverse.
++        BindReadOnlyPaths = [ "${configDir}/private/pg.conf:${configDir}/pg.conf" ];
++      };
++    };
+   # A poller stops after its in-flight pass. Initial cgroup-wide
+   # SIGTERM also kills psql mid-query. Retain the normal systemd
+   # deadline and final SIGKILL for the entire group.
+@@ -69,7 +78,7 @@ in
+       AccuracySec = "1s";
+     };
+     systemd.services = {
+-      hydra-planner = service "${planner} 127.0.0.1:${toString endpoints.planner.port}";
++      hydra-planner = unit "${planner} 127.0.0.1:${toString endpoints.planner.port}";
+       hydra-gateway = service "${gateway} ${configDir}/gateway.json 8080";
+       hydra-scheduler = poller "${scheduler} schedule-managed-warm-shared-group ${configDir}/shared-schedule.json";
+       hydra-host-group =
+diff --git a/modules/nixos/install_role.py b/modules/nixos/install_role.py
+index 445757b..bfba373 100644
+--- a/modules/nixos/install_role.py
++++ b/modules/nixos/install_role.py
+@@ -150,7 +150,7 @@ def credentials(spec, data):
+             public_key(data[key])
+     shared = spec['role'] != 'worker'
+     yield 'ca.pem', data['ca.pem'], shared
+-    yield 'pg.conf', spec['pg'].encode().replace(b'@PASSWORD@', pw), shared
++    yield 'pg.conf', spec['pg'].encode().replace(b'@PASSWORD@', pw), False
+
+
+ def canonical(value):
+diff --git a/modules/nixos/static-role.nix b/modules/nixos/static-role.nix
+index ac62c12..35bc6f2 100644
+--- a/modules/nixos/static-role.nix
++++ b/modules/nixos/static-role.nix
+@@ -189,6 +189,10 @@ let
+         ]
+       }:$PATH
+       export NIX_CONFIG='experimental-features = nix-command'
++      # LoadCredential can expose an ACL mask in the group mode bits. Hydra
++      # requires zero group/other bits for a file containing a password.
++      install -m 0700 -d ${dir}/private
++      install -o hydra-fleet -g hydra-fleet -m 0400 ${dir}/pg.conf ${dir}/private/pg.conf
+       install -m 0755 -d ${dir}/sources
+       ${lib.concatMapStringsSep "\n" (job: ''
+         install -m 0644 ${source job} ${dir}/sources/${job}.nix
+diff --git a/nix/apps.nix b/nix/apps.nix
+index 2f5ecde..6ce69ec 100644
+--- a/nix/apps.nix
++++ b/nix/apps.nix
+@@ -119,6 +119,7 @@ let
+
+       ${builtins.readFile ../examples/eks-fleet/db-credentials.sh}
+
++      PG_PRIVATE=${pkgs.lib.escapeShellArg (builtins.toJSON (import ../examples/eks-fleet/private-postgres.nix))}
+       ${builtins.readFile ../examples/eks-fleet/helper.sh}
+       ${builtins.readFile ../examples/eks-fleet/installation.sh}
+
+diff --git a/nix/eks-renderer.nix b/nix/eks-renderer.nix
+index db29340..0f7d7e4 100644
+--- a/nix/eks-renderer.nix
++++ b/nix/eks-renderer.nix
+@@ -9,6 +9,7 @@ let
+       ../examples/eks-fleet/pools.nix
+       ../examples/eks-fleet/config.nix
+       ../examples/eks-fleet/manifests.nix
++      ../examples/eks-fleet/private-postgres.nix
+       (lib.fileset.fileFilter (file: file.hasExt "nix") ../modules/hydra)
+     ];
+   };
+diff --git a/tests/systemd-fleet/Gate.lean b/tests/systemd-fleet/Gate.lean
+index a0b108f..aedf6da 100644
+--- a/tests/systemd-fleet/Gate.lean
++++ b/tests/systemd-fleet/Gate.lean
+@@ -1,9 +1,7 @@
+ import HydraElasticityPostgres.Managed
+ import HydraSqlPostgres.Service
+-import HydraWorkerRpc.Grpc.RouteCheck
+
+-/- Test driver only. One serialized caller, two fixed, already running workers.
+-   Use the same protected ledger and live gRPC identity check as Hydra. -/
++/- Completion-store probe only. Admission uses the packaged scheduler. -/
+ open Lean Hydra Hydra.Controller.WarmPool.Postgres
+
+ private structure Worker where
+@@ -15,7 +13,6 @@ private structure Worker where
+   resourceLimits : Array Completion.ResourceReservation.Limit
+   claimants : Array UInt64
+   claimant : UInt64
+-  port : Nat
+   deriving FromJson
+
+ def main (args : List String) : IO Unit := do
+@@ -33,15 +30,4 @@ def main (args : List String) : IO Unit := do
+       unless result == .stale do
+         throw (IO.userError s!"unexpected late completion result: {repr result}")
+     return
+-  let [host, instanceId] := rest
+-    | throw (IO.userError "expected worker route and invocation")
+-  let actor ← IO.ofExcept (Agent.WorkerInstance.parse instanceId)
+-  unless ← Agent.Grpc.RouteCheck.clientInstance ⟨host, c.port.toUInt16, 5000⟩ (fleet.route c.claimant) actor do
+-    throw (IO.userError "route did not confirm the expected systemd invocation")
+-  let some scaler ← Managed.Election.acquire tx fleet 2000
+-    | throw (IO.userError "registration contested")
+-  let state ← scaler.ledger.observe c.claimant
+-  unless !state.charged && state.admitted.isNone do
+-    throw (IO.userError "expected a closed, idle gate before registration")
+-  scaler.ledger.reopen c.claimant actor
+-  scaler.checkUsable
++  throw (IO.userError "expected late completion probe")
+diff --git a/tests/systemd-fleet/default.nix b/tests/systemd-fleet/default.nix
+index c521954..32567bf 100644
+--- a/tests/systemd-fleet/default.nix
++++ b/tests/systemd-fleet/default.nix
+@@ -108,6 +108,8 @@ let
+     systemd.services.hydra-worker.environment = awsEnv;
+   };
+   evaluator = {
++    # Only the comparison uses Hydra’s patched executable, not the installed jobs.
++    virtualisation.additionalPaths = [ packages.hydra-iets ];
+     virtualisation.diskImage = "./evaluator.qcow2";
+     # Native Iets reserves a 4 GiB MAIN_STACK even on tiny evaluations.
+     virtualisation.memorySize = lib.mkForce 6144;
+@@ -302,6 +304,7 @@ pkgs.testers.runNixOSTest (
+       endpoints = json.loads('${builtins.toJSON settings.endpoints}')
+       slots = ${builtins.toJSON fleet.slots}
+       iets = "${iets}/bin/iets"
++      parallel_iets = "${packages.hydra-iets}/bin/iets"
+       evaluation_args = ${builtins.toJSON evaluationArgs}
+       legacy_args = ${builtins.toJSON legacyEvaluationArgs}
+       ${
+diff --git a/tests/systemd-fleet/driver.py b/tests/systemd-fleet/driver.py
+index 1c39e1d..ee36f88 100644
+--- a/tests/systemd-fleet/driver.py
++++ b/tests/systemd-fleet/driver.py
+@@ -86,9 +86,21 @@ def observe():
+     return json.loads(dba("observe-fleet"))
+
+
+-def register(vm, actor):
+-    # H1: only the initial binding of an invocation is still test-only.
+-    return f"timeout 60 gate /tmp/{vm.name}.json {vm.name} {actor}"
++def register(vm, actor, *, advertise=False):
++    claimant = configs[vm.name]['claimant']
++    flag = '' if advertise else ' --no-advertise'
++    return (f'timeout 60 {scheduler} register-managed-host-group {directory}/host-group.json '
++            f'{claimant} {actor}{flag} --once')
++
++
++def registered(host, vm, actor, *, advertise=False, reopened=True):
++    response = json.loads(host.succeed(register(vm, actor, advertise=advertise)))
++    cfg = configs[vm.name]
++    assert response['status'] == 'registered' and response['elected'] is True, response
++    assert str(response['claimant']) == str(cfg['claimant']) and response['admitted'] == actor, response
++    assert response['pool'] == cfg['pool'] and response['history'] == cfg['history'], response
++    assert response['reopened'] is reopened and response['directoryUpdated'] is advertise, response
++    assert int(response['directoryRevision']) == (2 if advertise else 0), response
+
+
+ def policy(controllers, drain=(), *, reopen=False):
+@@ -360,7 +372,7 @@ with subtest("Pin SSH hosts, provision the fleet over SSH and back up the pendin
+     for host in controls:
+         install(host, "credentials", {"ca.pem": ca_pem, "password": EVAL_A_PW,
+                 "input-key": operator_inputs["staging-" + host.name]}, reject=True)
+-        host.succeed(f"test $(stat -c %U:%G:%a {directory}/pg.conf) = root:hydra-fleet:640",
++        host.succeed(f"test $(stat -c %U:%G:%a {directory}/pg.conf) = root:root:600",
+                      "test $(stat -c %a /var/lib/hydra-fleet-install) = 700",
+                      f"test ! -e {directory}/input-key", f"test ! -e {directory}/aws", f"test ! -e {directory}/signing")
+         assert host.succeed("nix key convert-secret-to-public < /var/lib/hydra-fleet-install/credentials/input-key").strip() == staging_keys[host.name]
+@@ -394,6 +406,33 @@ with subtest("Compare Iets reports before and after removing volatile process-po
+     assert old["drvPath"] == primary.succeed(f"readlink -f {inputs}/a.drv").strip()
+     assert all(evaluate(evaluation_args) == current for _ in range(3))
+
++with subtest("Compare ordered parallel report bytes across both evaluator machines"):
++    # Probe the patched executable separately. The installed profile and
++    # any already committed report prefixes must not be rewritten.
++    def parallel(vm, change=False):
++        expression = f"let a = (import {inputs}/a.nix).ci.job; b = (import {inputs}/b.nix).ci.job; in "
++        expression += "{ z = b; nested = { b = a; a = " + ("b" if change else "a") + "; }; }"
++        command = shlex.join([parallel_iets, "eval-jobs", "--impure", "--force-recurse", "--workers", "2",
++                              "--eval-store", "daemon", "--deterministic-reports", "--stats-file", "/tmp/stats",
++                              "-E", expression])
++        raw = vm.succeed(f"rm -f /tmp/stats; IETS_NIX_FALLBACK=never {command} 2>/tmp/iets.log || "
++                         "{ cat /tmp/iets.log; exit 1; }")
++        rows = [json.loads(line) for line in raw.splitlines()]
++        telemetry = [json.loads(line) for line in vm.succeed("cat /tmp/stats").splitlines()]
++        paths = [["nested", "a"], ["nested", "b"], ["z"]]
++        assert [r["attrPath"] for r in rows] == paths and all("stats" not in r for r in rows), rows
++        assert [r["drvPath"] for r in rows] == [drvs["b" if change else "a"], drvs["a"], drvs["b"]]
++        assert sorted(r["attrPath"] for r in telemetry if "wallMs" in r["stats"]) == paths, telemetry
++        return raw
++
++    reference = parallel(evaluator1)
++    for vm in (evaluator2, evaluator1, evaluator2):
++        assert parallel(vm) == reference
++    changed = parallel(evaluator2, change=True)
++    assert changed.splitlines()[0] != reference.splitlines()[0]
++    assert changed.splitlines()[1:] == reference.splitlines()[1:]
++
++
+ with subtest("Provision a fixed, elected two-claimant fleet without a Kubernetes scaler"):
+     journals = {lane: vm.succeed("hydra-fleet-install journal-receipt").strip() for lane, vm in evaluators.items()}
+     provision = "hydra-fleet-install setup-receipt b < /tmp/authorities.json"
+@@ -534,6 +573,14 @@ with subtest("Reboot every control and evaluation host from persistent checkpoin
+         vm.succeed(f"test ! -e {directory}/volatile-marker")
+         vm.wait_for_unit("hydra-fleet.target", timeout=timedelta(seconds=60))
+         vm.succeed(f"test -s {directory}/pg.conf", f"test -s {inputs}/a.nix")
++        unit = "hydra-gateway" if vm in controls else "hydra-evaluator"
++        vm.wait_for_unit(unit, timeout=timedelta(seconds=30))
++        pid = vm.succeed(f"systemctl show -p MainPID --value {unit}").strip()
++        assert pid.isdecimal() and int(pid) > 0
++        vm.succeed(f"test $(stat -c %U:%a {directory}/pg.conf) = root:600",
++                   f"test $(stat -c %U:%a {directory}/private) = root:700",
++                   f"test $(stat -c %U:%a /proc/{pid}/root{directory}/pg.conf) = hydra-fleet:400",
++                   f"awk '$5 == \"{directory}/pg.conf\" && $6 ~ /^ro,/ {{ok=1}} END {{exit !ok}}' /proc/{pid}/mountinfo")
+     for lane, vm in evaluators.items():
+         vm.wait_for_open_port(endpoints["evaluators"][lane]["port"], timeout=timedelta(seconds=45))
+         actual = json.loads(vm.succeed(f"cat {directory}/evaluator.json"))
+@@ -555,7 +602,7 @@ with subtest("Reboot every control and evaluation host from persistent checkpoin
+     assert plan("installation", saved=saved, live=observe(), keys=keys) == saved
+
+ if not db_nodes:
+-    with subtest('Drain a blocked scheduler pass before stopping its PostgreSQL child'):
++    with subtest('Stop the scheduler while its current pass is waiting on PostgreSQL'):
+         # Isolate this service before any work or admissions. A competing
+         # scheduler or reconciler could otherwise be the blocked connection.
+         for host in controls:
+@@ -691,11 +738,22 @@ with subtest("Start two systemd workers, verify their gRPC identities and refres
+     for m in reconcile().values():
+         assert m["routeReachable"] and m["action"] == "waitClosed", m
+         assert m["admitted"] is None and m["live"] is None and m["directoryRevision"] == 0, m
++    # H4: older decoders rejected omitted optional fields. This deliberately
++    # exercises the defaults separately from the explicit production policy.
++    compact = render("hostGroupConfig", receipt=receipts["a"], allowReopen=True)
++    for member in compact["members"]:
++        assert member.pop("drainRequested") is False
++    write(active, "defaults", compact)
++    report = active.succeed(f"timeout 40 {scheduler} inspect-managed-host-group /tmp/defaults.json")
++    for m in members(json.loads(report)).values():
++        assert m["drainRequested"] is False and m["readyForLaunch"] is False, m
++        assert {r["kind"] for r in m["blockingReasons"]} == {"gateClosed", "directoryMissing"}, m
+     # The right invocation on the wrong route cannot open either gate.
+     mismatch = primary.fail(register(worker1, actors[worker2.name]) + " 2>&1")
+     assert "route did not confirm the expected systemd invocation" in mismatch, mismatch
+     for controller, (vm, _) in zip(controls, workers, strict=True):
+-        controller.succeed(register(vm, actors[vm.name]))
++        registered(controller, vm, actors[vm.name])
++        registered(controller, vm, actors[vm.name], reopened=False)
+     # Compare exactly one competing pass per controller. A second timer
+     # firing can legitimately win a later election and overwrite the first
+     # result. Exercise recurring polling separately on the surviving peer.
+@@ -713,6 +771,7 @@ with subtest("Start two systemd workers, verify their gRPC identities and refres
+     assert all(m["action"] == "advertise" and m["directoryUpdated"] for m in members(winner).values()), winner
+     for name, m in inspect_group().items():
+         assert serving(m, actors[name]) and m["directoryRevision"] == 1, m
++        assert m["readyForLaunch"] is True and not m["blockingReasons"], m
+     captured = {}
+     if lose_peer:
+         with subtest("Bind real worker invocations over pinned SSH to the idle roster before any work"):
+@@ -772,7 +831,12 @@ with subtest("Give HiGHS two simultaneous requests and verify real overlapping N
+         for vm, _ in workers:
+             assert invocation(vm) == actors[vm.name]
+             vm.succeed(busy)
++    refusal = primary.fail(register(worker1, actors[worker1.name]) + ' 2>&1')
++    assert 'cannot register worker on a held warm slot' in refusal, refusal
++    held(inspect_group()[worker1.name], actors[worker1.name])
+     policy(controls, ["worker-a", "worker-b"])
++    refusal = primary.fail(register(worker1, actors[worker1.name]) + ' 2>&1')
++    assert 'cannot register worker while drainRequested' in refusal, refusal
+     for name, m in reconcile().items():
+         held(m, actors[name])
+         assert m["drainRequested"] and m["live"] == actors[name], m
+@@ -1079,7 +1143,7 @@ with subtest("Drain the survivor, replace it without a disk and reject its stale
+         clone_database("managed", "earlier_managed")
+         with subtest("Reject changed winning work and a jointly changed native result on a restored copy"):
+             contrast_winning_work()
+-    active.succeed(register(worker1, replacement))
++    registered(active, worker1, replacement, advertise=True)
+     active.succeed("systemctl start hydra-host-group.timer")
+     retry(lambda _: serving(inspect_group()[worker1.name], replacement), timeout=timedelta(seconds=45))
+     refreshed = inspect_group()

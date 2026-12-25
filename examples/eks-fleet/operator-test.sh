@@ -1,0 +1,666 @@
+# Exercise the actual packaged installer. Keep kubectl's client-side Secret
+# encoder; fake the context, OpenTofu output and cluster responses only. The
+# namespace already has workloads but the operator lost their receipt file.
+set -euo pipefail
+installer=$1
+mkdir -p examples/eks-fleet
+touch examples/eks-fleet/main.tf
+nix --extra-experimental-features nix-command key generate-secret --key-name fixture-1 > signing-key
+image="example.invalid/hydra@sha256:$(printf '%064d' 0)"
+
+tofu() {
+  [[ $* == '-chdir=examples/eks-fleet output -json eks_fleet' ]] || return 1
+  jq --arg mode "${CONTROL_CASE:-fixed}" --arg routing "${BOOTSTRAP_CASE:-}" '
+    (if $routing == "" then . else .shared_evaluation = ($routing == "shared") end) |
+    if $mode == "fixed" then . else
+      .control_cpu_targets = {gateway:65,highs:70,coordinator:75} |
+      (if $mode == "grow" then .listener_cpu_targets = {"eval-a":55,"eval-b":70} else . end) |
+      .service_groups = {"fixture-0":"az-a","fixture-1":"az-b"} end' <<'JSON'
+{"cluster":"fixture","endpoint":"https://example.invalid","vpc_id":"example",
+ "vpc_cidr":"10.0.0.0/16","region":"us-east-2","repository":"example.invalid/hydra",
+ "cache_bucket":"fixture","writer":"127.0.0.1","rds_admin_secret_arn":"fixture",
+ "worker_capacity":{"worker-a":{"min_size":1,"capacity_type":"ON_DEMAND"},
+                    "worker-b":{"min_size":0,"capacity_type":"SPOT"}}}
+JSON
+}
+
+kubectl() {
+  [[ $1 == --context && $2 == fixture ]] || return 1
+  shift 2
+  if [[ $1 == config ]]; then echo https://example.invalid; return; fi
+  [[ $1 == -n && $2 == hydra-fleet ]] || return 1
+  shift 2
+  case "$*" in
+    'get --raw /apis/metrics.k8s.io/v1beta1/nodes')
+      if [[ $CONTROL_CASE == empty ]]; then echo '{"kind":"NodeMetricsList","items":[]}'; return; fi
+      echo '{"kind":"NodeMetricsList","items":[{"usage":{"cpu":"500m"}}]}'
+      [[ $CONTROL_CASE == ready || $CONTROL_CASE == grow ]] ;;
+    'get secret '*| 'delete pod hydra-fleet-sources '*) ;;
+    'create secret generic '*' --dry-run=client -o json') command kubectl "$@" ;;
+    'create secret generic hydra-postgres-bootstrap '*)
+      # Reuse the real generated inputs to check all seven rendered services.
+      cp "${5#--from-file=pg_service.conf=}" operator.conf ;;
+    'run hydra-fleet-sources '*)
+      jq -e '[.spec.volumes[] | select(.secret)] == [] and (.spec.initContainers == null) and
+        (.spec.containers[0].args == ["sources-v2"])' \
+        <<< "${5#--overrides=}" > /dev/null ;;
+    'get pod hydra-fleet-sources '*) echo Succeeded ;;
+    'logs hydra-fleet-sources')
+      # Use independently specified source paths and evaluator arguments.
+      local probe
+      probe=$(jq -nc --arg dir /nix/store/00000000000000000000000000000000-hydra-fleet-jobs '
+        def job($lane): {source:($dir + "/" + $lane + ".nix"),
+          evaluationArgs:["--impure","--workers","1","--force-recurse","--eval-store","daemon","--max-memory-size","0"]};
+        {registration:"registration-v2", sources:{a:job("a"), b:job("b")}}')
+      case "${SOURCES_CASE:-new}" in
+        old) jq .sources <<< "$probe" ;;
+        v1) jq '.registration="registration-v1"' <<< "$probe" ;;
+        duplicate) printf '%s\n' "$probe" '{}' ;;
+        lost) echo "$probe"; return 1 ;;
+        missing) jq '.sources={a:{},b:{}}' <<< "$probe" ;;
+        crossed) jq '.sources.b=.sources.a' <<< "$probe" ;;
+        different) jq '.sources.b.source |= sub("0000";"1000")' <<< "$probe" ;;
+        args) jq '.sources.b.evaluationArgs[2]="2"' <<< "$probe" ;;
+        extra) jq '.sources.a.extra=null' <<< "$probe" ;;
+        repeated) echo "{\"registration\":\"registration-v1\",${probe#\{}" ;;
+        new) echo "$probe" ;;
+      esac ;;
+    'get deployments -o json')
+      if [[ -n ${BOOTSTRAP_CASE:-} ]]; then echo '{"items":[]}'; else echo '{"items":[{}]}'; fi ;;
+    'delete pod hydra-fleet-fresh '*|'delete pod hydra-fleet-bootstrap '*|'logs hydra-fleet-fresh') ;;
+    'run hydra-fleet-fresh '*)
+      jq -e '.spec.containers[0].args == ["observe-fleet","fresh"]' <<< "${5#--overrides=}" >/dev/null ;;
+    'get pod hydra-fleet-fresh '*) echo Succeeded ;;
+    'run hydra-fleet-bootstrap --rm -i --quiet '*)
+      jq -cer '.spec.containers[0].args' <<< "${8#--overrides=}" > bootstrap-command || return 1
+      cat > bootstrap-request
+      echo 'Fixture stopped at journal provisioning' >&2
+      return 73 ;;
+    'delete secret hydra-postgres-bootstrap --ignore-not-found') touch cleanup-confirmed ;;
+    *) echo "Unmocked action: $1 $2 $3" >>unexpected-operation; return 1 ;;
+  esac
+}
+export -f tofu kubectl
+# Exercise the packaged overlay import, including a good sample followed by
+# a failed command. No bootstrap writes or accidental legacy adoption.
+if CONTROL_CASE=grow "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
+    --worker-image "$image" --signing-key signing-key 2>operator.log; then exit 1; fi
+grep -q 'Listener growth requires elastic controls and external staging' operator.log
+[[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation && ! -e fleet-receipts.json ]]
+pub=$(nix --extra-experimental-features nix-command key convert-secret-to-public < signing-key)
+for host in staging-cache staging-cache.hydra-fleet staging-cache.hydra-fleet.svc \
+            STAGING-CACHE.hydra-fleet.svc.cluster.local. staging-cache.hydra-fleet.svc.private; do
+  if CONTROL_CASE=grow "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
+      --worker-image "$image" --signing-key signing-key --staging-public-key "$pub" \
+      --staging-cache-url "https://$host:8081" 2>operator.log; then exit 1; fi
+  grep -q 'Listener growth requires an independent HTTPS staging endpoint' operator.log
+  [[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation && ! -e fleet-receipts.json ]]
+done
+if CONTROL_CASE=grow SOURCES_CASE=old "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
+    --worker-image "$image" --signing-key signing-key --staging-public-key "$pub" \
+    --staging-cache-url 'https://cache.example.invalid:443/nix' 2>operator.log; then exit 1; fi
+grep -q 'Expected a registration-v2 control image before bootstrap' operator.log
+[[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation && ! -e fleet-receipts.json ]]
+for control in empty failed ready; do
+  if CONTROL_CASE=$control SOURCES_CASE=old "$installer" --context fixture --state-dir "$PWD" install \
+      --image "$image" --worker-image "$image" --signing-key signing-key 2>operator.log; then exit 1; fi
+  if [[ $control == ready ]]; then
+    grep -q 'Expected a registration-v2 control image before bootstrap' operator.log
+  else
+    grep -q 'Expected a working resource metrics API' operator.log
+  fi
+  [[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation && ! -e fleet-receipts.json ]]
+done
+if CONTROL_CASE=ready "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
+    --worker-image "$image" --signing-key signing-key --adopt-legacy 2>operator.log; then exit 1; fi
+grep -q 'cannot adopt legacy workloads' operator.log
+for probe in old v1 duplicate lost missing crossed different args extra repeated; do
+  if SOURCES_CASE=$probe "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
+      --worker-image "$image" --signing-key signing-key 2>operator.log; then exit 1; fi
+  grep -q 'Expected a registration-v2 control image before bootstrap' operator.log
+  [[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation && ! -e fleet-receipts.json ]]
+done
+echo 'Refused ten unconfirmed or malformed image responses before creating a bootstrap Secret'
+if "$installer" --context fixture --state-dir "$PWD" install --image "$image" --worker-image "$image" \
+    --signing-key signing-key --stop-after-roster 2>operator.log; then exit 1; fi
+grep -q 'Roster-only staging requires an empty deployment namespace' operator.log
+[[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation ]]
+if "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
+    --worker-image "$image" --signing-key signing-key 2>operator.log; then
+  echo 'Missing receipts accepted' >&2; exit 1
+fi
+grep -q 'restore the original installation record' operator.log || { cat operator.log >&2; exit 1; }
+if [[ -e unexpected-operation ]]; then cat unexpected-operation; exit 1; fi
+[[ -e cleanup-confirmed ]] || { echo "Missing Secret cleanup"; exit 1; }
+[[ ! -e fleet-receipts.json ]] || { echo "Unexpected receipt file"; exit 1; }
+cat pg-{control,eval-a,eval-b}.conf | sed "s|$PGSSLROOTCERT|/run/hydra/postgres/ca.pem|g" | cmp - operator.conf
+
+# Exercise the packaged Terraform -> renderer -> helper boundary. The shared
+# command is intentionally unknown to pre-shared registration-v2 images.
+for routing in paired shared; do
+  rm -f bootstrap-command bootstrap-request cleanup-confirmed
+  if BOOTSTRAP_CASE=$routing "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
+      --worker-image "$image" --signing-key signing-key 2>operator.log; then exit 1; fi
+  grep -q 'Fixture stopped at journal provisioning' operator.log || { cat operator.log >&2; exit 1; }
+  [[ -e cleanup-confirmed && ! -e unexpected-operation && ! -e fleet-receipts.pending.json ]]
+  jq -e --arg routing "$routing" --slurpfile cmd bootstrap-command '
+    .setup_a.host == "eval-a.hydra-fleet.svc.cluster.local" and
+    [.setup_a.rule.authority, .setup_b.rule.authority] == [null, null] and
+    [.eval_a.postgresJournal.service, .eval_b.postgresJournal.service] == ["journal_a", "journal_b"] and
+    if $routing == "shared" then
+      $cmd == [["bootstrap-fleet-shared-v1"]] and .evaluationRouting == "shared-v1" and .setup_b.host == .setup_a.host
+    else
+      $cmd == [["bootstrap-fleet"]] and (has("evaluationRouting") | not) and .setup_b.host == "eval-b.hydra-fleet.svc.cluster.local"
+    end' bootstrap-request >/dev/null
+done
+
+# The stamp must come from a strictly earlier Deployment generation, even
+# when the duplicated metadata and template labels agree. No write on reapply.
+source "$2"
+STATE_DIR=$PWD
+EXPECTED_UIDS='{"worker-a":"uid-a"}'
+WORKERS_JSON='{"items":[{"kind":"Deployment","metadata":{"name":"worker-a"},"spec":{"template":{"metadata":{"labels":{}}}}}]}'
+KCTL=(deployment)
+deployment() {
+  [[ $1 == get || $* == *--dry-run=server* ]] || exit 1
+  jq -n --arg stamp "active-$generation" '{metadata:{generation:4,resourceVersion:"42",uid:"uid-a",
+    labels:{"hydra.io/activation":$stamp,"hydra.io/scale-revision":"active-3"}},
+    spec:{template:{metadata:{labels:{"hydra.io/activation":$stamp}}}}}'
+}
+generation=3
+apply_builders preflight
+for generation in 4 5; do
+  # Invoke in a new shell so checking the exit status cannot disable errexit
+  # inside the preflight pipeline.
+  export -f apply_builders deployment
+  export generation EXPECTED_UIDS WORKERS_JSON STATE_DIR
+  if bash -euo pipefail -c 'KCTL=(deployment); apply_builders preflight' 2>invalid; then exit 1; fi
+  grep -q 'Inconsistent Hydra activation labels' invalid
+done
+
+# Now drive the packaged commands with three slots on two pools. In one
+# pool a node stays up without a Pod. In the other the warm Pod drives the
+# autoscaler above min_size. Do not let the fixture contact a real cluster.
+tofu -chdir=examples/eks-fleet output -json eks_fleet | jq '
+  .builder_pools = {
+    steady:{id:7,capacity_type:"ON_DEMAND",worker_slots:2,min_nodes:1,max_nodes:2,warm_workers:0},
+    burst:{id:3,capacity_type:"SPOT",worker_slots:1,min_nodes:0,max_nodes:1,warm_workers:1}} |
+  .worker_capacity = (.builder_pools | map_values({capacity_type,worker_slots,warm_workers,min_size:.min_nodes,max_size:.max_nodes}))' >settings.json
+tofu() { cat settings.json; }
+kubectl() {
+  [[ $1 == --context && $2 == fixture ]] || return 1
+  shift 2
+  case "$*" in
+    'config view '*) echo https://example.invalid ;;
+    'get nodes -l hydra.io/builder -o json')
+      jq -n '{items:[("steady", "burst") | {metadata:{labels:{"hydra.io/builder":.}}}]}' ;;
+    '-n hydra-fleet get deployments -l hydra.io/autoscale=true -o json') cat deployments.json ;;
+    '-n hydra-fleet get deployments,pods -o wide'|'-n hydra-fleet get pods -l hydra.io/autoscale=true '*) ;;
+    '-n hydra-fleet delete pod hydra-cache-recover --ignore-not-found') ;;
+    '-n hydra-fleet run hydra-cache-recover --rm -i --quiet '*)
+      local tid lane
+      tid=$(jq -er 'select(.spec.serviceAccountName == "hydra-cache-reader" and
+        .spec.containers[0].args[0] == "recover-cache") | .spec.containers[0].args[1]' <<< "${10#--overrides=}") || return 1
+      case $tid in first) lane=a ;; second) lane=b ;; *) return 1 ;; esac
+      jq -e --arg lane "$lane" '.jobset == $lane and .project == "demo" and .directory == "/tmp/recovery" and
+        .managedWarmQueue.wireHistory == ("a" * 64) and .receiver == "eks-fleet-receiver" and
+        (.trustedPublicKey == "fixture-public" or (.trustedPublicKey | startswith("fixture-1:")))' >/dev/null || return 1
+      echo "$tid" >> recovered
+      cat "issued-$lane"
+      if [[ ${LOST_REPLY:-} == "$tid" ]]; then return 1; fi ;;
+    '-n hydra-fleet get pods -l app.kubernetes.io/name=gateway -o json')
+      jq -n 'def gateway: {metadata:{annotations:{"hydra.io/registration":"registration-v2"}},
+                   status:{conditions:[{type:"Ready",status:"True"}]}}; {items:[gateway,gateway]}'"${GATEWAY_FILTER:-}" ;;
+    '-n hydra-fleet get pods -l app.kubernetes.io/name=coordinator -o json')
+      echo '{"items":[{"metadata":{"name":"leader"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}' ;;
+    '-n hydra-fleet exec -i leader -c scheduler -- /bin/bash -s -- '*)
+      grep -F 'hydra_resource_reserved.launches' >/dev/null || return 1
+      # Keep these IDs strings: normal invocation numbers exceed 2^53.
+      local row='{"lane":"b","trigger":"first","invocation":"100000000000000001","request":"9223372036854775809",
+                  "state":"pending","generation":"0","winning":"1000301","occupied":["1301"],"assignments":[
+                     {"assignment":0,"operation":"1000301","held":true,"claimant":"1301",
+                      "launch":null,"actor":null,"quiet":null}]}'
+      if [[ $* == *' second' ]]; then
+        row=$(jq '.trigger="second" | .assignments[0] += {launch:"claimed",actor:"gone"}' <<< "$row")
+      fi
+      jq --arg lane "${12}" '.lane=$lane'"${READ_FILTER:-}" <<< "$row"
+      return "${READ_EXIT:-0}" ;;
+    '-n hydra-fleet exec leader -c scheduler -- '*)
+      if [[ $8 == /bin/hydra-replan-*-v2 && ${OLD_IMAGE:-no} == yes ]]; then
+        echo 'old coordinator lacks the safe entrypoint' >&2; return 127
+      fi
+      echo "${*:8}" >> replans
+      printf '%s\n' "$REPLAN_RESPONSE"
+      return "${REPLAN_EXIT:-0}" ;;
+    *) echo "Unexpected kubectl action: $*" >&2; return 1 ;;
+  esac
+}
+curl() { [[ $* == '-fsS https://example.invalid/api/v1/ready' ]] && echo '{"ready":true}'; }
+python3() {
+  if [[ $1 == */*-replan.py || ( $1 == */smoke.py && $2 != burst ) ]]; then command python3 "$@"; return; fi
+  [[ $1 == */smoke.py && $2 == burst && $3 == https://example.invalid ]] || return 1
+  printf '%s\n' "$1" >submitted
+  jq -nc 'def run($l;$t): {lane:$l,triggerId:$t,path:("/nix/store/"+("0"*32)+"-"+$l)};
+    [run("a";"first"),run("b";"second")]'
+}
+nix() {
+  if [[ $3 == store && $4 == verify ]]; then
+    local base
+    base="/nix/store/$(printf '%032d' 0)"
+    [[ $* == *"-- $base-a $base-b" ]]
+  else
+    command nix "$@"
+  fi
+}
+export -f kubectl tofu curl python3 nix
+op=("$installer" --context fixture --state-dir "$PWD")
+# A protocol-level one-slot group is not a redundant deployment.
+cp settings.json multi.json
+jq 'del(.builder_pools.steady, .worker_capacity.steady)' multi.json >settings.json
+if "${op[@]}" status --url https://example.invalid >single 2>err; then exit 1; fi
+grep -q 'Deployment requires at least two logical workers' err
+jq 'del(.builder_pools.burst, .worker_capacity.burst) |
+    .builder_pools.steady.max_nodes = 1 | .worker_capacity.steady.max_size = 1' multi.json >settings.json
+if "${op[@]}" install --image "$image" --worker-image "$image" --signing-key signing-key 2>err; then exit 1; fi
+grep -q 'Installation requires capacity for at least two builder nodes' err
+echo 'Refused two cold logical workers capped at one builder node'
+mv multi.json settings.json
+"${op[@]}" status --url https://example.invalid >status.log
+sed -n '/^\[$/,/^\]$/p' status.log | jq -e '
+  map([.name,.claimant,.warm]) == [["worker-burst-1","1301",true],
+    ["worker-steady-1","1701",false],["worker-steady-2","1702",false]]' >/dev/null
+replacement='{"action":"replanned","claimant":"1702","operation":"1000702","assignment":1}'
+# Older image: never retry with the legacy, unguarded scheduler command.
+: >replans
+if OLD_IMAGE=yes REPLAN_RESPONSE=$replacement "${op[@]}" replan-unused --lane b --trigger-id first --claimant 1301 --fallback 1702 >reply 2>err; then exit 1; fi
+grep -q 'old coordinator lacks the safe entrypoint' err
+grep -q 'Unconfirmed replan' err
+[[ ! -s replans && ! -s reply ]]
+REPLAN_RESPONSE=$replacement "${op[@]}" replan-unused --lane b --trigger-id first --claimant 1301 --fallback 1702 >reply
+grep -Fxq "$replacement" reply
+REPLAN_RESPONSE='{"action":"replanned","claimant":"1701","operation":"1000701","assignment":1}' \
+  "${op[@]}" replan-lost --lane a --trigger-id second --claimant 1301 --vanished-pod-uid gone --fallback 1701
+for invalid in 1301 19 20 1703; do
+  if "${op[@]}" replan-unused --lane b --trigger-id x --claimant 1301 --fallback "$invalid" 2>err; then exit 1; fi
+  grep -q 'distinct configured claimant IDs' err
+done
+diff -u - replans <<'REPLANS'
+/bin/hydra-replan-unused-v2 /run/hydra/config/lane-b-schedule.json first 1301 1702 --require-replacement
+/bin/hydra-replan-lost-v2 /run/hydra/config/lane-a-schedule.json second 1301 gone 1701
+REPLANS
+# A successful exec alone does not establish successful reassignment.
+# Never retry the write on a lost or indeterminate response.
+retire=("${op[@]}" replan-unused --lane b --trigger-id first --claimant 1301)
+lost=("${op[@]}" replan-lost --lane b --trigger-id second --claimant 1301 --vanished-pod-uid gone)
+refuse_reply() {
+  local reply=$1 reason=$2
+  shift 2
+  : >replans
+  if REPLAN_RESPONSE=$reply "$@" >out 2>err; then
+    echo "Replan reported success for $reason" >&2; exit 1
+  fi
+  grep -qF "$reason" err || { cat err >&2; exit 1; }
+  [[ ! -s out && $(wc -l <replans) == 1 ]] || exit 1
+}
+# Diagnostic and preflight use the same read-only protocol. No bad
+# snapshot or connection failure may reach the mutating command.
+# A released pending grant is a valid observation, not an authorization.
+READ_FILTER=' | .occupied=[] | .assignments[0] += {held:false,launch:"retired-claimed",quiet:"whole-action-joined"}' \
+  "${op[@]}" inspect-assignment --lane a --trigger-id second | jq -e '
+    .state=="pending" and .assignments[0].held==false and .assignments[0].actor=="gone"' >/dev/null
+: >replans
+"${op[@]}" inspect-assignment --lane b --trigger-id first >snapshot
+jq -e '.request == "9223372036854775809" and .assignments[0].launch == null' snapshot >/dev/null
+refuse_observation() {
+  local filter=$1
+  shift
+  if READ_FILTER="$filter" REPLAN_RESPONSE=retired-unused "$@" >out 2>err; then
+    echo "Invalid replan preflight: $filter" >&2; exit 1
+  fi
+  [[ ! -s out && ! -s replans ]] || exit 1
+  grep -qF 'No retirement sent' err || { cat err >&2; exit 1; }
+}
+# Only the latest joined or retired-unused operation can request a new assignment.
+closed=' | .occupied=[] | .assignments[0].held=false'
+joined="$closed"' | .assignments[0] += {launch:"retired-claimed",quiet:"whole-action-joined"}'
+quiesced=("${op[@]}" replan-quiesced --lane b --trigger-id second --claimant 1301)
+if READ_FILTER=$joined REPLAN_RESPONSE=$replacement "${quiesced[@]}" >out 2>err || [[ -s replans ]]; then exit 1; fi
+quiesced+=(--fallback 1702)
+for bad in '' "$closed" "$joined | .state=\"succeeded\"" "$joined | .winning=null" \
+    "$joined | .occupied=[\"1702\"]" "$joined | .assignments[0].actor=null" \
+    "$joined | .assignments[0].quiet=null" "$joined | .assignments[0].quiet=\"timeout\""; do
+  refuse_observation "$bad" "${quiesced[@]}"
+done
+gone="$closed"' | .assignments[0] += {launch:"retired-claimed",quiet:"pod-terminated:gone"}'
+# Only an already recorded termination and an independently supplied
+# *matching* actor may follow this path. This sends no new loss assertion.
+refuse_observation "$gone" "${quiesced[@]}"
+refuse_observation "$gone" "${quiesced[@]}" --vanished-pod-uid other
+resume=("${quiesced[@]}" --vanished-pod-uid gone)
+for bad in "$joined" "$closed" "$gone | .assignments[0].actor=\"other\"" \
+    "$gone | .assignments[0].quiet=\"pod-terminated:other\"" \
+    "$gone | .assignments[0].quiet=\"timeout\"" \
+    "$gone | .assignments[0].held=true | .occupied=[\"1301\"]"; do
+  refuse_observation "$bad" "${resume[@]}"
+done
+if READ_FILTER="$gone" REPLAN_RESPONSE=$replacement "${resume[@]}" --vanished-pod-uid gone >out 2>err || [[ -s replans ]]; then exit 1; fi
+if REPLAN_RESPONSE=$replacement "${retire[@]}" --vanished-pod-uid gone >out 2>err || [[ -s replans ]]; then exit 1; fi
+for retired in lost quiesced; do
+  if [[ $retired == lost ]]; then
+    check=("${lost[@]}" --fallback 1702); filter=''
+  else
+    check=("${quiesced[@]}"); filter=$joined
+  fi
+  if OLD_IMAGE=yes READ_FILTER=$filter REPLAN_RESPONSE=$replacement "${check[@]}" >reply 2>err; then
+    echo "Old coordinator accepted $retired" >&2; exit 1
+  else
+    grep -q 'Unconfirmed replan' err
+    [[ ! -s replans && ! -s reply ]]
+  fi
+  : >replans
+done
+READ_FILTER=$gone REPLAN_RESPONSE=$replacement "${resume[@]}" | jq -e '.assignment == 1' >/dev/null
+READ_FILTER=$joined REPLAN_RESPONSE=$replacement "${quiesced[@]}" | jq -e '.assignment == 1' >/dev/null
+READ_FILTER="$closed"' | .assignments[0].launch="retired-unused"' REPLAN_RESPONSE=$replacement \
+  "${op[@]}" replan-quiesced --lane b --trigger-id first --claimant 1301 --fallback 1702 | jq -e '.assignment == 1' >/dev/null
+diff -u - replans <<'REPLANS'
+/bin/hydra-replan-quiesced-v2 /run/hydra/config/lane-b-schedule.json second 1301 1702
+/bin/hydra-replan-quiesced-v2 /run/hydra/config/lane-b-schedule.json second 1301 1702
+/bin/hydra-replan-quiesced-v2 /run/hydra/config/lane-b-schedule.json first 1301 1702
+REPLANS
+READ_FILTER=$joined refuse_reply fallback-unavailable 'guard refused' "${quiesced[@]}"
+READ_FILTER=$joined refuse_reply fallback-occupied 'guard refused' "${quiesced[@]}"
+READ_FILTER=$joined refuse_reply retired-claimed 'Unconfirmed replan' "${quiesced[@]}"
+READ_FILTER=$joined REPLAN_EXIT=1 refuse_reply "$replacement" 'Unconfirmed replan' "${quiesced[@]}"
+: >replans
+for bad in '.state="succeeded"' '.trigger="different"' '.lane="a"' '.winning="82"' \
+           '.assignments[0].claimant="1701"' '.assignments[0].held=false' '.assignments=[]' \
+           '.assignments[0] += {launch:"claimed",actor:"late"}' '.assignments += .assignments'; do
+  refuse_observation " | $bad" "${retire[@]}"
+done
+refuse_observation ' | .assignments[0].actor="other"' "${lost[@]}"
+refuse_observation ' | .assignments[0].quiet="whole-action-joined"' "${lost[@]}"
+refuse_observation ' | .occupied += ["1702"]' "${retire[@]}" --fallback 1702
+refuse_observation ' | .occupied += ["1702"]' "${lost[@]}" --fallback 1702
+READ_EXIT=1 refuse_observation '' "${lost[@]}"
+invalid=0
+for command in retire lost; do
+  : >replans
+  if [[ $command == retire ]]; then action=("${retire[@]}"); result=retired-unused
+  else action=("${lost[@]}"); result=retired-claimed; fi
+  if REPLAN_RESPONSE=$result "${action[@]}" --fallback '' >out 2>err || [[ -s replans ]]; then
+    echo "Explicit empty fallback accepted: $command" >&2; invalid=1
+  fi
+  if REPLAN_RESPONSE=$replacement "${action[@]}" --fallback 1701 --fallback 1702 >out 2>err || [[ -s replans ]]; then
+    echo "Duplicate fallback accepted: $command" >&2; invalid=1
+  fi
+done
+for bad in 'del(.state,.winning)' '.assignments=[null]' '.assignments[0].held=1' '.assignments[0].actor="ghost"'; do
+  if READ_FILTER=" | $bad" "${op[@]}" inspect-assignment --lane b --trigger-id first >out 2>err || [[ -s out ]]; then
+    echo "Malformed snapshot accepted: $bad" >&2; invalid=1
+  fi
+done
+((invalid == 0))
+# A previous operation (including a refused proposal) cannot be the
+# fallback. A new operation must get the next assignment.
+next=' | .assignments = [(.assignments[0] + {operation:"1000701",claimant:"1701",held:false,launch:"retired-unused"}),
+        (.assignments[0] + {assignment:1})]'
+refuse_observation "$next" "${retire[@]}" --fallback 1701
+refuse_observation ' | .assignments += [(.assignments[0] + {operation:"1000702",claimant:"1702",held:false,assignment:null})]' "${retire[@]}" --fallback 1702
+# The current grant is valid; a contradictory earlier launch must still
+# prevent a second retirement. No unretired or silently released history.
+for invalid in '{launch:null}' '{launch:"claimed",actor:"lost"}' \
+    '{launch:"retired-claimed",actor:"lost",quiet:null}' \
+    '{launch:"retired-claimed",actor:"lost",quiet:"pod-terminated:other"}'; do
+  refuse_observation "$next | .assignments[0] += $invalid" "${retire[@]}" --fallback 1702
+done
+READ_FILTER=$next REPLAN_RESPONSE=$(jq '.assignment=2' <<< "$replacement") "${retire[@]}" --fallback 1702 | jq -e '.assignment==2' >/dev/null
+refuse_reply fallback-occupied 'guard refused' "${retire[@]}" --fallback 1702
+refuse_reply fallback-unavailable 'guard refused' "${retire[@]}" --fallback 1702
+refuse_reply claimed 'raced a claim' "${retire[@]}" --fallback 1702
+refuse_reply unrecorded 'No recorded claim' "${lost[@]}" --fallback 1702
+refuse_reply retired-claimed 'without replacement' "${lost[@]}" --fallback 1702
+refuse_reply retired-unused 'without replacement' "${retire[@]}" --fallback 1702
+REPLAN_RESPONSE=retired-claimed "${lost[@]}"
+REPLAN_RESPONSE=retired-unused "${retire[@]}"
+for bad in '' retired-claimed "$replacement"$'\nclaimed' "${replacement/1702/1701}" "${replacement/1000702/1000701}" \
+  "$(jq '.assignment=2' <<< "$replacement")" "$(jq '.assignment=true' <<< "$replacement")" "$(jq '.assignment=0' <<< "$replacement")" \
+  '{"claimant":"1701","action":"replanned","claimant":"1702","operation":"1000702","assignment":1}'; do
+  refuse_reply "$bad" 'Unconfirmed replan' "${retire[@]}" --fallback 1702
+done
+refuse_reply "$replacement" 'Unconfirmed replan' "${retire[@]}"
+REPLAN_EXIT=1 refuse_reply "$replacement" 'Unconfirmed replan' "${retire[@]}" --fallback 1702
+jq -n 'def dep($name;$pool;$claimant;$n):
+  {metadata:{name:$name,uid:("uid-"+$name), labels:{"hydra.io/claimant":$claimant},
+     annotations:{"hydra.io/history":("a"*64),"hydra.io/scope":("b"*64)}},
+   spec:{replicas:$n,template:{spec:{nodeSelector:{"hydra.io/builder":$pool}}}},status:{readyReplicas:$n}};
+  {items:[dep("worker-steady-1";"steady";"1701";0),dep("worker-steady-2";"steady";"1702";0),
+          dep("worker-burst-1";"burst";"1301";1)]}' > deployments.json
+pub=$(nix --extra-experimental-features nix-command key convert-secret-to-public <signing-key)
+jq -n --arg pub "$pub" --slurpfile cfg settings.json 'def target($s): {service:$s,serviceFile:"/run/hydra/postgres/pg_service.conf"};
+  def db($source;$ledger;$id): {registry:target($source),ledger:target($ledger),ledgerHistory:($id*32),
+  evaluationOrigin:("1"*64),realizationOrigin:("2"*64),pool:"fixture",resourceLimits:[{name:"cpu",maximum:1}]};
+  def lane($l): {project:"demo", jobset:$l, groupedManaged:true, managedWarmQueue:{wireHistory:("a"*64),scope:("b"*64),
+    destination:db("managed";"managed";"c"),evaluator:(db("source_"+$l;"ledger_"+$l;$l) + {invocationRange:{owner:("lane-"+$l)}}),
+    evaluationPlacement:{worker:"eval"},rule:{profile:("lane-"+$l),placements:[{id:"worker"}]}}};
+  {version:2,bindings:($cfg[0] | {cluster,endpoint,region,writer,cache_bucket,cacheKey:$pub}),
+   receipt_a:lane("a"),receipt_b:lane("b")}' >fixture-record
+fingerprint=$(HYDRA_DRAFT=$(<fixture-record) nix_eval '
+  let r = builtins.fromJSON (builtins.getEnv "HYDRA_DRAFT"); in cfg.safetyFingerprint r.receipt_a r.receipt_b')
+jq --argjson fp "$fingerprint" '.safety_fingerprint=$fp' fixture-record >fleet-receipts.json
+witness() {
+  printf '%064d\n' 1 >fleet-roster.started
+  printf '%s:%s:%064d\n' "$(roster_sha <fleet-receipts.json)" "$(<fleet-roster.started)" 2 >fleet-roster.complete
+}
+witness
+jq '.items | map({key:.metadata.name,value:.metadata.uid}) | from_entries' deployments.json >worker-deployments.json
+smoke=("${op[@]}" smoke --url https://example.invalid --signing-key signing-key)
+for gw in ' | .items=[]' ' | del(.items[0].metadata.annotations)' \
+          ' | .items[1].metadata.annotations["hydra.io/registration"]="registration-v1"' \
+          ' | .items[].status.conditions[0].status="False"'; do
+  rm -f submitted
+  if GATEWAY_FILTER=$gw "${smoke[@]}" >smoke.log 2>err; then
+    echo "Stale gateway allowed: $gw" >&2; exit 1
+  else
+    grep -q 'Expected ready registration-v2 gateways' err
+    [[ ! -f submitted ]]
+  fi
+done
+echo "Refused three old coordinator writes and four unconfirmed gateway rollouts"
+"${smoke[@]}" >smoke.log
+# Real client and profile renderer. Stub the helper, including a lost reply
+# after it emitted the complete expected output, and the burst above.
+reader=$(<submitted)
+for option in empty trailing invalid-first duplicate; do
+  reason='must be an immutable digest'
+  case $option in
+    empty) args=(--image "") ;;
+    trailing) args=(--image "$image" --image "") ;;
+    invalid-first) args=(--image not-a-digest --image "$image") ;;
+    duplicate) args=(--image "$image" --image "$image"); reason='at most one --image' ;;
+  esac
+  rm -f submitted
+  if "${smoke[@]}" "${args[@]}" >response 2>err; then echo "Accepted $option image" >&2; exit 1; fi
+  grep -q -- "$reason" err
+  [[ ! -e submitted ]]
+done
+echo 'Rejected four ambiguous or empty smoke images before submission'
+path="/nix/store/$(printf '%032d' 0)-a"
+receipt=$(jq -nc --arg path "$path" '{status:"confirmed",path:$path,closureSha256:("b" * 64),narSize:120,
+  narHash:"sha256-knb9U7Sdy/YWj4gjrvFIevLuTiMEt+5kEtunmYK5CoY=",
+  reference:({destination:"eks-fleet-receiver",directory:"/tmp/recovery",identity:("c"*64),
+              key:("published-" + ("a"*64) + "-9223372036854775809-0-1")}|tojson)}')
+history=$(printf 'a%.0s' {1..64})
+command python3 "$reader" recover "$history" "$path" <<<"$receipt" | jq -e --argjson r "$receipt" '. == $r' >/dev/null
+if command python3 "$reader" recover "$history" "$path-other" <<<"$receipt" >response 2>err; then exit 1; fi
+grep -q 'recovered output differs' err
+[[ ! -s response ]]
+recover_cmd=("${op[@]}" recover-cache --image "$image" --lane a --trigger-id first --signing-public-key fixture-public)
+refuse_recovery() {
+  if "${recover_cmd[@]}" >response 2>err; then echo 'Accepted bad receiver response' >&2; exit 1; fi
+  [[ ! -s response ]]
+}
+printf '%s\n' "$receipt" >issued-a
+"${recover_cmd[@]}" | jq -e --argjson r "$receipt" '. == $r' >/dev/null
+[[ $(<recovered) == first ]]
+LOST_REPLY=first refuse_recovery
+[[ $(wc -l < recovered) == 2 ]]
+for bad in '' "$receipt"$'\n'"$receipt"; do
+  printf '%s\n' "$bad" >issued-a
+  refuse_recovery
+  grep -q 'expected exactly one recovery receipt' err
+done
+printf '{"status":"failed",%s\n' "${receipt:1}" >issued-a
+refuse_recovery
+grep -q 'duplicate JSON field' err
+jq -c '.reference |= (fromjson | .key |= sub("published-a";"published-f") | tojson)' <<<"$receipt" >issued-a
+refuse_recovery
+grep -q 'wrong recovery registry or history' err
+jq -c 'del(.narHash)' <<<"$receipt" >issued-a
+refuse_recovery
+grep -q 'missing artifact evidence' err
+# The packaged smoke command must consume both triggers in order. A
+# valid-looking prefix cannot make a failed second helper successful.
+printf '%s\n' "$receipt" >issued-a
+jq -c '.path |= sub("-a$";"-b") |
+  .reference |= (fromjson | .key |= sub("5809-0-1$";"5810-0-0") | tojson)' issued-a >issued-b
+pair=("${smoke[@]}" --image "$image")
+: >recovered
+"${pair[@]}" >response
+grep -q 'Builds succeeded' response
+[[ $(<recovered) == $'first\nsecond' ]]
+[[ $(grep -c '"status":"confirmed"' response) == 2 ]]
+refuse_pair() {
+  : >recovered
+  if "${pair[@]}" >response 2>err; then echo "Accepted inconsistent smoke recoveries: $1" >&2; exit 1; fi
+  [[ $(<recovered) == $'first\nsecond' ]]
+  if grep -Eq 'Builds succeeded|confirmed' response; then exit 1; fi
+}
+LOST_REPLY=second refuse_pair interrupted
+cp issued-b good-second
+cp issued-a issued-b
+refuse_pair crossed-path
+grep -q 'recovered output differs' err
+# Even with matching paths a single request cannot have two winners.
+jq -c '.path |= sub("-a$";"-b")' issued-a >issued-b
+refuse_pair repeated-winner
+grep -q 'two distinct managed requests' err
+jq -c '.reference |= (fromjson | .key |= sub("5809-0-1$";"5809-0-2") | tojson)' issued-b >other
+mv other issued-b
+refuse_pair repeated-request
+grep -q 'two distinct managed requests' err
+mv good-second issued-b
+echo 'Smoke verified both lanes and refused a lost second reply, path mismatch and repeated winner'
+rm recovered submitted
+cp fleet-receipts.json good-record
+for change in '.wireHistory = ("b"*64)' '.scope = ("a"*64)' '.destination.ledgerHistory = ("d"*32)' \
+              '.evaluator.registry.service = "source_a"' '.evaluator.ledger.serviceFile = "other"' 'del(.rule)' '. = {wireHistory}'; do
+  jq ".receipt_b.managedWarmQueue |= ($change)" good-record >fleet-receipts.json
+  refuse_recovery
+  grep -Eq 'wrong lane|different execution group|recovery profile' err
+  if "${pair[@]}" >response 2>err; then exit 1; fi
+  grep -Eq 'wrong lane|different execution group|recovery profile' err
+  [[ ! -e recovered && ! -e submitted ]]
+done
+echo 'Seven malformed, misrouted or inconsistent saved lanes refused before submission and recovery'
+cp good-record fleet-receipts.json
+cp deployments.json good-workers
+cp signing-key real-key
+nix --extra-experimental-features nix-command key generate-secret --key-name fixture-1 >different-key
+refuse_submission() {
+  local reason=$1
+  for cold in no yes; do
+    local -a args=("${smoke[@]}")
+    if [[ $cold == yes ]]; then args=("${pair[@]}"); fi
+    if "${args[@]}" >response 2>err; then echo "Unexpected submission: $reason" >&2; exit 1; fi
+    grep -Eq "$reason" err || { cat err >&2; exit 1; }
+    [[ ! -e submitted && ! -e recovered ]]
+  done
+}
+echo not-a-key >signing-key
+refuse_submission 'error:'
+cp different-key signing-key
+refuse_submission 'installation or signing key'
+cp real-key signing-key
+for field in cluster endpoint region writer cache_bucket cacheKey; do
+  jq --arg field "$field" '.bindings[$field]="other"' good-record >fleet-receipts.json
+  witness
+  refuse_submission 'installation or signing key'
+done
+jq '.receipt_b.managedWarmQueue.evaluator.ledgerHistory=("d"*32)' good-record >fleet-receipts.json
+witness
+refuse_submission 'fingerprint mismatch'
+cp good-record fleet-receipts.json
+refuse_submission 'mismatched roster witnesses'
+witness
+printf '%064d\n' 3 >fleet-roster.started
+refuse_submission 'mismatched roster witnesses'
+rm fleet-roster.complete
+refuse_submission 'missing completed roster'
+rm fleet-roster.started
+refuse_submission 'missing completed roster'
+witness
+cp good-record fleet-receipts.pending.json
+refuse_submission 'conflicting pending installation'
+rm fleet-receipts.pending.json
+for change in '.uid="replacement"' '.deletionTimestamp="now"' '.annotations["hydra.io/history"]=("d"*64)' \
+              '.annotations["hydra.io/scope"]=("e"*64)'; do
+  jq ".items[1].metadata |= ($change)" good-workers >deployments.json
+  refuse_submission 'differ from saved identities'
+done
+cp good-workers deployments.json
+# Unlike a new submission, historical recovery must not require the
+# signer, roster witnesses, live worker identities or new credentials.
+rm signing-key fleet-roster.started fleet-roster.complete
+mv worker-deployments.json pins
+"${recover_cmd[@]}" | jq -e --argjson r "$receipt" '. == $r' >/dev/null
+[[ $(<recovered) == first && ! -e submitted ]]
+rm recovered
+cp real-key signing-key
+mv pins worker-deployments.json
+# Completed v1 files are an older EKS record format, not a v1 stream.
+jq '.version=1' good-record >fleet-receipts.json
+"${pair[@]}" >response
+grep -q 'Builds succeeded' response
+rm submitted recovered
+cp good-record fleet-receipts.json
+witness
+echo 'Refused malformed signer, mixed deployment and roster, changed worker and history before either smoke mode'
+
+# The recovery identity isn't a setup rule in shared mode. Changing just
+# that identity must still invalidate the fingerprint, even with new witnesses.
+cp settings.json paired-settings
+jq '.shared_evaluation = true' paired-settings >settings.json
+jq '.authorities = [("a", "b") | "hydra-journal-v1:" + (. * 64)] |
+    .evaluationRouting = "shared-v1" | .successors = {a:"b",b:"b"} |
+    (.receipt_a, .receipt_b).managedWarmQueue.rule.authority = .authorities[0] |
+    (.receipt_a, .receipt_b).managedWarmQueue.evaluator.resourceLimits = [{name:"cpu",maximum:4}] |
+    (.receipt_a, .receipt_b).managedWarmQueue.evaluator.invocationRange.ranges =
+      [{authority:"lane-a",first:1,last:1000},{authority:"lane-b",first:1001,last:2000}]' good-record >shared-draft
+fingerprint=$(HYDRA_DRAFT=$(<shared-draft) nix_eval '
+  let r = builtins.fromJSON (builtins.getEnv "HYDRA_DRAFT"); in sharedCfg.installationFingerprint {
+    receiptA = r.receipt_a; receiptB = r.receipt_b; inherit (r) authorities;
+  }')
+jq --argjson fp "$fingerprint" '.safety_fingerprint=$fp' shared-draft >fleet-receipts.json
+witness
+"${pair[@]}" >response
+grep -q 'Builds succeeded' response
+[[ $(<recovered) == $'first\nsecond' ]]
+rm submitted recovered
+jq '.authorities[1] = ("hydra-journal-v1:" + ("c" * 64))' fleet-receipts.json >tampered
+mv tampered fleet-receipts.json
+witness
+refuse_submission 'fingerprint mismatch'
+mv paired-settings settings.json
+cp good-record fleet-receipts.json
+witness
+
+echo 'Packaged recovery: exact path, NAR evidence and receiver; no success on ambiguity, history mismatch or lost reply'
+jq '.items[0].spec.replicas = 1 | .items[0].status.readyReplicas = 1' deployments.json >tmp.json
+mv tmp.json deployments.json
+if "${smoke[@]}" 2>err; then exit 1; fi
+grep -q 'Workers are not at' err
+jq '.worker_capacity.steady.max_size = 1' settings.json >tmp.json
+mv tmp.json settings.json
+if "${smoke[@]}" 2>err; then exit 1; fi
+grep -q 'Inconsistent builder capacity' err

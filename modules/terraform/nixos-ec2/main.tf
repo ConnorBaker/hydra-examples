@@ -50,26 +50,6 @@ variable "cache_writer_policy" {
   type = string
 }
 
-variable "hosts" {
-  type = map(object({
-    role    = string
-    az      = string
-    address = string
-  }))
-}
-
-variable "security_groups" {
-  type = set(string)
-}
-
-variable "traffic" {
-  type = map(object({
-    from = string
-    to   = string
-    port = number
-  }))
-}
-
 data "aws_partition" "current" {}
 
 data "aws_ami" "nixos" {
@@ -106,21 +86,21 @@ data "aws_iam_policy_document" "ec2_assume" {
 }
 
 resource "aws_security_group" "role" {
-  for_each    = var.security_groups
+  for_each    = local.groups
   name        = "${var.name}-${each.key}"
   description = "Hydra ${each.key} traffic"
   vpc_id      = var.vpc_id
 }
 
 resource "aws_vpc_security_group_egress_rule" "private" {
-  for_each          = setsubtract(var.security_groups, ["alb", "delivery"])
+  for_each          = setsubtract(local.groups, ["alb", "delivery"])
   security_group_id = aws_security_group.role[each.key].id
   ip_protocol       = "-1"
   cidr_ipv4         = "0.0.0.0/0"
 }
 
 resource "aws_vpc_security_group_ingress_rule" "role" {
-  for_each                     = var.traffic
+  for_each                     = local.traffic
   security_group_id            = aws_security_group.role[each.value.to].id
   referenced_security_group_id = aws_security_group.role[each.value.from].id
   ip_protocol                  = "tcp"
@@ -130,10 +110,10 @@ resource "aws_vpc_security_group_ingress_rule" "role" {
 
 resource "aws_vpc_security_group_egress_rule" "alb" {
   security_group_id            = aws_security_group.role["alb"].id
-  referenced_security_group_id = aws_security_group.role["frontend"].id
+  referenced_security_group_id = aws_security_group.role[local.gateway].id
   ip_protocol                  = "tcp"
-  from_port                    = 8080
-  to_port                      = 8080
+  from_port                    = local.traffic.alb_http.port
+  to_port                      = local.traffic.alb_http.port
 }
 
 resource "aws_iam_role" "nixos" {
@@ -185,15 +165,15 @@ resource "aws_key_pair" "operator" {
 }
 
 resource "aws_instance" "nixos" {
-  for_each                    = var.hosts
+  for_each                    = local.hosts
   ami                         = var.nixos_ami_id == null ? data.aws_ami.nixos[0].id : var.nixos_ami_id
-  instance_type               = each.value.role == "execution" ? var.execution_instance_type : var.service_instance_type
+  instance_type               = local.policies[each.key].instance_type
   subnet_id                   = var.private_subnet_ids[each.value.az]
   private_ip                  = each.value.address
   associate_public_ip_address = false
   vpc_security_group_ids      = [aws_security_group.role[each.value.role].id]
   key_name                    = aws_key_pair.operator.key_name
-  iam_instance_profile        = each.value.role == "execution" ? aws_iam_instance_profile.execution.name : aws_iam_instance_profile.nixos.name
+  iam_instance_profile        = local.policies[each.key].publisher ? aws_iam_instance_profile.execution.name : aws_iam_instance_profile.nixos.name
   monitoring                  = true
 
   metadata_options {
@@ -205,8 +185,8 @@ resource "aws_instance" "nixos" {
   root_block_device {
     encrypted             = true
     volume_type           = "gp3"
-    volume_size           = each.value.role == "execution" ? var.execution_disk_gib : 32
-    delete_on_termination = each.value.role == "frontend"
+    volume_size           = local.policies[each.key].disk_gib
+    delete_on_termination = local.policies[each.key].disposable
   }
 
   lifecycle {
@@ -223,20 +203,27 @@ output "security_group_ids" {
 }
 
 output "frontend_instance_ids" {
-  value = { for name, host in var.hosts : name => aws_instance.nixos[name].id if host.role == "frontend" }
+  value = { for name, host in local.hosts : name => aws_instance.nixos[name].id if host.role == local.gateway }
 }
 
 output "execution_role_name" {
   value = aws_iam_role.execution.name
 }
 
+# Report the image used at launch, not the changing AMI discovery result.
+output "ami" {
+  value = local.grouped ? one(distinct([for host in aws_instance.nixos : host.ami])) : null
+}
+
 output "nodes" {
   value = {
-    for name, host in var.hosts : name => {
+    for name, host in local.hosts : name => merge({
       role        = host.role
       ip          = host.address
       instance_id = aws_instance.nixos[name].id
       root_volume = aws_instance.nixos[name].root_block_device[0].volume_id
-    }
+      }, local.grouped ? { az = var.zones[host.az] } : {},
+      host.role == "evaluator" ? { lane = local.grouped_slots[name].index % 2 == 0 ? "a" : "b" } : {},
+    host.role == "worker" ? { slot = lookup({ worker1 = "worker-a", worker2 = "worker-b" }, name, "slot-${name}") } : {})
   }
 }

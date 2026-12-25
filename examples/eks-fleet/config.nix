@@ -1,4 +1,8 @@
-{ lib }:
+{
+  lib,
+  builderPools ? null,
+  sharedEvaluation ? false,
+}:
 let
   namespace = "hydra-fleet";
   plannerName = "highs";
@@ -11,40 +15,6 @@ let
   workerPort = 20070;
   plannerPort = 50080;
   stagingPort = 8081;
-
-  profiles = [
-    "a"
-    "b"
-  ];
-  profileKeys = [
-    "lane-a"
-    "lane-b"
-  ];
-  claimants = [
-    "19"
-    "20"
-  ];
-  workerNames = [
-    "worker-a"
-    "worker-b"
-  ];
-  evaluatorNames = [
-    "eval-a"
-    "eval-b"
-  ];
-  evaluatorServices = [
-    "journal_a"
-    "journal_b"
-  ];
-  fleetDatabases = [
-    "source_a"
-    "ledger_a"
-    "source_b"
-    "ledger_b"
-    "managed"
-    "journal_a"
-    "journal_b"
-  ];
 
   pgSecret = "hydra-postgres-control";
   pgSecretControl = "hydra-postgres-control";
@@ -63,119 +33,99 @@ let
   plannerHost = dnsHost plannerName;
   stagingUrl = "http://${dnsHost stagingName}:${toString stagingPort}";
 
-  pgTarget = service: serviceFile: { inherit service serviceFile; };
-
-  # libpq parseServiceFile() reads values after '=' literally without backslash
-  # unescaping; reject newlines and leading/trailing whitespace.
-  pgServiceConf =
-    {
-      writer,
-      password ? null,
-      caPath ? pgCaPath,
-      user ? "hydra_control",
-      databases ? fleetDatabases,
-      entries ? null,
-      port ? 5432,
-      sslmode ? "verify-full",
-    }:
-    let
-      rows =
-        if entries != null then
-          entries
-        else
-          lib.genAttrs databases (_: {
-            inherit user password;
-          });
-      renderRow =
-        db: entry:
-        assert entry.password != null;
-        assert !(lib.hasInfix "\n" entry.password) && !(lib.hasInfix "\r" entry.password);
-        assert entry.password == lib.strings.trim entry.password;
-        lib.concatStringsSep "\n" (
-          [
-            "[${db}]"
-            "host=${writer}"
-            "port=${toString port}"
-            "user=${entry.user}"
-            "password=${entry.password}"
-            "dbname=${db}"
-            "sslmode=${sslmode}"
-          ]
-          ++ lib.optional (
-            caPath != null && (sslmode == "verify-ca" || sslmode == "verify-full")
-          ) "sslrootcert=${caPath}"
-        )
-        + "\n\n";
-    in
-    lib.concatStrings (lib.mapAttrsToList renderRow rows);
-
-  invocationRanges = [
-    {
-      authority = "lane-a";
-      first = 1;
-      last = 1000;
-    }
-    {
-      authority = "lane-b";
-      first = 1001;
-      last = 2000;
-    }
-  ];
-
-  realizationLimits = map (name: {
-    inherit name;
-    maximum = 1;
-  }) workerNames;
-
-  workerPlacements = lib.imap0 (i: name: {
-    id = name;
-    worker = name;
-    operation = toString (81 + i);
-    claimant = builtins.elemAt claimants i;
-    profile = "builder";
-    targetStore = "local";
-    demand = [
+  demo = import ../../modules/hydra/demo.nix;
+  inventory =
+    if builderPools == null then
       {
-        inherit name;
-        units = 1;
+        inherit (demo) placementOrder slots;
+        poolFor = lib.genAttrs demo.placementOrder lib.id;
+        baseline = [ ];
       }
-    ];
-  }) workerNames;
-
-  evaluationPlacement = {
-    worker = "eval";
-    operation = "3";
-    claimant = "4";
-    demand = [
-      {
-        name = "cpu";
-        units = 1;
-      }
-    ];
-  };
-
-  evaluatorConfig =
-    {
-      journalService,
-      sources,
-      serviceFile ? pgServiceFile,
-      psql ? "/bin/psql",
-      iets ? "/bin/iets",
-      authority ? null,
-      epoch ? 0,
-    }:
-    {
-      postgresJournal = {
-        service = journalService;
-        inherit serviceFile epoch;
+    else
+      import ./pools.nix {
+        inherit lib;
+        pools = builderPools;
       };
-      inherit psql iets;
-      profiles = lib.imap0 (
-        i: lane: sources.${lane} // { key = builtins.elemAt profileKeys i; }
-      ) profiles;
-    }
-    // lib.optionalAttrs (authority != null) { prelaunchAuthority = authority; };
-
+  spec = demo // {
+    inherit (inventory) placementOrder slots;
+  };
+  routing = import ../../modules/hydra/evaluation.nix { inherit lib spec sharedEvaluation; };
+  defaultEndpoints = {
+    planner = {
+      host = plannerHost;
+      port = plannerPort;
+    };
+    evaluators = lib.genAttrs routing.slots (slot: {
+      host = dnsHost "eval-${slot}";
+      port = evalPort;
+    });
+    workers = lib.mapAttrs (name: _: {
+      host = dnsHost name;
+      port = workerPort;
+    }) spec.slots;
+  };
+  model =
+    serviceFile: endpoints:
+    import ../../modules/hydra {
+      inherit
+        lib
+        spec
+        endpoints
+        sharedEvaluation
+        serviceFile
+        ;
+      elastic = true;
+    };
+  withService = args: model (args.serviceFile or pgServiceFile) defaultEndpoints;
+  fleet = withService { };
+  inherit (fleet)
+    profiles
+    profileKeys
+    claimants
+    workerNames
+    evaluatorNames
+    evaluatorServices
+    fleetDatabases
+    slots
+    safetyFingerprint
+    installationFingerprint
+    bootstrapConfig
+    ;
+  validWarm = names: fleet.validWarm names && (builderPools == null || names == inventory.baseline);
+  inherit (fleet.postgres pgCaPath) pgServiceConf roleServiceConf;
+  # A new image may run the original Iets profile, but must not change the
+  # meaning of an installed source. Recognise only this exact pair of profiles
+  # (including both paths); keep using the saved arguments on both lanes.
+  installation =
+    args:
+    let
+      withArgs = evaluationArgs: lib.mapAttrs (_: s: s // { inherit evaluationArgs; }) args.sources;
+      legacy = withArgs spec.legacyEvaluationArgs;
+      keepLegacy =
+        !sharedEvaluation
+        && (args.saved or null) != null
+        && args.sources == withArgs spec.evaluationArgs
+        && args.saved.sources == legacy;
+    in
+    # The local PostgreSQL harness supplies explicit ephemeral listener
+    # ports, never taken from the receipt being verified. EKS uses DNS.
+    (model (args.serviceFile or pgServiceFile) (
+      defaultEndpoints
+      // {
+        evaluators = legacyEndpoints defaultEndpoints.evaluators routing.slots (args.evalHosts or null) (
+          args.evalPorts or null
+        );
+      }
+    )).installation
+      (
+        removeAttrs args [
+          "serviceFile"
+          "evalHosts"
+          "evalPorts"
+        ]
+        // lib.optionalAttrs keepLegacy { sources = legacy; }
+      );
+  evaluatorConfig = args: (withService args).evaluatorConfig (removeAttrs args [ "serviceFile" ]);
   setupAConfig =
     {
       authorityA,
@@ -183,110 +133,66 @@ let
       serviceFile ? pgServiceFile,
       port ? evalPort,
     }:
-    {
-      source = pgTarget "source_a" serviceFile;
-      ledger = pgTarget "ledger_a" serviceFile;
-      managed = pgTarget "managed" serviceFile;
-      host = evalHostA;
-      inherit port;
-      project = "demo";
-      jobset = "a";
-      groupedManaged = true;
-      reserveWhileCold = true;
-      scalerElection = true;
-      evaluationResourceLimits = [
-        {
-          name = "cpu";
-          maximum = 4;
-        }
-      ];
-      realizationResourceLimits = realizationLimits;
-      invocationRange = {
-        owner = "lane-a";
-        ranges = invocationRanges;
-      };
-      inherit evaluationPlacement;
-      rule = {
-        authority = authorityA;
-        profile = "lane-a";
-        name = [
-          "ci"
-          "job"
-        ];
-        output = "out";
-        originStore = "local";
-        storeDir = "/nix/store";
-        placements = workerPlacements;
+    (withService { inherit serviceFile; }).setup {
+      lane = "a";
+      authority = authorityA;
+      endpoint = {
+        host = evalHostA;
+        inherit port;
       };
     };
-
   setupBConfig =
     {
       authorityB,
       receiptA,
-      evalHostB ? dnsHost "eval-b",
+      evalHostB ? dnsHost (if sharedEvaluation then "eval-a" else "eval-b"),
       serviceFile ? pgServiceFile,
       port ? evalPort,
     }:
-    let
-      qa = receiptA.managedWarmQueue;
-      da = qa.destination;
-    in
-    {
-      source = pgTarget "source_b" serviceFile;
-      ledger = pgTarget "ledger_b" serviceFile;
-      managed = pgTarget "managed" serviceFile;
-      host = evalHostB;
-      inherit port;
-      project = "demo";
-      jobset = "b";
-      groupedManaged = true;
-      reserveWhileCold = true;
-      scalerElection = true;
-      invocationRange = {
-        owner = "lane-b";
-        ranges = invocationRanges;
-      };
-      existingManaged = {
-        inherit (da)
-          evaluationOrigin
-          realizationOrigin
-          ledgerHistory
-          pool
-          resourceLimits
-          ;
-        inherit (qa) wireHistory scope;
-      };
-      inherit evaluationPlacement;
-      rule = {
-        authority = authorityB;
-        profile = "lane-b";
-        name = [
-          "ci"
-          "job"
-        ];
-        output = "out";
-        originStore = "local";
-        storeDir = "/nix/store";
-        placements = workerPlacements;
+    assert !sharedEvaluation || receiptA.managedWarmQueue.rule.authority != authorityB;
+    (withService { inherit serviceFile; }).setup {
+      lane = "b";
+      authority = if sharedEvaluation then receiptA.managedWarmQueue.rule.authority else authorityB;
+      firstReceipt = receiptA;
+      endpoint = {
+        host = evalHostB;
+        inherit port;
       };
     };
 
+  # Compatibility for the original two-slot lib.eksFleet API only. Legacy
+  # lists always denote these exact names, never the current placement order.
+  oldWorkers = [
+    "worker-a"
+    "worker-b"
+  ];
+  legacyMap =
+    names: xs:
+    assert builtins.length names == builtins.length xs;
+    builtins.listToAttrs (lib.zipListsWith lib.nameValuePair names xs);
+  legacyEndpoints =
+    defaults: names: hosts: ports:
+    let
+      asMap =
+        values: key:
+        if values == null then lib.mapAttrs (_: e: e.${key}) defaults else legacyMap names values;
+      h = asMap hosts "host";
+      p = asMap ports "port";
+    in
+    lib.mapAttrs (name: _: {
+      host = h.${name};
+      port = p.${name};
+    }) defaults;
   fleetConfigs =
     {
       receiptA,
       receiptB,
+      authorities ? null,
       sources,
-      evalHosts ? map dnsHost evaluatorNames,
-      evalPorts ? [
-        evalPort
-        evalPort
-      ],
-      workerHosts ? map dnsHost workerNames,
-      workerPorts ? [
-        workerPort
-        workerPort
-      ],
+      evalHosts ? null,
+      evalPorts ? null,
+      workerHosts ? null,
+      workerPorts ? null,
       plannerHost ? dnsHost plannerName,
       plannerPort ? 50080,
       serviceFile ? pgServiceFile,
@@ -295,212 +201,48 @@ let
       readinessBudgetMs ? 1000,
       intervalMs ? 1000,
     }:
-    let
-      qa = receiptA.managedWarmQueue;
-      qb = receiptB.managedWarmQueue;
-      authA = qa.rule.authority;
-      authB = qb.rule.authority;
-      gwMember =
-        jobset: profileKey: sourceSvc: queue: authority: host: port: succAuthority: succHost: succPort: {
-          project = "demo";
-          inherit jobset;
-          groupedManaged = true;
-          reserveWhileCold = true;
-          managedSuccessor = {
-            authority = succAuthority;
-            host = succHost;
-            port = succPort;
-            maxConcurrent = 2;
-          };
-          remote = {
-            registry = {
-              backend = "postgres";
-              executable = psql;
-              postgres = pgTarget sourceSvc serviceFile;
-            };
-            managedWarmQueue = queue;
-            evaluator = {
-              inherit
-                authority
-                host
-                port
-                iets
-                ;
-            };
-            profiles = [
-              {
-                project = "demo";
-                inherit jobset;
-                profile = profileKey;
-              }
-            ];
-          };
+    (model serviceFile {
+      evaluators = legacyEndpoints defaultEndpoints.evaluators routing.slots evalHosts evalPorts;
+      workers = legacyEndpoints defaultEndpoints.workers oldWorkers workerHosts workerPorts;
+      planner = {
+        host = plannerHost;
+        port = plannerPort;
+      };
+    }).fleetConfigs
+      {
+        receipts = {
+          a = receiptA;
+          b = receiptB;
         };
-      routes = lib.imap0 (i: claimant: {
-        inherit claimant;
-        host = builtins.elemAt workerHosts i;
-        port = builtins.elemAt workerPorts i;
-        timeoutMs = 30000;
-      }) claimants;
-    in
-    {
-      "gateway.json" = {
-        jobsets = map (lane: {
-          project = "demo";
-          name = lane;
-          source = sources.${lane}.source;
-          evaluationArgs = sources.${lane}.evaluationArgs or [ ];
-          selections = [
-            {
-              name = [
-                "ci"
-                "job"
-              ];
-              output = "out";
-            }
-          ];
-        }) profiles;
-        remote = {
-          managedWarmQueues = [
-            (gwMember "a" "lane-a" "source_a" qa authA (builtins.elemAt evalHosts 0)
-              (builtins.elemAt evalPorts 0)
-              authB
-              (builtins.elemAt evalHosts 1)
-              (builtins.elemAt evalPorts 1)
-            )
-            (gwMember "b" "lane-b" "source_b" qb authB (builtins.elemAt evalHosts 1)
-              (builtins.elemAt evalPorts 1)
-              authA
-              (builtins.elemAt evalHosts 0)
-              (builtins.elemAt evalPorts 0)
-            )
-          ];
-          inherit readinessBudgetMs;
-        };
+        inherit
+          sources
+          authorities
+          psql
+          iets
+          readinessBudgetMs
+          intervalMs
+          ;
       };
-      "shared-schedule.json" = {
-        groupedManaged = true;
-        reserveWhileCold = true;
-        lanes = [
-          {
-            project = "demo";
-            jobset = "a";
-            managedWarmQueue = qa;
-          }
-          {
-            project = "demo";
-            jobset = "b";
-            managedWarmQueue = qb;
-          }
-        ];
-        inherit routes;
-        admissionBatch = 4;
-        realizationBatch = 8;
-        interval = intervalMs;
-        remotePlanner = {
-          host = plannerHost;
-          port = plannerPort;
-          timeoutMs = 10000;
-        };
-      };
-      "lane-a-schedule.json" = receiptA // {
-        inherit routes;
-        admissionBatch = 4;
-        realizationBatch = 8;
-        interval = intervalMs;
-      };
-      "lane-b-schedule.json" = receiptB // {
-        inherit routes;
-        admissionBatch = 4;
-        realizationBatch = 8;
-        interval = intervalMs;
-      };
-      "reconcile-a.json" = receiptA // {
-        host = builtins.elemAt evalHosts 0;
-        port = builtins.elemAt evalPorts 0;
-        managedSuccessor = {
-          authority = authB;
-          host = builtins.elemAt evalHosts 1;
-          port = builtins.elemAt evalPorts 1;
-          maxConcurrent = 2;
-        };
-        trustDirectSuccess = true;
-        managedSuccessorPolling = "auto-select-group";
-      };
-      "reconcile-b.json" = receiptB // {
-        host = builtins.elemAt evalHosts 1;
-        port = builtins.elemAt evalPorts 1;
-        managedSuccessor = {
-          authority = authA;
-          host = builtins.elemAt evalHosts 0;
-          port = builtins.elemAt evalPorts 0;
-          maxConcurrent = 2;
-        };
-        trustDirectSuccess = true;
-        managedSuccessorPolling = "auto-select-group";
-      };
-    };
-
   workerConfig =
-    {
-      receiptA,
-      claimant,
-      cacheBucket,
-      region,
-      signingKeyPath ? cacheKeyPath,
-      serviceFile ? pgServiceFile,
-      host ? "0.0.0.0",
-      port ? workerPort,
-      directory ? "/execution",
-      advertisedDerivationCaches ? null,
-      importAdvertisedSignatures ? (
-        advertisedDerivationCaches != null && advertisedDerivationCaches != { }
-      ),
-      cacheEndpoint ? null,
-      compression ? null,
-    }:
-    let
-      qa = receiptA.managedWarmQueue;
-      da = qa.destination;
-      s3Policy = {
-        bucket = cacheBucket;
-        inherit region;
+    args:
+    (withService args).workerConfig (
+      {
+        receipt = args.receiptA;
+        signingKeyPath = cacheKeyPath;
+        port = workerPort;
+        directory = "/execution";
       }
-      // lib.optionalAttrs (cacheEndpoint != null) { endpoint = cacheEndpoint; }
-      // lib.optionalAttrs (compression != null) { inherit compression; };
-    in
-    {
-      postgres = pgTarget "managed" serviceFile;
-      history = da.ledgerHistory;
-      inherit (qa) wireHistory scope;
-      inherit (da) pool resourceLimits;
-      inherit
-        claimants
-        claimant
-        host
-        port
-        directory
-        ;
-      launchScopes = [
-        {
-          key = "builder";
-          systems = [ "x86_64-linux" ];
-        }
-      ];
-      publicationCache = {
-        privateS3Cache = s3Policy;
-        signingKey = signingKeyPath;
-      };
-    }
-    // lib.optionalAttrs (advertisedDerivationCaches != null && advertisedDerivationCaches != { }) {
-      inherit advertisedDerivationCaches importAdvertisedSignatures;
-    };
-
+      // removeAttrs args [
+        "serviceFile"
+        "receiptA"
+      ]
+    );
+  recoveryConfig = args: fleet.recoveryConfig ({ receiver = "eks-fleet-receiver"; } // args);
   scalerConfig =
     {
       receiptA,
       deploymentUids,
-      warmWorkers ? [ ],
+      warmWorkers ? inventory.baseline,
       serviceFile ? pgServiceFile,
       kubectl ? "/bin/kubectl",
       kubeconfig ? "/run/hydra/scaler/kubeconfig",
@@ -510,14 +252,18 @@ let
       parallelism ? 2,
     }:
     let
-      qa = receiptA.managedWarmQueue;
-      da = qa.destination;
+      uids =
+        if builtins.isList deploymentUids then legacyMap oldWorkers deploymentUids else deploymentUids;
+      values = builtins.attrValues uids;
     in
-    {
-      postgres = pgTarget "managed" serviceFile;
-      history = da.ledgerHistory;
-      inherit (qa) wireHistory scope;
-      inherit (da) pool resourceLimits;
+    assert lib.assertMsg (validWarm warmWorkers) "Invalid warm baseline";
+    assert lib.assertMsg (
+      fleet.exact workerNames uids
+      && builtins.length (lib.unique values) == builtins.length workerNames
+      && lib.all (uid: builtins.isString uid && builtins.match "[a-zA-Z0-9-]+" uid != null) values
+    ) "Invalid worker Deployment UIDs";
+    (withService { inherit serviceFile; }).poolConfig receiptA
+    // {
       inherit
         parallelism
         intervalMs
@@ -525,81 +271,17 @@ let
         electionQuietMs
         ;
       kubernetes = { inherit kubectl kubeconfig namespace; };
-      workers = lib.imap0 (i: name: {
+      workers = map (name: {
         inherit name;
-        uid = builtins.elemAt deploymentUids i;
-        claimant = builtins.elemAt claimants i;
+        uid = uids.${name};
+        inherit (slots.${name}) claimant;
         baseline = builtins.elem name warmWorkers;
       }) workerNames;
     };
 
-  recoveryConfig =
-    {
-      receipt,
-      cacheBucket,
-      region,
-      trustedPublicKey,
-      directory ? "/tmp/recovery",
-      receiver ? "eks-fleet-receiver",
-      cacheEndpoint ? null,
-      compression ? null,
-    }:
-    let
-      s3Policy = {
-        bucket = cacheBucket;
-        inherit region;
-      }
-      // lib.optionalAttrs (cacheEndpoint != null) { endpoint = cacheEndpoint; }
-      // lib.optionalAttrs (compression != null) { inherit compression; };
-    in
-    {
-      groupedManaged = true;
-      reserveWhileCold = true;
-      inherit (receipt) project jobset managedWarmQueue;
-      inherit receiver directory;
-      trustedPublicKey = lib.strings.trim trustedPublicKey;
-      privateS3Cache = s3Policy;
-    };
-
-  safetyFingerprint =
-    receiptA: receiptB:
-    let
-      qa = receiptA.managedWarmQueue;
-    in
-    builtins.hashString "sha256" (
-      builtins.toJSON {
-        inherit (qa) wireHistory scope;
-        destination = {
-          inherit (qa.destination)
-            ledgerHistory
-            evaluationOrigin
-            realizationOrigin
-            pool
-            resourceLimits
-            ;
-        };
-        lanes =
-          map
-            (
-              r:
-              let
-                q = r.managedWarmQueue;
-              in
-              {
-                inherit (r) project jobset;
-                evaluatorLedgerHistory = q.evaluator.ledgerHistory;
-                invocationRange = q.evaluator.invocationRange or null;
-                inherit (q) rule;
-              }
-            )
-            [
-              receiptA
-              receiptB
-            ];
-      }
-    );
 in
 {
+  inherit (inventory) poolFor baseline;
   inherit
     namespace
     plannerName
@@ -611,6 +293,9 @@ in
     workerPort
     plannerPort
     stagingPort
+    slots
+    validWarm
+    bootstrapConfig
     profiles
     profileKeys
     claimants
@@ -634,7 +319,9 @@ in
     plannerHost
     stagingUrl
     pgServiceConf
+    roleServiceConf
     evaluatorConfig
+    installation
     setupAConfig
     setupBConfig
     fleetConfigs
@@ -642,5 +329,6 @@ in
     scalerConfig
     recoveryConfig
     safetyFingerprint
+    installationFingerprint
     ;
 }

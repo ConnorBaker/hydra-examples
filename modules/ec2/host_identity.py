@@ -1,0 +1,125 @@
+"""Common admission and loss checks. No cloud SDK, transport, mutation or election."""
+
+import re
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), "ambiguous JSON key")
+    return result
+
+
+def member(report, claimant):
+    require(report["status"] == "ok" and report["mode"] == "inspect", "expected a read-only inspection")
+    members = report["members"]
+    require(isinstance(members, list) and all(isinstance(m["claimant"], str) for m in members),
+            "invalid inspected roster")
+    by_id = {m["claimant"]: m for m in members}
+    require(len(by_id) == len(members) and claimant in by_id, "missing or ambiguous claimant")
+    return by_id[claimant]
+
+
+def exclusive(report, target, actor):
+    # A grouped EC2 machine owns one claimant. Neither the endpoint nor the
+    # instance may simultaneously identify a different claimant, even when
+    # only the directory still knows about it.
+    for other in report['members']:
+        if other['claimant'] != target['claimant']:
+            require(other['host'] != target['host'] and all(other.get(key) != actor for key in
+                    ('admitted', 'directoryWorker', 'live')), 'worker or route shared between claimants')
+            # Inspection gives the configured address, not the stored one.
+            # If a peer still advertises a route, require the positive check
+            # that its *stored* route is its own configured address.
+            require('directoryWorker' in other and (other['directoryWorker'] is None or
+                    other.get('directoryMatches') is True), 'indeterminate peer directory route')
+
+
+def check_admission(binding):
+    # The operator owns the authenticated EC2 ID <-> invocation binding.
+    # Never look up a replacement by hostname or by a mutable EC2 tag.
+    for key, pattern in (("account", r"[0-9]{12}"), ("region", r"[a-z]+(?:-[a-z]+)+-[0-9]+"),
+                         ("instanceId", r"i-[a-f0-9]{17}"), ("claimant", r"[1-9][0-9]*"),
+                         ("invocation", r"[a-f0-9]{32}")):
+        require(re.fullmatch(pattern, binding[key]), f"invalid {key}")
+    before = binding["admission"]
+    old = member(before, binding["claimant"])
+    for key in ("pool", "history", "wireHistory", "scope"):
+        require(isinstance(before[key], str) and before[key], f"missing {key}")
+    check_route(old, binding["invocation"])
+    exclusive(before, old, binding['invocation'])
+    require(old["live"] == binding["invocation"] and old["routeReachable"] is True and old["action"] == "keepServing"
+            and old["held"] is False, "missing positive idle admission observation")
+    return old
+
+
+def check_route(m, actor):
+    require(isinstance(m["host"], str) and m["host"] and type(m["port"]) is int and 0 < m["port"] <= 65535
+            and type(m["directoryRevision"]) is int and m["directoryRevision"] > 0, "invalid worker route")
+    require(m["directoryMatches"] is True and m["admitted"] == m["directoryWorker"] == actor,
+            "admission or directory identity mismatch")
+
+
+def check_binding(binding, current):
+    old = check_admission(binding)
+    now = member(current, binding["claimant"])
+    for key in ("pool", "history", "wireHistory", "scope"):
+        require(binding["admission"][key] == current[key], f"changed {key}")
+    check_route(now, binding["invocation"])
+    exclusive(current, now, binding['invocation'])
+    require(sorted(m['claimant'] for m in binding['admission']['members']) ==
+            sorted(m['claimant'] for m in current['members']), 'changed claimant roster')
+    require(all(old[k] == now[k] for k in ("host", "port", "directoryRevision")), "route or revision changed")
+    require(now["held"] is True and now["action"] == "keepHeld", "no held assignment")
+    require(now["live"] is None and now["routeReachable"] is False, "route still live or reused")
+
+
+def checked_route(inventory, worker, model, report):
+    """Check configuration only. This is not an admission or proof of identity."""
+    host = inventory['hosts'][worker]
+    require(host['role'] == 'worker', 'not a worker')
+    route = inventory['endpoints']['workers'][host['slot']]
+    require(route['host'] == worker and route['port'] == model['port'], 'wrong worker endpoint')
+    require(all(model[key] == report[key] for key in ('pool', 'history', 'wireHistory', 'scope')),
+            'wrong installed fleet')
+    require(sorted(m['claimant'] for m in report['members']) == sorted(model['claimants']),
+            'wrong inspected roster')
+    target = member(report, model['claimant'])
+    require(target['host'] == worker and target['port'] == model['port'], 'wrong inspected route')
+    require(target['drainRequested'] is False and target['directoryDraining'] is False,
+            'worker is draining')
+    return target
+
+
+def pending_first(inventory, worker, model, invocation, report):
+    """Only an idle, never advertised fleet, before any dispatch is enabled."""
+    target = checked_route(inventory, worker, model, report)
+    exclusive(report, target, invocation)
+    for m in report['members']:
+        require(type(m['directoryRevision']) is int and m['directoryRevision'] == 0 and
+                m['directoryWorker'] is None and m['directoryMatches'] is False and
+                m['held'] is m['drainRequested'] is m['directoryDraining'] is False and
+                m['expectedWorker'] is None, 'not an initial closed-directory fleet')
+        require(type(m['generation']) is int and m['generation'] == 0, 'worker has prior grants')
+        if m['admitted'] is None:
+            require(m['action'] == 'waitClosed' and m['live'] is None, 'not a closed gate')
+        else:
+            require(m['live'] == m['admitted'] and m['routeReachable'] is True and m['action'] == 'advertise',
+                    'initial gate bound to a different or unavailable worker')
+    require(target['routeReachable'] is True, 'worker route unavailable')
+    require(target['admitted'] in (None, invocation), 'initial gate bound to a different worker')
+    return target['admitted'] is None
+
+
+def capture(inventory, worker, model, account, invocation, report):
+    """Join a pinned SSH invocation with its *installed*, positively live route."""
+    checked_route(inventory, worker, model, report)
+    host = inventory['hosts'][worker]
+    binding = dict(account=account, region=inventory['region'], instanceId=host['instance_id'],
+                   claimant=model['claimant'], invocation=invocation, admission=report)
+    check_admission(binding)
+    return binding

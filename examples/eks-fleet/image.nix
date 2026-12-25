@@ -1,9 +1,24 @@
-{ hydra, pkgs }:
+{
+  hydra,
+  pkgs,
+  load ? false,
+}:
 let
   inherit (pkgs) lib;
   system = pkgs.stdenv.hostPlatform.system;
   packages = hydra.packages.${system};
+  # On an older coordinator the same unflagged argv can fence a live
+  # worker. Dispatch only through this new executable in the target Pod;
+  # a version read in a different exec would leave a race across rollout.
+  replan =
+    action:
+    pkgs.writeShellScriptBin "hydra-replan-${action}-v2" ''
+      exec ${lib.getExe packages.hydra-scheduler-postgres} replan-${action}-managed-warm-group "$@"
+    '';
   programs = [
+    (replan "unused")
+    (replan "lost")
+    (replan "quiesced")
     packages.hydra-scheduler-postgres
     packages.hydra-scheduler-highs
     packages.hydra-evaluator-worker
@@ -25,26 +40,15 @@ let
     pkgs.jq
     pkgs.socat
   ];
-  job =
-    lane:
-    pkgs.writeText "hydra-fleet-${lane}.nix" ''
-      let
-        bash = builtins.storePath "${pkgs.bash}";
-        tools = builtins.storePath "${pkgs.coreutils}";
-      in {
-        ci.job = derivation {
-          name = "hydra-fleet-${lane}";
-          system = "x86_64-linux";
-          builder = bash + "/bin/bash";
-          allowSubstitutes = false;
-          args = [ "-ec" "\"$1/bin/sleep\" 75; printf '%s\\n' ${lane} > \"$out\"" "--" tools ];
-        };
-      }
-    '';
-  sources = pkgs.linkFarm "hydra-fleet-jobs" {
-    "a.nix" = job "a";
-    "b.nix" = job "b";
-  };
+  job = import ../../modules/hydra/demo-job.nix { inherit pkgs; };
+  jobs = [
+    "a"
+    "b"
+  ]
+  ++ lib.optionals load (map (i: "load-${toString i}") (lib.range 0 10));
+  sources = pkgs.linkFarm "hydra-fleet-jobs" (
+    builtins.listToAttrs (map (lane: lib.nameValuePair "${lane}.nix" (job lane)) jobs)
+  );
   stagingNginx = pkgs.writeText "hydra-staging-nginx.conf" ''
     daemon off;
     master_process off;
@@ -84,7 +88,7 @@ let
       if [[ -n "$(nix-store --store "$store" --check-validity --print-invalid "$bash_in" "$coreutils_in")" ]]; then
         nix copy --from https://cache.nixos.org --to "$store" "$bash_in" "$coreutils_in" >&2
       fi
-      for lane in a b; do
+      for lane in ${lib.concatStringsSep " " jobs}; do
         nix-instantiate --store "$store" --impure \
           --add-root "/var/lib/hydra-nix/hydra-$lane.drv" \
           "$sources_dir/$lane.nix" -A ci.job
@@ -92,12 +96,12 @@ let
     }
 
     case "''${1:-}" in
-      sources)
-        jq -n --arg dir "$sources_dir" '
-          {
-            a: { source: ($dir + "/a.nix"), evaluationArgs: ["--impure", "--workers", "1", "--force-recurse", "--eval-store", "daemon"] },
-            b: { source: ($dir + "/b.nix"), evaluationArgs: ["--impure", "--workers", "1", "--force-recurse", "--eval-store", "daemon"] }
-          }'
+      sources-v2)
+        jq -n --arg dir "$sources_dir" --argjson opts '${builtins.toJSON (import ../../modules/hydra/demo.nix).evaluationArgs}' '
+          {registration: "registration-v2", sources: {
+            a: { source: ($dir + "/a.nix"), evaluationArgs: $opts },
+            b: { source: ($dir + "/b.nix"), evaluationArgs: $opts }
+          }}'
         ;;
       prepare-store)
         prepare_store >/dev/null
@@ -116,10 +120,24 @@ let
       evaluator)
         exec hydra-evaluator-worker --serve-postgres "''${HYDRA_EVALUATOR_CONFIG:-/run/hydra/evaluator/evaluator.json}" 0.0.0.0:20060
         ;;
-      bootstrap-fleet)
+      observe-fleet)
+        shift
+        exec /bin/bash ${../../modules/hydra/observe.sh} "$@"
+        ;;
+      bootstrap-fleet|bootstrap-fleet-shared-v1)
+        # Validate the complete request before provisioning either journal.
+        # Only an absent routing field denotes the original paired mode.
+        request=$(jq -ces --arg command "$1" '
+          if length != 1 or (.[0] | type) != "object" then error("Expected one bootstrap request") else .[0] end |
+          if has("evaluationRouting") then
+            if .evaluationRouting != "shared-v1" then error("Invalid evaluation routing")
+            elif [.setup_a.host, .setup_a.port] != [.setup_b.host, .setup_b.port]
+            then error("Shared evaluation requires one primary endpoint") else . end
+          elif $command == "bootstrap-fleet-shared-v1" then error("Missing shared evaluation routing")
+          else . end')
         work=/tmp/bootstrap
         mkdir -p "$work"
-        cat > "$work/input.json"
+        printf '%s\n' "$request" > "$work/input.json"
         jq '.eval_a' "$work/input.json" > "$work/eval-a.json"
         jq '.eval_b' "$work/input.json" > "$work/eval-b.json"
         auth_a=$(hydra-evaluator-worker --provision-journal "$work/eval-a.json")
@@ -127,34 +145,12 @@ let
         jq --arg a "$auth_a" '.setup_a | .rule.authority = $a' "$work/input.json" > "$work/setup-a.json"
         receipt_a=$(hydra-managed-warm-setup-postgres "$work/setup-a.json")
         printf '%s\n' "$receipt_a" > "$work/receipt-a.json"
-        jq -n --slurpfile ra "$work/receipt-a.json" --slurpfile sa "$work/setup-a.json" --arg b "$auth_b" '
-          ($ra[0].managedWarmQueue) as $qa |
-          ($qa.destination) as $da |
-          ($sa[0]) as $a |
-          {
-            source: { service: "source_b", serviceFile: $a.source.serviceFile },
-            ledger: { service: "ledger_b", serviceFile: $a.ledger.serviceFile },
-            managed: $a.managed,
-            host: ($a.host | sub("^eval-a\\."; "eval-b.")),
-            port: $a.port,
-            project: "demo",
-            jobset: "b",
-            groupedManaged: true,
-            reserveWhileCold: true,
-            scalerElection: true,
-            invocationRange: { owner: "lane-b", ranges: $a.invocationRange.ranges },
-            existingManaged: {
-              evaluationOrigin: $da.evaluationOrigin,
-              realizationOrigin: $da.realizationOrigin,
-              ledgerHistory: $da.ledgerHistory,
-              pool: $da.pool,
-              resourceLimits: $da.resourceLimits,
-              wireHistory: $qa.wireHistory,
-              scope: $qa.scope
-            },
-            evaluationPlacement: $a.evaluationPlacement,
-            rule: ($a.rule + { authority: $b, profile: "lane-b" })
-          }' > "$work/setup-b.json"
+        jq -e --slurpfile first "$work/receipt-a.json" --arg a "$auth_a" --arg b "$auth_b" '
+          (if .evaluationRouting == "shared-v1" then $a else $b end) as $auth |
+          .setup_b | .rule.authority = $auth |
+          .existingManaged |= with_entries(
+            .value as $path | .value = ($first[0] | getpath($path) // error("Missing group binding"))
+          )' "$work/input.json" > "$work/setup-b.json"
         receipt_b=$(hydra-managed-warm-setup-postgres --attach-group "$work/setup-b.json")
         jq -n --arg a "$auth_a" --arg b "$auth_b" --argjson ra "$receipt_a" --argjson rb "$receipt_b" \
           '{ authorities: [$a, $b], receipt_a: $ra, receipt_b: $rb }'
@@ -163,13 +159,19 @@ let
         work=/tmp/roster
         mkdir -p "$work"
         cat > "$work/input.json"
+        # An interrupted stdin attachment must not issue partial DDL. Refuse
+        # a read-only termination log *before* invoking any reconciler.
+        input=$(sha256sum < "$work/input.json" | cut -d ' ' -f1)
+        [[ $input == "$2" && -w /dev/termination-log ]]
         for lane in a b; do
-          jq --arg l "$lane" '.[$l] | del(.managedSuccessorPolling)' "$work/input.json" > "$work/succ-$lane.json"
+          jq --arg l "$lane" '.[$l] | del(.managedSuccessorPolicy)' "$work/input.json" > "$work/succ-$lane.json"
           hydra-evaluation-reconciler-postgres --install-managed-successors "$work/succ-$lane.json"
           hydra-evaluation-reconciler-postgres --install-managed-successor-selection "$work/succ-$lane.json"
           jq --arg l "$lane" '.[$l]' "$work/input.json" > "$work/rec-$lane.json"
           hydra-evaluation-reconciler-postgres --install-roster "$work/rec-$lane.json"
         done
+        scopes=$(/bin/bash ${../../modules/hydra/observe.sh} roster | sha256sum | cut -d ' ' -f1)
+        printf '%s:%s' "$input" "$scopes" > /dev/termination-log
         ;;
       recover-cache)
         trigger_id="''${2:?Supply TRIGGER_ID}"
@@ -179,7 +181,7 @@ let
         exec hydra-managed-warm-issuer-postgres --recover-published-from-cache /tmp/recover-profile.json "$trigger_id"
         ;;
       *)
-        echo "usage: hydra-fleet {sources|prepare-store|staging-cache|evaluator|bootstrap-fleet|install-rosters|recover-cache TRIGGER_ID}" >&2
+        echo "usage: hydra-fleet {sources-v2|prepare-store|staging-cache|evaluator|observe-fleet|bootstrap-fleet|bootstrap-fleet-shared-v1|install-rosters INPUT_SHA256|recover-cache TRIGGER_ID}" >&2
         exit 2
         ;;
     esac

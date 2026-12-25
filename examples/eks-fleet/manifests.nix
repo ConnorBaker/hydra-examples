@@ -1,6 +1,10 @@
-{ lib }:
+{
+  lib,
+  builderPools ? null,
+  sharedEvaluation ? false,
+}:
 let
-  cfg = import ./config.nix { inherit lib; };
+  cfg = import ./config.nix { inherit lib builderPools sharedEvaluation; };
   inherit (cfg)
     namespace
     plannerName
@@ -12,7 +16,7 @@ let
     workerPort
     plannerPort
     stagingPort
-    claimants
+    slots
     workerNames
     evaluatorNames
     evaluatorServices
@@ -221,7 +225,10 @@ let
           if rolling then
             {
               type = "RollingUpdate";
-              rollingUpdate.maxUnavailable = 0;
+              rollingUpdate = {
+                maxUnavailable = 0;
+                maxSurge = 1;
+              };
             }
           else
             { type = "Recreate"; };
@@ -283,7 +290,7 @@ let
       includeBuiltInStaging ? true,
     }:
     let
-      workerSels = lib.imap0 (i: n: workerSel n (builtins.elemAt claimants i)) workerNames;
+      workerSels = map (n: workerSel n slots.${n}.claimant) workerNames;
       gwRules = [
         (podRule [ { "hydra.io/submitter" = "true"; } ] [ 8080 ])
       ]
@@ -470,10 +477,10 @@ let
         ])
       ]) evaluatorNames
       ++ lib.concatLists (
-        lib.imap0 (
-          i: name:
+        map (
+          name:
           let
-            sel = workerSel name (builtins.elemAt claimants i);
+            sel = workerSel name slots.${name}.claimant;
           in
           [
             (mkSvc {
@@ -620,7 +627,7 @@ let
       receiptA,
       cacheBucket,
       region,
-      warmWorkers ? [ ],
+      warmWorkers ? cfg.baseline,
       advertisedDerivationCaches ? null,
       trustedPublicKeys ? [ ],
       inputCacheSecret ? null,
@@ -629,15 +636,16 @@ let
       compression ? null,
       cacheCredentialsSecret ? null,
     }:
+    assert lib.assertMsg (cfg.validWarm warmWorkers) "Invalid warm baseline";
     let
       qa = receiptA.managedWarmQueue;
     in
     k8sList (
       lib.concatLists (
-        lib.imap0 (
-          i: name:
+        map (
+          name:
           let
-            claimant = builtins.elemAt claimants i;
+            inherit (slots.${name}) claimant;
             sel = workerSel name claimant;
             cm = mkCm {
               inherit name;
@@ -840,13 +848,21 @@ let
                 ];
                 extra = {
                   serviceAccountName = "hydra-cache-writer";
-                  nodeSelector."hydra.io/builder" = name;
+                  nodeSelector."hydra.io/builder" = cfg.poolFor.${name};
                   tolerations = [
                     {
                       key = "hydra.io/builder";
                       operator = "Equal";
-                      value = name;
+                      value = cfg.poolFor.${name};
                       effect = "NoSchedule";
+                    }
+                  ];
+                }
+                // lib.optionalAttrs (builderPools != null) {
+                  affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution = [
+                    {
+                      topologyKey = "kubernetes.io/hostname";
+                      labelSelector.matchLabels."hydra.io/autoscale" = "true";
                     }
                   ];
                 };
@@ -862,15 +878,23 @@ let
       image,
       receiptA,
       receiptB,
+      authorities ? null,
       sources,
       deploymentUids,
-      warmWorkers ? [ ],
+      warmWorkers ? cfg.baseline,
       hostname ? null,
       certificateArn ? null,
       albVpcCidr ? null,
     }:
     let
-      configs = cfg.fleetConfigs { inherit receiptA receiptB sources; };
+      configs = cfg.fleetConfigs {
+        inherit
+          receiptA
+          receiptB
+          authorities
+          sources
+          ;
+      };
       leanEnv = [
         {
           name = "LEAN_NUM_THREADS";
@@ -881,17 +905,40 @@ let
           value = "/tmp";
         }
       ];
+      private = import ./private-postgres.nix;
+      dbPod =
+        secretName: spec:
+        mkPod (
+          spec
+          // {
+            nonRoot = true;
+            volumes = spec.volumes ++ [
+              {
+                name = "postgres";
+                secret = {
+                  inherit secretName;
+                  defaultMode = 288;
+                };
+              }
+              private.volume
+            ];
+            extra = (spec.extra or { }) // {
+              initContainers = [ (private.init // { inherit image; }) ];
+            };
+          }
+        );
+      pgMount = {
+        name = private.volume.name;
+        mountPath = pgDir;
+        readOnly = true;
+      };
       stdMounts = [
         {
           name = "config";
           mountPath = "/run/hydra/config";
           readOnly = true;
         }
-        {
-          name = "postgres";
-          mountPath = pgDir;
-          readOnly = true;
-        }
+        pgMount
         {
           name = "tmp";
           mountPath = "/tmp";
@@ -970,8 +1017,7 @@ let
           name = scalerName;
           replicas = 2;
           rolling = true;
-          pod = mkPod {
-            nonRoot = true;
+          pod = dbPod pgSecretWorker {
             spreadLabel = labels scalerName;
             extra.serviceAccountName = "hydra-scaler";
             volumes = [
@@ -1002,13 +1048,6 @@ let
                 };
               }
               {
-                name = "postgres";
-                secret = {
-                  secretName = pgSecretWorker;
-                  defaultMode = 288;
-                };
-              }
-              {
                 name = "tmp";
                 emptyDir = { };
               }
@@ -1027,11 +1066,7 @@ let
                     mountPath = "/run/hydra/scaler";
                     readOnly = true;
                   }
-                  {
-                    name = "postgres";
-                    mountPath = pgDir;
-                    readOnly = true;
-                  }
+                  pgMount
                   {
                     name = "tmp";
                     mountPath = "/tmp";
@@ -1048,20 +1083,12 @@ let
           name = coordinatorName;
           replicas = 2;
           rolling = true;
-          pod = mkPod {
-            nonRoot = true;
+          pod = dbPod pgSecretControl {
             spreadLabel = labels coordinatorName;
             volumes = [
               {
                 name = "config";
                 configMap.name = coordCm.name;
-              }
-              {
-                name = "postgres";
-                secret = {
-                  secretName = pgSecretControl;
-                  defaultMode = 288;
-                };
               }
               {
                 name = "tmp";
@@ -1093,22 +1120,15 @@ let
         gwCm.object
         (mkDep {
           name = gatewayName;
+          podAnnotations."hydra.io/registration" = "registration-v2";
           replicas = 2;
           rolling = true;
-          pod = mkPod {
-            nonRoot = true;
+          pod = dbPod pgSecretControl {
             spreadLabel = labels gatewayName;
             volumes = [
               {
                 name = "config";
                 configMap.name = gwCm.name;
-              }
-              {
-                name = "postgres";
-                secret = {
-                  secretName = pgSecretControl;
-                  defaultMode = 288;
-                };
               }
               {
                 name = "tmp";

@@ -1,0 +1,212 @@
+# Testing Hydra examples
+
+Run from the repository root with Bash and Nix flakes. These commands use local fixtures and **do not require an AWS deployment**. Use a clean, private environment without live credentials. Mocked providers may still require downloading tools and plugins. Keep tests separate from operator state. [WIP](../WIP.md) records the last full run and what's unverified; this guide explains what to run and what constitutes a pass.
+
+- [Start locally](#start-locally) · [PostgreSQL and protocol checks](#postgresql-and-protocol-checks) · [Fleet drills](#fleet-drills)
+- [Candidate diagnostics](#recovery-diagnostics) · [Listener and gateway probes](#packaged-candidate-probes) · [Shared budget](#shared-budget-trial) · [Exact evaluator removal](#exact-evaluator-removal)
+
+## Start locally
+
+Use x86_64 Linux. The full suite requires KVM, sufficient disk and memory, and a builder that permits `kvm`. Run **one VM suite at a time**, not alongside another build or memory-heavy work. `--max-jobs 1` serializes Nix builds, not the guests inside a test. `--cores 1` doesn't limit their virtual CPUs. For cached inputs add `--offline --builders '' --no-write-lock-file` to build commands. An unavailable input is not a test result.
+
+```sh
+# Mocked OpenTofu tests, validation, TFLint and EC2 inventory/installer checks
+nix run .#test-terraform
+# Selected non-VM checks, without starting the full suite
+nix build --no-link -L --max-jobs 1 --cores 1 \
+  .#checks.x86_64-linux.{apps-shellcheck,ec2-config,distributed-ec2,lambda-trigger,static-operator,listener-retirement}
+# Full standard checks, including the standard VM rows below
+nix flake check --max-jobs 1 --cores 1 --no-write-lock-file -L
+```
+
+`nix fmt` **writes** formatted files. Use the `treefmt`, `terraform-lint` and `nix-lint` checks for verification. [The flake](../flake.nix) distinguishes `checks.x86_64-linux` from opt-in packages. Building the checks alone doesn't run every package or the candidate experiments.
+
+For release evidence record the input revision and local differences, lock file, command, machine resources, exit status, exact derivation and registered output. A cached result can be valid for identical inputs but isn't a fresh run. For example, after a successful check:
+
+```sh
+target=.#checks.x86_64-linux.shared-evaluation
+drv=$(nix eval --offline --no-write-lock-file --raw "$target.drvPath") || exit 1
+result=$(nix build --offline --no-write-lock-file --no-link --print-out-paths "$target") || exit 1
+nix-store --check-validity "$result" && test "$(nix-store -q --deriver "$result")" = "$drv" || exit 1
+nix log "$drv"                       # where the build log is retained
+```
+
+### Configuration and controller checks
+
+- [Mocked plan driver](../nix/apps.nix): both EC2 roots, the shared EC2 module and EKS. [EC2 cross-check](../tests/ec2/plan.nix) substitutes distinct synthetic instance and disk IDs for repeated mock values. It evaluates complete NixOS derivations for the fresh 9/12-host and compact 8/11-host layouts, checks addresses, firewall, service selection and proxy syntax on controllers and workers, and checks refusal by the wrong installer. Evaluation does not build, import or boot an AMI.
+- `distributed-ec2` and `lambda-trigger`: [HTTP framing, canary, queue replay, power and installer controls](../tests/ec2/test_distributed.py), [real spare child processes with controlled observations](../tests/ec2/test_service_pool.py) and [batch handling](../examples/managed-ec2/lambda/test_trigger.py). `static-checkpoints` and `static-operator` cover interrupted provisioning and missing, incompatible or regressed evidence. `capacity-election` uses separate PostgreSQL sessions, privileges, owner loss, stale versions, rollback and heartbeat checks.
+- `eks-fleet-config` checks the rendered legacy and fresh fleets, resource budgets and invalid rosters. `eks-fleet-credentials` exercises actual bootstrap SQL over TLS/SCRAM, login repair and private service files. The operator tests with simulated OpenTofu and cluster replies check immutable keys, UIDs and refused submissions; they aren't a hosted install.
+- `ec2-termination` uses [botocore stubs](../tests/ec2/test_termination.py). `ec2-lifecycle` is an [in-memory model](../tests/ec2/test_lifecycle.py), not an ASG. `ec2-actuator` feeds [real queue projections](../tests/fleet/queue_snapshot.py) into a [separate PostgreSQL election lab](../tests/ec2/elected.py). The provider is [simulated](../tests/ec2/simulated_provider.py). Require a version and owner check, a durable named intent, unchanged survivors across groups, and positive termination, not group absence. Check delayed arrival, takeover and lost replies. A model ticket is not an AWS idempotency key.
+
+## PostgreSQL and protocol checks
+
+Use fresh fixture databases. These tests use real Hydra clients and PostgreSQL, but several deliberately control reports or worker results. They check routing and accounting, not necessarily builds. Every ordinary Nix target is expected to **pass**: a refusal test must match the intended error and verify unchanged state, not fail the build on purpose.
+
+```sh
+nix build --no-link -L --max-jobs 1 --cores 1 \
+  .#checks.x86_64-linux.{eks-fleet-postgres,eks-fleet-postgres-load,shared-evaluation,evaluator-outage-safety} \
+  .#checks.x86_64-linux.{evaluator-transition,evaluator-transition-legacy,registration-guard,descriptor-wire} \
+  .#checks.x86_64-linux.{claim-fence,fallback-race,historical-reads,reverse-succession,reverse-capacity-control,late-evaluator} \
+  .#checks.x86_64-linux.roster-{cold,retry,held,held-zero,revisit,revisit-zero}
+```
+
+| Question | What to require |
+| --- | --- |
+| Does installation correspond to live state? | [PostgreSQL fixture](../examples/eks-fleet/test.nix): setup, attach, ordered roster and successor policies, private TLS logins, gateway, scheduling and issuer authentication. A rescued assignment reaches `missing successful grouped realization receipt` because there's no execution here. The load variant has ten requests, eight slots and a simulated Kubernetes API. |
+| Can unrelated jobsets share listeners? | [Shared evaluation](../tests/fleet/shared_evaluation.py): two source profiles, one primary, recovery through the same second journal after a replayable prefix, both transfers authenticated, original charges explicitly retired, fresh work on the returning primary and exact replay. Include uneven demand: the **separate-limits control** on the pin must queue A's fifth request while B can start. |
+| What happens without a replayable prefix? | [Outage safety](../tests/fleet/outage.py): compare absence before Start, death after selection and death after Begin but before the first report. Preserve registrations and child identity, original attempts and any unresolved charges. A passing containment test **does not** mean terminal progress. [Historical reads](../tests/fleet/historical.py) compare pending and terminal states while journals disappear and return. |
+| Can a different registration stream take over? | [Transition](../tests/fleet/transition.py): each incompatible v2 visit to v1 must return `P0001: missing bound scheduler roster`, once per lane, with old evidence and cursors unchanged. Original clients then finish release and delivery checks. Neither a timeout nor unexpected acceptance passes. `registration-guard` and `descriptor-wire` also check bindings and the Boolean `requiresAuthority`. For archive checks use the [history test commands](history-upgrade.md#reproduce-the-local-check). |
+| Can a claimant race retirement? | [Entry](../tests/fleet/entry.py) and [fallback](../tests/fleet/fallback.py): another transaction claims or occupies the replacement after preflight. The writer must preserve a live launch; with replacement required it must leave an unused grant intact if no replacement fits. Only a separate controlled journal fence permits the claimed-loss case. |
+| Can the roster grow? | [Expansion](../tests/fleet/migration.py): four to eight placements on a **predeclared** resource set. Require old children and held operations intact, one-shot and continuous revisits still transferring, both layout variants and retry controls. `roster-expansion` isn't authorization to resize a deployed root. |
+
+### Additional comparisons
+
+Run groups separately as needed. These are package names; some are also standard checks.
+
+```sh
+nix build --no-link -L --max-jobs 1 .#evaluator-{accounting,exhaustion,headroom-control,auto-repair,auto-settle,interleaved}
+nix build --no-link -L --max-jobs 1 .#evaluator-{prestart,repair-only,upgrade} .#parallel-{transfer,mismatch,unmatched,conflict}
+nix build --no-link -L --max-jobs 1 .#checkpoint-{registration,report} .#checkpoint-poll-{registration,report,unavailable}
+nix build --no-link -L --max-jobs 1 .#scheduler-stop .#charged-stop .#postgres-linkage .#roster-{before-install,native-refusal}
+```
+
+- [Evaluator release](../tests/fleet/release.py) and [headroom](../tests/fleet/exhaustion.py): reverse the source, retain previous charges, distinguish a fifth unit from retirement and require first-visit success even if older holds remain. Check late/conflicting reports. [Deterministic parallel replay](../tests/fleet/parallel_journal.py) compares the exact prefix, matching and missing selected outputs. The within-v1 [upgrade probe](../tests/fleet/upgrade.py) uses a test-only schema adapter, not an approved rollout.
+- [Checkpoint races](../tests/fleet/checkpoint.py): two reconcilers visit the same work. A failed visit can coexist with one correct transfer by the peer. Verify one child, exact cursor advancement and preserved grants. Distinguish `--poll-roster` verifying the committed child from `--visit-roster` reporting failure. A blocked verification read must retain the original failure classification.
+- [Scheduler shutdown](../tests/fleet/scheduler_stop.py): compare TERM to the main process versus the entire group during an idle wait and blocked SQL pass, both with and without charged work. Keep backend activity and transaction evidence. `postgres-linkage` checks runtime linkage; test TLS/SCRAM with the actual service files as well.
+
+For performance investigations use the [scheduler driver](../tests/fleet/scheduler_profile.py). Compare same-demand and variable-roster cases separately from heavy contention. Keep per-pass timings, database activity, proposal, grants and stderr. The singleton case tests protocol support, not the deployment minimum.
+
+```sh
+nix build --no-link -L --max-jobs 1 --cores 1 \
+  .#scheduler-profile-{cli,pilot,1,2,4,8,16,32,one-lane,demand,held,busy,native,recovery}
+nix build --no-link -L --max-jobs 1 --cores 1 .#scheduler-profile-pair
+```
+
+## Fleet drills
+
+**One command at a time.** The first four below are standard checks; the rest are separate packages. The table describes previously exercised local scenarios and the evidence to demand on rerun, not test results for every new checkout. Guest RAM excludes host, QEMU, Nix and filesystem overhead. Check the [systemd](../tests/systemd-fleet/default.nix) and [K3s](../examples/eks-fleet/k3s-test.nix) definitions before scheduling. In particular the eleven-guest run alone configures 58 GiB and 34 vCPUs.
+
+| Command after `nix build --no-link -L --max-jobs 1` | Guests | Main boundary |
+| --- | ---: | --- |
+| `.#checks.x86_64-linux.builder-cache` | 1 | Fixed EC2 builder-side cache publisher, not native grouped publication |
+| `.#checks.x86_64-linux.grouped-patroni` | 6 | Journal provisioning and SQL over synchronous promotion, three members and three clients |
+| `.#checks.x86_64-linux.systemd-fleet` | 9 | Paired two-controller restore, real builds, operator and disk loss |
+| `.#checks.x86_64-linux.eks-fleet-k3s` | 5 | Fixed service profile, paired routing, claims, joins and evaluator succession |
+| `.#systemd-fleet-peer-loss` | 9 | Opposite controller, unclaimed delay, test-only named decrease |
+| `.#systemd-fleet-patroni` | 12 | Crash the writer during concurrent builds |
+| `.#systemd-fleet-patroni-boundaries` | 12 | Five writer transitions across registration, placement, publication and evaluation |
+| `.#systemd-fleet-capacity` | 13 | Shared routing, actual worker power cycles, automatic supervisor takeover, simulated EC2/SSM |
+| `.#eks-fleet-k3s-controls` | 3 | Shared routing, real metrics and service-node loss, no builds |
+| `.#eks-fleet-k3s-load` | 11 | Eight parallel builds, two waiting requests, interruption and a separate no-show |
+
+### Systemd restore and worker loss
+
+The [driver](../tests/systemd-fleet/driver.py) uses PostgreSQL 18 with TLS/SCRAM, Garage S3, two controllers, two PostgreSQL evaluators, two independent workers, a diskless operator and a separate cold receiver. It pins direct SSH identities and supplies disposable credentials. Keep preparation and recovery distinct:
+
+1. Reject stale credentials and incomplete checkpoints **before** any host transfer. Recover dropped journal, setup and roster replies only through the original matching evidence. Require unchanged active reinstall and reboot. Prove positive elected worker admission, refusal of stale invocations and continued work through either controller.
+2. Hold two independent builds, partition one route, deny publication and lose the controllers and operator. Do not release on silence. Restore controllers from an independent backup, restore write access and require original requests to finish. The [queue redelivery model](../tests/systemd-fleet/driver.py) discards a mixed Lambda response, checks exact retries and conflicts and simulates redrive. The legacy handler targets a fixture lane; the grouped handler is tested separately below. Neither is hosted SQS.
+3. Confirm QEMU exit before operator-directed loss recovery. Check the **next** assignment, rejected late completion, diskless restart with a new invocation, original evaluator takeover after one unrelated report, and signed recovery without the worker or signer. The [full restore](../tests/systemd-fleet/restore.py) then discards all role disks, receiver and operator, **not** the databases or Garage. Reject same-history rollback and worker activation. Four original runs must remain recoverable.
+4. In the peer variant check a [delayed unused grant](../tests/systemd-fleet/unused.py) and a fifth run. The [named decrease](../tests/systemd-fleet/scale_in.py) uses real routes and QEMU exit with a **fake** provider. Check positive admission plus a closed gate, no competing charge, a matching terminated target, unchanged survivors, a new controller epoch and no duplicate command. The model cannot authorize a real scale-in.
+
+### Managed worker capacity
+
+The [power drill](../tests/systemd-fleet/capacity.py) boots the services in advance; it uses the packaged installer from credentials through grants, admission, tracking and canary. The application owners install observer views after disabling the bootstrap login. Check raw access denial, a real database forward, two simultaneous claims, gated queue replay, refusal of a foreign history and delayed SSM without a repeated start. Preserve both the Nix database **and files** across worker shutdown (`writableStoreUseTmpfs = false`); verify hashes after reboot.
+
+With a zero warm floor, require two workers → zero → two → zero. Observe the spare controller's processes under demand and peer loss, not just its gateway. Keep a controller and one listener per journal down. The evaluator loss is **after** selection and release, not an interrupted producer. Accept new work on the survivor. Lose the elected supervisor after a provider request was accepted but before acknowledgement. Require the same standby process to observe the original start, admit a fresh invocation, finish the work, settle and return to zero without reissuing the request. Verify all six initial attempts used the primary journal. Three cold receiver boots must confirm six assignment receipts for two distinct outputs. This tests actual power cycles and builds, not AMI rollout, real EC2 identity or RDS failover.
+
+### Writer loss
+
+[Grouped Patroni](../tests/ec2/patroni.py) distinguishes `remote_apply` from `synchronous_commit=on`. Pause replay, require the readiness and promotion guards to refuse, resume and confirm catch-up. Verify both protected journal identities after promotion and read-only rejoin. Compare idle locks after losing a client proxy with and without server-side TCP probes.
+
+The two [application drills](../tests/systemd-fleet/promotion.py) use the same three-member database cluster, independent operator and receiver routes, and real builds. Check active charges and report bytes across a writer crash. At the five boundaries distinguish a commit waiting for synchronous replication from a blocked insert. Test committed registration, placement before claim, denied publication and evaluator interruption. Rejoin each old writer before the next loss. Check rejected untrusted transitive input, no launch before the missing archive returns, discarded successful Garage replies, exact replay, one release per obligation and four independently recovered signed outputs. These tests do not establish exactly-once physical publication or promotion past an incomplete WAL tail.
+
+### Kubernetes services and execution
+
+- [Three guests](../examples/eks-fleet/k3s-controls.py): real metrics-server, five HPAs and external staging. Require `SuccessfulRescale` events with original Pods preserved, rejection of a changed evaluator template and normal eviction after crashing the second service node. All six service roles must return on the survivor. The planner grows from two to three and returns to two after stabilization; the primary listener pool stays at three. Submit both jobsets, verify delivery on the primary with no recovery attempts. No builder or active producer was lost. This is not API-server or EKS add-on failover.
+- [Five guests](../examples/eks-fleet/claim-race.py): fixed services, paired routing, built-in staging, two cold worker Deployments. Require both requests for a replica in one observation within 120 seconds. Keep `Activation +` and the sequential ledger observations if delayed. Race the actual operator against a late live claim. Preserve that launch. Inject a separate controlled journal fence, verify original container/cgroup exit and reject a wrong UID. Contrast a whole-action join and release before new placement. Roll coordinators on one service node. Require four recovered registrations, including a successor.
+- [Eleven guests](../examples/eks-fleet/k3s-load.py): fixed, paired fleet with [external HTTPS staging](../tests/fleet/external-staging.nix). Replace both scaler Pods; correlate eight running build processes with claims and leave two waiting. Terminate one claimed Pod, replan without a fallback, then place the released request with its verified original UID. Recover ten paths after scale-to-zero. On the surviving service node add a separate unscheduled eleventh job. Retire its unused grant, allow the original Pod to arrive late and require only the replacement to fetch the signed inputs and launch. Verify eleven outputs across thirteen assignments. Nodes already exist: no test of Spot supply or EC2 scale-out.
+
+For both build drills check [signed artifacts](../tests/fleet/artifacts.py), native results, winner and assignment-specific reference, not only Pod or queue counts. `GET` failures under publication and simultaneous activation delays are [separate investigations](upstream.md#other-issues). Never resubmit a trigger to make the test progress. Do not publish mutable test sources as deployment images.
+
+For the fixed service profiles, the [budget check](../examples/eks-fleet/service-budget.py) compares node allocatable resources and measured Pod requests, including init containers. The submitter reserves the unused share of the overhead allowance. Require the initial evaluators on separate zones, record which one moves, roll coordinators on the survivor and verify new submissions there. This tests placement, not actual EKS overhead.
+
+## Recovery diagnostics
+
+Use these **local candidate experiments**, not production databases, for the [Hydra handoff](upstream.md). The commands here and below assume x86_64 Linux, a trusted local Git clone at `../hydra`, the named commits, cached inputs and a private temporary directory. Don't substitute a checkout, edit a lock or deploy a candidate. Review the source anchors and expected observations before porting a diagnostic to another revision. A test pinned to a historical commit always tests that commit.
+
+Run the [Python diagnostic](../tests/upstream-recovery/diagnose.py) as a non-root user with Python 3, Git, Bash, Nix and PostgreSQL 18 binaries on `PATH`. Put `chmod`, `cp` and `sleep` in the same coreutils bin directory. The runner checks the registered `hydra-lean-runtime.productionLibrary` deriver offline; build those libraries separately first. Cross-version H14 requires `04b6476b6` as well as the selected revision. The runner uses `git show`, a disposable socket-only PostgreSQL cluster and, for H14, ephemeral loopback RouteCheck listeners.
+
+```sh
+umask 077
+python3 -I -B tests/upstream-recovery/diagnose.py ../hydra h12 --revision b01985aee
+python3 -I -B tests/upstream-recovery/diagnose.py ../hydra all --revision b01985aee
+python3 -I -B tests/upstream-recovery/diagnose.py ../hydra all --revision 6ba895d11
+python3 -I -B tests/upstream-recovery/diagnose.py ../hydra all  # historical 04b6476b6 cases
+python3 -I -B tests/upstream-recovery/draft_sql.py ../hydra  # SQL only, no Nix or Lean
+```
+
+`all` means H12–H14 **in this runner only**. Use `h12`, `h13` or `h14` to isolate a case. Nonzero means a broken probe or control. **Zero means observations completed, not that recovery was safe.** Read every `BLOCKER` line, retain stdout and stderr, and compare these invariants:
+
+- **H12:** [interrupt](../tests/upstream-recovery/interrupt.lean.inc) after resolving or releasing on real PostgreSQL ledgers with in-memory reports. Compare to uninterrupted delivery. [Sealed pages](../tests/upstream-recovery/pages.lean.inc) use two 129-report attempts in the same real journal, only the last report matching. Lose the return after the first page commits. Compare cursor, parent, charges and full child binding after one and twelve visits. This doesn't kill a producer.
+- **H12 drain:** [pending Start](../tests/upstream-recovery/pending.lean.inc) pauses before producer registration. Require one pending, none active, no receipt and no later Start. Resume and replay an existing Begin without a launch. [Detached capture](../tests/upstream-recovery/detached.lean.inc) uses a shell manager and an independent process. Drain and replace the listener after one report. Require stable receipts, a readable prefix, no duplicate Start and completion by the **original** producer owner. This is not systemd cgroup isolation.
+- **H13:** [after receipt](../tests/upstream-recovery/redirect.py), change service resolution, not config bytes. Require twelve precise refusals, identical replies after restoration and eight unchanged database dumps. For [partial setup and attachment](../tests/upstream-recovery/partial.py), disposable event triggers interrupt creation of a source precommit or history table without editing Hydra rows. Compare normal resumption, redirect, partial history and offline journal. Inspect persisted receipts as well as exit codes. The extended cases include copied history and the same database name with a different OID.
+- **H14:** [replay](../tests/upstream-recovery/replay.lean.inc) two unused holds with synthetic termination evidence, retry immediately, change the proof and retry with an idle and busy replacement. [Handover](../tests/upstream-recovery/cutover.py) compares a same-version restart with `04b6476b6` → candidate. Separate fleets for each trial; no early replay in process two. Check the original request, generation and operation for 301 and 302, replacement identity, migration, inconsistent proof refusal and unchanged operation 303. This is not provider truth or claimed-launch recovery.
+- **SQL only:** [extracted SQL](../tests/upstream-recovery/draft_sql.py) checks hashes, keeps an earlier unqualified join as a negative control and compares the recovery transactions on a minimal schema. It doesn't test registration or election.
+
+## Packaged candidate probes
+
+Unlike the Python runner, this builds the [PostgreSQL fixture](../examples/eks-fleet/test.nix). Select **one** experiment per build. Leave `sharedEvaluation = true;` in each. The `--impure` expression reads local paths; use only trusted inputs.
+
+```sh
+nix build --offline --builders '' --max-jobs 1 --cores 1 --no-write-lock-file \
+  --no-link -L --impure --expr '
+  let
+    rev = "6ba895d11954886390c43de3124fd38a3cda3b38";
+    hydra = builtins.getFlake "git+file://${toString ../hydra}?rev=${rev}";
+  in assert hydra.rev == rev; import ./examples/eks-fleet/test.nix {
+    inherit hydra;
+    pkgs = hydra.inputs.nixpkgs.legacyPackages.x86_64-linux;
+    sharedEvaluation = true;
+    listenerDrain = true;
+  }'
+```
+
+- **[In-flight drain](../tests/upstream-recovery/drain.py)** as written: block the producer's `RowExclusiveLock` with `SHARE` on the attempts table. Require a busy response during capture and an identical receipt on retry after seal. Stop that process and replace it on the same endpoint. The stale drain must fail without fencing the replacement. Only reconciliation releases the original grant and registers the child. No successor, changed replay or Nix build.
+- **[Two gateways](../tests/upstream-recovery/gateways.py):** replace `listenerDrain = true;` with `gatewayLookup = true;`. For the later candidate set `rev = "b01985aeeb1ff326180a1b4903f48b1940a42fae";`. Drop the trigger reply, witness commit independently and kill the first gateway. Recover `(epoch, runId)` using `POST /api/v1/jobsets/demo/a/trigger/lookup` through the survivor. Require isolation across lanes with the same ID, intervening work, restart, exact replay and refusal of conflicts. With the primary listener down after settlement, all six reads (three handles through two gateways) must explicitly use terminal-ledger fallback. On return require all six without fallback and no changed evidence. This is the internal API, not a new ALB route.
+
+## Shared budget trial
+
+**Separate-limits control:** on this older revision, verify A's fifth request waits while B can start. The override affects only this build.
+
+```sh
+repo=$(realpath ../hydra)
+nix build --offline --builders '' --max-jobs 1 --cores 1 --no-link -L --no-write-lock-file \
+  --override-input hydra "git+file://$repo?rev=6ba895d11954886390c43de3124fd38a3cda3b38" \
+  .#checks.x86_64-linux.shared-evaluation
+```
+
+**Shared trial:** in the [packaged command](#packaged-candidate-probes) set `rev = "b01985aeeb1ff326180a1b4903f48b1940a42fae";` and replace `listenerDrain = true;` with `budgetTrial = "hosts";`, then separately `budgetTrial = "pods";`. The [overlay](../tests/upstream-recovery/budget-renderer.nix) provides eight units of local headroom each, **one** eight-unit group budget and no lane cap. Hosts use elected non-cold reservation, Pods cold reservation. Neither launches an EC2 or Kubernetes fleet.
+
+The [trial](../tests/upstream-recovery/budget.py) checks both receipts and passes the unmodified queue to the cold receiver for an unknown trigger. Rejection **before lookup** is a compatibility blocker, not successful refusal. Check five A starts with B idle, two B starts, concurrent contention for the final unit, then delivery of the ninth after release. Compare each registry and ledger to group observations, including release and replay. No real build or cache read. See [H15](upstream.md#h15-shared-admission) for additional controls **not** covered by this trial.
+
+## Exact evaluator removal
+
+The first command runs local refusal controls, also packaged as `listener-retirement`. It doesn't invoke Hydra. The second builds the candidate-only [one-guest experiment](../tests/upstream-recovery/scale-in/default.nix) with KVM. It uses real PostgreSQL, K3s, containerd, systemd, HAProxy, [gRPC](../tests/upstream-recovery/scale-in/Client.lean), gateway, reconciler and ledger, but controlled producers. The old single-proxy result on `6ba895d11` doesn't cover the new three-proxy fixture, even if you select the older library.
+
+```sh
+PYTHONPATH=modules/evaluator-surge:modules/ec2 \
+  python3 -B -m unittest discover -s tests/upstream-recovery/scale-in
+nix build --offline --builders '' --max-jobs 1 --cores 1 --no-write-lock-file \
+  --no-link -L --impure --expr '
+  let
+    rev = "b01985aeeb1ff326180a1b4903f48b1940a42fae";
+    hydra = builtins.getFlake "git+file://${toString ../hydra}?rev=${rev}";
+  in assert hydra.rev == rev; import ./tests/upstream-recovery/scale-in { inherit hydra; }'
+```
+
+Use a dedicated namespace and one owner. No sidecars, concurrent template changes, detached producers, auto-restart or other writers. The [controllers](../modules/evaluator-surge/) are experimental. No ordinary HPA reduction, existing EC2 evaluator unit or host termination is authorized.
+
+1. **[Kubernetes](../tests/upstream-recovery/scale-in/exercise.py):** two baseline listeners and one separately selected `restartPolicy: Never` Pod. Busy floor grows; quiet floor initiates withdrawal, not deletion. The test uses zero quiet interval. Remove the target from routing, wait for both baseline endpoints, use Pod exec to run `--drain-listener` over loopback with `--expected-instance` and confirm the [receipt](../modules/evaluator-surge/listener_drain.py) again live. Delete by UID **and** resource version. Discard successful replies to create, withdrawal, busy drain, receipt persistence and delete; recover by observation. Verify original baseline PIDs, seven direct attempts, byte-identical replay and process/container exit. On a second cycle reject stale identities even with the same name.
+2. **[Charged request](../tests/upstream-recovery/scale-in/charged.py):** one extra gateway evaluation starts on the surge Pod. After Begin, both Services must point only to the baseline before drain. Hold direct attempt 3 after a report and managed invocation 101 before its first. Refuse fresh Starts while a peer serves work. Finishing 3 alone must not permit removal. Finish 101, remove exactly that Pod, verify the charge remains with no child and replay through both survivors. Only then reconcile, require one release and one [matching child](../tests/fleet/settlement.py), and repeat historical checks after another cycle. No child execution.
+3. **[Systemd](../tests/upstream-recovery/scale-in/service_trial.py):** dedicated non-restarting unit with in-process producer. Verify invocation, PID, configuration, cgroup, exclusive socket owner and exact listener receipt, then signal via pidfd. Reject a shared port or wrong PID. This is not `systemctl stop` of a reusable name.
+4. **[Three proxies](../tests/upstream-recovery/scale-in/proxy_trial.py):** on one guest, restart the controller after mutations, discard nine successful replies, stop one proxy during withdrawal and restore a route after receipt persistence. Wait on any unreachable proxy, check the floor and withdraw every route before draining, reconfirm all routes before removal and replay on survivors. Never repeat an uncertain start with no matching process. The [local lock](../tests/upstream-recovery/scale-in/test_local_pool.py) is not distributed ownership.

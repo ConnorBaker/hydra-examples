@@ -20,13 +20,13 @@ resource "aws_lb" "hydra" {
 
 resource "aws_lb_target_group" "hydra" {
   name        = var.name
-  port        = 8080
+  port        = var.gateway_port
   protocol    = "HTTP"
   target_type = "instance"
   vpc_id      = var.vpc_id
 
   health_check {
-    path    = "/api/v1/jobsets"
+    path    = var.health_path
     matcher = "200"
   }
 }
