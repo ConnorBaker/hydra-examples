@@ -4,7 +4,7 @@ Choose how to run [Hydra](https://github.com/ConnorBaker/hydra/tree/vibe-coding/
 
 **Local integration evidence, not production certification.** The tests use real Hydra services, PostgreSQL, NixOS VMs and K3s. They do not establish hosted AWS behavior or recovery from the permanent loss of any arbitrary machine. Live provisioning and failure drills require separate approval and incur costs.
 
-[Architecture](docs/architecture.md) · [Local testing](docs/testing.md) · [WIP](WIP.md) · [Hydra maintainer handoff](docs/upstream.md)
+[Architecture](docs/architecture.md) · [Local testing](docs/testing.md) · [Development plan](WIP.md) · [Hydra maintainer handoff](docs/upstream.md)
 
 ## Choose an example
 

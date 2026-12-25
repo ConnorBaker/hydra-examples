@@ -17,6 +17,12 @@ Suppose a client asks `demo/b` to build `ci.job` and loses its connection during
 
 The two demo jobsets can produce the same outputs on many runs. Six receipts may describe six legitimate assignments but only two distinct paths. Conversely, a valid signature on one path says nothing about which request won.
 
+## What the platforms share
+
+The [EKS adapter](../examples/eks-fleet/config.nix) and [grouped EC2 inventory](../modules/ec2/inventory.nix) both import [the same fleet model](../modules/hydra/default.nix). It defines placement, evaluation routing, setup and attachment, worker and recovery configuration and [installation checks](../modules/hydra/installation.nix). For example, the model selects the fields that bind B to A. The [EKS bootstrap helper](../examples/eks-fleet/image.nix) resolves those paths against A's actual receipt because it doesn't exist at Nix evaluation time.
+
+The adapters still have different jobs. EKS maps slots to Kubernetes services and Deployment UIDs; EC2 binds them to hosts and systemd invocations. EKS provisions both jobsets in one helper before checking the full installation. [NixOS](../modules/nixos/static-plan.nix) also checks the first setup against live state before attaching B. Sharing the configuration does not imply identical recovery procedures.
+
 ## Where the state lives
 
 The seven databases normally share **one** PostgreSQL HA installation. They are separate authorization and transaction boundaries, not seven independent failure domains. The [bootstrap SQL](../examples/eks-fleet/bootstrap-rds.sql) separates application logins. The [installation validator](../modules/hydra/installation.nix) compares saved receipts, the requested policy and live state. Different stages can commit in different databases, so recovery cannot rely on a single status bit.
