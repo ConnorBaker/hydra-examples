@@ -136,20 +136,39 @@ Use these **local candidate experiments**, not production databases, for the [Hy
 
 Run the [Python diagnostic](../tests/upstream-recovery/diagnose.py) as a non-root user with Python 3, Git, Bash, Nix and PostgreSQL 18 binaries on `PATH`. Put `chmod`, `cp` and `sleep` in the same coreutils bin directory. The runner checks the registered `hydra-lean-runtime.productionLibrary` deriver offline; build those libraries separately first. Cross-version H14 requires `04b6476b6` as well as the selected revision. The runner uses `git show`, a disposable socket-only PostgreSQL cluster and, for H14, ephemeral loopback RouteCheck listeners.
 
+**Reproduce the `d51f7ce16` review.** The checked-in runner only recognizes three earlier revisions. Its four Lean source fixtures were byte-identical at `b01985aee` and `d51f7ce16`. Set the candidate constant in a disposable copy so the extended H13 checks and H14 migration assertions also run. Do not just add a CLI choice: both checks depend on that constant. Run these separately to give each issue a fresh cluster:
+
+```sh
+(
+  set -eo pipefail
+  umask 077
+  probe=$(mktemp -d)
+  trap 'rm -r -- "$probe"' EXIT
+  cp tests/upstream-recovery/*.py tests/upstream-recovery/*.lean.inc "$probe/"
+  old=b01985aeeb1ff326180a1b4903f48b1940a42fae
+  rev=d51f7ce16c86fa9eaac082c60b400a27babf4ace
+  sed -i "s/^GROUP_BUDGET = '$old'$/GROUP_BUDGET = '$rev'/" "$probe/diagnose.py"
+  for case_id in h14 h13 h12; do
+    python3 -I -B "$probe/diagnose.py" ../hydra "$case_id" --revision "${rev:0:9}"
+  done
+)
+```
+
+Check each `Candidate` line for the full SHA. For historical comparisons use the original runner unmodified:
+
 ```sh
 umask 077
-python3 -I -B tests/upstream-recovery/diagnose.py ../hydra h12 --revision b01985aee
 python3 -I -B tests/upstream-recovery/diagnose.py ../hydra all --revision b01985aee
 python3 -I -B tests/upstream-recovery/diagnose.py ../hydra all --revision 6ba895d11
 python3 -I -B tests/upstream-recovery/diagnose.py ../hydra all  # historical 04b6476b6 cases
 python3 -I -B tests/upstream-recovery/draft_sql.py ../hydra  # SQL only, no Nix or Lean
 ```
 
-`all` means H12–H14 **in this runner only**. Use `h12`, `h13` or `h14` to isolate a case. Nonzero means a broken probe or control. **Zero means observations completed, not that recovery was safe.** Read every `BLOCKER` line, retain stdout and stderr, and compare these invariants:
+`all` means H12–H14 **in this runner only**. Use `h12`, `h13` or `h14` to isolate a case. On a nonzero exit, distinguish a failed invariant from a harness or prerequisite error. **Zero means observations completed, not that recovery was safe.** Read every `BLOCKER` line, retain stdout and stderr, and compare these invariants:
 
 - **H12:** [interrupt](../tests/upstream-recovery/interrupt.lean.inc) after resolving or releasing on real PostgreSQL ledgers with in-memory reports. Compare to uninterrupted delivery. [Sealed pages](../tests/upstream-recovery/pages.lean.inc) use two 129-report attempts in the same real journal, only the last report matching. Lose the return after the first page commits. Compare cursor, parent, charges and full child binding after one and twelve visits. This doesn't kill a producer.
 - **H12 drain:** [pending Start](../tests/upstream-recovery/pending.lean.inc) pauses before producer registration. Require one pending, none active, no receipt and no later Start. Resume and replay an existing Begin without a launch. [Detached capture](../tests/upstream-recovery/detached.lean.inc) uses a shell manager and an independent process. Drain and replace the listener after one report. Require stable receipts, a readable prefix, no duplicate Start and completion by the **original** producer owner. This is not systemd cgroup isolation.
-- **H13:** [after receipt](../tests/upstream-recovery/redirect.py), change service resolution, not config bytes. Require twelve precise refusals, identical replies after restoration and eight unchanged database dumps. For [partial setup and attachment](../tests/upstream-recovery/partial.py), disposable event triggers interrupt creation of a source precommit or history table without editing Hydra rows. Compare normal resumption, redirect, partial history and offline journal. Inspect persisted receipts as well as exit codes. The extended cases include copied history and the same database name with a different OID.
+- **H13:** [redirect after receipt](../tests/upstream-recovery/redirect.py) without changing config bytes. Require twelve precise refusals, exact replies after route restoration and eight unchanged dumps. Record the six read-only same-history copy observations separately. [Partial setup and attachment](../tests/upstream-recovery/partial.py) interrupt DDL without editing Hydra rows. Compare ordinary resumption, redirects, missing history and an offline journal. For `a_recreate_src`, `a_recreate_led`, `b_recreate_src` and `b_recreate_led`, preserve the original database under another name, create an empty namesake, confirm the OID changed and retry. The diagnostic currently **expects the unsafe continuation** and prints `H13 BLOCKER` after restoring the original route. For a fix, assert read-only refusal and successful continuation on the original instead. See [H13](upstream.md#h13-installation-and-run-handles).
 - **H14:** [replay](../tests/upstream-recovery/replay.lean.inc) two unused holds with synthetic termination evidence, retry immediately, change the proof and retry with an idle and busy replacement. [Handover](../tests/upstream-recovery/cutover.py) compares a same-version restart with `04b6476b6` → candidate. Separate fleets for each trial; no early replay in process two. Check the original request, generation and operation for 301 and 302, replacement identity, migration, inconsistent proof refusal and unchanged operation 303. This is not provider truth or claimed-launch recovery.
 - **SQL only:** [extracted SQL](../tests/upstream-recovery/draft_sql.py) checks hashes, keeps an earlier unqualified join as a negative control and compares the recovery transactions on a minimal schema. It doesn't test registration or election.
 
@@ -161,7 +180,7 @@ Unlike the Python runner, this builds the [PostgreSQL fixture](../examples/eks-f
 nix build --offline --builders '' --max-jobs 1 --cores 1 --no-write-lock-file \
   --no-link -L --impure --expr '
   let
-    rev = "6ba895d11954886390c43de3124fd38a3cda3b38";
+    rev = "d51f7ce16c86fa9eaac082c60b400a27babf4ace";
     hydra = builtins.getFlake "git+file://${toString ../hydra}?rev=${rev}";
   in assert hydra.rev == rev; import ./examples/eks-fleet/test.nix {
     inherit hydra;
@@ -172,26 +191,60 @@ nix build --offline --builders '' --max-jobs 1 --cores 1 --no-write-lock-file \
 ```
 
 - **[In-flight drain](../tests/upstream-recovery/drain.py)** as written: block the producer's `RowExclusiveLock` with `SHARE` on the attempts table. Require a busy response during capture and an identical receipt on retry after seal. Stop that process and replace it on the same endpoint. The stale drain must fail without fencing the replacement. Only reconciliation releases the original grant and registers the child. No successor, changed replay or Nix build.
-- **[Two gateways](../tests/upstream-recovery/gateways.py):** replace `listenerDrain = true;` with `gatewayLookup = true;`. For the later candidate set `rev = "b01985aeeb1ff326180a1b4903f48b1940a42fae";`. Drop the trigger reply, witness commit independently and kill the first gateway. Recover `(epoch, runId)` using `POST /api/v1/jobsets/demo/a/trigger/lookup` through the survivor. Require isolation across lanes with the same ID, intervening work, restart, exact replay and refusal of conflicts. With the primary listener down after settlement, all six reads (three handles through two gateways) must explicitly use terminal-ledger fallback. On return require all six without fallback and no changed evidence. This is the internal API, not a new ALB route.
+- **[Two gateways](../tests/upstream-recovery/gateways.py):** replace `listenerDrain = true;` with `gatewayLookup = true;`. Drop the trigger reply, witness commit independently and kill the first gateway. Recover `(epoch, runId)` using `POST /api/v1/jobsets/demo/a/trigger/lookup` through the survivor. Require isolation across lanes with the same ID, intervening work, restart, exact replay and refusal of conflicts. With the primary listener down after settlement, all six reads (three handles through two gateways) must explicitly use terminal-ledger fallback. On return require all six without fallback and no changed evidence. This is the internal API, not a new ALB route.
 
 ## Shared budget trial
 
-**Separate-limits control:** on this older revision, verify A's fifth request waits while B can start. The override affects only this build.
+Use the [packaged command](#packaged-candidate-probes) with the same revision and `sharedEvaluation = true;`. Change **only** the `listenerDrain = true;` line, one build at a time:
 
-```sh
-repo=$(realpath ../hydra)
-nix build --offline --builders '' --max-jobs 1 --cores 1 --no-link -L --no-write-lock-file \
-  --override-input hydra "git+file://$repo?rev=6ba895d11954886390c43de3124fd38a3cda3b38" \
-  .#checks.x86_64-linux.shared-evaluation
+| Replacement | What it exercises |
+| --- | --- |
+| Delete the line | [Separate limits](../tests/fleet/shared_evaluation.py): four units per ledger. A's fifth waits, B starts, then all six deliver and replay. |
+| `budgetTrial = "hosts";` | Elected reconciliation without cold reservation. |
+| `budgetTrial = "pods";` | Cold reservation with election. |
+
+The [trial overlay](../tests/upstream-recovery/budget-renderer.nix) gives each lane eight local units, **one** eight-unit pool and no per-lane cap. The [driver](../tests/upstream-recovery/budget.py) checks receipt bindings and calls the issuer before submitting work. Look for `H15: BLOCKER` **before** the timeout. On `d51f7ce16` both modes stopped at `fill('b', {1001, 1002})`, before contention for the last unit. Neither launches a fleet, builds a child or reads a cache.
+
+### Isolate the H15 failures
+
+These follow-ups used **private fixture variants**, not extra flags in the checked-in driver. Use a clean copy of `hydra-examples` for each variant, keeping `../hydra` pointed at the same trusted clone. Do not edit Hydra or the queue emitted by setup.
+
+**Roster and backlog.** In the copy of [budget.py](../tests/upstream-recovery/budget.py), replace everything from `jobs = submit('a', 1, 6)` to the end of `group_budget` with this body. Run the `hosts` trial with `n = 2`, then `3`, then `4` in fresh groups. Submit all requests before any visit, keep producers blocked after one unrelated report and leave B idle. Each visit starts a new reconciler process.
+
+```python
+    n = 2
+    jobs = submit('a', 1, n + 1)
+    for i in range(12 * n):
+        reply = visit('a').splitlines()[0]
+        assert reply == f'invocation {i % n + 1} advanced', reply
+        turn = read_rows('ledger_a', """SELECT t.revision, r.revision,
+            (convert_from(r.marker,'UTF8')::json->>1)::json->>'nextSource'
+            FROM hydra_resource_reserved.trigger_cursor t,
+                 hydra_resource_reserved.registration_cursor r""")
+        print(reply, turn.strip(), sorted(local('a')), flush=True)
+    held = local('a')
+    wait_for(lambda: prefixes() == held, 'missing producer prefix', seconds=8)
+    check(dict(a=held, b=set()), dict(a=n-len(held), b=0))
+    for lane in 'ab':
+        print(lane, [(r['jobset'], r['queuedRegistrations'])
+                     for r in inspect(lane)['enrolledLanes']], flush=True)
+    assert held == set(range(1, n + 1)), held
 ```
 
-**Shared trial:** in the [packaged command](#packaged-candidate-probes) set `rev = "b01985aeeb1ff326180a1b4903f48b1940a42fae";` and replace `listenerDrain = true;` with `budgetTrial = "hosts";`, then separately `budgetTrial = "pods";`. The [overlay](../tests/upstream-recovery/budget-renderer.nix) provides eight units of local headroom each, **one** eight-unit group budget and no lane cap. Hosts use elected non-cold reservation, Pods cold reservation. Neither launches an EC2 or Kubernetes fleet.
+The last assertion is the **required outcome**, not the observed one. Record both cursor revisions, next source, actual Starts and both views of A's backlog. Compare the [observed matrix](upstream.md#h15-shared-admission); a moving cursor alone isn't progress.
 
-The [trial](../tests/upstream-recovery/budget.py) checks both receipts and passes the unmodified queue to the cold receiver for an unknown trigger. Rejection **before lookup** is a compatibility blocker, not successful refusal. Check five A starts with B idle, two B starts, concurrent contention for the final unit, then delivery of the ninth after release. Compare each registry and ledger to group observations, including release and replay. No real build or cache read. See [H15](upstream.md#h15-shared-admission) for additional controls **not** covered by this trial.
+**Matched control.** Keep the eight-unit local limits and elected host settings. Omit the overlay's group policy at setup and attachment; replace group-specific receipt expectations with a check that the field is absent. Skip group-only `inspect` and `check` calls, not the local holds, journal or final assertion. Repeat with two and four. This differs from the four-unit separate-limits control above.
+
+**Receiver.** Use `--recover-published-from-cache` with the unchanged queue. The [driver](../tests/upstream-recovery/budget.py) currently expects `missing grouped realization` for `not-submitted` once parsing succeeds. For the matched control or a candidate parser fix, distinguish the [two lookup errors](upstream.md#h15-shared-admission) in the private copy:
+
+- Before submission, `not-submitted` must return `missing scheduled trigger`.
+- Immediately after `submit` but before any visit, `budget-a-1` must return `missing grouped realization`.
+
+Require exit 1, no stdout, an empty receiver directory and unchanged evidence across each call. A refusal **before lookup** is a blocker. Never strip policy or accept arbitrary errors.
 
 ## Exact evaluator removal
 
-The first command runs local refusal controls, also packaged as `listener-retirement`. It doesn't invoke Hydra. The second builds the candidate-only [one-guest experiment](../tests/upstream-recovery/scale-in/default.nix) with KVM. It uses real PostgreSQL, K3s, containerd, systemd, HAProxy, [gRPC](../tests/upstream-recovery/scale-in/Client.lean), gateway, reconciler and ledger, but controlled producers. The old single-proxy result on `6ba895d11` doesn't cover the new three-proxy fixture, even if you select the older library.
+This separate VM experiment still targets `b01985aee`, not the revision above. The first command runs local refusal controls, also packaged as `listener-retirement`. It doesn't invoke Hydra. The second builds the candidate-only [one-guest experiment](../tests/upstream-recovery/scale-in/default.nix) with KVM. It uses real PostgreSQL, K3s, containerd, systemd, HAProxy, [gRPC](../tests/upstream-recovery/scale-in/Client.lean), gateway, reconciler and ledger, but controlled producers. The old single-proxy result on `6ba895d11` doesn't cover the new three-proxy fixture, even if you select the older library.
 
 ```sh
 PYTHONPATH=modules/evaluator-surge:modules/ec2 \
