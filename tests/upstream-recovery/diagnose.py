@@ -21,6 +21,7 @@ GROUP_BUDGET = 'b01985aeeb1ff326180a1b4903f48b1940a42fae'
 REVIEW = 'd51f7ce16c86fa9eaac082c60b400a27babf4ace'
 OID_PIN = '7a7eb96996a29741a6253fbf36b982a14815c2cf'
 ACTIVATION = '2d7e82797b49324a626f13d0dbf04c6288ab1939'
+STAGED = 'ca20fdf8ddb049569f4079b87b1ca5461ae75486'
 
 
 @dataclass(frozen=True)
@@ -39,7 +40,7 @@ EARLY = Fixtures(pages_and_drain=True, partial=True, cutover=True)
 EXTENDED = replace(EARLY, pinned=True, migration=True)
 PINNED_DATABASES = replace(EXTENDED, oid_pins=True)
 FIXTURES = {BASELINE: Fixtures(), CANDIDATE: EARLY, GROUP_BUDGET: EXTENDED, REVIEW: EXTENDED,
-            OID_PIN: PINNED_DATABASES, ACTIVATION: PINNED_DATABASES}
+            OID_PIN: PINNED_DATABASES, ACTIVATION: PINNED_DATABASES, STAGED: PINNED_DATABASES}
 REVISIONS = {key: rev for rev in FIXTURES for key in (rev[:9], rev)}
 HERE = Path(__file__).resolve().parent
 
@@ -156,7 +157,7 @@ def run(repo, work, case, tools, psql, revision):
     if case == 'h12' and fixtures.pages_and_drain:
         blockers += detached(repo, work.parent / 'detached', tools, psql, revision)
     if case == 'h13':
-        identity = dict(pinned=fixtures.pinned, oid_pins=fixtures.oid_pins)
+        identity = {'pinned': fixtures.pinned, 'oid_pins': fixtures.oid_pins}
         runpy.run_path(str(HERE / 'redirect.py'))['check'](work, setup, psql, dbs, **identity)
         if fixtures.partial:
             blockers += runpy.run_path(str(HERE / 'partial.py'))['check'](work, setup, psql, **identity)

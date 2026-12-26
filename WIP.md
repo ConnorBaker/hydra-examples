@@ -30,7 +30,17 @@ Starting at `9f6d488`, the requested order is: refresh the handoff → run candi
 
    Controller tests `20261226-050012-a16782`; review `20261226-050804-1161cf` led to independent launch and unpaired-grant checks, late transaction refusal, exact archive digest and the separate normal path. Passed 23 activation tests, 87 adjacent EC2 controls and four budget controls outside Nix. Scheduling review `20261226-050012-1338cc`: verify the complete registered output set and separately account for the five isolated guest losses and three-proxy VM. The remaining candidate and platform tests are independent of the setup refusals.
 
-   **Review correction (self, from `a652b0f`).** Review `20261226-052331-9a0c76` found that the experiment discarded the closed slot's grant count and did not compare later holds with the independent charge count. Seven new regression cases failed on the original controller. The revised intent and archive pin the original generation. Each proof boundary checks charges with bounded read-only resampling. Older incomplete intents stop; they are not upgraded from current state. Passed 33 activation tests including archive-only loss and held-peer controls, 87 adjacent EC2 tests and four budget tests. Both disposable PostgreSQL paths passed again on these sources, including two activation-reset refusals. This does not add a deployment path or satisfy the capacity VM requirement.
+   **Review correction (`7e1ef38`, from `a652b0f`).** Review `20261226-052331-9a0c76` found that the experiment discarded the closed slot's grant count and did not compare later holds with the independent charge count. Seven new regression cases failed on the original controller. The revised intent and archive pin the original generation. Each proof boundary checks charges with bounded read-only resampling. Older incomplete intents stop; they are not upgraded from current state. Passed 33 activation tests including archive-only loss and held-peer controls, 87 adjacent EC2 tests and four budget tests. Both disposable PostgreSQL paths passed again on these sources, including two activation-reset refusals. This does not add a deployment path or satisfy the capacity VM requirement.
+
+4. **Integrated acceptance in progress at `7e1ef38`.** In a clean checkout, 66 fixture/systemd/bridge tests, installation contracts (44 paired and 48 shared refusals, 18 seeded mutations), baseline packaging CLI parity, 420 resources in eight paired comparisons, ten profiles, 69 scenario registrations, 31 evaluator controls and architecture checks passed. The corrected EKS credential fixture built afresh, including packaged recovery and lost-reply refusal. This is one public output, not acceptance of the remaining matrix.
+
+5. **Pin recommendation: retain both pins.** The four-unit accounting failure below and three H16 setup failures rule out `2d7e82797`. A fix to individual cases on a subsequent release is not evidence for the rest of the matrix or a migration plan. Keep separate jobset limits and no automatic retirement or replacement.
+
+## Published follow-up · `ca20fdf8d`
+
+From `7e1ef38`, confirmed the new public Git object and its registered library and PostgreSQL shard. The retained upstream log passed shared-budget, fencing, expansion, attachment and legacy checks. The [strict runner](docs/testing.md#recovery-diagnostics) now accepts the new full SHA or exact nine-character prefix only in strict mode. Both non-strict invocations refused; all three generated programs matched their predecessors. Count downstream trials per revision, never by inheritance.
+
+**A2 follow-up, self.** [Two-session cancellation comparison](docs/testing.md#h15-takeover-at-saturation), reviewed by `20261226-053558-2e8039`. On `2d7e82797` both controls held at four but cancellation with the transfer between reads admitted a fifth grant. Fresh-client repair and replay left five charges at limit four (exit 1, blocker). On `ca20fdf8d` only the cancelling caller lost its token. All three schedules kept A waiting and the first fresh client and replay each verified four exact holds (exit 0). Three classifier tests passed alongside 33 activation, 87 adjacent EC2 and four budget tests. These schedules use the upstream local swap fixture, not end-to-end successor settlement or physical Starts. No deployment wiring. Reverting this milestone alone removes the probe and candidate selection.
 
 ## Plan comparison · 2026-12-26
 
@@ -38,7 +48,7 @@ At `f6cae76` all 20 cards have a recorded implementation or stop decision. **Not
 
 Using the [original counting convention](PLAN.md#what-grew-and-what-to-keep), the EKS example went from 8,734 to **3,182** code lines. `tests/` went from 17,193 to **28,543**, including the relocated drivers. The repository **grew** from 36,761 to **43,966** code lines (250 → 335 tracked files). These are locations, not a claim that every new line under `tests/` is new coverage. See [the five wrappers](#c7--program-boundaries-and-parity) and the card evidence below.
 
-**Next checks, one at a time:** rerun the corrected [EKS credential fixture](docs/testing.md#configuration-and-controller-checks), repeat the [A0 comparison](docs/testing.md#refactor-baseline), [protocol and package matrix](docs/testing.md#postgresql-and-protocol-checks) and mocked plans on the integrated tree, then the [guest matrix](docs/testing.md#fleet-drills), [isolated losses](docs/testing.md#isolated-permanent-loss) and [three-proxy removal](docs/testing.md#exact-evaluator-removal). Keep [candidate trials](docs/testing.md#shared-budget-trial) separate from pinned deployment checks. Shared-host memory pressure deferred these runs; the A0 result is not a substitute.
+**Next checks, one at a time:** repeat the [A0 comparison](docs/testing.md#refactor-baseline), [protocol and package matrix](docs/testing.md#postgresql-and-protocol-checks) and mocked plans on the integrated tree, then the [guest matrix](docs/testing.md#fleet-drills), [isolated losses](docs/testing.md#isolated-permanent-loss) and [three-proxy removal](docs/testing.md#exact-evaluator-removal). Keep [candidate trials](docs/testing.md#shared-budget-trial) separate from pinned deployment checks. Shared-host memory pressure deferred these runs; the A0 result is not a substitute.
 
 ## Assignments
 
@@ -46,7 +56,7 @@ Using the [original counting convention](PLAN.md#what-grew-and-what-to-keep), th
 | --- | --- | --- |
 | A0 | Lead / baseline | Captured `a1859a7` in `5f559ad`; see [A0](#a0--baseline). |
 | A1 | Recovery | Integrated `219a859` by `20261225-235854-ab660c`; strict and four historical runs confirmed. |
-| A2 | Admission | Integrated `63a42d4` by `20261225-235854-9ddab8`; simulated only, candidate runs outstanding. |
+| A2 | Admission | Integrated `63a42d4` by `20261225-235854-9ddab8`; see [candidate runs](#follow-up--candidate-2d7e82797) and [cancellation comparison](#published-follow-up--ca20fdf8d) above. |
 | A3 | Contracts | Verified `1869308` by `20261225-235854-2fbd2f`, including packaged commands. |
 | A4 | Documentation | Verified `d57ebcb` by `20261225-235854-980bf3`, including the sandbox at `1869308`. |
 | B1 | Runtime clients | Integrated `85ce16d` by `20261226-002131-681567`; test and runtime now share one client. |

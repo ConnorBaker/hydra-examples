@@ -212,7 +212,7 @@ Use these **local candidate experiments**, not production databases, for the [Hy
 
 Run the [Python diagnostic](../tests/upstream-recovery/diagnose.py) as a non-root user with Python 3, Git, Bash, Nix and PostgreSQL 18 binaries on `PATH`. Put `chmod`, `cp` and `sleep` in the same coreutils bin directory. The runner checks the registered `hydra-lean-runtime.productionLibrary` deriver offline; build those libraries separately first. Cross-version H14 requires `04b6476b6` as well as the selected revision. The runner uses `git show`, a disposable socket-only PostgreSQL cluster and, for H14, ephemeral loopback RouteCheck listeners.
 
-**Reproduction is not acceptance.** Choose a full reviewed commit or its exact nine-character alias, never a moving branch. The fixture table selects the extended H13 and H14 checks for `b01985aee`, `d51f7ce16`, `7a7eb9699` and `2d7e82797`. Run one command at a time. `all` covers only H12–H14 here, not packaged probes or VMs.
+**Reproduction is not acceptance.** Choose a full reviewed commit or its exact nine-character alias, never a moving branch. The fixture table selects the extended H13 and H14 checks for `b01985aee`, `d51f7ce16`, `7a7eb9699`, `2d7e82797` and `ca20fdf8d`. Run one command at a time. `all` covers only H12–H14 here, not packaged probes or VMs.
 
 ```sh
 umask 077
@@ -226,9 +226,10 @@ python3 -IB "$probe" ../hydra h13 --revision "$rev" --strict
 # Separately, only with the registered candidate and migration baseline libraries:
 python3 -IB "$probe" ../hydra all --revision 7a7eb96996a29741a6253fbf36b982a14815c2cf --strict
 python3 -IB "$probe" ../hydra all --revision 2d7e82797b49324a626f13d0dbf04c6288ab1939 --strict
+python3 -IB "$probe" ../hydra all --revision ca20fdf8ddb049569f4079b87b1ca5461ae75486 --strict
 ```
 
-Check the full SHA in `Candidate`. `7a7eb9699` and `2d7e82797` are strict-only; neither has a historical failure allowance. Check the planned source, ledger and managed OIDs against independent connections at the original routes. By default, zero means the expected **historical observations**, including known blockers, were reproduced. `--strict` requires the selected acceptance fixtures and **zero** blockers. Check the summary and both output streams: a harness error, missing prerequisite or early assertion isn't a reproduced blocker. Keep these old controls:
+Check the full SHA in `Candidate`. `7a7eb9699`, `2d7e82797` and `ca20fdf8d` are strict-only; none has a historical failure allowance. Check the planned source, ledger and managed OIDs against independent connections at the original routes. By default, zero means the expected **historical observations**, including known blockers, were reproduced. `--strict` requires the selected acceptance fixtures and **zero** blockers. Check the summary and both output streams: a harness error, missing prerequisite or early assertion isn't a reproduced blocker. Keep these old controls:
 
 ```sh
 umask 077
@@ -331,6 +332,20 @@ Repeat with `lane = "b";` (the same primary journal), then `budgetTrial = "pods"
 | `"trial"` (default) | No size. Five Starts on one lane, then two on the other, then race the last two registrations for one unit. Require eight held and one waiting before release, nine exact children after release, unchanged replay and no residual charge. This does not test a signed download. |
 
 The full trial finishes each cursor’s [retained window](https://github.com/ConnorBaker/hydra/blob/2d7e82797b49324a626f13d0dbf04c6288ab1939/packages/control/queue/implementations/postgres/HydraQueuePostgres/NamedEvaluationMaterialization/Roster.lean#L94-L111) and checks every invocation through at least twelve more simultaneous visits. A previously interrupted round may end in `1002` before the first full round with `1003`. An unconditional four visits to `1003` in twelve turns was an error in our test. Before releasing producers require exactly the eight expected physical attempts, not a ninth Begin without a report. Compare local slot charges and descriptors, claimant, assignment, per-lane and group CPU, no pending swap, and each child's placement enrollment keys before replay, immediately after it and after a reconciliation. [Negative controls](../tests/upstream-recovery/test_budget.py) also run in `fixture-bridge`.
+
+### H15 takeover at saturation
+
+Use the [same local prerequisites](#recovery-diagnostics) and the registered production library for each exact commit. These [three schedules](../tests/upstream-recovery/takeover.py) use separate PostgreSQL sessions and a new cluster per case. Run each command separately. Exit **1** reports a confirmed accounting blocker after all controls; exit **2** means the harness failed or encountered an unexpected result. Only **0** passes.
+
+```sh
+umask 077
+python3 -IB tests/upstream-recovery/takeover.py ../hydra --revision 2d7e82797
+python3 -IB tests/upstream-recovery/takeover.py ../hydra --revision ca20fdf8d
+```
+
+Fill all four units in B. Two callers stage B/1001 → assignment 1. In `before`, one transaction rolls back and cancels; the other commits locally **before** reconciliation. In `staged`, neither cancels and the second commits immediately after the local hold scan. In `between`, combine cancellation with that later commit. In each case pause before group completion. Require A to wait before the transfer and again while B still holds four. Compare each held request, generation, operation, assignment, claimant and CPU charge. Check the staged predecessor and caller tokens where applicable. Run repair once in a new client and verify exact coverage, then repeat in another client and check again. A zero release count does not prove no repair occurred.
+
+The [driver](../tests/upstream-recovery/takeover.lean.inc) uses the real shared-budget adapter and upstream's local SQL swap fixture. It controls the interleaving at a completed read, not by delaying a network reply. These are **grants**, not physical Starts or a complete scheduler takeover. See [the comparison](upstream.md#h15-cancellation-during-reconciliation).
 
 ## Exact evaluator removal
 
