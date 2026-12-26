@@ -67,8 +67,8 @@ let
     }
     // lib.optionalAttrs (authority != null) { prelaunchAuthority = authority; };
 
-  # The same projection is used directly in Nix and as getpath arguments by
-  # the bootstrap container, where the first receipt only exists at runtime.
+  # The operator renders the template and then resolves these seven fields
+  # from the independently checked A receipt before invoking the B writer.
   attachPaths =
     lib.genAttrs [ "wireHistory" "scope" ] (k: [
       "managedWarmQueue"

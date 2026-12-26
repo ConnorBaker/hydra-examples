@@ -8,10 +8,13 @@ KCTL=(k3s kubectl -n hydra-fleet)
 SOURCES=$(cat /tmp/sources.json)
 ADOPT_LEGACY=false
 nix_eval() { render-eks-fleet-manifest "$1"; }
-if [[ $SHARED == true && $1 == invalid-routing ]]; then
-  nix_eval 'f.bootstrapConfig { sources = builtins.fromJSON (builtins.readFile /tmp/sources.json); }' |
-    jq '.evaluationRouting = null' |
-    run_helper hydra-fleet-invalid "$IMAGE" "" nonroot stdin hydra-postgres-bootstrap bootstrap-fleet-shared-v1
+if [[ $1 == invalid-routing ]]; then
+  # Hash the same bytes we send, so the image reaches routing validation.
+  request=$(nix_eval 'f.bootstrapConfig { sources = builtins.fromJSON (builtins.readFile /tmp/sources.json); }' |
+    jq -ce --argjson shared "$SHARED" 'select(has("evaluationRouting") == $shared) | .evaluationRouting = null')
+  digest=$(roster_sha <<< "$request")
+  run_helper hydra-fleet-invalid "$IMAGE" "" nonroot stdin hydra-postgres-bootstrap \
+    bootstrap-fleet-a-v1 "$digest" <<< "$request"
   exit 0
 fi
 if [[ $1 == create-workers ]]; then

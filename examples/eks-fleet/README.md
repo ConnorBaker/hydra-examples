@@ -153,7 +153,7 @@ nix run .#deploy-eks-fleet -- --context "$cluster" --state-dir "$fleet" install 
 
 ### Staged bootstrap
 
-For a **fresh** fleet use a matching staged control image. Before creating the temporary Secret, the installer checks the worker bindings, lists existing writer Pods and requires a separate, credential-free `sources-v2 bootstrap-staged-v1` capability response. An older image can pass the ordinary source check but cannot authorize a new setup. Reinstall from an original pending or saved record does not require this new capability. The image retains the earlier bootstrap commands for older installers; those callers do **not** get the A-before-B check.
+For a **fresh** fleet use a matching staged control image. Before creating the temporary Secret, the installer checks the worker bindings, lists existing writer Pods and requires a separate, credential-free `sources-v2 bootstrap-staged-v1` capability response. An older image can pass the ordinary source check but cannot authorize a new setup. Reinstall from an original pending or saved record does not require this new capability. The control image now rejects the old combined commands (`bootstrap-fleet` and `bootstrap-fleet-shared-v1`) before provisioning. Use the staged installer and image together.
 
 Use one installer at a time. Keep an encrypted backup of the **whole** state directory outside the workstation, together with any separately supplied signing key and external staging credentials. Retain the image digests, database backups and the deployment revision. Never commit these files. For a reinstall, restore the original directory and run **only** `install` with the original keys and staging options. Do not generate credentials again.
 

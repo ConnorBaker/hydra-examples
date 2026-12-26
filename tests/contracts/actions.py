@@ -1,12 +1,14 @@
 """Capture the wire requests issued by the two production installers."""
+import json
+import subprocess
+import sys
 from contextlib import redirect_stdout
+from functools import reduce
 from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
 from io import StringIO
-import json
+from operator import getitem
 from pathlib import Path
-import subprocess
-import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -121,30 +123,40 @@ def eks_commands(entry, case, shared):
 
         def run(*args, payload, refused=False):
             before = trace.read_bytes()
-            result = subprocess.run(['bash', wrapper, entry, *args], cwd=tmp, input=payload,
+            result = subprocess.run(['bash', wrapper, entry, *args], check=False, cwd=tmp, input=payload,
                                     capture_output=True, timeout=10)
             if refused:
                 assert result.returncode > 0 and not result.stdout and trace.read_bytes() == before, args
             elif result.returncode != 0:
                 raise AssertionError((args, result.returncode, result.stderr.decode()))
-            return result.stdout
+            return result
 
-        boot = case['bootstrap']
-        request = json.dumps(boot).encode()
-        if not shared:
-            run('bootstrap-fleet-shared-v1', payload=request, refused=True)
-        else:
-            split = dict(boot, setup_b=dict(boot['setup_b'], host='foreign'))
-            run('bootstrap-fleet-shared-v1', payload=json.dumps(split).encode(), refused=True)
-        action = 'bootstrap-fleet-shared-v1' if shared else 'bootstrap-fleet'
-        actual = json.loads(run(action, payload=request))
-        assert actual == {k: case['saved'][k] for k in ('authorities', 'receipt_a', 'receipt_b')}
-        # Keep the original image commands and compare the new two-step
-        # trace with their actual writes, including all seven group fields.
-        original = trace.read_bytes()
-        trace.write_bytes(b'')
+        boot, saved = case['bootstrap'], case['saved']
+        # Removed writers must hit usage even with a complete request, before
+        # creating the scratch directory or invoking either journal.
+        for action in ('bootstrap-fleet', 'bootstrap-fleet-shared-v1'):
+            result = run(action, payload=json.dumps(boot).encode(), refused=True)
+            assert result.returncode == 2 and result.stderr.startswith(b'usage: hydra-fleet ')
+            assert action.encode() not in result.stderr.split(b'|')
+            assert not (directory / 'bootstrap').exists()
         capability = run('sources-v2', 'bootstrap-staged-v1', payload=b'')
-        assert json.loads(capability) == {'bootstrap': 'staged-v1'} and not trace.read_bytes()
+        assert json.loads(capability.stdout) == {'bootstrap': 'staged-v1'} and not trace.read_bytes()
+
+        def reject_routing(config, diagnostic):
+            data = (json.dumps(config) + '\n').encode()
+            result = run('bootstrap-fleet-a-v1', sha256(data).hexdigest(), payload=data, refused=True)
+            assert diagnostic in result.stderr, result.stderr
+
+        for invalid in (None, 'paired'):
+            reject_routing(dict(boot, evaluationRouting=invalid), b'Invalid evaluation routing')
+        if shared:
+            assert boot.get('evaluationRouting') == 'shared-v1'
+            for change in ({'host': 'foreign'}, {'port': 1}):
+                split = dict(boot, setup_b=dict(boot['setup_b'], **change))
+                reject_routing(split, b'Shared evaluation requires one primary endpoint')
+        else:
+            assert 'evaluationRouting' not in boot
+
         for lane, config in [('a', boot), ('b', case['attach'])]:
             step = f'bootstrap-fleet-{lane}-v1'
             data = (json.dumps(config) + '\n').encode()
@@ -153,13 +165,23 @@ def eks_commands(entry, case, shared):
             run(step, sha256(data * 2).hexdigest(), payload=data * 2, refused=True)
             repeated = b'{"setup_b":false,' + data[1:] if lane == 'a' else b'{"host":"wrong",' + data[1:]
             run(step, sha256(repeated).hexdigest(), payload=repeated, refused=True)
-            reply = json.loads(run(step, digest, payload=data))
+            reply = json.loads(run(step, digest, payload=data).stdout)
             if lane == 'a':
-                assert reply == {k: actual[k] for k in ('authorities', 'receipt_a')}
+                assert reply == {k: saved[k] for k in ('authorities', 'receipt_a')}
                 assert len(trace.read_bytes().splitlines()) == 3
+                # Check all seven paths from the template against A's actual
+                # reply. verify.py independently checks every emitted action.
+                template = boot['setup_b']
+                bindings = {k: reduce(getitem, path, reply['receipt_a'])
+                            for k, path in template['existingManaged'].items()}
+                authority = reply['authorities'][0 if shared else 1]
+                projected = dict(template, existingManaged=bindings,
+                                 rule=dict(template['rule'], authority=authority))
+                # Python equality alone would silently equate true with 1.
+                assert json.dumps(case['attach'], sort_keys=True) == json.dumps(projected, sort_keys=True)
             else:
-                assert reply == actual['receipt_b']
-        assert trace.read_bytes() == original
+                assert reply == saved['receipt_b']
+                assert len(trace.read_bytes().splitlines()) == 4
         configs = {l: case['configs'][f'reconcile-{l}.json'] for l in 'ab'}
         payload = (json.dumps(configs, sort_keys=True, separators=(',', ':')) + '\n').encode()
         digest = sha256(payload).hexdigest()
@@ -174,7 +196,7 @@ def eks_commands(entry, case, shared):
         before = trace.read_bytes()
         flag = directory / 'interrupt'
         flag.touch()
-        result = subprocess.run(['bash', wrapper, entry, 'install-rosters', digest], cwd=tmp,
+        result = subprocess.run(['bash', wrapper, entry, 'install-rosters', digest], check=False, cwd=tmp,
                                 input=payload, capture_output=True, timeout=10)
         assert result.returncode == 42 and not result.stdout and not log.read_bytes()
         partial = trace.read_bytes()[len(before):].splitlines()
