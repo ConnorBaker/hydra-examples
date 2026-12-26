@@ -283,6 +283,8 @@ The [trial overlay](../tests/upstream-recovery/budget-renderer.nix) gives each l
 
 For the activation candidate set `rev = "2d7e82797b49324a626f13d0dbf04c6288ab1939";` (or `rev = "7a7eb96996a29741a6253fbf36b982a14815c2cf";` for the previous comparison) in the same expression. For the full trial add `budgetProbe = { case = "trial"; lane = "a"; strict = true; };`, then reverse the lanes and repeat for both modes. Keep the old revision as a separate control. Record actual Starts and delivery before claiming acceptance.
 
+**Verified on `2d7e82797`:** `hosts` and `pods` × lanes `a` and `b` each logged `H15: strict trial completed; blockers=0`. Also require the eight-Start snapshot, exactly one waiting request, `ninth admitted after release; nine exact children and replays; no local or common charges`, and two unchanged seven-dump comparisons. These are local PostgreSQL tests, not EC2 or Kubernetes guest launches. Run the isolated controls separately.
+
 ### Isolate the H15 failures
 
 Add one [budgetProbe](../tests/upstream-recovery/budget-options.nix) set next to `budgetTrial` in the [packaged expression](#packaged-candidate-probes). Each variation is a fresh test, not a new deployment setting. For example:
