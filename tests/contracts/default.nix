@@ -20,12 +20,15 @@ pkgs.runCommand "hydra-fleet-contracts"
     nativeBuildInputs = [
       pkgs.python3
       pkgs.jq
+      pkgs.nix
     ];
   }
   ''
     set -euo pipefail
     umask 077
     python3 -B ${./.}/verify.py ${fixture} ${../../modules/nixos/install_role.py} ${entry}
+    FLEET_OBJECT=${../../examples/eks-fleet/fleet-object.jq} bash ${./.}/staged.sh ${fixture} ${../../examples/eks-fleet/installation.sh} \
+      ${import ../../nix/eks-renderer.nix { inherit lib; }} ${pkgs.path}/lib ${entry}
     # The fixed API uses demo/hello and an independent run/epoch contract.
     mkdir fixed
     (cd fixed; bash ${../ec2/fixed-smoke.sh} ${lib.getExe appsPkg.deployEc2})

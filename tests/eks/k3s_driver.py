@@ -202,10 +202,23 @@ def bootstrap(cluster: Cluster, inputs: Inputs):
             assert "Invalid evaluation routing" in refusal, refusal
         kube1.succeed("install-probe interrupt")
         kube1.succeed(f"test ! -e {RECEIPTS}", f"jq -e '.version == 2' {pending}", f"cp {pending} /tmp/boot.json")
+        # A lost operator record must not trigger either setup again. Verify
+        # this through the same installer, not just the helper APIs.
+        writers = [f"hydra-fleet-bootstrap-{lane}" for lane in "ab"]
+        pods = f"{k} get pod {' '.join(writers)} -o json"
+        uids = pods + " | jq -ce '[.items[] | select(.status.phase == \"Succeeded\") | .metadata.uid] | sort'"
+        original = kube1.succeed(uids).strip()
+        assert len(set(json.loads(original))) == 2, original
+        kube1.succeed(f"mv {pending} /tmp/saved-pending")
+        kube1.fail("install-probe resume")
+        kube1.succeed(f"test ! -e {pending} && mv /tmp/saved-pending {pending}")
         if not cluster.external_staging:
-            # An old pending record, before any roster intent, must first
-            # gain the witness requirement. Compare all bytes after upgrade.
-            kube1.succeed(f"jq -c '.version = 1' /tmp/boot.json > {pending}")
+            # Old independent fixtures can upgrade. A staged pending
+            # record, however, was v2 at creation and cannot be downgraded.
+            kube1.succeed("install-probe historical-pending", f"jq -c '.version = 1' /tmp/boot.json > {pending}")
+            refusal = kube1.fail("install-probe resume 2>&1")
+            assert "Unconfirmed bootstrap" in refusal, refusal
+            kube1.succeed(f"cp /tmp/boot.json {pending}")
         started = "/tmp/installation/fleet-roster.started"
         done = "/tmp/installation/fleet-roster.complete"
         status, msg = kube1.execute("install-probe lose-response")
@@ -233,12 +246,14 @@ def bootstrap(cluster: Cluster, inputs: Inputs):
             status, msg = kube1.execute("install-probe resume 2>&1")
             assert status and "Missing required roster witnesses" in msg, (status, msg)
             # Both files missing must never be sufficient to downgrade v2.
-            # The older format still works when explicitly present.
             kube1.succeed(f"cmp /tmp/boot.json {RECEIPTS}", f"jq -c '.version = 1' /tmp/boot.json > {RECEIPTS}")
-            kube1.succeed("install-probe resume", f"jq -e '.version == 1' {RECEIPTS}",
+            refusal = kube1.fail("install-probe resume 2>&1")
+            assert "Unconfirmed bootstrap" in refusal, refusal
+            kube1.succeed("install-probe historical-complete", f"jq -e '.version == 1' {RECEIPTS}",
                           f"test ! -e {started} && test ! -e {done}")
             kube1.succeed(f"cp /tmp/boot.json {RECEIPTS}", f"mv /tmp/saved-intent {started}", f"mv /tmp/saved-witness {done}")
             print("Roster: v1 pending upgraded, create-only conflict and lost v2 sidecars refused; v1 completed reinstall preserved")
+        assert kube1.succeed(uids).strip() == original
         print("Roster: recovered completed helper", uid, "from matching independent scopes; stale intent refused")
         kube1.succeed(f"{k} delete secret hydra-postgres-bootstrap")
     return orig_a.rsplit('/', 1)[0]

@@ -15,7 +15,7 @@ LIMITS = {
     'modules/nixos/static-role.nix': [17],               # systemd phase dispatch
     'nix/checks.nix': [15],                              # packaged binary probes
     'tests/ec2/replay.nix': [29],                        # substitutions and fixture assembly
-    'tests/eks/k3s-test.nix': [48, 31],                  # VM-only install and replan adapters
+    'tests/eks/k3s-test.nix': [31],                      # VM-only replan adapter
     'tests/fleet/infra.nix': [18],                       # local TLS fixture
     'tests/fleet/postgres/default.nix': [45, 28, 18, 14],  # database setup, client and wrapper probes
     'tests/systemd-fleet/capacity.nix': [36],            # mock cloud CLI

@@ -139,6 +139,27 @@ def eks_commands(entry, case, shared):
         action = 'bootstrap-fleet-shared-v1' if shared else 'bootstrap-fleet'
         actual = json.loads(run(action, payload=request))
         assert actual == {k: case['saved'][k] for k in ('authorities', 'receipt_a', 'receipt_b')}
+        # Keep the original image commands and compare the new two-step
+        # trace with their actual writes, including all seven group fields.
+        original = trace.read_bytes()
+        trace.write_bytes(b'')
+        capability = run('sources-v2', 'bootstrap-staged-v1', payload=b'')
+        assert json.loads(capability) == {'bootstrap': 'staged-v1'} and not trace.read_bytes()
+        for lane, config in [('a', boot), ('b', case['attach'])]:
+            step = f'bootstrap-fleet-{lane}-v1'
+            data = (json.dumps(config) + '\n').encode()
+            digest = sha256(data).hexdigest()
+            run(step, digest, payload=data[:-1], refused=True)
+            run(step, sha256(data * 2).hexdigest(), payload=data * 2, refused=True)
+            repeated = b'{"setup_b":false,' + data[1:] if lane == 'a' else b'{"host":"wrong",' + data[1:]
+            run(step, sha256(repeated).hexdigest(), payload=repeated, refused=True)
+            reply = json.loads(run(step, digest, payload=data))
+            if lane == 'a':
+                assert reply == {k: actual[k] for k in ('authorities', 'receipt_a')}
+                assert len(trace.read_bytes().splitlines()) == 3
+            else:
+                assert reply == actual['receipt_b']
+        assert trace.read_bytes() == original
         configs = {l: case['configs'][f'reconcile-{l}.json'] for l in 'ab'}
         payload = (json.dumps(configs, sort_keys=True, separators=(',', ':')) + '\n').encode()
         digest = sha256(payload).hexdigest()

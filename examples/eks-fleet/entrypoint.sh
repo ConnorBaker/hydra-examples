@@ -19,8 +19,66 @@ prepare_store() {
   done
 }
 
+# Unlike the original combined command, a staged writer is single-use.
+# Verify the bytes actually received (including the final newline) before
+# opening either journal or invoking setup. Do not re-render B in the image.
+staged_request() {
+  local digest
+  [[ $# == 2 && $2 =~ ^[0-9a-f]{64}$ ]] || return 1
+  digest=$(sha256sum < "$work/input.json" | cut -d ' ' -f1) || return 1
+  [[ $digest == "$2" ]] || { echo 'Incomplete bootstrap request.' >&2; return 1; }
+  jq --stream -cse -f "$FLEET_OBJECT" "$work/input.json" >/dev/null || return 1
+  jq -es --arg command "$1" '
+    def setup($lane):
+      .jobset == $lane and .rule.profile == ("lane-" + $lane) and
+      .source.service == ("source_" + $lane) and .ledger.service == ("ledger_" + $lane) and
+      .managed.service == "managed" and (.host | type == "string" and length > 0) and
+      (.port | type == "number" and . > 0 and . <= 65535 and . == floor);
+    length == 1 and (.[0] | type == "object" and
+      if $command == "bootstrap-fleet-a-v1" then
+        .eval_a.postgresJournal.service == "journal_a" and .eval_b.postgresJournal.service == "journal_b" and
+        (.setup_a | setup("a") and (.rule | has("authority") and .authority == null)) and
+        (.setup_b | setup("b") and (.rule | has("authority") and .authority == null))
+      else
+        setup("b") and (.rule.authority | test("^hydra-journal-v1:[0-9a-f]{64}\\z")) and
+        (.existingManaged | keys == ["evaluationOrigin","ledgerHistory","pool","realizationOrigin",
+          "resourceLimits","scope","wireHistory"] and
+          (.resourceLimits | type == "array" and length > 0 and all(.[]; type == "object")) and
+          (del(.resourceLimits) | all(.[]; type == "string" and length > 0)))
+      end)' "$work/input.json" >/dev/null
+}
+
+# Validate the raw journal reply before Bash could strip NULs or newlines.
+# Keep the original command contract for the two legacy entry points.
+bootstrap_journal() {
+  if [[ $1 == bootstrap-fleet-a-v1 ]]; then
+    hydra-evaluator-worker --provision-journal "$2" |
+      jq -Rers 'if test("^hydra-journal-v1:[0-9a-f]{64}\\n?\\z") then rtrimstr("\n")
+        else error("Invalid journal authority") end'
+  else
+    hydra-evaluator-worker --provision-journal "$2"
+  fi
+}
+
+# Never let a second result overwrite the first. The operator additionally
+# checks these receipts against independent read-only database observations.
+staged_receipt() {
+  jq --stream -cse -f "$FLEET_OBJECT" "$2" >/dev/null || return 1
+  jq -ces --slurpfile setup "$1" '
+    $setup[0] as $s |
+    if length == 1 and (.[0] | type == "object" and .jobset == $s.jobset and
+      .host == $s.host and .port == $s.port and .managedWarmQueue.rule == $s.rule)
+    then .[0] else error("Missing or conflicting setup receipt") end' "$2"
+}
+
 case "${1:-}" in
   sources-v2)
+    # Older images ignore trailing arguments and return the ordinary source
+    # manifest. Only this exact affirmative response negotiates staged setup.
+    if [[ $# == 2 && $2 == bootstrap-staged-v1 ]]; then
+      printf '%s\n' '{"bootstrap":"staged-v1"}'
+      exit 0
+    fi
     jq -n --arg dir "$SOURCES_DIR" --argjson opts "$EVALUATION_ARGS" '
       {registration: "registration-v2", sources: {
         a: { source: ($dir + "/a.nix"), evaluationArgs: $opts },
@@ -48,27 +106,35 @@ case "${1:-}" in
     shift
     exec /bin/bash "$OBSERVE" "$@"
     ;;
-  bootstrap-fleet|bootstrap-fleet-shared-v1)
-    # Validate the complete request before provisioning either journal.
-    # Only an absent routing field denotes the original paired mode.
-    request=$(jq -ces --arg command "$1" '
+  bootstrap-fleet|bootstrap-fleet-shared-v1|bootstrap-fleet-a-v1)
+    work=/tmp/bootstrap
+    mkdir -p "$work"
+    cat > "$work/input.json"
+    if [[ $1 == bootstrap-fleet-a-v1 ]]; then staged_request "$@" || exit 1; fi
+    # Validate routing before provisioning either journal. Only an absent
+    # routing field denotes the original paired mode.
+    jq -es --arg command "$1" '
       if length != 1 or (.[0] | type) != "object" then error("Expected one bootstrap request") else .[0] end |
       if has("evaluationRouting") then
         if .evaluationRouting != "shared-v1" then error("Invalid evaluation routing")
         elif [.setup_a.host, .setup_a.port] != [.setup_b.host, .setup_b.port]
         then error("Shared evaluation requires one primary endpoint") else . end
       elif $command == "bootstrap-fleet-shared-v1" then error("Missing shared evaluation routing")
-      else . end')
-    work=/tmp/bootstrap
-    mkdir -p "$work"
-    printf '%s\n' "$request" > "$work/input.json"
+      else . end' "$work/input.json" >/dev/null || exit
     jq '.eval_a' "$work/input.json" > "$work/eval-a.json"
     jq '.eval_b' "$work/input.json" > "$work/eval-b.json"
-    auth_a=$(hydra-evaluator-worker --provision-journal "$work/eval-a.json")
-    auth_b=$(hydra-evaluator-worker --provision-journal "$work/eval-b.json")
+    auth_a=$(bootstrap_journal "$1" "$work/eval-a.json") || exit
+    auth_b=$(bootstrap_journal "$1" "$work/eval-b.json") || exit
+    [[ $1 != bootstrap-fleet-a-v1 || $auth_a != "$auth_b" ]] || exit 1
     jq --arg a "$auth_a" '.setup_a | .rule.authority = $a' "$work/input.json" > "$work/setup-a.json"
-    receipt_a=$(hydra-managed-warm-setup-postgres "$work/setup-a.json")
-    printf '%s\n' "$receipt_a" > "$work/receipt-a.json"
+    hydra-managed-warm-setup-postgres "$work/setup-a.json" > "$work/receipt-a.json" || exit
+    if [[ $1 == bootstrap-fleet-a-v1 ]]; then
+      staged_receipt "$work/setup-a.json" "$work/receipt-a.json" |
+        jq --arg a "$auth_a" --arg b "$auth_b" '{authorities: [$a,$b], receipt_a: .}' || exit 1
+      exit 0
+    fi
+    # Legacy callers still expect one combined response. They do not get
+    # the new operator's independent A check before attachment.
     jq -e --slurpfile first "$work/receipt-a.json" --arg a "$auth_a" --arg b "$auth_b" '
       (if .evaluationRouting == "shared-v1" then $a else $b end) as $auth |
       .setup_b | .rule.authority = $auth |
@@ -76,8 +142,16 @@ case "${1:-}" in
         .value as $path | .value = ($first[0] | getpath($path) // error("Missing group binding"))
       )' "$work/input.json" > "$work/setup-b.json"
     receipt_b=$(hydra-managed-warm-setup-postgres --attach-group "$work/setup-b.json")
-    jq -n --arg a "$auth_a" --arg b "$auth_b" --argjson ra "$receipt_a" --argjson rb "$receipt_b" \
+    jq -n --arg a "$auth_a" --arg b "$auth_b" --argjson ra "$(<"$work/receipt-a.json")" --argjson rb "$receipt_b" \
       '{ authorities: [$a, $b], receipt_a: $ra, receipt_b: $rb }'
+    ;;
+  bootstrap-fleet-b-v1)
+    work=/tmp/bootstrap
+    mkdir -p "$work"
+    cat > "$work/input.json"
+    staged_request "$@" || exit 1
+    hydra-managed-warm-setup-postgres --attach-group "$work/input.json" > "$work/receipt-b.json" || exit
+    staged_receipt "$work/input.json" "$work/receipt-b.json"
     ;;
   install-rosters)
     work=/tmp/roster
@@ -123,7 +197,7 @@ case "${1:-}" in
     exec hydra-managed-warm-issuer-postgres --recover-published-from-cache /tmp/recover-profile.json "$trigger_id"
     ;;
   *)
-    echo "usage: hydra-fleet {sources-v2|prepare-store|staging-cache|evaluator|observe-fleet|bootstrap-fleet|bootstrap-fleet-shared-v1|install-rosters INPUT_SHA256|recover-cache TRIGGER_ID}" >&2
+    echo "usage: hydra-fleet {sources-v2 [bootstrap-staged-v1]|prepare-store|staging-cache|evaluator|observe-fleet|bootstrap-fleet|bootstrap-fleet-shared-v1|bootstrap-fleet-a-v1 INPUT_SHA256|bootstrap-fleet-b-v1 INPUT_SHA256|install-rosters INPUT_SHA256|recover-cache TRIGGER_ID}" >&2
     exit 2
     ;;
 esac

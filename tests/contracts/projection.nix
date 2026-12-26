@@ -125,6 +125,7 @@ let
       eks = import renderer {
         inherit lib;
         sharedEvaluation = shared;
+        installer = true;
       };
       bindings = {
         cluster = "fixture";
@@ -136,6 +137,21 @@ let
         else
           eks.installation ({ inherit bindings sources; } // args);
       saved = install { inherit boot live; };
+      prefix = {
+        inherit sources bindings;
+        boot = removeAttrs boot [ "receipt_b" ];
+        live = live // {
+          lanes = live.lanes // {
+            b = { inherit (live.lanes.b) journal; };
+          };
+        };
+      };
+      invalidPrefix =
+        patch:
+        rejected (
+          assert eks.preparing (lib.recursiveUpdate prefix patch);
+          true
+        );
       qa = boot.receipt_a.managedWarmQueue;
       invalid = patch: rejected (install (lib.recursiveUpdate { inherit boot live; } patch));
       receipt = patch: invalid { boot.receipt_b.managedWarmQueue = patch; };
@@ -213,6 +229,15 @@ let
         });
       }
       // lib.optionalAttrs (!ec2) {
+        firstHost = invalidPrefix { boot.receipt_a.host = "foreign"; };
+        firstPort = invalidPrefix { boot.receipt_a.port = 1; };
+        firstAuthority = invalidPrefix { boot.authorities = lib.reverseList authorities; };
+        firstGroup = invalidPrefix { boot.receipt_a.managedWarmQueue.scope = "foreign"; };
+        firstHistory = invalidPrefix { live.managed.wireHistory = "foreign"; };
+        firstPolicy = invalidPrefix { live.lanes.a.ledger.policy = live.lanes.b.ledger.policy; };
+        firstJournal = invalidPrefix { live.lanes.b.journal.target = live.lanes.a.journal.target; };
+        secondReceipt = invalidPrefix { inherit boot; };
+        secondHistory = invalidPrefix { inherit live; };
         oldLimitsAtBootstrap = rejected (install {
           live = oldLive;
           boot = boot // {
@@ -262,6 +287,11 @@ let
         }
       else
         {
+          prepared = eks.preparing prefix;
+          attach = eks.setupBConfig {
+            inherit receiptA;
+            authorityB = builtins.elemAt authorities 1;
+          };
           bootstrap = eks.bootstrapConfig { inherit sources; };
           configs = eks.fleetConfigs args;
           objects = lib.concatMap (list: list.items) [

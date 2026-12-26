@@ -170,7 +170,10 @@ def verify(case, shared):
                     'placementOrder', 'wrongAuthority', 'missingAuthority', 'switchedJournals', 'wrongJournal',
                     'overlappingRange', 'alteredPolicy', 'changedBindings', 'changedConfigHash']
         if platform == 'eks':
-            refusals += ['oldLimitsAtBootstrap', 'legacyWithoutConsent', 'changedSource']
+            check('A-only prefix', candidate['prepared'], True)
+            refusals += ['firstHost', 'firstPort', 'firstAuthority', 'firstGroup', 'firstHistory',
+                         'firstPolicy', 'firstJournal', 'secondReceipt', 'secondHistory',
+                         'oldLimitsAtBootstrap', 'legacyWithoutConsent', 'changedSource']
             if shared:
                 refusals += ['legacyAdoption', 'peerEndpoint', 'missingRecovery', 'aliasedRecovery']
         check('receipt refusals', candidate['refused'], dict.fromkeys(refusals, True))

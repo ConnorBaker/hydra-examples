@@ -68,7 +68,7 @@ HYDRA_SHARED_EVALUATION=$(jq -c '
 export HYDRA_POOLS HYDRA_SHARED_EVALUATION
 nix_eval() {
   nix --extra-experimental-features 'nix-command' eval --store dummy:// --impure --json \
-    --expr "let f = import $EKS_RENDERER { lib = import $NIX_LIB; builderPools = builtins.fromJSON (builtins.getEnv \"HYDRA_POOLS\");
+    --expr "let f = import $EKS_RENDERER { installer = true; lib = import $NIX_LIB; builderPools = builtins.fromJSON (builtins.getEnv \"HYDRA_POOLS\");
       sharedEvaluation = builtins.fromJSON (builtins.getEnv \"HYDRA_SHARED_EVALUATION\"); }; in $1"
 }
 
@@ -156,6 +156,7 @@ ensure_ca() {
 
 source "$EKS_FILES/db-credentials.sh"
 source "$EKS_FILES/helper.sh"
+readonly FLEET_OBJECT="$EKS_FILES/fleet-object.jq"
 source "$EKS_FILES/installation.sh"
 
 prepare_recovery() {
@@ -343,6 +344,11 @@ case "$CMD" in
        staging:{key:$stagingKey,url:$url,netrc:$netrc,ca:$ca}} +
       (if .control_cpu_targets == null then {} else
          {controlScaling:{profile:(if .listener_cpu_targets == null then "cpu-v1" else "grow-listeners-v1" end),groups:.service_groups}} end)' <<< "$SETTINGS")
+    bootstrap_preflight
+    # Check the original worker bindings before granting temporary access,
+    # then sample again inside prepare_fleet. Neither read is a lock.
+    RECEIPTS=$STATE_DIR/fleet-receipts.json
+    check_worker_set
     cat "$tmp/pg-control.conf" "$tmp/pg-eval-a.conf" "$tmp/pg-eval-b.conf" > "$tmp/pg-bootstrap.conf"
     "${KCTL[@]}" create secret generic hydra-postgres-bootstrap \
       "--from-file=pg_service.conf=$tmp/pg-bootstrap.conf" "--from-file=ca.pem=$STATE_DIR/ca.pem" >/dev/null

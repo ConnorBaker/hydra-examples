@@ -22,6 +22,7 @@ let
       ../examples/eks-fleet/control-install.py
       ../examples/eks-fleet/control-scaling.nix
       ../examples/eks-fleet/db-credentials.sh
+      ../examples/eks-fleet/fleet-object.jq
       ../examples/eks-fleet/helper.sh
       ../examples/eks-fleet/inspect-assignment.sh
       ../examples/eks-fleet/installation.sh

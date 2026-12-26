@@ -65,14 +65,36 @@ kubectl() {
         repeated) echo "{\"registration\":\"registration-v1\",${probe#\{}" ;;
         new) echo "$probe" ;;
       esac ;;
+    'get pods -o json')
+      case ${CAPABILITY:-} in
+        previous) echo '{"items":[{"metadata":{"name":"hydra-fleet-bootstrap"}}]}' ;;
+        partial) echo '{"metadata":{"continue":"more"},"items":[]}' ;;
+        uncertain) echo '{"items":[{"metadata":{"name":"hydra-fleet-bootstrap-a"}}]}' ;;
+        *) echo '{"items":[]}' ;;
+      esac ;;
+    'delete pod hydra-fleet-capability '*) ;;
+    'run hydra-fleet-capability '*)
+      jq -e '[.spec.volumes[] | select(.secret)] == [] and .spec.initContainers == null and
+        .spec.containers[0].args == ["sources-v2","bootstrap-staged-v1"]' \
+        <<< "${5#--overrides=}" >/dev/null ;;
+    'get pod hydra-fleet-capability '*) echo Succeeded ;;
+    'logs hydra-fleet-capability')
+      case ${CAPABILITY:-} in
+        legacy) kubectl --context fixture -n hydra-fleet logs hydra-fleet-sources ;;
+        duplicate) echo '{}'; echo '{"bootstrap":"staged-v1"}' ;;
+        shadowed) echo '{"bootstrap":"unsupported","bootstrap":"staged-v1"}' ;;
+        lost) echo '{"bootstrap":"staged-v1"}'; return 19 ;;
+        *) echo '{"bootstrap":"staged-v1"}' ;;
+      esac ;;
     'get deployments -o json')
-      if [[ -n ${BOOTSTRAP_CASE:-} ]]; then echo '{"items":[]}'; else echo '{"items":[{}]}'; fi ;;
-    'delete pod hydra-fleet-fresh '*|'delete pod hydra-fleet-bootstrap '*|'logs hydra-fleet-fresh') ;;
+      if [[ ${CAPABILITY:-} == paged ]]; then echo '{"metadata":{"continue":"more"},"items":[]}'
+      elif [[ -n ${BOOTSTRAP_CASE:-} ]]; then echo '{"items":[]}'; else echo '{"items":[{}]}'; fi ;;
+    'delete pod hydra-fleet-fresh '*|'logs hydra-fleet-fresh') ;;
     'run hydra-fleet-fresh '*)
       jq -e '.spec.containers[0].args == ["observe-fleet","fresh"]' <<< "${5#--overrides=}" >/dev/null ;;
     'get pod hydra-fleet-fresh '*) echo Succeeded ;;
-    'run hydra-fleet-bootstrap --rm -i --quiet '*)
-      jq -cer '.spec.containers[0].args' <<< "${8#--overrides=}" > bootstrap-command || return 1
+    'run hydra-fleet-bootstrap-a -i --quiet --restart=Never '*)
+      jq -cer '.spec.containers[0].args' <<< "${7#--overrides=}" > bootstrap-command || return 1
       cat > bootstrap-request
       echo 'Fixture stopped at journal provisioning' >&2
       return 73 ;;
@@ -125,32 +147,46 @@ if "$installer" --context fixture --state-dir "$PWD" install --image "$image" --
     --signing-key signing-key --stop-after-roster 2>operator.log; then exit 1; fi
 grep -q 'Roster-only staging requires an empty deployment namespace' operator.log
 [[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation ]]
+for probe in legacy duplicate shadowed lost previous partial uncertain paged; do
+  if CAPABILITY=$probe "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
+      --worker-image "$image" --signing-key signing-key 2>operator.log; then exit 1; fi
+  case $probe in
+    paged) grep -q 'Incomplete deployment listing' operator.log ;;
+    previous) grep -q 'Outstanding fleet writer' operator.log ;;
+    partial) grep -q 'Incomplete Pod listing' operator.log ;;
+    uncertain) grep -q 'Unconfirmed bootstrap writer' operator.log ;;
+    *) grep -q 'Fresh installation requires a staged-v1 control image' operator.log ;;
+  esac
+  [[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation ]]
+done
 if "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
     --worker-image "$image" --signing-key signing-key 2>operator.log; then
   echo 'Missing receipts accepted' >&2; exit 1
 fi
 grep -q 'restore the original installation record' operator.log || { cat operator.log >&2; exit 1; }
 if [[ -e unexpected-operation ]]; then cat unexpected-operation; exit 1; fi
-[[ -e cleanup-confirmed ]] || { echo "Missing Secret cleanup"; exit 1; }
+[[ ! -e operator.conf && ! -e cleanup-confirmed ]] || { echo "Premature Secret"; exit 1; }
 [[ ! -e fleet-receipts.json ]] || { echo "Unexpected receipt file"; exit 1; }
-cat pg-{control,eval-a,eval-b}.conf | sed "s|$PGSSLROOTCERT|/run/hydra/postgres/ca.pem|g" | cmp - operator.conf
 
-# Exercise the packaged Terraform -> renderer -> helper boundary. The shared
-# command is intentionally unknown to pre-shared registration-v2 images.
+# Exercise the packaged Terraform -> renderer -> create-only helper boundary.
+# Independent simulated namespaces: discard only the synthetic intents here.
 for routing in paired shared; do
-  rm -f bootstrap-command bootstrap-request cleanup-confirmed
+  rm -f bootstrap-command bootstrap-request cleanup-confirmed fleet-bootstrap-a.started
   if BOOTSTRAP_CASE=$routing "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
       --worker-image "$image" --signing-key signing-key 2>operator.log; then exit 1; fi
   grep -q 'Fixture stopped at journal provisioning' operator.log || { cat operator.log >&2; exit 1; }
   [[ -e cleanup-confirmed && ! -e unexpected-operation && ! -e fleet-receipts.pending.json ]]
-  jq -e --arg routing "$routing" --slurpfile cmd bootstrap-command '
+  cat pg-{control,eval-a,eval-b}.conf | sed "s|$PGSSLROOTCERT|/run/hydra/postgres/ca.pem|g" | cmp - operator.conf
+  [[ -s fleet-bootstrap-a.started && ! -e fleet-bootstrap-b.started ]]
+  jq -e --arg routing "$routing" --arg hash "$(sha256sum <bootstrap-request | cut -d ' ' -f1)" --slurpfile cmd bootstrap-command '
+    $cmd == [["bootstrap-fleet-a-v1", $hash]] and
     .setup_a.host == "eval-a.hydra-fleet.svc.cluster.local" and
     [.setup_a.rule.authority, .setup_b.rule.authority] == [null, null] and
     [.eval_a.postgresJournal.service, .eval_b.postgresJournal.service] == ["journal_a", "journal_b"] and
     if $routing == "shared" then
-      $cmd == [["bootstrap-fleet-shared-v1"]] and .evaluationRouting == "shared-v1" and .setup_b.host == .setup_a.host
+      .evaluationRouting == "shared-v1" and .setup_b.host == .setup_a.host
     else
-      $cmd == [["bootstrap-fleet"]] and (has("evaluationRouting") | not) and .setup_b.host == "eval-b.hydra-fleet.svc.cluster.local"
+      (has("evaluationRouting") | not) and .setup_b.host == "eval-b.hydra-fleet.svc.cluster.local"
     end' bootstrap-request >/dev/null
 done
 

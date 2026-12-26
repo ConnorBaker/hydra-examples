@@ -81,6 +81,7 @@ let
       readonly EVALUATION_ARGS=${lib.escapeShellArg (builtins.toJSON (import ../../modules/hydra/demo.nix).evaluationArgs)}
       readonly ROSTER_PLAN=${lib.escapeShellArg (builtins.toJSON (lib.importJSON ../../modules/hydra/roster-plan.json))}
       readonly STAGING_NGINX=${lib.escapeShellArg "${stagingNginx}"}
+      readonly FLEET_OBJECT=${./fleet-object.jq}
       readonly OBSERVE=${lib.escapeShellArg "${../../modules/hydra/observe.sh}"}
     ''
     + builtins.readFile ./entrypoint.sh

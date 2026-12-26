@@ -2,9 +2,17 @@
   lib,
   builderPools ? null,
   sharedEvaluation ? false,
+  installer ? false,
 }:
 let
-  cfg = import ./config.nix { inherit lib builderPools sharedEvaluation; };
+  cfg = import ./config.nix {
+    inherit
+      lib
+      builderPools
+      sharedEvaluation
+      installer
+      ;
+  };
   constructors = import ../../modules/eks/constructors.nix {
     inherit lib;
     inherit (cfg) namespace;

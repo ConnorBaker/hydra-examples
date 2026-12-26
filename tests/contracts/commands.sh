@@ -14,7 +14,12 @@ hydra-evaluator-worker() {
 hydra-managed-warm-setup-postgres() {
   if [[ $# == 1 ]]; then
     record setup "$1"
-    jq -c .receipt_a saved
+    if [[ -e duplicate-receipt ]]; then
+      printf '{"host":"other",'
+      jq -c .receipt_a saved | cut -c2-
+    else
+      jq -c .receipt_a saved
+    fi
   else
     [[ $# == 2 && $1 == --attach-group ]] || return 1
     record "$1" "$2"

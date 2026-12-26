@@ -31,10 +31,10 @@ Keep [grouped `57fd6fd54` and fixed EC2 `d289fb774`](flake.lock). The three fres
 | C4 | Systemd tests | Integrated `ca3bfe1` by `20261226-004755-cbc3ea`; seven unit tests and five wrapper bindings passed, boot tests pending. |
 | C5 | Kubernetes adapter | Integrated `0e3a86c` by `20261226-011542-13adb0`; 529 resources identical. Overlay runtime checks pending. |
 | C6 | Roster contract | Integrated `d8ec508` by `20261226-012508-507f57`; both installer contracts passed on paired and shared inputs. |
-| C7 | Lead / parity and architecture | Integrated `19ac792` by lead at `d8ec508`; source controls passed. Full runtime parity not established. |
+| C7 | Lead / parity and architecture | Integrated `19ac792` by lead at `d8ec508`; nine sandbox checks verified at `ed753fe`. Full runtime parity not established. |
 | D1 | Worker admission | Stopped at [H16](docs/upstream.md#h16-worker-readmission-before-dispatch): no supported dispatch barrier on the pin. Replacement stays off. |
 | D2 | Listener retirement | Counterexamples `21395a5` by `20261226-014032-4695c5` at `19ac792`; 31 controls. No distributed retirement. Candidate VM outstanding. |
-| D3 | EKS bootstrap | Assigned `20261226-014032-54f081` at `19ac792`; staged bootstrap on fresh images only. |
+| D3 | EKS bootstrap | Integrated self by `20261226-014032-54f081` and lead at `19ac792`; simulated writer and legacy controls passed. Guest acceptance pending. |
 | D4 | Lead / failure campaign | Pending. |
 
 **E — External gates remain closed.** No pin change, new provider lifecycle or live infrastructure operation is authorized by these milestones. See [conditions](PLAN.md#e--external-gates).
@@ -106,7 +106,11 @@ Reviews `20261226-013019-da492c` and `20261226-013634-afbc3d`: added controls fo
 
 The first combined sandbox attempt on `19ac792` required unavailable Pandoc dependencies to build the manual for `shellcheck`. Use the same pinned ShellCheck 0.11.0 without documentation (`shellcheck-minimal`) as `writeShellApplication`. The three scripts passed locally and a deliberately unquoted variable still triggered SC2086. No lint flags or checks removed.
 
+At `ed753fe` all nine selected sandbox outputs were verified against their registered derivations: `architecture`, `input-staging`, `apps-shellcheck`, `fleet-contracts`, `eks-fleet-credentials`, `eks-fleet-config`, `documentation`, `fixture-bridge` and `bootstrap-contract`. This precedes D3. The published `7a7eb9699` library also matched its derivation.
+
 ### D — independent evidence
 
 - **D1** — Stopped at the explicit [pin limitation](docs/upstream.md#h16-worker-readmission-before-dispatch). A second registration snapshot cannot order dispatch after external evidence. No worker replacement or admission-policy change.
 - **D2** — [Offline reproduction](docs/testing.md#exact-evaluator-removal), review `20261226-014657-06f17e`. Reproduced a late enable before fencing, before removal and across an inactive handoff. An inactive unit is not a durable exit witness. Ran the original 23 and eight new controls. The reviewer confirmed both skipped pidfd polling and an unintended restart are caught. The three-proxy VM, separate-host actuator fencing, owner loss and signed recovery remain open. No operational change.
+- **D3** — [Staged EKS bootstrap](examples/eks-fleet/README.md#reinstall-upgrade-and-restore), review `20261226-015251-87deb8` and recheck. Fresh installs require an explicit image capability and an independent check of A before B. Unknown outcomes halt rather than repeat setup. The completion proof binds both intents, original successful writer UIDs and the full v2 record. Historical pending and saved v1 fixtures have no staged evidence; changing a staged record to v1 is a refusal, even with no roster files. The older image commands remain for older callers, without this new ordering guarantee. Keep one trusted state directory and all external writers fenced.
+- **D3 evidence** — Compared original commands with both staged image traces, 44 paired and 48 shared refused inputs, 18 mutations. [Installer controls](tests/contracts/staged.sh) use the real filtered renderer and image script, with simulated Pods, Hydra writers and observations. Both routes passed fresh, pending and completed paths and eleven interrupted or rejected setup cases each. Review added duplicate-field, paginated response, credential ordering and roster writer controls. The CLI preview with packaged dependencies refused older images and ambiguous namespace reads. No guest claim from these tests. Extracted the remaining VM install adapter to [Bash](tests/eks/install-probe.sh) and removed its architecture exception.
