@@ -18,6 +18,8 @@ Starting at `9f6d488`, the requested order is: refresh the handoff → run candi
 
 1. **Handoff updated.** [H16](docs/upstream.md#h16-worker-readmission-before-dispatch) now records the activation primitive, early attachment refusal still needed, transactional replacement test and expansion question. Independent review `20261226-030713-7acef9`. The registered [PostgreSQL shard](docs/testing.md#upstream-postgresql-evidence) log shows activation and shared-budget controls passed; all 43 Lean fixture files and 37 selected production inputs matched the published sources. This is not downstream acceptance.
 
+2. **Candidate diagnostics.** The [strict runner](docs/testing.md#recovery-diagnostics) now selects the same complete OID and migration checks on `2d7e82797` as on `7a7eb9699`. The four Lean fixture sources are byte-identical. Non-strict runs of these candidates must refuse. Host and Pod experiments also require separate runs.
+
 ## Plan comparison · 2026-12-26
 
 At `f6cae76` all 20 cards have a recorded implementation or stop decision. **Not full acceptance.** A–C are integrated. The five large Nix bodies are now bindings and launchers; the Python drivers take explicit inputs. D1 stopped at the missing dispatch guarantee, D2 at an ownership counterexample, D3 changed fresh installation order, and D4 added isolated tests. The [external gates](PLAN.md#e--external-gates) are unchanged.

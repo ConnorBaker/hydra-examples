@@ -20,6 +20,7 @@ CANDIDATE = '6ba895d11954886390c43de3124fd38a3cda3b38'
 GROUP_BUDGET = 'b01985aeeb1ff326180a1b4903f48b1940a42fae'
 REVIEW = 'd51f7ce16c86fa9eaac082c60b400a27babf4ace'
 OID_PIN = '7a7eb96996a29741a6253fbf36b982a14815c2cf'
+ACTIVATION = '2d7e82797b49324a626f13d0dbf04c6288ab1939'
 
 
 @dataclass(frozen=True)
@@ -36,7 +37,9 @@ class Fixtures:
 # or the checkout's HEAD. The nine-character names are exact CLI aliases only.
 EARLY = Fixtures(pages_and_drain=True, partial=True, cutover=True)
 EXTENDED = replace(EARLY, pinned=True, migration=True)
-FIXTURES = {BASELINE: Fixtures(), CANDIDATE: EARLY, GROUP_BUDGET: EXTENDED, REVIEW: EXTENDED, OID_PIN: replace(EXTENDED, oid_pins=True)}
+PINNED_DATABASES = replace(EXTENDED, oid_pins=True)
+FIXTURES = {BASELINE: Fixtures(), CANDIDATE: EARLY, GROUP_BUDGET: EXTENDED, REVIEW: EXTENDED,
+            OID_PIN: PINNED_DATABASES, ACTIVATION: PINNED_DATABASES}
 REVISIONS = {key: rev for rev in FIXTURES for key in (rev[:9], rev)}
 HERE = Path(__file__).resolve().parent
 
@@ -202,8 +205,8 @@ def main():
     revision = REVISIONS[args.revision]
     if not __debug__:
         parser.error('Do not disable assertions')
-    if revision == OID_PIN and not args.strict:
-        parser.error('Use --strict for the OID pin candidate; no historical expectation assigned')
+    if FIXTURES[revision].oid_pins and not args.strict:
+        parser.error('Use --strict for candidates with pinned OIDs; no historical expectation assigned')
     repo = args.repo.resolve()
     tools = library(repo, revision)
     print(f'Candidate {revision}, tools {tools}', flush=True)
