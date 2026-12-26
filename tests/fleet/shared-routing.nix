@@ -178,9 +178,7 @@ assert
     }
   );
 assert rejected (shared.installationFingerprint (removeAttrs inputs [ "authorities" ]));
-assert
-  paired.installationFingerprint { inherit receiptA receiptB; }
-  == paired.safetyFingerprint receiptA receiptB;
+assert !(shared ? safetyFingerprint) && !(paired ? safetyFingerprint) && !(paired ? pgSecret);
 assert original."reconcile-b.json".managedSuccessor.authority == primary;
 assert endpoint original."reconcile-b.json" == endpoint receiptB;
 assert rejected (paired.fleetConfigs args);

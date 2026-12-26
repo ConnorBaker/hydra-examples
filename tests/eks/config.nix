@@ -189,10 +189,10 @@ let
   cp = eksFleet.mkControlPlane {
     image = img;
     inherit receiptA receiptB sources;
-    deploymentUids = [
-      "uid-a"
-      "uid-b"
-    ];
+    deploymentUids = {
+      worker-a = "uid-a";
+      worker-b = "uid-b";
+    };
     hostname = "hydra.example.internal";
     certificateArn = "arn:aws:acm:us-east-2:123456789012:certificate/abc";
     albVpcCidr = "10.42.0.0/16";
@@ -282,8 +282,13 @@ assert
 assert (builtins.elemAt gwCfg.remote.managedWarmQueues 0).managedSuccessor.authority == authB;
 assert (builtins.elemAt gwCfg.remote.managedWarmQueues 1).managedSuccessor.authority == authA;
 assert
-  eksFleet.safetyFingerprint receiptA receiptB
-  == eksFleet.safetyFingerprint (receiptA // { host = "other.dns.local"; }) receiptB;
+  eksFleet.installationFingerprint { inherit receiptA receiptB; } == eksFleet.installationFingerprint
+    {
+      receiptA = receiptA // {
+        host = "other.dns.local";
+      };
+      inherit receiptB;
+    };
 import ../fleet/model.nix {
   inherit (appsPkg) smoke;
   objects = blds.items ++ cp.items;

@@ -482,7 +482,9 @@ jq -n --arg pub "$pub" --slurpfile cfg settings.json 'def target($s): {service:$
   {version:2,bindings:($cfg[0] | {cluster,endpoint,region,writer,cache_bucket,cacheKey:$pub}),
    receipt_a:lane("a"),receipt_b:lane("b")}' >fixture-record
 fingerprint=$(HYDRA_DRAFT=$(<fixture-record) nix_eval '
-  let r = builtins.fromJSON (builtins.getEnv "HYDRA_DRAFT"); in cfg.safetyFingerprint r.receipt_a r.receipt_b')
+  let r = builtins.fromJSON (builtins.getEnv "HYDRA_DRAFT"); in cfg.installationFingerprint {
+    receiptA = r.receipt_a; receiptB = r.receipt_b;
+  }')
 jq --argjson fp "$fingerprint" '.safety_fingerprint=$fp' fixture-record >fleet-receipts.json
 witness() {
   printf '%064d\n' 1 >fleet-roster.started

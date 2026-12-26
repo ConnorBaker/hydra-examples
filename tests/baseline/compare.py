@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+from copy import deepcopy
 from pathlib import Path
 
 BASE = 'a1859a791e242a97aaa49de66d4771616bdbebed'
@@ -57,21 +58,28 @@ def compare(before, after):
     for k in ('fixed', 'managed'):
         if before[k] != after[k]:
             raise ValueError(f'changed {k} systems')
-    old, new = before['interface'], after['interface']
-    if old.keys() != new.keys():
-        raise ValueError('interface shape changed')
-    for key in old.keys() - {'targets'}:
-        if old[key] != new[key]:
-            raise ValueError(f'changed interface: {key}')
-    if {k: set(v) for k, v in old["targets"].items()} != {k: set(v) for k, v in new["targets"].items()}:
-        raise ValueError("target kinds or systems changed")
-    for kind, systems in old['targets'].items():
-        for system, names in systems.items():
-            now = set(new['targets'][kind][system])
-            if lost := set(names) - now:
-                raise ValueError(f'missing {kind} on {system}: {sorted(lost)}')
-            if added := now - set(names):
-                print(f'new {kind} on {system}: {sorted(added)}')
+    # Exact A0 delta: five new checks, no positional routing or duplicate
+    # EKS exports. Do not discard renderer signatures from the comparison.
+    expected = deepcopy(before['interface'])
+    checks = expected['targets']['checks']['x86_64-linux']
+    checks.extend(['architecture', 'documentation', 'bootstrap-contract', 'fleet-contracts', 'fixture-bridge'])
+    checks.sort()
+    renderer = expected['renderer']
+    del renderer['pgSecret'], renderer['safetyFingerprint']
+    # Directly exporting the common function exposes its real argument names.
+    renderer['evaluatorConfig'] = {'journalService': False, 'sources': False, 'authority': True,
+                                   'epoch': True, 'iets': True, 'psql': True}
+    for fn, args in {
+        'setupAConfig': ['evalHostA', 'port'], 'setupBConfig': ['evalHostB', 'port'],
+        'fleetConfigs': ['evalHosts', 'evalPorts', 'workerHosts', 'workerPorts', 'plannerHost', 'plannerPort'],
+        'scalerConfig': [],
+    }.items():
+        for name in ['serviceFile', *args]:
+            del renderer[fn][name]
+    if expected != after['interface']:
+        changed = [key for key in expected.keys() | after['interface'].keys()
+                   if expected.get(key) != after['interface'].get(key)]
+        raise ValueError(f'changed interface: {sorted(changed)}')
     for k in ('checks', 'packages', 'programs'):
         for name, prev in before[k].items():
             if name not in after[k]:

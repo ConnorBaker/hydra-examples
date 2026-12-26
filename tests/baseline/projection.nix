@@ -53,10 +53,10 @@ let
   cp = eksFleet.mkControlPlane {
     image = img;
     inherit receiptA receiptB sources;
-    deploymentUids = [
-      "uid-a"
-      "uid-b"
-    ];
+    deploymentUids = {
+      worker-a = "uid-a";
+      worker-b = "uid-b";
+    };
     hostname = "hydra.example.internal";
     certificateArn = "arn:aws:acm:us-east-2:123456789012:certificate/abc";
     albVpcCidr = "10.42.0.0/16";
@@ -107,7 +107,7 @@ in
 {
   paired = {
     inherit receiptA receiptB orig;
-    id = paired.safetyFingerprint receiptA receiptB;
+    id = paired.installationFingerprint { inherit receiptA receiptB; };
   };
   shared = {
     inherit inputs fleet boot;

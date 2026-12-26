@@ -50,8 +50,9 @@ def check_smoke(install: Installation, smoke: str):
 
     result = submission()
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == dict(a=install.receipt_a, b=install.receipt_b, pins=pins,
-                                             fingerprint=lab.nix_cfg('fingerprint', install.boot))
+    fingerprint = lab.nix_cfg('installationFingerprint', dict(receiptA=install.receipt_a, receiptB=install.receipt_b,
+                                                             authorities=install.authorities))
+    assert json.loads(result.stdout) == dict(a=install.receipt_a, b=install.receipt_b, pins=pins, fingerprint=fingerprint)
     (state / 'fleet-receipts.json').write_bytes(body[:-1])
     result = submission()
     assert result.returncode and 'mismatched roster witnesses' in result.stderr and not result.stdout

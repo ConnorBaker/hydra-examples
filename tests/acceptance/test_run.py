@@ -94,16 +94,31 @@ class Selection(unittest.TestCase):
         matrix = run.matrix
         scenarios = json.loads((run.HERE.parent / 'fleet/scenarios.json').read_text())
         guests = set(run.PUBLIC_GUESTS) - set(scenarios)
-        names = set(scenarios) | guests | matrix.ADDED
+        added = {'architecture', 'documentation', 'bootstrap-contract', 'fixture-bridge', 'fleet-contracts'}
+        names = set(scenarios) | guests | added
         names.update(f'unit-{i}' for i in range(99 - len(names)))
         targets = {k: {'drv': k + '.drv', 'out': k} for k in names}
         packages = {k: targets[k] for k, c in scenarios.items() if c['target'] == 'packages'}
         checks = {k: t for k, t in targets.items() if k not in packages or scenarios[k].get('alias')}
-        interfaces = {'checks': {'x86_64-linux': list(checks)}, 'packages': {'x86_64-linux': list(packages)}}
+        interfaces = {'checks': {'x86_64-linux': sorted(checks)}, 'packages': {'x86_64-linux': sorted(packages)}}
+        renderer = {
+            'evaluatorConfig': {'sources': False, 'journalService': False, 'psql': True,
+                                'iets': True, 'epoch': True, 'authority': True},
+            'pgSecretControl': 'string', 'installationFingerprint': {'receiptA': False},
+            'setupAConfig': {'authorityA': False}, 'setupBConfig': {'receiptA': False},
+            'fleetConfigs': {'sources': False}, 'scalerConfig': {'deploymentUids': False},
+        }
         current: dict = {'checks': checks, 'packages': packages, 'programs': dict.fromkeys(matrix.APPS),
-                         'managed': {}, 'fixed': dict.fromkeys(range(9)), 'interface': {'targets': interfaces}}
+                         'managed': {}, 'fixed': dict.fromkeys(range(9)), 'interface': {'targets': interfaces, 'renderer': renderer}}
         before = deepcopy(current)
-        for name in matrix.ADDED:
+        old = before['interface']['renderer']
+        old.update(pgSecret='string', safetyFingerprint={}, evaluatorConfig={})
+        old['setupAConfig'].update(serviceFile=True, evalHostA=True, port=True)
+        old['setupBConfig'].update(serviceFile=True, evalHostB=True, port=True)
+        old['fleetConfigs'].update(serviceFile=True, evalHosts=True, evalPorts=True, workerHosts=True,
+                                   workerPorts=True, plannerHost=True, plannerPort=True)
+        old['scalerConfig'].update(serviceFile=True)
+        for name in added:
             del before['checks'][name]
             before['interface']['targets']['checks']['x86_64-linux'].remove(name)
         alias = next(iter(checks.keys() & packages.keys()))
@@ -112,7 +127,12 @@ class Selection(unittest.TestCase):
             for change in (lambda m: m['checks'].pop('unit-1'),
                            lambda m: m['checks'].update({'unit-1': targets['unit-0']}),
                            lambda m: m['checks'].update({alias: targets['unit-1']}),
-                           lambda m: m['fixed'].pop(0)):
+                           lambda m: m['fixed'].pop(0),
+                           lambda m: m['interface']['renderer'].update(pgSecret='string'),
+                           lambda m: m['interface']['renderer'].pop('pgSecretControl'),
+                           lambda m: m['interface']['renderer']['fleetConfigs'].update(workerPorts=True),
+                           lambda m: m['interface']['targets']['checks']['x86_64-linux'].append('unit-1'),
+                           lambda m: m['interface']['targets']['packages'].update(extra=[])):
                 modified = deepcopy(current)
                 change(modified)
                 with self.assertRaises(ValueError):

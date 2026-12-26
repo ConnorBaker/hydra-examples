@@ -13,12 +13,10 @@ let
   model = import ../../../examples/eks-fleet/config.nix {
     inherit (pkgs) lib;
     sharedEvaluation = true;
+    serviceFile = "/run/control.pg";
   };
   setup = (pkgs.formats.json { }).generate "surge-setup.json" (
-    model.setupAConfig {
-      serviceFile = "/run/control.pg";
-      authorityA = null;
-    }
+    model.setupAConfig { authorityA = null; }
   );
   library = packages.hydra-lean-runtime.productionLibrary;
   inherit (import ../../fleet/infra.nix { inherit pkgs; }) tlsCerts;

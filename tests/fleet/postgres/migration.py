@@ -9,7 +9,7 @@ from settlement import exact_evaluations, read_evidence
 from .evaluation import require_fresh_evaluation
 from .expansion import expansion_baseline
 from .fleet import Fleet, Services
-from .provision import install_observer
+from .provision import fleet_args, install_observer
 from .runtime import run, wait_for
 
 
@@ -164,9 +164,7 @@ def migrate(fleet: Fleet, services: Services, burst: dict, additions, evaluator)
     valid = render('installation', install.desired | dict(boot=updated, live=after))
     assert render('installation', install.desired | dict(saved=valid, live=after)) == valid
     print('H9: new installation verified against live state; stale records rejected', flush=True)
-    configs = render('fleetConfigs', dict(receiptA=ra, receiptB=rb, sources=install.sources,
-        evalHosts=['localhost'] * 2, evalPorts=install.eval_ports, plannerHost='localhost', plannerPort=fleet.highs_port,
-        serviceFile=lab.service_file, psql=lab.psql, iets=lab.paths['producer'], readinessBudgetMs=500))
+    configs = render('fleetConfigs', fleet_args(install, fleet.highs_port, ra, rb))
     def save(name):
         path = lab.work / ('expanded-' + name)
         path.write_text(json.dumps(configs[name]))

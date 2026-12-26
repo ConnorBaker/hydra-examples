@@ -37,7 +37,7 @@ nix log "$drv"                       # where the build log is retained
 
 ### Refactor baseline
 
-Run `python3 -IB tests/baseline/compare.py` at the root to check the [plan](../PLAN.md), ledger card coverage, synthetic paired/shared/legacy configurations, identities, refusals and serialized resources. The [profile matrix](../tests/baseline/profiles.nix) exercises paired/shared routing, legacy/load pools and built-in/external staging via the restricted renderer, plus the fresh four-slot elastic and external listener-growth overlays (529 resources across ten profiles). The [receipt inputs](../tests/baseline/receipts.json) were captured before refactoring. Do **not** update snapshots to make a change pass. The restricted renderer's store path is reported separately; check its allowlist on packaging moves.
+Run `python3 -IB tests/baseline/compare.py` at the root to check the [plan](../PLAN.md), ledger card coverage, synthetic paired/shared/legacy configurations, identities, refusals and serialized resources. The [profile matrix](../tests/baseline/profiles.nix) exercises paired/shared routing, legacy/load pools and built-in/external staging via the restricted renderer, plus the fresh four-slot elastic and external listener-growth overlays (529 resources across ten profiles). The [receipt inputs](../tests/baseline/receipts.json) were captured before refactoring. Do **not** update snapshots to make a change pass. The restricted renderer's store path is reported separately; check its allowlist on packaging moves. The [A0 comparison](../tests/baseline/compare.py) expects exactly the five added checks and the [pre-release renderer changes](../WIP.md#pre-release-cleanup); other interface changes fail.
 
 ### Reproducible acceptance
 

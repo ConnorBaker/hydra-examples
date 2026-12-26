@@ -10,7 +10,6 @@ import compare
 from evidence import PUBLIC_GUESTS, ROOTS, check_plans
 from local import build, capacity, digest, evaluate, output
 
-ADDED = {'architecture', 'documentation', 'bootstrap-contract', 'fleet-contracts', 'fixture-bridge'}
 APPS = {'deploy-ec2', 'deploy-eks-fleet', 'upgrade-history', 'check-ec2-termination', 'test-terraform'}
 
 
@@ -19,15 +18,9 @@ def inventory(before, current, scenarios):
     compare.compare(before, current)
     if len(current['fixed']) + len(current['managed']) != 9 or set(current['programs']) != APPS:
         raise ValueError('unexpected systems or apps')
-    for kind, systems in current['interface']['targets'].items():
-        for system, names in systems.items():
-            expected = set(before['interface']['targets'][kind][system])
-            if (kind, system) == ('checks', 'x86_64-linux'):
-                expected.update(ADDED)
-            if set(names) != expected or len(names) != len(expected):
-                raise ValueError(f'unreviewed {kind} on {system}')
-            if system == 'x86_64-linux' and kind != 'devShells' and expected != current[kind].keys():
-                raise ValueError(f'incomplete {kind} inventory')
+    for kind in ('checks', 'packages'):
+        if set(current['interface']['targets'][kind]['x86_64-linux']) != current[kind].keys():
+            raise ValueError(f'incomplete {kind} inventory')
     checks, packages = current['checks'], current['packages']
     aliases = {name for name, case in scenarios.items() if case.get('alias')}
     if checks.keys() & packages.keys() != aliases or len(aliases) != 13:
@@ -47,21 +40,18 @@ def inventory(before, current, scenarios):
 
 def capture(directory):
     compare.check_fixture(os.environ['EXAMPLES_REF'])
+    captures = {}
     for name, ref in [('before', 'git+' + Path.cwd().as_uri() + '?rev=' + compare.BASE),
                       ('current', os.environ['EXAMPLES_REF'])]:
         capacity()
         data = evaluate('--expr', 'import ./tests/baseline/outputs.nix (builtins.getFlake (builtins.getEnv "REF"))',
                         REF=ref)
         (directory / (name + '.json')).write_text(json.dumps(data, indent=2))
-    selected = targets(directory)
+        captures[name] = data
+    scenarios = json.loads(Path('tests/fleet/scenarios.json').read_text())
+    selected = inventory(captures['before'], captures['current'], scenarios)
     print(f'{len(selected)} public outputs including {len(PUBLIC_GUESTS)} guests; not build evidence')
     return {'status': 'compared'}
-
-
-def targets(directory):
-    before, current, scenarios = (json.loads(p.read_text()) for p in (
-        directory / 'before.json', directory / 'current.json', Path('tests/fleet/scenarios.json')))
-    return inventory(before, current, scenarios)
 
 
 def app_target(name):

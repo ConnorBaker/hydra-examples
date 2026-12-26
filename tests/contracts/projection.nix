@@ -315,10 +315,10 @@ let
               args
               // {
                 inherit image;
-                deploymentUids = [
-                  "uid-a"
-                  "uid-b"
-                ];
+                deploymentUids = {
+                  worker-a = "uid-a";
+                  worker-b = "uid-b";
+                };
               }
             ))
           ];

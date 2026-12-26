@@ -86,10 +86,10 @@ let
       lane,
       authority,
       firstReceipt ? null,
-      endpoint ? primaryEndpoint lane,
     }:
     let
       first = lane == builtins.head profiles;
+      endpoint = primaryEndpoint lane;
     in
     assert first == (firstReceipt == null);
     # Bootstrap templates have no authority until both journals exist.
@@ -478,7 +478,7 @@ let
           ;
       };
     };
-  legacyFingerprint =
+  pairedFingerprint =
     receiptA: receiptB:
     let
       qa = receiptA.managedWarmQueue;
@@ -524,7 +524,7 @@ let
       authorities ? null,
     }:
     let
-      original = legacyFingerprint receiptA receiptB;
+      original = pairedFingerprint receiptA receiptB;
     in
     if !sharedEvaluation then
       original
@@ -560,10 +560,6 @@ topology
 // {
   journalSlots = routing.slots;
   primaryJournal = routing.primary;
-  # Legacy API: two receipts alone cannot authenticate a shared fallback.
-  safetyFingerprint =
-    assert !sharedEvaluation;
-    legacyFingerprint;
   inherit
     setup
     evaluatorConfig

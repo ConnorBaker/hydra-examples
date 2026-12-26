@@ -3,6 +3,10 @@
   builderPools ? null,
   sharedEvaluation ? false,
   installer ? false,
+  # The disposable PostgreSQL fixture binds its own services and routes.
+  # manifests.nix always uses the cluster defaults.
+  serviceFile ? null,
+  routes ? { },
 }:
 let
   namespace = "hydra-fleet";
@@ -17,14 +21,13 @@ let
   plannerPort = 50080;
   stagingPort = 8081;
 
-  pgSecret = "hydra-postgres-control";
   pgSecretControl = "hydra-postgres-control";
   pgSecretWorker = "hydra-postgres-worker";
   pgSecretEvalA = "hydra-postgres-eval-a";
   pgSecretEvalB = "hydra-postgres-eval-b";
   pgSecretBootstrap = "hydra-postgres-bootstrap";
   pgDir = "/run/hydra/postgres";
-  pgServiceFile = "${pgDir}/pg_service.conf";
+  pgServiceFile = if serviceFile == null then "${pgDir}/pg_service.conf" else serviceFile;
   pgCaPath = "${pgDir}/ca.pem";
   cacheKeySecret = "hydra-cache-key";
   cacheKeyPath = "/run/hydra-cache/signing-key";
@@ -65,20 +68,12 @@ let
       port = workerPort;
     }) spec.slots;
   };
-  model =
-    serviceFile: endpoints:
-    import ../../modules/hydra {
-      inherit
-        lib
-        spec
-        endpoints
-        sharedEvaluation
-        serviceFile
-        ;
-      elastic = true;
-    };
-  withService = args: model (args.serviceFile or pgServiceFile) defaultEndpoints;
-  fleet = withService { };
+  fleet = import ../../modules/hydra {
+    inherit lib spec sharedEvaluation;
+    endpoints = defaultEndpoints // routes;
+    serviceFile = pgServiceFile;
+    elastic = true;
+  };
   inherit (fleet)
     profiles
     profileKeys
@@ -88,8 +83,8 @@ let
     evaluatorServices
     fleetDatabases
     slots
-    safetyFingerprint
     installationFingerprint
+    evaluatorConfig
     bootstrapConfig
     ;
   validWarm = names: fleet.validWarm names && (builderPools == null || names == inventory.baseline);
@@ -108,135 +103,56 @@ let
         && args.sources == withArgs spec.evaluationArgs
         && args.saved.sources == legacy;
     in
-    # The local PostgreSQL harness supplies explicit ephemeral listener
-    # ports, never taken from the receipt being verified. EKS uses DNS.
-    (model (args.serviceFile or pgServiceFile) (
-      defaultEndpoints
-      // {
-        evaluators = legacyEndpoints defaultEndpoints.evaluators routing.slots (args.evalHosts or null) (
-          args.evalPorts or null
-        );
-      }
-    )).installation
-      (
-        removeAttrs args [
-          "serviceFile"
-          "evalHosts"
-          "evalPorts"
-        ]
-        // lib.optionalAttrs keepLegacy { sources = legacy; }
-      );
-  evaluatorConfig = args: (withService args).evaluatorConfig (removeAttrs args [ "serviceFile" ]);
+    fleet.installation (args // lib.optionalAttrs keepLegacy { sources = legacy; });
   setupAConfig =
-    {
-      authorityA,
-      evalHostA ? dnsHost "eval-a",
-      serviceFile ? pgServiceFile,
-      port ? evalPort,
-    }:
-    (withService { inherit serviceFile; }).setup {
+    { authorityA }:
+    fleet.setup {
       lane = "a";
       authority = authorityA;
-      endpoint = {
-        host = evalHostA;
-        inherit port;
-      };
     };
   setupBConfig =
-    {
-      authorityB,
-      receiptA,
-      evalHostB ? dnsHost (if sharedEvaluation then "eval-a" else "eval-b"),
-      serviceFile ? pgServiceFile,
-      port ? evalPort,
-    }:
+    { authorityB, receiptA }:
     assert !sharedEvaluation || receiptA.managedWarmQueue.rule.authority != authorityB;
-    (withService { inherit serviceFile; }).setup {
+    fleet.setup {
       lane = "b";
       authority = if sharedEvaluation then receiptA.managedWarmQueue.rule.authority else authorityB;
       firstReceipt = receiptA;
-      endpoint = {
-        host = evalHostB;
-        inherit port;
-      };
     };
-
-  # Compatibility for the original two-slot lib.eksFleet API only. Legacy
-  # lists always denote these exact names, never the current placement order.
-  oldWorkers = [
-    "worker-a"
-    "worker-b"
-  ];
-  legacyMap =
-    names: xs:
-    assert builtins.length names == builtins.length xs;
-    builtins.listToAttrs (lib.zipListsWith lib.nameValuePair names xs);
-  legacyEndpoints =
-    defaults: names: hosts: ports:
-    let
-      asMap =
-        values: key:
-        if values == null then lib.mapAttrs (_: e: e.${key}) defaults else legacyMap names values;
-      h = asMap hosts "host";
-      p = asMap ports "port";
-    in
-    lib.mapAttrs (name: _: {
-      host = h.${name};
-      port = p.${name};
-    }) defaults;
   fleetConfigs =
     {
       receiptA,
       receiptB,
       authorities ? null,
       sources,
-      evalHosts ? null,
-      evalPorts ? null,
-      workerHosts ? null,
-      workerPorts ? null,
-      plannerHost ? dnsHost plannerName,
-      plannerPort ? 50080,
-      serviceFile ? pgServiceFile,
       psql ? "/bin/psql",
       iets ? "/bin/iets",
       readinessBudgetMs ? 1000,
       intervalMs ? 1000,
     }:
-    (model serviceFile {
-      evaluators = legacyEndpoints defaultEndpoints.evaluators routing.slots evalHosts evalPorts;
-      workers = legacyEndpoints defaultEndpoints.workers oldWorkers workerHosts workerPorts;
-      planner = {
-        host = plannerHost;
-        port = plannerPort;
+    fleet.fleetConfigs {
+      receipts = {
+        a = receiptA;
+        b = receiptB;
       };
-    }).fleetConfigs
-      {
-        receipts = {
-          a = receiptA;
-          b = receiptB;
-        };
-        inherit
-          sources
-          authorities
-          psql
-          iets
-          readinessBudgetMs
-          intervalMs
-          ;
-      };
+      inherit
+        sources
+        authorities
+        psql
+        iets
+        readinessBudgetMs
+        intervalMs
+        ;
+    };
   workerConfig =
     args:
-    (withService args).workerConfig (
+    fleet.workerConfig (
       {
         receipt = args.receiptA;
         signingKeyPath = cacheKeyPath;
         port = workerPort;
         directory = "/execution";
       }
-      // removeAttrs args [
-        "serviceFile"
-        "receiptA"
-      ]
+      // removeAttrs args [ "receiptA" ]
     );
   recoveryConfig = args: fleet.recoveryConfig ({ receiver = "eks-fleet-receiver"; } // args);
   scalerConfig =
@@ -244,7 +160,6 @@ let
       receiptA,
       deploymentUids,
       warmWorkers ? inventory.baseline,
-      serviceFile ? pgServiceFile,
       kubectl ? "/bin/kubectl",
       kubeconfig ? "/run/hydra/scaler/kubeconfig",
       intervalMs ? 1000,
@@ -253,17 +168,16 @@ let
       parallelism ? 2,
     }:
     let
-      uids =
-        if builtins.isList deploymentUids then legacyMap oldWorkers deploymentUids else deploymentUids;
-      values = builtins.attrValues uids;
+      values = builtins.attrValues deploymentUids;
     in
     assert lib.assertMsg (validWarm warmWorkers) "Invalid warm baseline";
     assert lib.assertMsg (
-      fleet.exact workerNames uids
+      builtins.isAttrs deploymentUids
+      && fleet.exact workerNames deploymentUids
       && builtins.length (lib.unique values) == builtins.length workerNames
       && lib.all (uid: builtins.isString uid && builtins.match "[a-zA-Z0-9-]+" uid != null) values
     ) "Invalid worker Deployment UIDs";
-    (withService { inherit serviceFile; }).poolConfig receiptA
+    fleet.poolConfig receiptA
     // {
       inherit
         parallelism
@@ -274,7 +188,7 @@ let
       kubernetes = { inherit kubectl kubeconfig namespace; };
       workers = map (name: {
         inherit name;
-        uid = uids.${name};
+        uid = deploymentUids.${name};
         inherit (slots.${name}) claimant;
         baseline = builtins.elem name warmWorkers;
       }) workerNames;
@@ -304,7 +218,6 @@ in
     evaluatorNames
     evaluatorServices
     fleetDatabases
-    pgSecret
     pgSecretControl
     pgSecretWorker
     pgSecretEvalA
@@ -329,7 +242,6 @@ in
     workerConfig
     scalerConfig
     recoveryConfig
-    safetyFingerprint
     installationFingerprint
     ;
 }

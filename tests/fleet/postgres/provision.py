@@ -53,12 +53,11 @@ def provision_journals(lab: Lab):
     return sources, eval_ports, eval_cfg_paths, authorities
 
 
-def setup_group(lab: Lab, authorities, eval_ports, expected_cpu):
+def setup_group(lab: Lab, authorities, routes, expected_cpu):
     # 2. Provision demo/a and --attach-group demo/b using config.nix's setupAConfig + setupBConfig!
     setup_a = lab.work / "setup-a.json"
     setup_a.write_text(json.dumps(lab.nix_cfg("setupAConfig", {
-        "authorityA": authorities[0], "evalHostA": "localhost",
-        "serviceFile": lab.service_file, "port": eval_ports[0],
+        "authorityA": authorities[0], "serviceFile": lab.service_file, "routes": routes,
     })))
     receipt_a = json.loads(run([lab.paths['setup'], str(setup_a)]))
     first_live = lab.observe("setup-a")
@@ -68,8 +67,7 @@ def setup_group(lab: Lab, authorities, eval_ports, expected_cpu):
 
     setup_b = lab.work / "setup-b.json"
     setup_b.write_text(json.dumps(lab.nix_cfg("setupBConfig", {
-        "authorityB": authorities[1], "receiptA": receipt_a, "evalHostB": "localhost",
-        "serviceFile": lab.service_file, "port": eval_ports[0 if lab.options.shared else 1],
+        "authorityB": authorities[1], "receiptA": receipt_a, "serviceFile": lab.service_file, "routes": routes,
     })))
     if lab.options.reverse in ('headroom', 'repeat'):
         assert json.loads(setup_b.read_text())['evaluationResourceLimits'] == [{'name': 'cpu', 'maximum': expected_cpu}]
@@ -87,13 +85,13 @@ def setup_group(lab: Lab, authorities, eval_ports, expected_cpu):
 def provision(lab: Lab) -> Installation:
     sources, eval_ports, eval_cfg_paths, authorities = provision_journals(lab)
     expected_cpu = {'legacy': 1, 'headroom': 5}.get(lab.options.reverse, 8 if lab.options.budget is not None else 4)
-    receipt_a, receipt_b, first_live = setup_group(lab, authorities, eval_ports, expected_cpu)
+    routes = {'evaluators': {slot: {'host': 'localhost', 'port': port}
+                             for slot, port in zip('ab', eval_ports, strict=True)}}
+    receipt_a, receipt_b, first_live = setup_group(lab, authorities, routes, expected_cpu)
     old_saved = None
     lab.observe("fresh", ok=False)
     boot = {"receipt_a": receipt_a, "receipt_b": receipt_b, "authorities": authorities}
-    desired = dict(serviceFile=lab.service_file, sources=sources, bindings={"bucket": "fixture"})
-    if lab.options.shared:
-        desired.update(evalHosts=['localhost', 'localhost'], evalPorts=eval_ports)
+    desired = dict(serviceFile=lab.service_file, routes=routes, sources=sources, bindings={"bucket": "fixture"})
     initial_state = lab.observe()
     assert initial_state == lab.observe("setup-b")
     assert first_live["managed"] == initial_state["managed"]
@@ -107,7 +105,8 @@ def provision(lab: Lab) -> Installation:
             assert 'Desired configuration' in str(e), e
         else:
             raise AssertionError('unexpectedly accepted fresh one-unit B ledger')
-        old_saved = boot | {'sources': sources, 'safety_fingerprint': lab.nix_cfg('fingerprint', boot)}
+        fingerprint = lab.nix_cfg('installationFingerprint', dict(receiptA=receipt_a, receiptB=receipt_b))
+        old_saved = boot | {'sources': sources, 'safety_fingerprint': fingerprint}
         record = lab.nix_cfg('installation', dict(desired, live=initial_state, saved=old_saved, adoptLegacy=True))
         assert record == lab.nix_cfg('installation', dict(desired, live=initial_state, saved=record))
     else:
@@ -120,20 +119,24 @@ def provision(lab: Lab) -> Installation:
     return install
 
 
+def fleet_args(install: Installation, highs_port, receipt_a, receipt_b):
+    lab = install.lab
+    options = lab.options
+    routes = install.desired['routes'] | {'planner': {'host': 'localhost', 'port': highs_port}}
+    if not options.load and not options.expansion and options.profile is None:
+        routes['workers'] = {name: {'host': 'localhost', 'port': free_port()} for name in ('worker-a', 'worker-b')}
+    args = dict(receiptA=receipt_a, receiptB=receipt_b, sources=install.sources, routes=routes,
+                serviceFile=lab.service_file, psql=lab.psql, iets=lab.paths['producer'], readinessBudgetMs=500)
+    if options.shared:
+        args['authorities'] = install.authorities
+    return args
+
+
 def configure(install: Installation) -> Fleet:
     lab = install.lab
     options = lab.options
     highs_port, gw_port = free_port(), free_port()
-    args = {
-        'receiptA': install.receipt_a, 'receiptB': install.receipt_b, 'sources': install.sources,
-        'evalHosts': ['localhost', 'localhost'], 'evalPorts': install.eval_ports,
-        'plannerHost': 'localhost', 'plannerPort': highs_port,
-        'serviceFile': lab.service_file, 'psql': lab.psql, 'iets': lab.paths['producer'], 'readinessBudgetMs': 500,
-    }
-    if options.shared:
-        args['authorities'] = install.authorities
-    if not options.load and not options.expansion and options.profile is None:
-        args.update(workerHosts=['localhost', 'localhost'], workerPorts=[free_port(), free_port()])
+    args = fleet_args(install, highs_port, install.receipt_a, install.receipt_b)
     configs = lab.nix_cfg('fleetConfigs', args)
     reconciler_bin = lab.paths['reconciler']
     polling_field = 'managedSuccessorPolling' if lab.options.old_stream else 'managedSuccessorPolicy'

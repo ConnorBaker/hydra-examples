@@ -83,8 +83,9 @@ def fence_claim(cluster: Cluster, grant, actor):
     # Reuse the VM's verified control profile, substituting only the CA
     # mount point. The descriptor and service file are not operator output.
     cfg = ('let b = builtins.fromJSON (builtins.readFile /tmp/boot.json); '
-           'in f.workerConfig { receiptA = b.receipt_a; claimant = "' + str(claimant) + '"; '
-           'serviceFile = "/run/fixture.pg"; cacheBucket = "unused"; region = "us-east-2"; }')
+           'worker = f.workerConfig { receiptA = b.receipt_a; claimant = "' + str(claimant) + '"; '
+           'cacheBucket = "unused"; region = "us-east-2"; }; '
+           'in worker // { postgres = worker.postgres // { serviceFile = "/run/fixture.pg"; }; }')
     cluster.kube1.succeed(f"umask 077; sed 's|/run/hydra/postgres/ca.pem|{cluster.tls_ca}|g' /tmp/hydra-postgres-control.conf > /run/fixture.pg",
                   f'render-eks-fleet-manifest {shlex.quote(cfg)} > /run/fixture.json',
                   f'fence-fixture /run/fixture.json {request} {operation} {shlex.quote(descriptor)} fence-fixture {shlex.quote(actor)}')

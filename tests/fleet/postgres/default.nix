@@ -232,17 +232,28 @@ let
   ) builderPools;
   render =
     base: pools:
+    let
+      config =
+        if reverse == "headroom" then
+          "${headroom}/examples/eks-fleet/config.nix"
+        else if expansionProbe && migration != "native" && pools == builderPools then
+          "${reserveNames}/examples/eks-fleet/config.nix"
+        else
+          "${builtins.dirOf base}/config.nix";
+    in
     pkgs.writeShellScript "eval-fleet-config" ''
       exec ${pkgs.nix}/bin/nix-instantiate --eval --strict --json \
-        --arg lib 'import ${pkgs.path}/lib' \
-        --expr "let cfg = import ${
-          if reverse == "headroom" then
-            "${headroom}/examples/eks-fleet/manifests.nix"
-          else if expansionProbe && migration != "native" && pools == builderPools then
-            "${reserveNames}/examples/eks-fleet/manifests.nix"
-          else
-            base
-        } { lib = import ${pkgs.path}/lib; ${lib.optionalString sharedEvaluation "sharedEvaluation = true; "}builderPools = builtins.fromJSON (builtins.readFile ${pkgs.writeText "pools.json" (builtins.toJSON pools)}); }; args = builtins.fromJSON (builtins.readFile $2); in (cfg // { fingerprint = boot: cfg.safetyFingerprint boot.receipt_a boot.receipt_b; }).$1 args"
+        --argstr method "$1" --argstr input "$2" --expr '
+          { method, input }:
+          let args = builtins.fromJSON (builtins.readFile input);
+              cfg = import ${config} {
+                lib = import ${pkgs.path}/lib;
+                sharedEvaluation = ${lib.boolToString sharedEvaluation};
+                builderPools = builtins.fromJSON (builtins.readFile ${pkgs.writeText "pools.json" (builtins.toJSON pools)});
+                serviceFile = args.serviceFile or null;
+                routes = args.routes or { };
+              };
+          in cfg.''${method} (removeAttrs args [ "routes" "serviceFile" ])'
     '';
 
   fixture = import ../fixture.nix { inherit pkgs; };

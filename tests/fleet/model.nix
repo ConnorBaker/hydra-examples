@@ -167,7 +167,7 @@ assert import ./shared-routing.nix { inherit lib receiptA receiptB; };
 assert import ./pools.nix { inherit lib receiptA receiptB; };
 # The unversioned record format must remain verifiable for explicit adoption.
 assert
-  eksFleet.safetyFingerprint receiptA receiptB
+  eksFleet.installationFingerprint { inherit receiptA receiptB; }
   == "f1f378adb2924a70bc04349aa11f468d2cc6778a216cdb16633afbf0860d535e";
 assert
   (elected.setup {
@@ -292,6 +292,7 @@ assert lib.all badSpec [
 ];
 assert badEndpoints (removeAttrs endpoints.workers [ "worker-a" ]);
 assert badEndpoints (endpoints.workers // { worker-b = endpoints.workers.worker-a; });
+assert rejected (scaler [ "uid-a" "uid-b" ] [ ]);
 assert rejected (scaler { worker-a = "uid-a"; } [ ]);
 assert rejected (scaler (uids // { worker-b = "uid-a"; }) [ ]);
 assert rejected (scaler uids [ "worker-c" ]);
