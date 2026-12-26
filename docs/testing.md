@@ -223,40 +223,24 @@ The [trial overlay](../tests/upstream-recovery/budget-renderer.nix) gives each l
 
 ### Isolate the H15 failures
 
-These follow-ups used **private fixture variants**, not extra flags in the checked-in driver. Use a clean copy of `hydra-examples` for each variant, keeping `../hydra` pointed at the same trusted clone. Do not edit Hydra or the queue emitted by setup.
+Add one [budgetProbe](../tests/upstream-recovery/budget-options.nix) set next to `budgetTrial` in the [packaged expression](#packaged-candidate-probes). Each variation is a fresh test, not a new deployment setting. For example:
 
-**Roster and backlog.** In the copy of [budget.py](../tests/upstream-recovery/budget.py), replace everything from `jobs = submit('a', 1, 6)` to the end of `group_budget` with this body. Run the `hosts` trial with `n = 2`, then `3`, then `4` in fresh groups. Submit all requests before any visit, keep producers blocked after one unrelated report and leave B idle. Each visit starts a new reconciler process.
-
-```python
-    n = 2
-    jobs = submit('a', 1, n + 1)
-    for i in range(12 * n):
-        reply = visit('a').splitlines()[0]
-        assert reply == f'invocation {i % n + 1} advanced', reply
-        turn = read_rows('ledger_a', """SELECT t.revision, r.revision,
-            (convert_from(r.marker,'UTF8')::json->>1)::json->>'nextSource'
-            FROM hydra_resource_reserved.trigger_cursor t,
-                 hydra_resource_reserved.registration_cursor r""")
-        print(reply, turn.strip(), sorted(local('a')), flush=True)
-    held = local('a')
-    wait_for(lambda: prefixes() == held, 'missing producer prefix', seconds=8)
-    check(dict(a=held, b=set()), dict(a=n-len(held), b=0))
-    for lane in 'ab':
-        print(lane, [(r['jobset'], r['queuedRegistrations'])
-                     for r in inspect(lane)['enrolledLanes']], flush=True)
-    assert held == set(range(1, n + 1)), held
+```nix
+{
+  sharedEvaluation = true;
+  budgetTrial = "hosts";
+  budgetProbe = { case = "roster"; size = 2; lane = "a"; strict = true; };
+}
 ```
 
-The last assertion is the **required outcome**, not the observed one. Record both cursor revisions, next source, actual Starts and both views of A's backlog. Compare the [observed matrix](upstream.md#h15-shared-admission); a moving cursor alone isn't progress.
+Repeat with `lane = "b";` (the same primary journal), then `budgetTrial = "pods";`. Without `strict = true;` the [probe](../tests/upstream-recovery/budget.py) can log `H15: BLOCKER` and complete. Use **strict** for acceptance. A timeout in the full race doesn't run the isolated cases; select them separately. Keep per-lane CPU at eight in the matched `pooled = false;` controls, unlike the default four-unit routing test.
 
-**Matched control.** Keep the eight-unit local limits and elected host settings. Omit the overlay's group policy at setup and attachment; replace group-specific receipt expectations with a check that the field is absent. Skip group-only `inspect` and `check` calls, not the local holds, journal or final assertion. Repeat with two and four. This differs from the four-unit separate-limits control above.
-
-**Receiver.** Use `--recover-published-from-cache` with the unchanged queue. The [driver](../tests/upstream-recovery/budget.py) currently expects `missing grouped realization` for `not-submitted` once parsing succeeds. For the matched control or a candidate parser fix, distinguish the [two lookup errors](upstream.md#h15-shared-admission) in the private copy:
-
-- Before submission, `not-submitted` must return `missing scheduled trigger`.
-- Immediately after `submit` but before any visit, `budget-a-1` must return `missing grouped realization`.
-
-Require exit 1, no stdout, an empty receiver directory and unchanged evidence across each call. A refusal **before lookup** is a blocker. Never strip policy or accept arbitrary errors.
+| `case` | Additional options and required observations |
+| --- | --- |
+| `"roster"` | Run `size = 2;`, `3`, `4` with and without pooling. Submit before visiting. For twelve full cycles record both cursor revisions, next source, grants, **actual** attempt prefixes and both backlog views when pooled. Require all Starts; [a moving cursor alone isn't progress](upstream.md#h15-shared-admission). |
+| `"backlog"` | No size. One registration before any visit. Require the measured count locally and either that count or explicit null remotely, no hold, Start or child. |
+| `"receiver"` | No size. With and without pooling. Before submission require `missing scheduled trigger`; after registration but before any visit require `missing grouped realization`. Both must exit 1 without stdout, changing the queue, writing artifacts or changing database dumps. Reject an earlier parser failure. |
+| `"trial"` (default) | No size. Five Starts on one lane, then two on the other, then race the last two registrations for one unit. Require eight held and one waiting before release, nine exact children after release, unchanged replay and no residual charge. This does not test a signed download. |
 
 ## Exact evaluator removal
 

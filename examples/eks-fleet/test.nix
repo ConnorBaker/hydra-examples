@@ -27,7 +27,9 @@ args@{
   gatewayLookup ? false,
   # Explicitly isolated from deployments and the fixed-pin checks.
   budgetTrial ? null,
+  budgetProbe ? { },
 }:
+assert budgetTrial != null || budgetProbe == { };
 assert
   budgetTrial == null
   || (
@@ -53,6 +55,7 @@ assert
       "listenerDrain"
       "gatewayLookup"
       "budgetTrial"
+      "budgetProbe"
       "history"
       "tls"
     ] == { };
@@ -248,12 +251,19 @@ let
     substituteInPlace "$out/modules/hydra/installation.nix" \
       --replace-fail 'stream = "registration-v2";' 'stream = "registration-v1";'
   '';
-  pooled = budgetTrial != null;
+  budgetExperiment = budgetTrial != null;
+  budget = import ../../tests/upstream-recovery/budget-options.nix budgetProbe;
+  budgetModule = pkgs.writeTextDir "budget.py" (
+    builtins.readFile ../../tests/upstream-recovery/budget.py
+  );
   hostMode = budgetTrial == "hosts";
   renderWith = render renderer;
   evalConfig = render (
-    if pooled then
-      import ../../tests/upstream-recovery/budget-renderer.nix { inherit pkgs renderer hostMode; }
+    if budgetExperiment then
+      import ../../tests/upstream-recovery/budget-renderer.nix {
+        inherit pkgs renderer hostMode;
+        inherit (budget) pooled;
+      }
     else if oldStream then
       "${oldRenderer}/examples/eks-fleet/manifests.nix"
     else
@@ -304,7 +314,10 @@ let
     ${builtins.readFile ../../tests/fleet/evaluation.py}
     ${lib.optionalString sharedEvaluation (
       builtins.readFile ../../tests/fleet/shared_evaluation.py
-      + lib.optionalString pooled (builtins.readFile ../../tests/upstream-recovery/budget.py)
+      + lib.optionalString budgetExperiment ''
+        sys.path.insert(0, '${budgetModule}')
+        from budget import BudgetTrial
+      ''
       + lib.optionalString listenerDrain (builtins.readFile ../../tests/upstream-recovery/drain.py)
       + lib.optionalString gatewayLookup (builtins.readFile ../../tests/upstream-recovery/gateways.py)
     )}
@@ -476,7 +489,7 @@ let
         "serviceFile": service_file, "port": eval_ports[${if sharedEvaluation then "0" else "1"}],
     })))
     reverse = ${builtins.toJSON (if reverse == null then "" else reverse)}
-    expected_cpu = {'legacy': 1, 'headroom': 5}.get(reverse, ${if pooled then "8" else "4"})
+    expected_cpu = {'legacy': 1, 'headroom': 5}.get(reverse, ${if budgetExperiment then "8" else "4"})
     if reverse in ('headroom', 'repeat'):
         assert json.loads(setup_b.read_text())['evaluationResourceLimits'] == [{'name': 'cpu', 'maximum': expected_cpu}]
         print('Fresh attached B evaluation limit:', expected_cpu, flush=True)
@@ -561,7 +574,7 @@ let
       assert result.returncode and 'mismatched roster witnesses' in result.stderr and not result.stdout
       print('Submission preflight: both genuine receipts, refused changed file with identical JSON', flush=True)''}
     assert [r["managedWarmQueue"]["evaluator"]["resourceLimits"][0]["maximum"]
-            for r in (receipt_a, receipt_b)] == [${if pooled then "8" else "4"}, expected_cpu]
+            for r in (receipt_a, receipt_b)] == [${if budgetExperiment then "8" else "4"}, expected_cpu]
 
     def refuse(expected, **overrides):
         try:
@@ -822,8 +835,18 @@ let
             wait_for(step, f"reconciler did not transfer {tid}")
 
         ${
-          if pooled then
-            "sys.exit(group_budget(gateway, hosts=${if hostMode then "True" else "False"}))\n    "
+          if budgetExperiment then
+            ''
+              sys.exit(BudgetTrial(
+                  work=work, receipts={'a': receipt_a, 'b': receipt_b}, authority=authorities[0],
+                  record=record, refuse=refuse, cfg_files=cfg_files, reconciler_bin=reconciler_bin,
+                  issuer_bin=issuer_bin, nix_cfg=nix_cfg, read_rows=read_rows, wait_for=wait_for,
+                  evidence=lambda: read_evidence(read_rows), exact_evaluations=exact_evaluations,
+                  submit_run=lambda lane, trigger: DemoRun(gateway, lane, trigger, force=True),
+                  **json.loads('${builtins.toJSON (budget // { hosts = hostMode; })}'),
+              ).run())
+            ''
+            + "    "
           else if gatewayLookup then
             "sys.exit(gateway_lookup())\n    "
           else
@@ -1292,8 +1315,13 @@ let
 in
 build
   (
-    if pooled then
+    if budgetExperiment then
       "hydra-shared-budget-${budgetTrial}"
+      + lib.optionalString (budgetProbe != { }) (
+        "-${budget.case}-${budget.lane}${toString budget.size}"
+        + lib.optionalString (!budget.pooled) "-unpooled"
+        + lib.optionalString budget.strict "-strict"
+      )
     else if listenerDrain then
       "hydra-listener-drain"
     else if gatewayLookup then
@@ -1436,7 +1464,7 @@ build
           # Load submits ten evaluations and runs four scheduling passes rather
           # than two evaluations and one pass. Keep the 20s wake-up deadline.
           ${timeout} --kill-after=5s ${
-            if history != null || pooled then
+            if history != null || budgetExperiment then
               "360s"
             else if profile != null then
               "1540s"

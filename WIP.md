@@ -17,8 +17,8 @@ Keep [grouped `57fd6fd54` and fixed EC2 `d289fb774`](flake.lock). The three fres
 | ID | Owner / outcome | State and evidence |
 | --- | --- | --- |
 | A0 | Lead / baseline | Captured `a1859a7` in `5f559ad`; see [A0](#a0--baseline). |
-| A1 | Recovery | Integrated (self) `20261225-235854-ab660c`; strict and historical runtime outstanding. |
-| A2 | Admission | Assigned `20261225-235854-9ddab8`, base `5f559ad`. |
+| A1 | Recovery | Integrated `219a859` by `20261225-235854-ab660c`; strict and historical runtime outstanding. |
+| A2 | Admission | Integrated (self) `20261225-235854-9ddab8`; simulated only, candidate runs outstanding. |
 | A3 | Contracts | Assigned `20261225-235854-2fbd2f`, base `5f559ad`. |
 | A4 | Documentation | Assigned `20261225-235854-980bf3`, base `5f559ad`. |
 | B1 | Runtime clients | Pending. |
@@ -60,3 +60,4 @@ Read-only D1 `20261225-235654-5a0fba`, D2 `20261225-235654-5a6f14`, D3 `20261225
 All four component checkouts start from this SHA. During setup the eight existing runner controls and 23 offline retirement tests passed. The latter do not cover a delayed stale proxy enable after withdrawal, owner death, or a missing process after an uncertain removal. D2 needs fencing of the actual route mutations, not another directory lock. D3 must positively negotiate image support before the first write and retain recoverable per-stage intents. Neither design has passed VM acceptance.
 
 - **A1** — [Recovery diagnostics](docs/testing.md#recovery-diagnostics). Review `20261226-001014-d5bf73` and recheck: count all 17 interrupted-install cases, four cutovers and successful recovery states, not just absence of `BLOCKER`. Thirteen local tests passed including fixture selection, exact OID refusal, mutation and replay controls. Reviewer and lead rejected missing trials and unlabelled `128/129`. Normal mode verifies historical observations; `--strict` requires complete selected coverage without blockers. Replay against all four registered libraries still required (host capacity). A future fixed SHA needs separate fixture review; its database refusal is not yet runtime-verified.
+- **A2** — [Isolated admission probes](docs/testing.md#isolate-the-h15-failures). Review `20261226-001014-1a7d28`: reject duplicate inspector fields and missing policy keys. Tested both in isolation; 40 supported and 320 invalid Nix option combinations classified correctly. Simulated roster, backlog, receiver and 16 race controls passed, including reversed lanes and a residual charge rejection. No production policy change. Host/Pod trials with real Starts and exact historical matrix still required. An observation with blockers is not a strict pass.
