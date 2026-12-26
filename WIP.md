@@ -16,11 +16,11 @@ Keep [grouped `57fd6fd54` and fixed EC2 `d289fb774`](flake.lock). The three fres
 
 | ID | Owner / outcome | State and evidence |
 | --- | --- | --- |
-| A0 | Lead / baseline | Captured from `a1859a7`; see [A0](#a0--baseline). |
-| A1 | Recovery | Pending. |
-| A2 | Admission | Pending. |
-| A3 | Contracts | Pending. |
-| A4 | Documentation | Pending. |
+| A0 | Lead / baseline | Captured `a1859a7` in `5f559ad`; see [A0](#a0--baseline). |
+| A1 | Recovery | Assigned `20261225-235854-ab660c`, base `5f559ad`. |
+| A2 | Admission | Assigned `20261225-235854-9ddab8`, base `5f559ad`. |
+| A3 | Contracts | Assigned `20261225-235854-2fbd2f`, base `5f559ad`. |
+| A4 | Documentation | Assigned `20261225-235854-980bf3`, base `5f559ad`. |
 | B1 | Runtime clients | Pending. |
 | B2 | Database | Pending. |
 | B3 | Lead / composition | Pending. |
@@ -32,9 +32,9 @@ Keep [grouped `57fd6fd54` and fixed EC2 `d289fb774`](flake.lock). The three fres
 | C5 | Kubernetes adapter | Pending. |
 | C6 | Roster contract | Pending. |
 | C7 | Lead / parity and architecture | Pending. |
-| D1 | Worker admission | Pending. |
-| D2 | Listener retirement | Pending. |
-| D3 | EKS bootstrap | Pending. |
+| D1 | Worker admission | Design: [H16](docs/upstream.md#h16-worker-readmission-before-dispatch) requests a barrier; no VM proof. Replacement stays off. |
+| D2 | Listener retirement | Design: 23 fresh local controls passed. Three-proxy VM and separate-host fencing outstanding. |
+| D3 | EKS bootstrap | Design: fresh-image capability and a live A checkpoint before B. No behavior change yet. |
 | D4 | Lead / failure campaign | Pending. |
 
 **E — External gates remain closed.** No pin change, new provider lifecycle or live infrastructure operation is authorized by these milestones. See [conditions](PLAN.md#e--external-gates).
@@ -53,4 +53,8 @@ The last complete run before this plan covered 52 checks, 55 packages (94 distin
 
 ### Design reviews only
 
-Read-only D1 `20261225-235654-5a0fba`, D2 `20261225-235654-5a6f14`, D3 `20261225-235654-0373fb` on `a1859a7`. No D implementation before C integration.
+Read-only D1 `20261225-235654-5a0fba`, D2 `20261225-235654-5a6f14`, D3 `20261225-235654-0373fb` on `a1859a7`. No D implementation before C integration. Independent H16 review `20261226-000136-275158`: same-actor reopen can preserve both the grant count and directory revision. Require a separate activation token.
+
+### Wave A — `5f559ad`
+
+All four component checkouts start from this SHA. During setup the eight existing runner controls and 23 offline retirement tests passed. The latter do not cover a delayed stale proxy enable after withdrawal, owner death, or a missing process after an uncertain removal. D2 needs fencing of the actual route mutations, not another directory lock. D3 must positively negotiate image support before the first write and retain recoverable per-stage intents. Neither design has passed VM acceptance.
