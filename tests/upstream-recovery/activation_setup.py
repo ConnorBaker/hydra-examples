@@ -62,10 +62,16 @@ def exercise(work, setup, psql, enabled, case):
     src, led, man = affected = (dbs['sr_src_b'], dbs['sr_led_b'], dbs['sr_man'])
     label = f'barrier={enabled} attach={case}'
 
+    def identities():
+        return [targets.route(service, dbs[service]) for service in ('sr_src_b', 'sr_led_b', 'sr_man')]
+
+    routes_before = identities()
+
     def invoke(config, *options):
         content, routes = config.read_bytes(), targets.services.read_bytes()
         result = subprocess.run([setup, psql, *options, config], check=False, capture_output=True, timeout=30)
         assert config.read_bytes() == content and targets.services.read_bytes() == routes
+        assert identities() == routes_before
         return result
 
     def counts():
@@ -136,12 +142,23 @@ def exercise(work, setup, psql, enabled, case):
                   ' corrected retry needs fresh databases, continuation conflicts', flush=True)
             return True
         assert counts() == ((0, 0, 1), 1)
-        print('H16 control', label, 'refused without dump changes; retrying correct flag', flush=True)
+        partial.refused(invoke(wrong, '--recover-attach-receipt'),
+                        'no installation receipt recorded for attach-group intent')
+        replay = invoke(first, '--recover-receipt')
+        assert replay.returncode == 0 and replay.stdout == original.stdout
+        assert targets.snapshot(affected) == before and counts() == ((0, 0, 1), 1)
+        print('H16 control', label, 'refused without dump changes; A replay exact; retrying correct flag', flush=True)
 
     result = invoke(attach, '--attach-group')
     attached = receipt('b', b, result)
     assert counts() == ((1, 1, 2), 2)
     committed = targets.snapshot(affected)
+    if case == 'mismatch':
+        # A B receipt now exists. Looking it up by kind instead of intent must still fail.
+        partial.refused(invoke(wrong, '--recover-attach-receipt'),
+                        'no installation receipt recorded for attach-group intent')
+        assert targets.snapshot(affected) == committed and counts() == ((1, 1, 2), 2)
+        print('H16 control', label, 'incompatible intent still refused after B commit', flush=True)
     # Treat stdout as lost. Neither recovery nor continuation may write again.
     for action in ('--recover-attach-receipt', '--continue-attach-group'):
         replay = invoke(attach, action)
@@ -153,13 +170,22 @@ def exercise(work, setup, psql, enabled, case):
     return False
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def candidate(description):
+    """Both H16 probes default to the original fixture; only reviewed objects are eligible."""
+    revisions = (diagnose.ACTIVATION, diagnose.STAGED)
+    choices = {key: rev for rev in revisions for key in (rev[:9], rev)}
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument('repo', type=Path, help='local Hydra Git checkout containing the activation candidate')
-    repo = parser.parse_args().repo.resolve()
+    parser.add_argument('--revision', choices=choices, default=diagnose.ACTIVATION, metavar='SHA',
+                        help='full SHA or exact alias: ' + ', '.join(rev[:9] for rev in revisions))
+    args = parser.parse_args()
     if not __debug__:
         parser.error('Do not disable assertions')
-    revision = diagnose.ACTIVATION
+    return args.repo.resolve(), choices[args.revision]
+
+
+def main():
+    repo, revision = candidate(__doc__)
     tools = diagnose.library(repo, revision)
     setup = tools / 'hydra-managed-warm-setup-postgres'
     print(f'H16 candidate {revision}, tools {tools}', flush=True)

@@ -251,27 +251,44 @@ Read every `BLOCKER` line and compare these invariants:
 
 ### H16 activation and supervisor recovery
 
-These are two separate diagnostics for [H16](upstream.md#h16-worker-readmission-before-dispatch) on **`2d7e82797` only**. Use the same local PostgreSQL 18 and cached candidate library as above, plus Python with `psycopg2` for the second command. Run one at a time. Each starts a disposable cluster with private local sockets. Neither accepts an existing database, AWS credentials or a deployment inventory as input.
+Use disposable PostgreSQL 18 clusters with private sockets, the [local prerequisites](#recovery-diagnostics) and a registered library per candidate. The [H16](upstream.md#h16-worker-readmission-before-dispatch) setup and supervisor diagnostics default to `2d7e82797`. They also accept `ca20fdf8d` and the corresponding full SHAs. Run each command **separately** and check the printed SHA and library. No existing database or deployment inventory is an input.
 
 ```sh
 umask 077
-nice -n19 python3 -IB tests/upstream-recovery/activation_setup.py ../hydra
+nice -n19 python3 -IB tests/upstream-recovery/activation_setup.py ../hydra --revision 2d7e82797
+nice -n19 python3 -IB tests/upstream-recovery/activation_setup.py ../hydra --revision ca20fdf8d
 ```
 
-The [setup comparison](../tests/upstream-recovery/activation_setup.py) creates a fresh A for each of six cases: barrier off/on × matching, omitted and conflicting B settings. Check the receipt against the effective setting, then recover and continue the committed installation without changing dumps. A mismatch must leave all three databases unchanged and allow the correct retry. Expansion must preserve the original roster and, when enabled, initialize the second activation row. Exit 1 means at least one **demonstrated** blocker after the comparison; exit 2 means a harness error or unexpected observation, not a confirmed blocker. Inspect both streams.
+The [setup comparison](../tests/upstream-recovery/activation_setup.py) creates a fresh A for each of six cases: barrier off/on × matching, omitted and conflicting B settings. Check the receipt against the effective setting, then recover and continue the committed installation without changing dumps. A mismatch must leave all three dumps, database identities (including OIDs) and intent counts unchanged. Require no B receipt, byte-identical A recovery and a successful corrected retry on the same databases. The incompatible intent must still fail to recover a receipt **after** the valid B receipt exists. Expansion must preserve the original roster and, when enabled, initialize the second activation row. Exit 1 means at least one **demonstrated** blocker after the comparison; exit 2 means a harness error or unexpected observation, not a confirmed blocker. Inspect both streams.
+
+For the supervisor and conditional replacement tests use Python with `psycopg2`:
 
 ```sh
 umask 077
-nice -n19 python3 -IB tests/upstream-recovery/fenced.py ../hydra
+nice -n19 python3 -IB tests/upstream-recovery/fenced.py ../hydra --revision 2d7e82797
+nice -n19 python3 -IB tests/upstream-recovery/fenced.py ../hydra --revision ca20fdf8d
 ```
 
 The [readmission experiment](../modules/ec2/fenced_activation.py) is **not** called by the installer, operator or timer. It requires a fresh barrier-enabled fleet, a stopped persistent slot and a previously elected session. It joins the [pending opening](../modules/ec2/activation_evidence.py) to the boot, invocation, directory, inventory, policy and peer routes. It commits an [append-only record](../modules/ec2/activation-evidence.sql) off the worker, then commits its digest in the versioned capacity intent before sending the original activation binding. It never infers the missing proof from an active or held observation.
 
 Before registration the supervisor saves the grant count observed on the closed slot. An idle pending worker must still have that count, even after a lost registration reply. Refuse an older intent that lacks it; a later inspection cannot supply the missing history. At archive, before activation and before checkpoint, compare the number of held slots against the independent database charge count. A mismatch allows up to three **read-only** samples, not a repeated write. A grant after activation can advance the count; replay still uses the original binding.
 
-The [driver](../tests/upstream-recovery/fenced.py) uses the candidate's RouteCheck servers, PostgreSQL pool, scheduler commands and a [checkpoint bridge](../tests/upstream-recovery/fenced.lean.inc). Demand precedes readmission. Kill the owner after registration, after evidence retention and after activation; each successor gets the original local witness and must elect again. Check zero early grants and launches, refusal of uncommitted evidence, exactly one post-activation claim, immutable evidence and replay of generation 0 after the counter reaches 1. A final, separate SQL reset tests refusal to claim a second, already granted request. It intentionally retains both charges; this is **not** settlement.
+The [driver](../tests/upstream-recovery/fenced.py) uses the candidate's RouteCheck servers, PostgreSQL pool, scheduler commands and a [checkpoint bridge](../tests/upstream-recovery/fenced.lean.inc). Demand precedes readmission. Kill the owner after registration, after evidence retention and after activation; each successor gets the original local witness and must elect again. Check zero early grants and launches, refusal of uncommitted evidence, exactly one post-activation claim, immutable evidence and replay of generation 0 after the counter reaches 1. At each observation check the exact pending requests, winning operations and per-slot CPU charges, not just the number of held rows. A final, separate SQL reset tests refusal to claim a second, already granted request. It intentionally retains both charges; this is **not** settlement.
 
 In a separate fresh cluster, keep the supervisor alive. Have the independent Lean pool attempt a grant immediately before activation and acquire the Start after the server commits but before the supervisor sees its reply. The instance, boot, supervisor checkpoint callback and selected request key are simulated. The scheduler CLI runs in separate processes; the Lean test controls grant timing. This does not prove a concurrent scheduler race, provider identity, physical execution, capacity VM failover or termination safety. Keep replacement disabled. The `distributed-ec2` check covers [identity substitutions](../tests/ec2/test_activation_evidence.py) and [controller interruptions](../tests/ec2/test_fenced_activation.py) with synthetic observations separately.
+
+### H16 conditional replacement
+
+```sh
+umask 077
+nice -n19 python3 -IB tests/upstream-recovery/replan.py ../hydra
+```
+
+The [observer](../tests/upstream-recovery/replan.py) instruments the published `ca20fdf8d` fenced-activation fixture with six pauses. Instead of returning unconditional eligibility, the callback uses the scheduler’s `groupRouteState` for the live route. It observes serving before draining and disabled after reopening pending, then returns the original decision. At each pause a new read-only session checks the original worker’s activation and stored route, the fallback opening, all requests, grants, held slots and launches. The conditional writer must return `fallbackUnavailable` without changing any of those records, including the original assignment and two unrelated holds. The fallback's own opening is supposed to change; this is not a comparison of whole database dumps.
+
+After a different actor activates on that seat, check the successful transfer separately from the Start claim. Expect the original assignment to be retired unused and its charge released, one new held assignment and no new launch until `claimAt`. This is a controlled interleaving of the production adapter, not two competing schedulers, a CLI failover or settlement. The supervisor experiment above uses a separate cluster, with the other worker kept cold throughout.
+
+Run `python3 -B -m unittest discover -s tests/upstream-recovery` for [offline evidence controls](../tests/upstream-recovery/test_readmission.py) and [attachment substitutions](../tests/upstream-recovery/test_activation_setup.py). They do not exercise PostgreSQL.
 
 ## Packaged candidate probes
 
@@ -306,7 +323,7 @@ Use the [packaged command](#packaged-candidate-probes) with the same revision an
 
 The [trial overlay](../tests/upstream-recovery/budget-renderer.nix) gives each lane eight local units, **one** eight-unit pool and no per-lane cap. The [driver](../tests/upstream-recovery/budget.py) checks receipt bindings and calls the issuer before submitting work. Look for `H15: BLOCKER` **before** the timeout. On `d51f7ce16` both modes stopped at `fill('b', {1001, 1002})`, before contention for the last unit. Neither launches a fleet, builds a child or reads a cache.
 
-For the activation candidate set `rev = "2d7e82797b49324a626f13d0dbf04c6288ab1939";` (or `rev = "7a7eb96996a29741a6253fbf36b982a14815c2cf";` for the previous comparison) in the same expression. For the full trial add `budgetProbe = { case = "trial"; lane = "a"; strict = true; };`, then reverse the lanes and repeat for both modes. Keep the old revision as a separate control. Record actual Starts and delivery before claiming acceptance.
+For the staged candidate set `rev = "ca20fdf8ddb049569f4079b87b1ca5461ae75486";`. For the original activation candidate set `rev = "2d7e82797b49324a626f13d0dbf04c6288ab1939";` (or `rev = "7a7eb96996a29741a6253fbf36b982a14815c2cf";` for the previous comparison) in the same expression. For the full trial add `budgetProbe = { case = "trial"; lane = "a"; strict = true; };`, then reverse the lanes and repeat for both modes. Keep the old revision as a separate control. Record actual Starts and delivery before claiming acceptance.
 
 **Verified on `2d7e82797`:** `hosts` and `pods` × lanes `a` and `b` each logged `H15: strict trial completed; blockers=0`. Also require the eight-Start snapshot, exactly one waiting request, `ninth admitted after release; nine exact children and replays; no local or common charges`, and two unchanged seven-dump comparisons. These are local PostgreSQL tests, not EC2 or Kubernetes guest launches. Run the isolated controls separately.
 

@@ -1,5 +1,4 @@
 """Candidate-only readmission. Real PostgreSQL, RouteCheck and scheduler; no AWS or SSH."""
-import argparse
 import hashlib
 import os
 import select
@@ -9,13 +8,13 @@ import sys
 from contextlib import closing
 from multiprocessing import get_context
 from pathlib import Path
-
-import psycopg2
+from textwrap import dedent, indent
 
 HERE = Path(__file__).resolve().parent
 EC2 = HERE.parents[1] / 'modules/ec2'
 sys.path[:0] = [str(HERE), str(EC2)]
 import diagnose
+from activation_setup import candidate
 from coordination import Journal
 from cutover import portion
 from distributed import Capacity, Fleet
@@ -30,10 +29,35 @@ OLD, NEW, COLD = (c * 32 for c in 'abc')
 DB = 'hydra_resource_reserved'
 
 
-def driver(repo):
+def staged_fixture(source):
+    # The staged fixture shares its fleet and registration schema with a
+    # separate replan trial. Keep our single selected request and cold peer:
+    # stop 20's RouteCheck server immediately after the seed/drain, not at exit.
+    for begin, end in [('import HydraQueue.NamedEvaluationMaterialization.Codec', 'import HydraSqlPostgres.Service'),
+                       ('private def snapshotReplanTables', 'def main (args :'),
+                       ('    let some pin19 := pool19.store.lineage', '    let pool20 ← Managed.reopen')]:
+        source = source.replace(portion(source, begin, end), '')
+    startup = source[:source.index('      let actor20Ref ←')]
+    config = portion(source, '        let mkCfg (port20', '        let port20 := port20.toNat')
+    seed = portion(source, '        let port20 := port20.toNat', '          let cfg := mkCfg port20')
+    probes = portion(source, '        -- Case 2:', '        -- H16 Case 1: replan-unused')
+    # The replan registry reserved the low keys upstream. Use exactly the
+    # request IDs independently checked by prepare() and verify() on both SHAs.
+    probes = probes.replace('firstRealization + 10', 'firstRealization')
+    probes = probes.replace('firstRealization + 11', 'firstRealization + 1')
+    return (startup + '      let savedPort20 ← IO.mkRef (0 : Nat)\n' + indent(dedent(config), '      ')
+            + '      serve (mkRouteServer fleet 20 actor20) fun port20 => do\n        savedPort20.set port20.toNat\n'
+            + seed + '      let port20 ← savedPort20.get\n      let cfg := mkCfg port20\n\n'
+            + indent(dedent(probes), '      ') + source[source.index('    IO.println "HostGroupFencedActivation:'):])
+
+
+def driver(repo, revision=diagnose.ACTIVATION):
     """Retain upstream provision, servers, direct grant probes and real Start."""
-    source = diagnose.output('git', '-C', repo, 'show',
-                             diagnose.ACTIVATION + ':lean-tests/control/HostGroupFencedActivation.lean')
+    if revision not in (diagnose.ACTIVATION, diagnose.STAGED):
+        raise ValueError('unsupported H16 revision')
+    source = diagnose.output('git', '-C', repo, 'show', f'{revision}:lean-tests/control/HostGroupFencedActivation.lean')
+    if revision == diagnose.STAGED:
+        source = staged_fixture(source)
     startup = source[:source.index('      -- Case 2:')]
     startup = startup.replace('private def serve (callback', 'private def serve (ip : UInt8) (callback')
     startup = startup.replace('IPv4Addr.ofParts 127 0 0 1', 'IPv4Addr.ofParts 127 0 0 ip')
@@ -51,11 +75,16 @@ def driver(repo):
     src = (startup + (HERE / 'fenced.lean.inc').read_text() + refused + '      checkpoint "fenced"\n' + active +
            '      checkpoint "claimed"\n' + negative + source[source.index('  finally\n    Hydra.Sql.Postgres.closePool'):])
     assert src.count('pool19.store.reserve') == 2 and src.count('checkpoint "') == 3
+    assert src.count('record_grant_request({firstRealization}, 0, 102, 19') == 1
+    assert src.count('pool19.store.grant ⟨firstRealization, 0⟩ 101') == 3
+    assert src.count('pool19.store.grant ⟨firstRealization + 1, 0⟩ 201') == 1
     assert src.count('serve 1 (do') == src.count('serve 2 (mkRouteServer') == 1 and src.count('pool19.claimAt') == 2
     return src.replace('claimant := 20, host := "127.0.0.1"', 'claimant := 20, host := "127.0.0.2"')
 
 
 def connect(user):
+    import psycopg2
+
     db = psycopg2.connect(dbname='managed', user=user, connect_timeout=5)
     db.autocommit = True
     return db
@@ -143,10 +172,20 @@ class LocalFleet:
         if 'activate-managed-host-group' in cmd:
             assert self.stage in ('lost-activation', 'standby', 'normal')
             version, state, [(actor, saved)] = current()
-            assert version == 4 and actor == NEW
-            assert state['change']['generation'] == saved['context']['generation'] == saved['charged'] == 0
+            context, proof = saved['context'], saved['proof']
+            assert version == 4 and actor == state['change']['actor'] == proof['invocation'] == NEW
+            assert state['change']['worker'] == context['worker'] == WORKER
+            assert state['change']['boot'] == context['boot'] == 'new-boot'
+            assert context['slots'] == state['slots'] and context['slots'][WORKER]['stopped_boot'] == 'old-boot'
+            assert context['binding'] == state['binding']
+            assert proof['account'] == self.owner and proof['region'] == self.inventory['region']
+            assert proof['instanceId'] == self.inventory['hosts'][WORKER]['instance_id'] and proof['claimant'] == '19'
+            assert state['change']['generation'] == context['generation'] == saved['charged'] == 0
             assert state['change']['opening'] == hashlib.sha256(canonical(saved).encode()).hexdigest()
-            assert payload == saved['proof']['admission']['members'][0]['activationBinding']
+            assert payload == proof['admission']['members'][0]['activationBinding']
+            assert (payload['claimant'], payload['actor']) == ('19', NEW)
+            assert (payload['generation'], payload['directoryRevision']) == (0, 2)
+            assert (payload['host'], payload['port']) == (WORKER, self.model['port'])
             if self.stage == 'normal':
                 self.during_activation(False)
         else:
@@ -272,13 +311,24 @@ def verify(activated, claimed, *, reset=False):
         assert cur.fetchall() == ([(2**63, 0, 0, 'claimed', NEW)] if claimed else [])
         cur.execute('SELECT selected,pending,charged FROM fleet_evidence.capacity')
         assert cur.fetchall() == [(1, 1, int(claimed) + int(reset))]
-        cur.execute(f'''SELECT request_id,generation,operation,claimant,assignment,held
+        cur.execute(f'''SELECT request_id,generation,operation,claimant,assignment,held,charges
                         FROM {DB}.recoverable_grants FULL JOIN {DB}.slot_grants USING (request_id,generation,operation)
                         ORDER BY request_id''')
-        expected = [(2**63, 0, 101, 19, 0, True)] if claimed else []
-        if reset:
-            expected.append((2**63 + 1, 0, 201, 19, 0, True))
-        assert cur.fetchall() == expected
+        grants = cur.fetchall()
+        cur.execute(f'''SELECT request_id,generation,state,winning_operation
+                        FROM {DB}.recoverable_requests ORDER BY request_id,generation''')
+        verify_charges(grants, cur.fetchall(), claimed, reset)
+
+
+def verify_charges(grants, requests, claimed, reset):
+    # A held row contributes to the observer's count even if its charge is wrong.
+    expected = [(2**63, 0, 101, 19, 0, True, [1])] if claimed else []
+    winners = [(2**63, 0, 'pending', 101 if claimed else None)]
+    if reset:
+        expected.append((2**63 + 1, 0, 201, 19, 0, True, [1]))
+        winners.append((2**63 + 1, 0, 'pending', 201))
+    assert grants == expected, grants
+    assert requests == winners, requests
 
 
 def exercise(work, scheduler, process, recovery):
@@ -345,7 +395,7 @@ def exercise(work, scheduler, process, recovery):
     print('H16 control: activation reset, two charges retained, second claim refused', flush=True)
 
 
-def trial(repo, tools, recovery):
+def trial(repo, tools, recovery, *, revision=diagnose.ACTIVATION):
     with diagnose.cluster() as (work, psql):
         services = work / 'services'
         with services.open('w') as settings:
@@ -353,7 +403,7 @@ def trial(repo, tools, recovery):
                 subprocess.run(['createdb', db], check=True, timeout=20)
                 settings.write(f'[{name}]\nhost={work}\nport=5432\ndbname={db}\nuser=lab\n')
         fixture = work / 'fenced.lean'
-        fixture.write_text(driver(repo))
+        fixture.write_text(driver(repo, revision))
         scheduler = [tools / 'hydra-scheduler-postgres', psql, shutil.which('nix'), shutil.which('nix-store')]
         cmd = [tools / 'hydra-lean', '-DwarningAsError=true', '--run', fixture, psql, services, work / 'fleet']
         with subprocess.Popen(cmd, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
@@ -365,15 +415,11 @@ def trial(repo, tools, recovery):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('repo', type=Path, help='Hydra Git checkout containing the activation candidate')
-    repo = parser.parse_args().repo.resolve()
-    if not __debug__:
-        parser.error('Do not disable assertions')
-    tools = diagnose.library(repo, diagnose.ACTIVATION)
-    print(f'H16 candidate {diagnose.ACTIVATION}, tools {tools}', flush=True)
-    trial(repo, tools, recovery=True)
-    trial(repo, tools, recovery=False)
+    repo, revision = candidate(__doc__)
+    tools = diagnose.library(repo, revision)
+    print(f'H16 candidate {revision}, tools {tools}', flush=True)
+    trial(repo, tools, recovery=True, revision=revision)
+    trial(repo, tools, recovery=False, revision=revision)
 
 
 if __name__ == '__main__':
