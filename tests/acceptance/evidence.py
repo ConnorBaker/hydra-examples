@@ -1,0 +1,177 @@
+"""Check log contents. The caller verifies command status and output identity separately."""
+
+import math
+import re
+
+# Minimum available memory (GiB) before scheduling a guest.
+PUBLIC_GUESTS: dict[str, int] = {
+    "builder-cache": 28,
+    "grouped-patroni": 28,
+    "systemd-fleet": 44,
+    "systemd-fleet-peer-loss": 52,
+    "systemd-fleet-patroni": 52,
+    "systemd-fleet-patroni-boundaries": 52,
+    "systemd-fleet-capacity": 54,
+    "eks-fleet-k3s": 50,
+    "eks-fleet-k3s-controls": 58,
+    "eks-fleet-k3s-load": 76,
+}
+PRIVATE_GUESTS: dict[str, int] = {
+    "loss-controller": 44,
+    "loss-producer": 44,
+    "loss-worker": 44,
+    "loss-writer": 52,
+    "loss-supervisor": 54,
+    "surge": 28,
+}
+
+
+def _subtest(name: str) -> str:
+    return f"(finished: subtest: {name}"
+
+
+_RECOVERY = (
+    _subtest("Recover signed outputs on a separate read-only machine without either original worker"),
+    _subtest("Settle only the delivered successor and retire the predecessor on independent evidence"),
+)
+# Both capacity scenarios print the same confirmations. Require the distinct fault first.
+_CAPACITY = (
+    "Same standby service invocation: observed, admitted, drained and returned to zero",
+    "Survivor-only: old and new work, exact replay, fresh admissions and final settlement",
+    "Six exact registrations, winning assignments and cold signed confirmations on three fresh receiver disks",
+    _subtest("Both powered-off workers left two independently recoverable signed outputs"),
+)
+_MARKERS = {
+    "builder-cache": (
+        _subtest("The wrapper withholds success when the local publisher is unavailable"),
+        _subtest("The existing closure can be published again after recovery"),
+    ),
+    "grouped-patroni": (
+        _subtest("Crash the writer, preserve the commit and accept a new write through the same proxies"),
+        _subtest("Former writer rejoins in recovery and replays the later commit"),
+        _subtest("A vanished controller cannot strand the next writer client behind its transaction"),
+    ),
+    "systemd-fleet": (
+        *_RECOVERY,
+        _subtest("Restore all six application roles and the operator from independent backups"),
+        _subtest("Stop two restored reconcilers during the same cursor write with only one client disconnected"),
+    ),
+    "systemd-fleet-peer-loss": (
+        _subtest("Retire an unused grant, return the delayed manager first and execute only the replacement"),
+        *_RECOVERY,
+        _subtest("Reject the wrong artifact key both before first import and after local retention"),
+    ),
+    "systemd-fleet-patroni": (
+        _subtest("Crash the named writer during both builds and prove their exact grants survive"),
+        *_RECOVERY,
+    ),
+    "systemd-fleet-patroni-boundaries": (
+        _subtest("Lose the writer after both placements but before either launch claim"),
+        _subtest("Lose the writer with both cache publications refused and both grants charged"),
+        *_RECOVERY,
+        _subtest("Rejoin the last writer only after successor completion and fourth cold recovery"),
+    ),
+    "systemd-fleet-capacity": (
+        _subtest("Keep a controller and one listener per journal down, with accepted and new work"),
+        *_CAPACITY,
+    ),
+    "eks-fleet-k3s": (
+        _subtest(
+            "Verify killed eval-a -> eval-b automatic assignment-1 rescue, cold worker realization, and S3 recover-cache"
+        ),
+        _subtest("Recover a fenced build after whole-action join without claiming worker loss"),
+    ),
+    "eks-fleet-k3s-controls": (
+        _subtest("Allow the real downscale window to elapse without touching the scale subresource"),
+        _subtest("Both jobsets evaluate on the shared primary after node loss; recovery stays unused"),
+    ),
+    "eks-fleet-k3s-load": (
+        _subtest("Reschedule all ten services and roll coordinators without an in-cluster staging cache"),
+        _subtest("Retire an unclaimed grant, let its exact delayed Pod arrive and run only the replacement"),
+    ),
+    "loss-supervisor": (
+        _subtest("Lose only the elected supervisor before a fresh trigger"),
+        *_CAPACITY,
+    ),
+    "surge": (
+        "Managed 101: one exact child after Pod exit, operation 3 released, historical read and replay unchanged",
+        "2 -> 3 -> 2 again: stale UID and instance rejected, seven sealed attempts, stable exact replay",
+        "systemd: busy removal refused, exact pidfd exit, stale invocation and receipt refused, no relaunch",
+        "HAProxy 2 -> 3: both baseline services and identified surge produced open reports",
+        "HAProxy: three routes withdrawn after partial replies and proxy loss; no premature drain",
+        "HAProxy 3 -> 2: withdrawal paused for lost peer, busy capture survived, exit confirmed, replay exact",
+    ),
+}
+for _fault in ("controller", "producer", "worker", "writer"):
+    _MARKERS[f"loss-{_fault}"] = (
+        _subtest(f"Lose only {_fault} after accepting the first handle"),
+        _subtest(f"New request and independent recovery while {_fault} remains absent"),
+    )
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# Live builds have a Nix derivation prefix; retained logs do not.
+_PREFIX = re.compile(r"^(?:\S+>\s+)?(?:\[[0-9.]+s\]\s+)?")
+_NUMBER = r"[0-9]+(?:\.[0-9]+)?"
+_TIMED = re.compile(rf"(\(finished: .+), in {_NUMBER} seconds\)")
+_START = "run the VM test script"
+_FINISH = f"(finished: {_START}"
+_DURATION = "test script finished in"
+_CLEANUP = "(finished: cleanup"
+_EVENTS = {_START, _FINISH, _DURATION, _CLEANUP}.union(*_MARKERS.values())
+
+
+def guest_seconds(name: str, log: str) -> float:
+    """Require exactly one complete run of this guest; return the driver's elapsed seconds."""
+    if name not in _MARKERS:
+        raise ValueError(f"unknown guest: {name}")
+    expected = iter((_START, *_MARKERS[name], _FINISH, _DURATION, _CLEANUP))
+    wanted = next(expected)
+    seconds = 0.0
+    for raw in _ANSI.sub("", log).splitlines():
+        line = _PREFIX.sub("", raw.strip())
+        if line.startswith("(finished: "):
+            timed = _TIMED.fullmatch(line)
+            if not timed:
+                if line.startswith((_FINISH, _CLEANUP)):
+                    raise ValueError(f"{name}: malformed completion marker: {line!r}")
+                continue
+            line = timed[1]
+        elif line.startswith(_DURATION):
+            duration = re.fullmatch(rf"{_DURATION} ({_NUMBER})s", line)
+            if not duration:
+                raise ValueError(f"{name}: malformed duration: {line!r}")
+            seconds = float(duration[1])
+            if not math.isfinite(seconds) or seconds <= 0:
+                raise ValueError(f"{name}: expected positive finite duration, got {duration[1]}")
+            line = _DURATION
+        elif line.startswith("HAProxy 2 -> 3:"):
+            line = re.sub(r"; surge run [0-9]+$", "", line)
+        # Compare all known events, not a subsequence: reject mixed cases and partial retries.
+        if line in _EVENTS:
+            if line != wanted:
+                raise ValueError(f"{name}: expected {wanted or 'end of run'!r}, got {line!r}")
+            wanted = next(expected, None)
+    if wanted is not None:
+        raise ValueError(f"{name}: missing {wanted!r}")
+    return seconds
+
+
+ROOTS = {"examples/nixos-ha": 9, "examples/managed-ec2": 10,
+         "examples/eks-fleet": 19, "modules/terraform/nixos-ec2": 13}
+
+
+def check_plans(log: str) -> None:
+    """Each success belongs to exactly one named root, not just a total."""
+    clean = _ANSI.sub("", log)
+    _, *parts = re.split(r"^=== (.+) ===$", clean, flags=re.MULTILINE)
+    if parts[::2] != [*ROOTS, "tflint"]:
+        raise ValueError("missing, repeated or reordered plan root or lint phase")
+    for name, count in ROOTS.items():
+        section = parts[parts.index(name) + 1]
+        summaries = re.findall(r"Success! [0-9]+ passed, [0-9]+ failed\.", section)
+        if summaries != [f"Success! {count} passed, 0 failed."] or section.count("The configuration is valid.") != 1:
+            raise ValueError(f"expected validation and {count} mock passes on {name}")
+        if name in ("examples/nixos-ha", "examples/managed-ec2"):
+            guard = f"{name.split('/')[1]}: both grouped inventories, negative binding checks and fixed installer guard passed"
+            if section.count(guard) != 1:
+                raise ValueError(f"missing or duplicate installer checks on {name}")

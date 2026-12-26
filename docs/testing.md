@@ -39,22 +39,39 @@ nix log "$drv"                       # where the build log is retained
 
 Run `python3 -IB tests/baseline/compare.py` at the root to check the [plan](../PLAN.md), ledger card coverage, synthetic paired/shared/legacy configurations, identities, refusals and serialized resources. The [profile matrix](../tests/baseline/profiles.nix) exercises paired/shared routing, legacy/load pools and built-in/external staging via the restricted renderer, plus the fresh four-slot elastic and external listener-growth overlays (529 resources across ten profiles). The [receipt inputs](../tests/baseline/receipts.json) were captured before refactoring. Do **not** update snapshots to make a change pass. The restricted renderer's store path is reported separately; check its allowlist on packaging moves.
 
-For the full interface and derivation comparison, in a clean checkout with the original Git objects, evaluate each revision separately. These evaluations include nine NixOS systems and require substantial RAM. Neither evaluates a live inventory or builds guests.
+### Reproducible acceptance
+
+Use the [phase runner](../tests/acceptance/run.py) instead of manually capturing and comparing two output maps. Run at the root of a clean, trusted clone containing `a1859a791e242a97aaa49de66d4771616bdbebed`. Use x86_64 Linux with Python 3.12+, Git, Bash, jq, Nix with the locked inputs cached, and the [diagnostic prerequisites](#recovery-diagnostics) for candidate work. Use a Python environment with `psycopg2` for `fenced` and `replan`. The tests do not request provider credentials.
 
 ```sh
-set -eo pipefail
 umask 077
-out=$(mktemp -d)
-for rev in a1859a791e242a97aaa49de66d4771616bdbebed HEAD; do
-  ref="git+file://$PWD?rev=$(git rev-parse "$rev")"
-  BASE_REF="$ref" nice -n19 nix eval --offline --no-write-lock-file --builders '' --max-jobs 0 --cores 1 \
-    --impure --json --expr 'import ./tests/baseline/outputs.nix (builtins.getFlake (builtins.getEnv "BASE_REF"))' \
-    > "$out/$rev.json"
-done
-python3 -IB tests/baseline/compare.py "$out/a1859a791e242a97aaa49de66d4771616bdbebed.json" "$out/HEAD.json"
+state=$(mktemp -d)
+accept() { python3 -IB tests/acceptance/run.py --state "$state" "$@"; }
+# Choose one command at a time. Save the path to $state to resume later.
+accept inventory
+accept public fleet-contracts eks-fleet-credentials
+accept cli
+accept plans --mirror /absolute/path/to/approved-unpacked-mirror
+accept guests builder-cache
+accept candidate --hydra ../hydra --candidate ca20fdf8d strict hosts-a-trial
+accept admission --hydra ../hydra --candidate ca20fdf8d activation_setup fenced replan
 ```
 
-Removed targets, changed interfaces and fixed systems fail the comparison. Added checks and changed package, program or check paths require review; a diff is **not** evidence of a built output. Verify each exact derivation as above. Recheck all four operator CLIs without arguments (exit 2, stderr usage, no stdout) in an empty directory. Exercise `test-terraform` only in a disposable checkout with isolated provider state.
+| Phase | Complete selection when names are omitted |
+| --- | --- |
+| `inventory` | [Compare](../tests/baseline/compare.py) the plan, projections and ten profiles, nine system derivations, exports, options, application interfaces and [public targets](../tests/baseline/outputs.nix). Check 57 checks + 55 packages − 13 exact aliases = 99 distinct outputs. Inspect changed paths. Nothing is built. |
+| `public` | All 89 non-VM outputs once each. Uses the same inventory as `guests`. |
+| `cli` | Four packaged operator commands without arguments (exit 2, usage on stderr only) and the [negative dispatch contract](../tests/contracts/cli.sh) in empty directories. |
+| `plans` | The fifth application in a disposable Git archive, with a private cache and only the supplied filesystem mirror. Validate all four named roots and 9 + 10 + 19 + 13 mocked cases, both installer guards and lint. Retain versions and digests of installed provider binaries, checked against the operator-approved mirror. |
+| `guests` | [Ten public guests](#fleet-drills), `loss-controller`, `loss-producer`, `loss-worker`, `loss-writer`, `loss-supervisor` and `surge` (uses `b01985aee` in `--hydra`). Require [case-specific observations, complete test script and cleanup](../tests/acceptance/evidence.py), not just a store path. |
+| `candidate` | [44 cases](../tests/acceptance/cases.py) per exact SHA: `strict` (H12–H14), `gateway`, `drain`, `basic`, then `hosts`/`pods` × `a`/`b` × `trial`, `backlog`, `receiver`, `roster-2`, `roster-3`, `roster-4`. Add `-unpooled` to receiver and each roster for the matching controls, e.g. `pods-b-roster-2-unpooled`. |
+| `admission` | `takeover`, `activation_setup`, `fenced` and (only on `ca20fdf8d`) `replan`. These [standalone comparisons](#h16-activation-and-supervisor-recovery) do not count toward 44. |
+
+The two candidate phases default to `ca20fdf8d`. Select `2d7e82797` separately. Full reviewed SHAs also work. Historical blockers **stop** the phase; select unaffected cases explicitly. A standalone comparison exiting 1 is not acceptance. See its log to distinguish a demonstrated blocker from an error.
+
+Use a private state directory **outside** both repositories. Results are grouped by examples commit, phase, candidate where applicable, and case. Rerunning the same selection checks the recorded inputs, files, hashes and output registrations; it does not replay a failed or interrupted job. Inspect the original directory before choosing a fresh state directory. A retained receipt is local evidence, not a signed attestation. `already registered` and `newly registered` describe store state, not necessarily fresh execution. The `architecture` check runs the synthetic tests; they do not launch real guests or establish acceptance.
+
+The [local scheduler](../tests/acceptance/local.py) uses one job/core, no remote builders or substitutions, a shared Git lock and host memory/guest checks. Use `--lock /absolute/path/to/shared-lock` to coordinate other clones and schedulers. Reserve resources with other users first. Exit 75 means **deferred**, not passed or failed. Each phase stops at its first non-pass. Never start an independent heavy command alongside it.
 
 ### Configuration and controller checks
 
@@ -130,23 +147,9 @@ nix build --no-link -L --max-jobs 1 --cores 1 .#scheduler-profile-pair
 
 ### Isolated permanent loss
 
-Use one **fresh** scenario per role. These are private test selections, not deployment options, and do not replace the combined drills above. Start from a clean Git checkout with KVM and the grouped pin available. On a shared host reserve the whole guest set first. Run only one at a time; set `FAULT` to the row you want.
+Use one **fresh** scenario per role. These [private tests](../tests/acceptance/fixture.nix) do not replace the combined drills above. Use the [acceptance runner](#reproducible-acceptance) with KVM, the grouped pin and room for the whole guest set. For example, `accept guests loss-controller` selects just the first row.
 
-```sh
-FAULT=controller nice -n19 nix build --offline --impure --no-link -L --no-write-lock-file \
-  --builders '' --max-jobs 1 --cores 1 --expr '
-  let root = builtins.getFlake ("git+file://" + builtins.getEnv "PWD");
-      inherit (root.inputs) hydra;
-      failure = builtins.getEnv "FAULT";
-  in import (root.outPath + "/tests/systemd-fleet") {
-    inherit hydra failure;
-    pkgs = root.inputs.nixpkgs.legacyPackages.x86_64-linux;
-    patroni = failure == "writer";
-    capacity = failure == "supervisor";
-  }'
-```
-
-| `FAULT` | Guests | Cut and required progress while absent |
+| Role (`loss-` suffix) | Guests | Cut and required progress while absent |
 | --- | ---: | --- |
 | `controller` | 9 | Crash the primary during A's claimed build. Replay through its peer; require the new B derivation to be fetched from the peer by the actual winner. |
 | `producer` | 9 | Kill the A evaluator VM after its first committed report. Verify exact successor bytes, one delivery and explicit release against the original QEMU exit. Then submit B. Not arbitrary same-lane recovery. |
@@ -368,17 +371,12 @@ The [driver](../tests/upstream-recovery/takeover.lean.inc) uses the real shared-
 
 ## Exact evaluator removal
 
-This separate VM experiment still targets `b01985aee`, not the revision above. The first command runs local refusal controls, also packaged as `listener-retirement`. It doesn't invoke Hydra. The second builds the candidate-only [one-guest experiment](../tests/upstream-recovery/scale-in/default.nix) with KVM. It uses real PostgreSQL, K3s, containerd, systemd, HAProxy, [gRPC](../tests/upstream-recovery/scale-in/Client.lean), gateway, reconciler and ledger, but controlled producers. The old single-proxy result on `6ba895d11` doesn't cover the new three-proxy fixture, even if you select the older library.
+This separate VM experiment still targets `b01985aee`, not the revision above. The first command runs local refusal controls, also packaged as `listener-retirement`. It doesn't invoke Hydra. The second uses the [private evidence directory](#reproducible-acceptance) to build the candidate-only [one-guest experiment](../tests/upstream-recovery/scale-in/default.nix) with KVM. It uses real PostgreSQL, K3s, containerd, systemd, HAProxy, [gRPC](../tests/upstream-recovery/scale-in/Client.lean), gateway, reconciler and ledger, but controlled producers. The old single-proxy result on `6ba895d11` doesn't cover the new three-proxy fixture, even if you select the older library.
 
 ```sh
 PYTHONPATH=modules/evaluator-surge:modules/ec2 \
   python3 -B -m unittest discover -s tests/upstream-recovery/scale-in
-nix build --offline --builders '' --max-jobs 1 --cores 1 --no-write-lock-file \
-  --no-link -L --impure --expr '
-  let
-    rev = "b01985aeeb1ff326180a1b4903f48b1940a42fae";
-    hydra = builtins.getFlake "git+file://${toString ../hydra}?rev=${rev}";
-  in assert hydra.rev == rev; import ./tests/upstream-recovery/scale-in { inherit hydra; }'
+python3 -IB tests/acceptance/run.py guests surge --state "$state" --hydra ../hydra
 ```
 
 Use a dedicated namespace and one owner. No sidecars, concurrent template changes, detached producers, auto-restart or other writers. The [controllers](../modules/evaluator-surge/) are experimental. No ordinary HPA reduction, existing EC2 evaluator unit or host termination is authorized.

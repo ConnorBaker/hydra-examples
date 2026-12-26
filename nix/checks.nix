@@ -115,6 +115,7 @@ in
         cd ${source}
         export RAYON_NUM_THREADS=1
         python3 -IB tests/architecture.py
+        python3 -B -m unittest discover -s tests/acceptance
         ruff check --isolated --no-cache --select F821 tests
         shellcheck -x tests/eks/credentials-test.sh tests/fleet/{staging,garage}.sh
         touch "$out"

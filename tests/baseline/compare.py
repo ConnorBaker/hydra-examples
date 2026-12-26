@@ -1,16 +1,15 @@
 """Compare serialized deployment contracts with the frozen pre-refactor capture.
 
-Run from the repository root. The inexpensive default rerenders fixtures; the
-optional two arguments are `outputs.nix` captures (baseline first). Derivation
-changes are reported for individual review, not silently accepted as parity.
+Run from the repository root. Use tests/acceptance/run.py inventory for the
+two-revision comparison. Report derivation changes for individual review.
 """
 import hashlib
 import json
-from pathlib import Path
+import os
 import re
 import subprocess
 import sys
-
+from pathlib import Path
 
 BASE = 'a1859a791e242a97aaa49de66d4771616bdbebed'
 PLAN = 'a868c4f1ecc5e1eeee29e6f31da1018daac9a33d8fb69959092c12a2a4ad6271'
@@ -22,7 +21,7 @@ def check_plan():
     if hashlib.sha256(Path('PLAN.md').read_bytes()).hexdigest() != PLAN:
         raise ValueError(f'plan drift from {BASE}')
     ledger = Path('WIP.md').read_text()
-    if re.findall(r'^\| ([A-D]\d+) \|', ledger, re.M) != CARDS or PLAN not in ledger:
+    if re.findall(r'^\| ([A-D]\d+) \|', ledger, re.MULTILINE) != CARDS or PLAN not in ledger:
         raise ValueError('missing, duplicate or reordered assignment or missing plan digest')
 
 
@@ -31,15 +30,16 @@ def signatures(projection):
             for name, value in projection.items() if name != 'renderer'}
 
 
-def check_fixture():
+def check_fixture(ref):
     probe = """
-      let repo = builtins.getFlake "git+file://${builtins.getEnv "PWD"}";
-          base = import ./tests/baseline/projection.nix repo;
-      in { inherit base; profiles = import ./tests/baseline/profiles.nix { inherit repo base; }; }
+      let repo = builtins.getFlake (builtins.getEnv "EXAMPLES_REF");
+          fixture = name: import (repo.outPath + "/tests/baseline/${name}.nix");
+          base = fixture "projection" repo;
+      in { inherit base; profiles = fixture "profiles" { inherit repo base; }; }
     """
     result = json.loads(subprocess.check_output([
         'nix', 'eval', '--offline', '--impure', '--no-write-lock-file', '--builders', '',
-        '--max-jobs', '0', '--cores', '1', '--json', '--expr', probe]))
+        '--max-jobs', '0', '--cores', '1', '--json', '--expr', probe], env=os.environ | {'EXAMPLES_REF': ref}))
     current = result['base']
     if current['refused'] != [True, True]:
         raise ValueError('incompatible installation accepted')
@@ -74,14 +74,14 @@ def compare(before, after):
                 print(f'new {kind} on {system}: {sorted(added)}')
     for k in ('checks', 'packages', 'programs'):
         for name, prev in before[k].items():
+            if name not in after[k]:
+                raise ValueError(f'missing {k}: {name}')
             if prev != after[k][name]:
                 print('review', k, name)
 
 
 if __name__ == '__main__':
-    if len(sys.argv) not in (1, 3):
-        sys.exit('usage: compare.py [before.json after.json]')
+    if len(sys.argv) != 1:
+        sys.exit('use tests/acceptance/run.py inventory to compare revisions')
     check_plan()
-    check_fixture()
-    if len(sys.argv) == 3:
-        compare(*(json.loads(Path(arg).read_text()) for arg in sys.argv[1:]))
+    check_fixture('git+' + Path.cwd().as_uri())
