@@ -174,32 +174,7 @@ let
   };
   # Exercise the real Lambda delivery function and batch handler against
   # the local gateway. No AWS runtime or queue emulation is involved.
-  delivery = pkgs.writeScriptBin "deliver" ''
-    #!${pkgs.python3}/bin/python3
-    import json, os, sys
-    sys.path.insert(0, "${../../examples/managed-ec2/lambda}")
-    import trigger
-    os.environ["TRIGGER_URL"] = "http://localhost:8080" + sys.argv[1]
-    records = json.loads(sys.argv[2])
-    if isinstance(records, list):
-        # Observe each original delivery independently of handler output:
-        # an empty failure list alone cannot distinguish success from a skip.
-        outcomes = []
-        original = trigger.deliver
-        def observe_delivery(record, url):
-            try:
-                receipt = original(record, url)
-            except Exception as err:
-                outcomes.append([record["messageId"], type(err).__name__, getattr(err, "code", None)])
-                raise
-            outcomes.append([record["messageId"], "receipt", receipt])
-            return receipt
-        trigger.deliver = observe_delivery
-        result = {"response": trigger.handler({"Records": records}, None), "outcomes": outcomes}
-    else:
-        result = trigger.deliver(records, os.environ["TRIGGER_URL"])
-    print(json.dumps(result))
-  '';
+  delivery = (import ./delivery.nix { inherit pkgs; }).deliver;
   control = {
     imports = lib.optionals capacity [
       ../../modules/ec2/ingress.nix
@@ -265,6 +240,65 @@ pkgs.testers.runNixOSTest (
       ) (inventory.hosts // { receiver.role = "receiver"; });
     };
     proxies = lib.optional patroni cluster.proxy;
+    bridge = import ../fleet/fixture.nix { inherit pkgs; };
+    # Package only the host-side scenario modules. Guest helpers and the
+    # standalone installer tests do not belong on the driver's import path.
+    driver = pkgs.linkFarm "hydra-systemd-fleet-driver" {
+      "systemd_fleet/__init__.py" = ./__init__.py;
+      "systemd_fleet/boot.py" = ./boot.py;
+      "systemd_fleet/capacity.py" = ./capacity.py;
+      "systemd_fleet/driver.py" = ./driver.py;
+      "systemd_fleet/evidence.py" = ./evidence.py;
+      "systemd_fleet/promotion.py" = ./promotion.py;
+      "systemd_fleet/receiver.py" = ./receiver.py;
+      "systemd_fleet/recovery.py" = ./recovery.py;
+      "systemd_fleet/replacement.py" = ./replacement.py;
+      "systemd_fleet/restore.py" = ./restore.py;
+      "systemd_fleet/retirement.py" = ./retirement.py;
+      "systemd_fleet/roster_stop.py" = ./roster_stop.py;
+      "systemd_fleet/setup.py" = ./setup.py;
+      "systemd_fleet/unused.py" = ./unused.py;
+    };
+    inputs = bridge.inputs "hydra-systemd-fleet" {
+      paths = {
+        tls_ca = "${tlsCerts}/ca.pem";
+        iets = "${iets}/bin/iets";
+        parallel_iets = "${packages.hydra-iets}/bin/iets";
+      };
+      flags = {
+        inherit capacity boundaries patroni;
+        lose_peer = losePeer;
+      };
+      data = {
+        garage_bucket = garageBucket;
+        garage_region = garageRegion;
+        garage_port = cachePort;
+        queue = builtins.fromJSON (builtins.readFile ../../examples/managed-ec2/queue-policy.json);
+        rds_host = writer;
+        admin_pw = "admin-pass-k3s-01";
+        ctrl_pw = passwords.control;
+        work_pw = passwords.worker;
+        eval_a_pw = passwords.eval-a;
+        eval_b_pw = passwords.eval-b;
+        observer_grants = builtins.readFile ../../modules/ec2/grant-observer.sql;
+        audit_grants = builtins.readFile ../../modules/ec2/grant-release-audit.sql;
+        retirement_grants = builtins.readFile ../../modules/ec2/grant-retirement-audit.sql;
+        delivery_grants = builtins.readFile ../../modules/ec2/grant-settlement-audit.sql;
+        bootstrap_sql = builtins.readFile ../../modules/hydra/bootstrap-rds.sql;
+        ssm_ids = lib.optionalAttrs (losePeer || capacity) (
+          lib.mapAttrs (_: h: h.instance_id) inventory.hosts
+        );
+        staging_url = inventory.staging.url;
+        staging_port = inventory.staging.port;
+        receiver_password = receiverPassword;
+        receiver_databases = fleet.roleDatabases.control;
+        inherit (settings) endpoints;
+        inherit (fleet) slots;
+        evaluation_args = evaluationArgs;
+        legacy_args = legacyEvaluationArgs;
+        db_addresses = lib.optionalAttrs patroni cluster.addresses;
+      };
+    };
   in
   {
     name = "hydra-systemd-fleet${lib.optionalString capacity "-capacity"}${lib.optionalString losePeer "-peer-loss"}${lib.optionalString patroni "-patroni"}${lib.optionalString boundaries "-boundaries"}";
@@ -393,94 +427,30 @@ pkgs.testers.runNixOSTest (
               };
             };
       };
+    # The only variant-dependent Python bindings are the extra guest handles.
     testScript = ''
-      import json
-      import re
-      import shlex
       import sys
-      import time
       from importlib import import_module
-      from functools import partial
-      sys.path.insert(0, "${(import ../fleet/fixture.nix { inherit pkgs; }).python}")
-      DemoRun = import_module("runner").DemoRun
-      SELECTION = import_module("runner").SELECTION
-      confirmed_recovery = import_module("runner").confirmed_recovery
-      require = import_module("runner").require
-      ObservedGrant = import_module("settlement").ObservedGrant
-      _LEDGER = import_module("settlement")._LEDGER
-      assignments = import_module("settlement").assignments
-      exact_evaluations = import_module("settlement").exact_evaluations
-      read_evidence = import_module("settlement").read_evidence
-      unique_by = import_module("settlement").unique_by
-      publication_retried = import_module("settlement").publication_retried
-      RecoveryBook = import_module("artifacts").RecoveryBook
-      _WINNERS = import_module("artifacts")._WINNERS
-      compare_reports = import_module("rescue").compare_reports
-      initial_reports = import_module("rescue").initial_reports
-      rescue_source = import_module("rescue").rescue_source
-      settled_fleet = import_module("rescue").settled_fleet
-      verify_evaluator_release = import_module("release").verify_evaluator_release
-      exact_late_seal = import_module("late_report").exact_late_seal
-      ${builtins.readFile ./retirement.py}
-      from datetime import timedelta
-      GARAGE_BUCKET = ${builtins.toJSON garageBucket}
-      GARAGE_REGION = ${builtins.toJSON garageRegion}
-      GARAGE_PORT = ${toString cachePort}
-      QUEUE = ${builtins.readFile ../../examples/managed-ec2/queue-policy.json}
-      RDS_HOST = "${writer}"
-      ADMIN_PW = "admin-pass-k3s-01"
-      CTRL_PW = ${builtins.toJSON passwords.control}
-      WORK_PW = ${builtins.toJSON passwords.worker}
-      EVAL_A_PW = ${builtins.toJSON passwords.eval-a}
-      EVAL_B_PW = ${builtins.toJSON passwords.eval-b}
-      OBSERVER_GRANTS = ${builtins.toJSON (builtins.readFile ../../modules/ec2/grant-observer.sql)}
-      AUDIT_GRANTS = ${builtins.toJSON (builtins.readFile ../../modules/ec2/grant-release-audit.sql)}
-      RETIREMENT_GRANTS = ${builtins.toJSON (builtins.readFile ../../modules/ec2/grant-retirement-audit.sql)}
-      DELIVERY_GRANTS = ${builtins.toJSON (builtins.readFile ../../modules/ec2/grant-settlement-audit.sql)}
-      BOOTSTRAP_SQL = ${builtins.toJSON (builtins.readFile ../../modules/hydra/bootstrap-rds.sql)}
-      TLS_CA = "${tlsCerts}/ca.pem"
-      storage = import_module("bootstrap").Storage(
-          infra=infra, garage_port=GARAGE_PORT, rds_host=RDS_HOST, tls_ca=TLS_CA,
-          bootstrap_sql=BOOTSTRAP_SQL, admin_pw=ADMIN_PW, ctrl_pw=CTRL_PW,
-          work_pw=WORK_PW, eval_a_pw=EVAL_A_PW, eval_b_pw=EVAL_B_PW)
-      boundaries = ${if boundaries then "True" else "False"}
-      lose_peer = ${if losePeer then "True" else "False"}
-      ssm_ids = json.loads('${
-        builtins.toJSON (
-          lib.optionalAttrs (losePeer || capacity) (lib.mapAttrs (_: h: h.instance_id) inventory.hosts)
-        )
-      }')
-      staging_url = "${inventory.staging.url}"
-      staging_port = ${toString inventory.staging.port}
-      receiver_password = "${receiverPassword}"
-      receiver_databases = ${builtins.toJSON fleet.roleDatabases.control}
-      endpoints = json.loads('${builtins.toJSON settings.endpoints}')
-      slots = ${builtins.toJSON fleet.slots}
-      iets = "${iets}/bin/iets"
-      parallel_iets = "${packages.hydra-iets}/bin/iets"
-      evaluation_args = ${builtins.toJSON evaluationArgs}
-      legacy_args = ${builtins.toJSON legacyEvaluationArgs}
-      db_addresses = ${builtins.toJSON (lib.optionalAttrs patroni cluster.addresses)}
-      db_nodes = ${if patroni then "{node.name: node for node in (db1, db2, db3)}" else "{}"}
-      patroni = import_module("patroni")
-      local_db = patroni.local_db
-      live_writer = partial(patroni.live_writer, db_nodes=db_nodes, db_addresses=db_addresses)
-      ${builtins.readFile ./promotion.py}
-      ${lib.optionalString (!capacity) (builtins.readFile ./restore.py)}
-      ${lib.optionalString (!capacity) (builtins.readFile ./unused.py)}
-      ${
-        lib.concatMapStringsSep "\n\n" builtins.readFile (
-          [ ./setup.py ] ++ lib.optional (!capacity) ./replacement.py ++ [ ./recovery.py ]
-        )
-        + lib.optionalString capacity "\ncontrols = (*controls, spare)"
-        + "\n\n\napplications = (*controls, *evaluators.values(), "
-        + lib.optionalString capacity "evaluator3, evaluator4, "
-        + "*hosts.values())\n\n\n"
-        + builtins.readFile ./boot.py
-        + builtins.readFile (if capacity then ./capacity.py else ./driver.py)
-      }
-    ''
-    + lib.optionalString losePeer (builtins.readFile ./receiver.py)
-    + lib.optionalString (!patroni && !losePeer && !capacity) (builtins.readFile ./roster_stop.py);
+
+      sys.path.insert(0, "${bridge.python}")
+      sys.path.insert(0, "${driver}")
+      fixture = import_module("fixture")
+      fleet_driver = import_module("systemd_fleet.driver")
+      fixture.run(
+          fleet_driver.scenario, "${inputs}",
+          machines=fixture.Machines(
+              nodes={
+                  "admin": admin, "infra": infra, "receiver": receiver,
+                  "control": control, "peer": peer,
+                  "evaluator1": evaluator1, "evaluator2": evaluator2,
+                  "worker1": worker1, "worker2": worker2,
+                  ${lib.optionalString patroni ''"db1": db1, "db2": db2, "db3": db3,''}
+                  ${lib.optionalString capacity ''"spare": spare, "standby": standby, "evaluator3": evaluator3, "evaluator4": evaluator4,''}
+              },
+              subtest=subtest,
+              retry=retry,
+          ),
+      )
+    '';
   }
 )

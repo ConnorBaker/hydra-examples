@@ -1,9 +1,17 @@
-def connect_operator(targets, pins):
-    admin.start()
-    admin.wait_for_unit("multi-user.target")
-    admin.succeed(f"test ! -e {state_dir}", f"install -d -m 700 {state_dir} {state_dir}/inputs",
-                  f"ssh-keygen -q -t ed25519 -N '' -f {state_dir}/identity")
-    admin_pub = admin.succeed(f"cat {state_dir}/identity.pub").strip()
+import json
+
+from .setup import DIRECTORY, OPERATOR_CMD, STATE_DIR, Fleet, secret
+
+
+def connect_operator(fleet: Fleet, targets, pins):
+    fleet.admin.start()
+    fleet.admin.wait_for_unit("multi-user.target")
+    fleet.admin.succeed(
+        f"test ! -e {STATE_DIR}",
+        f"install -d -m 700 {STATE_DIR} {STATE_DIR}/inputs",
+        f"ssh-keygen -q -t ed25519 -N '' -f {STATE_DIR}/identity",
+    )
+    admin_pub = fleet.admin.succeed(f"cat {STATE_DIR}/identity.pub").strip()
     for vm in targets:
         vm.wait_for_unit("sshd.service")
         vm.succeed("install -m 700 -d /root/.ssh")
@@ -12,14 +20,14 @@ def connect_operator(targets, pins):
     return "".join(f"{name} {key}\n" for name, key in sorted(pins.items()))
 
 
-def restore_inputs(files, pins, trust):
-    secret(admin, "known_hosts", pins, state_dir)
-    secret(admin, "public.json", json.dumps(trust), state_dir)
+def restore_inputs(fleet: Fleet, files, pins, trust):
+    secret(fleet.admin, "known_hosts", pins, STATE_DIR)
+    secret(fleet.admin, "public.json", json.dumps(trust), STATE_DIR)
     for name, value in files.items():
-        secret(admin, name, value, f"{state_dir}/inputs")
+        secret(fleet.admin, name, value, f"{STATE_DIR}/inputs")
 
 
-def interrupted_preparation(vm, command, phase, action):
+def interrupted_preparation(fleet: Fleet, vm, command, phase, action):
     # Run the packaged CLI under the operator's pinned SSH identity. Only
     # drop the response after the real command has returned success.
     public = vm.succeed("cat /root/.ssh/authorized_keys").strip()
@@ -38,32 +46,31 @@ esac
 """
     vm.succeed("cat >/run/drop-reply <<'DROP'\n" + drop + "DROP\nchmod 700 /run/drop-reply")
     secret(vm, "authorized_keys", 'command="/run/drop-reply" ' + public + "\n", "/root/.ssh")
-    assert command + ' failed' in admin.fail(operator_cmd + action + ' 2>&1')
+    assert command + ' failed' in fleet.admin.fail(OPERATOR_CMD + action + ' 2>&1')
     vm.succeed(f'test -e /run/lost-{phase}')
     secret(vm, "authorized_keys", public + "\n", "/root/.ssh")
-    admin.succeed(f'test ! -e {state_dir}/pending.json', f'test -s {state_dir}/{phase}-started.json')
-    assert 'do not provision again' in admin.fail(operator_cmd + 'prepare 2>&1')
-    dba('observe-fleet ' + phase + ' >/dev/null')
+    fleet.admin.succeed(f'test ! -e {STATE_DIR}/pending.json', f'test -s {STATE_DIR}/{phase}-started.json')
+    assert 'do not provision again' in fleet.admin.fail(OPERATOR_CMD + 'prepare 2>&1')
+    fleet.dba('observe-fleet ' + phase + ' >/dev/null')
 
 
-with subtest("Start PostgreSQL TLS and Garage S3"):
-    writer_node = infra
-    if db_nodes:
-        for db in db_nodes.values():
-            db.start()
-        infra.start()
-        infra.wait_for_unit("garage.service")
-        infra.wait_for_open_port(GARAGE_PORT)
-        infra.fail("systemctl is-active postgresql.service")
-    else:
-        storage.start_storage()
-for machine in applications:
-    machine.start()
-for machine in applications:
-    machine.wait_for_unit("multi-user.target")
-    machine.fail("systemctl is-active hydra-fleet-config.service")
-    machine.succeed(f"test ! -e {directory}/pg.conf")
-if db_nodes:
-    writer_node, _ = live_writer(peer)
-inputs = f"{directory}/sources"
-ca_pem = infra.succeed(f"cat {TLS_CA}")
+def start(fleet: Fleet):
+    with fleet.machines.subtest("Start PostgreSQL TLS and Garage S3"):
+        if fleet.db_nodes:
+            for db in fleet.db_nodes.values():
+                db.start()
+            fleet.infra.start()
+            fleet.infra.wait_for_unit("garage.service")
+            fleet.infra.wait_for_open_port(fleet.storage.garage_port)
+            fleet.infra.fail("systemctl is-active postgresql.service")
+        else:
+            fleet.storage.start_storage()
+    for machine in fleet.applications:
+        machine.start()
+    for machine in fleet.applications:
+        machine.wait_for_unit("multi-user.target")
+        machine.fail("systemctl is-active hydra-fleet-config.service")
+        machine.succeed(f"test ! -e {DIRECTORY}/pg.conf")
+    if fleet.db_nodes:
+        fleet.writer_node, _ = fleet.live_writer(fleet.peer)
+    fleet.ca_pem = fleet.infra.succeed(f"cat {fleet.storage.tls_ca}")

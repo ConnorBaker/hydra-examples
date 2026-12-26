@@ -84,24 +84,6 @@ in
     pkgs.jq
     pkgs.gnutar
     cli
-    (pkgs.writeScriptBin "grouped-delivery" ''
-      #!${pkgs.python3}/bin/python3
-      import json, os, sys
-      sys.path.insert(0, "${../../examples/managed-ec2/lambda}")
-      sys.path.insert(0, "${
-        pkgs.linkFarm "grouped-delivery" { "grouped.py" = ../../examples/managed-ec2/grouped.py; }
-      }")
-      import grouped
-      os.environ.update(JOBSETS='http://peer:8082/api/v1/jobsets/demo', FLEET_HISTORY=sys.argv[1])
-      submit = grouped.trigger.deliver
-      results = {}
-      def observe(record, url):
-          receipt = submit(record, url)
-          results[record['messageId']] = receipt
-          return receipt
-      grouped.trigger.deliver = observe
-      batch = grouped.handler({'Records': json.loads(sys.argv[2])}, None)
-      print(json.dumps(dict(batch=batch, receipts=results)))
-    '')
+    (import ./delivery.nix { inherit pkgs; }).grouped
   ];
 }

@@ -1,12 +1,24 @@
+import re
+import shlex
+import time
+from datetime import timedelta
+
+from rescue import settled_fleet
+
+from .evidence import Settlement
+from .recovery import audit_balances
+from .setup import DIRECTORY, Fleet
+
+
 # Run only after the ordinary six-role restore, with both workers inactive.
 # Unlike the earlier scheduler probe, both clients are real restored pollers.
-def stop_restored_pollers():
+def stop_restored_pollers(fleet: Fleet):
     unit = 'hydra-reconcile-b'
     relation = 'hydra_resource_reserved.trigger_cursor'
     deadline = timedelta(seconds=30)
 
     def ledger(query):
-        return dba('psql -XqAtw -v ON_ERROR_STOP=1 -d ledger_b -c ' + shlex.quote(query)).strip()
+        return fleet.dba('psql -XqAtw -v ON_ERROR_STOP=1 -d ledger_b -c ' + shlex.quote(query)).strip()
 
     def revision():
         return int(ledger(f'SELECT revision FROM {relation}'))
@@ -20,11 +32,13 @@ def stop_restored_pollers():
     # used by a verified connection from each guest, not a guessed A record.
     ips = {}
     ipv4 = {}
-    for vm in controls:
+    for vm in fleet.controls:
         vm.succeed(f'test "$(systemctl show -p KillMode --value {unit})" = mixed', f'systemctl stop {unit}')
-        ipv4[vm.name] = infra.succeed(f"getent ahostsv4 {vm.name} | head -1 | cut -d' ' -f1").strip()
-        client = vm.succeed(f'PGSERVICEFILE={directory}/pg.conf psql -XqAtw -v ON_ERROR_STOP=1 -d service=ledger_b '
-                            '-c "SELECT host(inet_client_addr()) FROM pg_stat_ssl WHERE pid=pg_backend_pid() AND ssl"')
+        ipv4[vm.name] = fleet.infra.succeed(f"getent ahostsv4 {vm.name} | head -1 | cut -d' ' -f1").strip()
+        client = vm.succeed(
+            f'PGSERVICEFILE={DIRECTORY}/pg.conf psql -XqAtw -v ON_ERROR_STOP=1 -d service=ledger_b '
+            '-c "SELECT host(inet_client_addr()) FROM pg_stat_ssl WHERE pid=pg_backend_pid() AND ssl"'
+        )
         ips[vm.name] = client.strip()
     assert all(ips.values()) and len(set(ips.values())) == 2
     print(f'H5 restored B: TLS sources {ips}, IPv4-only lookup {ipv4}', flush=True)
@@ -38,13 +52,17 @@ def stop_restored_pollers():
       LOCK TABLE {relation} IN SHARE MODE;
       \! timeout 120 sh -c 'until test -e /run/release-roster; do sleep 0.1; done'
       ROLLBACK;"""
-    peer.succeed(f'printf %s {shlex.quote(hold)} >/run/block-roster.sql',
-                 'systemd-run --unit=roster-barrier --setenv=PATH=/run/current-system/sw/bin:/bin '
-                 f'--setenv=PGSERVICEFILE={directory}/pg.conf '
-                 '$(command -v psql) -Xqw -v ON_ERROR_STOP=1 -d service=ledger_b -f /run/block-roster.sql')
-    holder = ("SELECT pid FROM pg_stat_activity WHERE application_name='roster-barrier' "
-              "AND datname='ledger_b' AND state='idle in transaction'")
-    retry(lambda _: ledger(holder).isdecimal(), timeout=deadline)
+    fleet.peer.succeed(
+        f'printf %s {shlex.quote(hold)} >/run/block-roster.sql',
+        'systemd-run --unit=roster-barrier --setenv=PATH=/run/current-system/sw/bin:/bin '
+        f'--setenv=PGSERVICEFILE={DIRECTORY}/pg.conf '
+        '$(command -v psql) -Xqw -v ON_ERROR_STOP=1 -d service=ledger_b -f /run/block-roster.sql',
+    )
+    holder = (
+        "SELECT pid FROM pg_stat_activity WHERE application_name='roster-barrier' "
+        "AND datname='ledger_b' AND state='idle in transaction'"
+    )
+    fleet.machines.retry(lambda _: ledger(holder).isdecimal(), timeout=deadline)
     owner = int(ledger(holder))
 
     def blocked():
@@ -59,42 +77,42 @@ def stop_restored_pollers():
 
     ids = {}
     try:
-        for vm in controls:
+        for vm in fleet.controls:
             vm.succeed(f'systemctl start {unit}')
             ids[vm.name] = invocation_id(vm)
+
         def paired(last):
             seen = blocked()
             if last:
                 print(f'H5 restored B: expected TLS sources {ips}, saw cursor waiters {seen}', flush=True)
             return set(seen) == set(ips.values())
 
-        retry(paired, timeout=deadline)
+        fleet.machines.retry(paired, timeout=deadline)
         waiters = blocked()
         assert set(waiters) == set(ips.values()) and len(set(waiters.values())) == 2
         assert revision() == before
-        print(f'H5 restored B: owner={owner} writers={waiters} IPv4 match={set(waiters) == set(ipv4.values())}',
-              flush=True)
-        control.block()
+        print(f'H5 restored B: owner={owner} writers={waiters} IPv4 match={set(waiters) == set(ipv4.values())}', flush=True)
+        fleet.control.block()
         try:
             started = time.monotonic()
-            for vm in controls:
+            for vm in fleet.controls:
                 vm.succeed(f'systemctl stop --no-block {unit}')
-                vm.wait_until_succeeds(f'test "$(systemctl show -p SubState --value {unit})" = stop-sigterm',
-                                       timeout=timedelta(seconds=5))
+                vm.wait_until_succeeds(
+                    f'test "$(systemctl show -p SubState --value {unit})" = stop-sigterm', timeout=timedelta(seconds=5)
+                )
             assert blocked() == waiters
-            control.wait_until_succeeds(f'test "$(systemctl is-active {unit})" = inactive',
-                                         timeout=timedelta(seconds=65))
+            fleet.control.wait_until_succeeds(f'test "$(systemctl is-active {unit})" = inactive', timeout=timedelta(seconds=65))
             elapsed = time.monotonic() - started
-            peer.succeed(f'test "$(systemctl show -p SubState --value {unit})" = stop-sigterm')
+            fleet.peer.succeed(f'test "$(systemctl show -p SubState --value {unit})" = stop-sigterm')
             remaining = blocked()
             assert remaining[ips['peer']] == waiters[ips['peer']] and revision() == before
         finally:
-            control.unblock()
+            fleet.control.unblock()
     finally:
-        peer.succeed('touch /run/release-roster')
-    peer.wait_until_succeeds(f'test "$(systemctl is-active {unit})" = inactive', timeout=deadline)
+        fleet.peer.succeed('touch /run/release-roster')
+    fleet.peer.wait_until_succeeds(f'test "$(systemctl is-active {unit})" = inactive', timeout=deadline)
     traces = {}
-    for vm in controls:
+    for vm in fleet.controls:
         ident = ids[vm.name]
         vm.succeed(f'test "$(systemctl show -p Result --value {unit})" = success')
         exits = vm.succeed(f'cat /var/lib/hydra-stop-probes/{unit}').splitlines()
@@ -103,28 +121,41 @@ def stop_restored_pollers():
     assert traces['control'].count('roster visit: PostgreSQL query failed') == 1, traces
     assert 'transferred' not in traces['control'] and 'status 143' not in traces['control'], traces
     assert 'roster visit:' not in traces['peer'] and traces['peer'].splitlines().count('transferred') == 1, traces
-    outcome, = re.findall(r'^invocation (100[12]) (advanced|superseded)$', traces['peer'], re.MULTILINE)
+    (outcome,) = re.findall(r'^invocation (100[12]) (advanced|superseded)$', traces['peer'], re.MULTILINE)
     # The disconnected backend might still commit after its client exits.
     # Either reply on the connected side must agree with exactly one advance.
     pids = ','.join([str(owner), *waiters.values()])
-    retry(lambda _: not ledger(f'SELECT pid FROM pg_stat_activity WHERE pid IN ({pids})'), timeout=deadline)
+    fleet.machines.retry(lambda _: not ledger(f'SELECT pid FROM pg_stat_activity WHERE pid IN ({pids})'), timeout=deadline)
     assert revision() == before + 1
-    print(f'H5 restored B: {elapsed:.2f}s to inactive with failed pass, blocked at client exit={len(remaining)}, '
-          f'peer {outcome}, revision {before} -> {before + 1}')
-    for vm in controls:
+    print(
+        f'H5 restored B: {elapsed:.2f}s to inactive with failed pass, blocked at client exit={len(remaining)}, '
+        f'peer {outcome}, revision {before} -> {before + 1}'
+    )
+    for vm in fleet.controls:
         initial = revision()
         vm.succeed(f'systemctl start {unit}')
         assert invocation_id(vm) != ids[vm.name]
-        retry(lambda _: revision() > initial, timeout=deadline)
+        fleet.machines.retry(lambda _: revision() > initial, timeout=deadline)
         vm.succeed(f'systemctl stop {unit}')
         print(f'H5 restored B: {vm.name} alone after restart, revision {initial} -> {revision()}')
-    for vm in controls:
+    for vm in fleet.controls:
         vm.succeed(f'systemctl start {unit}', 'hydra-fleet-ready')
 
 
-with subtest('Stop two restored reconcilers during the same cursor write with only one client disconnected'):
-    stop_restored_pollers()
-    audit_balances()
-    for run in finished:
-        run.replay()
-    assert settled_fleet(infra, finished, loss.run_id, recoveries=recoveries, reassigned=lost.run_id, physical=physical) == snapshot
+def check_reconcilers(fleet: Fleet, settlement: Settlement):
+    with fleet.machines.subtest('Stop two restored reconcilers during the same cursor write with only one client disconnected'):
+        stop_restored_pollers(fleet)
+        audit_balances(fleet)
+        for run in settlement.finished:
+            run.replay()
+        assert (
+            settled_fleet(
+                fleet.infra,
+                settlement.finished,
+                settlement.loss.run_id,
+                recoveries=fleet.recoveries,
+                reassigned=settlement.lost.run_id,
+                physical=settlement.physical,
+            )
+            == settlement.snapshot
+        )
