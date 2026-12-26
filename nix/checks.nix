@@ -41,6 +41,9 @@ in
       pkgs.python3.withPackages (p: [ p.aiohttp ])
     }/bin/python3 -B -m unittest discover -vs ${../tests/ec2} -p test_distributed.py
     ${pkgs.python3}/bin/python3 -B ${../tests/ec2/test_service_pool.py} -v
+    ${
+      pkgs.python3.withPackages (p: [ p.psycopg2 ])
+    }/bin/python3 -B -m unittest discover -vs ${../tests/ec2} -p 'test_*activation*.py'
     touch "$out"
   '';
   static-operator = pkgs.runCommand "hydra-static-operator-tests" { } ''

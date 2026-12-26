@@ -248,6 +248,28 @@ Read every `BLOCKER` line and compare these invariants:
 - **H14:** [replay](../tests/upstream-recovery/replay.lean.inc) two unused holds with synthetic termination evidence, retry immediately, change the proof and retry with an idle and busy replacement. [Handover](../tests/upstream-recovery/cutover.py) compares a same-version restart with `04b6476b6` → candidate. Separate fleets for each trial; no early replay in process two. Check the original request, generation and operation for 301 and 302, replacement identity, migration, inconsistent proof refusal and unchanged operation 303. This is not provider truth or claimed-launch recovery.
 - **SQL only:** [extracted SQL](../tests/upstream-recovery/draft_sql.py) checks hashes, keeps an earlier unqualified join as a negative control and compares the recovery transactions on a minimal schema. It doesn't test registration or election.
 
+### H16 activation and supervisor recovery
+
+These are two separate diagnostics for [H16](upstream.md#h16-worker-readmission-before-dispatch) on **`2d7e82797` only**. Use the same local PostgreSQL 18 and cached candidate library as above, plus Python with `psycopg2` for the second command. Run one at a time. Each starts a disposable cluster with private local sockets. Neither accepts an existing database, AWS credentials or a deployment inventory as input.
+
+```sh
+umask 077
+nice -n19 python3 -IB tests/upstream-recovery/activation_setup.py ../hydra
+```
+
+The [setup comparison](../tests/upstream-recovery/activation_setup.py) creates a fresh A for each of six cases: barrier off/on × matching, omitted and conflicting B settings. Check the receipt against the effective setting, then recover and continue the committed installation without changing dumps. A mismatch must leave all three databases unchanged and allow the correct retry. Expansion must preserve the original roster and, when enabled, initialize the second activation row. Exit 1 means at least one **demonstrated** blocker after the comparison; exit 2 means a harness error or unexpected observation, not a confirmed blocker. Inspect both streams.
+
+```sh
+umask 077
+nice -n19 python3 -IB tests/upstream-recovery/fenced.py ../hydra
+```
+
+The [readmission experiment](../modules/ec2/fenced_activation.py) is **not** called by the installer, operator or timer. It requires a fresh barrier-enabled fleet, a stopped persistent slot and a previously elected session. It joins the [pending opening](../modules/ec2/activation_evidence.py) to the boot, invocation, directory, inventory, policy and peer routes. It commits an [append-only record](../modules/ec2/activation-evidence.sql) off the worker, then commits its digest in the versioned capacity intent before sending the original activation binding. It never infers the missing proof from an active or held observation.
+
+The [driver](../tests/upstream-recovery/fenced.py) uses the candidate's RouteCheck servers, PostgreSQL pool, scheduler commands and a [checkpoint bridge](../tests/upstream-recovery/fenced.lean.inc). Demand precedes readmission. Kill the owner after registration, after evidence retention and after activation; each successor gets the original local witness and must elect again. Check zero early grants and launches, refusal of uncommitted evidence, exactly one post-activation claim, immutable evidence and replay of generation 0 after the counter reaches 1. A final, separate SQL reset tests refusal to claim a second, already granted request. It intentionally retains both charges; this is **not** settlement.
+
+In a separate fresh cluster, keep the supervisor alive. Have the independent Lean pool attempt a grant immediately before activation and acquire the Start after the server commits but before the supervisor sees its reply. The instance, boot, supervisor checkpoint callback and selected request key are simulated. The scheduler CLI runs in separate processes; the Lean test controls grant timing. This does not prove a concurrent scheduler race, provider identity, physical execution, capacity VM failover or termination safety. Keep replacement disabled. The `distributed-ec2` check covers [identity substitutions](../tests/ec2/test_activation_evidence.py) and [controller interruptions](../tests/ec2/test_fenced_activation.py) with synthetic observations separately.
+
 ## Packaged candidate probes
 
 Unlike the Python runner, this builds the [PostgreSQL fixture](../tests/fleet/postgres). Select **one** experiment per build. Leave `sharedEvaluation = true;` in each. The `--impure` expression reads local paths; use only trusted inputs.
