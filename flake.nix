@@ -521,6 +521,11 @@
               '';
             }
             // lib.optionalAttrs (system == "x86_64-linux") {
+              documentation = import ./tests/docs {
+                inherit pkgs;
+                src = inputs.self.outPath;
+                targets = builtins.mapAttrs (_: builtins.attrNames) { inherit (config) apps checks packages; };
+              };
               input-staging = import ./tests/fleet/staging.nix { inherit hydra pkgs; };
               builder-cache = import ./modules/nixos/cache-publisher/test.nix { inherit hydra pkgs; };
               grouped-patroni = import ./tests/ec2/patroni.nix { inherit hydra pkgs; };

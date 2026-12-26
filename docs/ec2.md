@@ -220,7 +220,7 @@ The audit does not authenticate a termination proof, release a grant, verify art
 
 Fence external writers, maintenance tools and supervisors. Preserve the original protocol, databases, artifacts, trusted inventory, role builds and backups. Verify machines and host keys out of band. Restore the original credentials, not newly generated ones.
 
-**Prerequisites for every restore:** independently restore and boot the matching NixOS role generations first. `reinstall`, `restore-controllers` and `restore-services` all require a working `hydra-fleet-install describe` on each target. A blank application directory is not a blank AMI. `fleet install` refuses completed state. Establish the [verified foreground database forward](#trusted-boot-and-database-access) again before these actions. Don't repeat bootstrap.
+**Prerequisites for every restore:** independently restore and boot the matching NixOS role generations first. `reinstall`, `restore-controllers` and `restore-services` all require a working `hydra-fleet-install describe` on each target. A blank application directory is not a blank AMI. `fleet install NAME` refuses completed state. Establish the [verified foreground database forward](#trusted-boot-and-database-access) again before these actions. Don't repeat bootstrap.
 
 **Managed capacity binds the entire inventory, owner, SSH host pins and policy.** Even changing a controller pin can invalidate the journal for both supervisors. A new supervisor seed repairs neither a changed binding nor a missing application disk. If anything bound changes, do not resume capacity, repeat `track` or reset the journal. Fence the operators and reconcile separately; this guide does not authorize application-host replacement.
 
