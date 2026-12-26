@@ -60,7 +60,7 @@ def deployers(source):
         yield name, listed
 
 
-APPS = Path('nix/apps.nix').read_text()
+APPS = '\n'.join(Path(f'scripts/deploy-{app}.sh').read_text() for app in ('eks-fleet', 'ec2'))
 ACTIONS = dict(deployers(APPS))
 ACTIONS.update({
     'fleet': subcommands('modules/ec2/distributed.py'),

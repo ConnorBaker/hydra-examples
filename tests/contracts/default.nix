@@ -29,6 +29,7 @@ pkgs.runCommand "hydra-fleet-contracts"
     # The fixed API uses demo/hello and an independent run/epoch contract.
     mkdir fixed
     (cd fixed; bash ${../ec2/fixed-smoke.sh} ${lib.getExe appsPkg.deployEc2})
+    bash ${./command.sh} ${lib.getExe appsPkg.deployEc2}
     mkdir cli
     cd cli
     bash ${./cli.sh} ${lib.getExe appsPkg.deployEc2} ${lib.getExe appsPkg.deployEksFleet}

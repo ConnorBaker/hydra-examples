@@ -63,5 +63,5 @@ nix flake check --max-jobs 1
 
 ## Work on the examples
 
-- [Shared jobset model](modules/hydra/) defines routing, accounting and installation checks. [NixOS roles](modules/nixos/), [EC2 operator](modules/ec2/), [EKS manifests](examples/eks-fleet/manifests.nix) and [OpenTofu modules](modules/terraform/) implement the profiles. [Packaged commands](nix/apps.nix) tie them together.
+- [Shared jobset model](modules/hydra/) defines routing, accounting and installation checks. [NixOS roles](modules/nixos/), [EC2 operator](modules/ec2/), [EKS manifests](examples/eks-fleet/manifests.nix) and [OpenTofu modules](modules/terraform/) implement the profiles. [Shell entry points](scripts/) are packaged by [Nix](nix/apps.nix).
 - [Fleet tests](tests/fleet/) check request identity, release and artifact recovery. [Candidate controllers](modules/evaluator-surge/) are isolated from the installed services.

@@ -1,7 +1,7 @@
 # Exercise the image command itself, without building an image or fabricating
 # a second implementation of the jq pipeline. Capture writeShellScriptBin's
-# argument, replacing only packaging and container-local paths. When C1 moves
-# the command out of Nix this adapter should read that same entry point.
+# argument so the shell entry point and readonly bindings are tested together.
+# Replace only packaging and container-local paths.
 { lib }:
 let
   entry = import ../../examples/eks-fleet/image.nix {

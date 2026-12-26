@@ -19,7 +19,7 @@ The two demo jobsets can produce the same outputs on many runs. Six receipts may
 
 ## What the platforms share
 
-The [EKS adapter](../examples/eks-fleet/config.nix) and [grouped EC2 inventory](../modules/ec2/inventory.nix) both import [the same fleet model](../modules/hydra/default.nix). It defines placement, evaluation routing, setup and attachment, worker and recovery configuration and [installation checks](../modules/hydra/installation.nix). For example, the model selects the fields that bind B to A. The [EKS bootstrap helper](../examples/eks-fleet/image.nix) resolves those paths against A's actual receipt because it doesn't exist at Nix evaluation time.
+The [EKS adapter](../examples/eks-fleet/config.nix) and [grouped EC2 inventory](../modules/ec2/inventory.nix) both import [the same fleet model](../modules/hydra/default.nix). It defines placement, evaluation routing, setup and attachment, worker and recovery configuration and [installation checks](../modules/hydra/installation.nix). For example, the model selects the fields that bind B to A. The [EKS bootstrap helper](../examples/eks-fleet/entrypoint.sh) resolves those paths against A's actual receipt because it doesn't exist at Nix evaluation time.
 
 The adapters still have different jobs. EKS maps slots to Kubernetes services and Deployment UIDs; EC2 binds them to hosts and systemd invocations. EKS provisions both jobsets in one helper before checking the full installation. [NixOS](../modules/nixos/static-plan.nix) also checks the first setup against live state before attaching B. Sharing the configuration does not imply identical recovery procedures.
 

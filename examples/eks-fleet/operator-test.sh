@@ -237,7 +237,7 @@ kubectl() {
 }
 curl() { [[ $* == '-fsS https://example.invalid/api/v1/ready' ]] && echo '{"ready":true}'; }
 python3() {
-  if [[ $1 == */*-replan.py || ( $1 == */smoke.py && $2 != burst ) ]]; then command python3 "$@"; return; fi
+  if [[ $1 == */replan.py || ( $1 == */smoke.py && $2 != burst ) ]]; then command python3 "$@"; return; fi
   [[ $1 == */smoke.py && $2 == burst && $3 == https://example.invalid ]] || return 1
   printf '%s\n' "$1" >submitted
   jq -nc 'def run($l;$t): {lane:$l,triggerId:$t,path:("/nix/store/"+("0"*32)+"-"+$l)};
