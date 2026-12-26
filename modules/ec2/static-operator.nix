@@ -18,7 +18,7 @@ let
         "grant-release-audit.sql" = ./grant-release-audit.sql;
         "grant-settlement-audit.sql" = ./grant-settlement-audit.sql;
         "grant-capacity.sql" = ./grant-capacity.sql;
-        "runner.py" = ../../tests/fleet/runner.py;
+        "runner.py" = ../hydra/runner.py;
         "static_operator.py" = ./static_operator.py;
         "host_identity.py" = ./host_identity.py;
       }

@@ -463,7 +463,7 @@
               '';
               capacity-election = import ./tests/ec2/coordination.nix { inherit pkgs; };
               distributed-ec2 = pkgs.runCommand "hydra-distributed-ec2-tests" { } ''
-                export PYTHONPATH=${./modules/ec2}:${./examples/managed-ec2}:${./examples/managed-ec2/lambda}:${./tests/fleet}
+                export PYTHONPATH=${./modules/ec2}:${./examples/managed-ec2}:${./examples/managed-ec2/lambda}:${./modules/hydra}
                 ${
                   pkgs.python3.withPackages (p: [ p.aiohttp ])
                 }/bin/python3 -B -m unittest discover -vs ${./tests/ec2} -p test_distributed.py
@@ -945,6 +945,7 @@
                   eksFleet.safetyFingerprint receiptA receiptB
                   == eksFleet.safetyFingerprint (receiptA // { host = "other.dns.local"; }) receiptB;
                 import ./tests/fleet/model.nix {
+                  inherit (appsPkg) smoke;
                   objects = blds.items ++ cp.items;
                   inherit
                     pkgs

@@ -19,10 +19,10 @@ Keep [grouped `57fd6fd54` and fixed EC2 `d289fb774`](flake.lock). The three fres
 | A0 | Lead / baseline | Captured `a1859a7` in `5f559ad`; see [A0](#a0--baseline). |
 | A1 | Recovery | Integrated `219a859` by `20261225-235854-ab660c`; strict and historical runtime outstanding. |
 | A2 | Admission | Integrated `63a42d4` by `20261225-235854-9ddab8`; simulated only, candidate runs outstanding. |
-| A3 | Contracts | Integrated (self) by `20261225-235854-2fbd2f`; direct checks passed, sandbox pending. |
-| A4 | Documentation | Integrated `d57ebcb` by `20261225-235854-980bf3`; 11 guides, 24 mutations. Sandbox pending. |
-| B1 | Runtime clients | Pending. |
-| B2 | Database | Pending. |
+| A3 | Contracts | Verified `1869308` by `20261225-235854-2fbd2f`, including packaged commands. |
+| A4 | Documentation | Verified `d57ebcb` by `20261225-235854-980bf3`, including the sandbox at `1869308`. |
+| B1 | Runtime clients | Integrated (self) by `20261226-002131-681567`; test and runtime now share one client. |
+| B2 | Database | Assigned `20261226-002131-52dd4f`, base `1869308`. |
 | B3 | Lead / composition | Pending. |
 | C0 | Lead / fixture interface | Pending. |
 | C1 | Commands | Pending. |
@@ -63,3 +63,10 @@ All four component checkouts start from this SHA. During setup the eight existin
 - **A2** — [Isolated admission probes](docs/testing.md#isolate-the-h15-failures). Review `20261226-001014-1a7d28`: reject duplicate inspector fields and missing policy keys. Tested both in isolation; 40 supported and 320 invalid Nix option combinations classified correctly. Simulated roster, backlog, receiver and 16 race controls passed, including reversed lanes and a residual charge rejection. No production policy change. Host/Pod trials with real Starts and exact historical matrix still required. An observation with blockers is not a strict pass.
 - **A4** — [Documentation check](tests/docs/) reviewed by `20261226-001014-3ed64c`. Ran the full parser on a private checkout of the index (including the new probe instructions). All 11 guides and 24 deliberate mistakes passed their positive/refusal expectations. Fixed a bare restore-guide `fleet install NAME` reference. In separate test copies, deleting D4 or changing both the plan and its ledger checksum failed for the intended reason. This is a check of documented conventions, not a general shell interpreter. No live operator snippets executed.
 - **A3** — [Platform contract](tests/contracts/) reviewed by `20261226-001145-a694c0`. Paired and shared projections, ten ordered actions per platform, 35 + 39 refused inputs, both baseline packaged CLI refusal sets and 17 seeded changes checked. Reviewer rechecked the complete journal trace, login assignment and indirect credential paths. Also caught a change from mode `0400` to `0644` in the private PostgreSQL copy. These are rendered contracts with synthetic receipts, not live role or service acceptance.
+
+Combined `1869308`: `documentation` and `fleet-contracts` both built in the offline sandbox. Verified each output against its registered derivation. These builds include the packaged fixed canary and real CLI dispatch refusals, not live installations.
+
+### Wave B — `1869308`
+
+The four Phase A components are integrated. Continue independent source work during host deferrals; do not treat upstream adoption, the runtime matrix or VM parity as implied by these contracts.
+- **B1** — [Client](modules/hydra/runner.py) and [smoke](examples/eks-fleet/smoke.py) moved byte-for-byte. The EKS config check now imports the **packaged** smoke client. Verified its bytes, 23 fleet tests, 24 distributed-operator tests and nine service-pool tests, including crash after acceptance. Review `20261226-002539-5958dc`: added complete per-lane handle and replay checks. Dropping replay or substituting the other lane’s path or trigger now fails. The worker also compared eleven synthetic smoke CLI cases. No operator helper import from tests. `test-terraform` is deliberately a test command. VM and full packaged coverage tracked separately.

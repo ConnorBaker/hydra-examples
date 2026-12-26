@@ -9,6 +9,7 @@ from smoke import burst, recovered, recovery_inputs
 class Gateway:
     def __init__(self):
         self.triggers = {}
+        self.submissions = []
         self.histories = {"a": [{"id": 1, "epoch": "2"}], "b": [{"id": 1001, "epoch": "3"}]}
         self.override = {}
 
@@ -17,6 +18,7 @@ class Gateway:
         assert base == "demo"
         first = self.histories[lane][0]
         if tail == "trigger":
+            self.submissions.append(lane)
             replay = lane in self.triggers
             assert self.triggers.setdefault(lane, payload) == payload
             return {"durable": True, "accepted": True, "replayed": replay,
@@ -36,16 +38,24 @@ class Gateway:
 
 class ContractTests(unittest.TestCase):
     def test_exact_history(self):
-        results = burst(Gateway())
-        self.assertEqual([(r["runId"], r["epoch"]) for r in results], [(1, "2"), (1001, "3")])
+        api = Gateway()
+        results = burst(api)
+        self.assertCountEqual(api.submissions, ["a", "a", "b", "b"])
+        self.assertNotEqual(api.triggers["a"]["triggerId"], api.triggers["b"]["triggerId"])
+        self.assertEqual(results, [
+            {"lane": lane, "triggerId": api.triggers[lane]["triggerId"], "epoch": epoch,
+             "runId": rid, "path": f"/nix/store/{'0' * 32}-{lane}"}
+            for lane, rid, epoch in [("a", 1, "2"), ("b", 1001, "3")]
+        ])
 
     def test_wrong_run_or_result(self):
         for section, diff in [
             ("receipt", {"durable": False}), ("receipt", {"accepted": False}),
-            ("receipt", {"runId": True}), ("receipt", {"replayed": True}),
+            ("receipt", {"replayed": True}),
             ("record", {"project": "other"}), ("record", {"name": "b"}),
-            ("record", {"epoch": "10"}), ("record", {"selections": []}),
-            ("run", {"id": 42}), ("run", {"status": "failed"}), ("run", {"builds": []}),
+            ("record", {"epoch": "10"}), ("record", {"epoch": 2}), ("record", {"selections": []}),
+            ("run", {"id": 42}), ("run", {"id": True}), ("run", {"id": 1.0}),
+            ("run", {"status": "failed"}), ("run", {"builds": []}),
             ("run", {"evaluation": {"status": "failed"}}), ("build", {"status": "failed"}),
             ("run", {"evaluation": {"status": "pending"}}), ("run", {"status": "cancelled"}),
             ("build", {"selection": {"name": ["ci", "job"], "output": "dev"}}),
@@ -55,6 +65,22 @@ class ContractTests(unittest.TestCase):
                 api = Gateway()
                 api.override[section] = diff
                 DemoRun(api, "a", "burst-a").wait(0)
+
+    def test_malformed_run_handles(self):
+        for rid in [None, 0, -1, True, 1.0, "1"]:
+            api = Gateway()
+            api.override["receipt"] = {"runId": rid}
+            with self.subTest(receipt=rid), self.assertRaisesRegex(AssertionError, "unexpected receipt"):
+                DemoRun(api, "a", "burst-a")
+
+        # Keep the receipt valid while corrupting only the history response.
+        for rid, epoch in [(True, "2"), (1.0, "2"), ("1", "2"), (2, "2"),
+                           (1, 2), (1, ""), (1, "-2"), (1, "2/1"), (1, "\u0662")]:
+            api = Gateway()
+            api.override["receipt"] = {"runId": 1}
+            api.histories["a"] = [{"id": rid, "epoch": epoch}]
+            with self.subTest(run=rid, epoch=epoch), self.assertRaisesRegex(AssertionError, "epoch for run"):
+                DemoRun(api, "a", "burst-a")
 
     def test_ambiguous_history(self):
         api = Gateway()
@@ -101,7 +127,8 @@ class ContractTests(unittest.TestCase):
         run = DemoRun(Gateway(), "a", "original")
         path = run.wait(0)
         history = "f" * 64
-        key = f"published-{history}-9223372036854775809-0-1"
+        request = f"published-{history}-9223372036854775809"
+        key = request + "-0-1"
         handle = dict(key=key, directory="/tmp/recovery", identity="b" * 64, destination="eks-fleet-receiver")
         report = dict(status="confirmed", closureSha256="a" * 64, path=path, narSize=120,
                       narHash="sha256-knb9U7Sdy/YWj4gjrvFIevLuTiMEt+5kEtunmYK5CoY=", reference=json.dumps(handle))
@@ -136,7 +163,19 @@ class ContractTests(unittest.TestCase):
                        dict(reference="[]"), dict(reference=handle)]:
             with self.subTest(change=change), self.assertRaises(AssertionError):
                 confirmed_recovery(json.dumps(report | change))
+        with self.assertRaises(json.JSONDecodeError):
+            confirmed_recovery(json.dumps(report | dict(reference=report["reference"][:-1])))
+        for field in handle:
+            partial = {k: v for k, v in handle.items() if k != field}
+            with self.subTest(missing_handle=field), self.assertRaises(AssertionError):
+                recovered(json.dumps(report | dict(reference=json.dumps(partial))), history)
+        for rid in [2**63, 2**64 - 1]:
+            boundary = handle | dict(key=f"published-{history}-{rid}-0-1")
+            valid = report | dict(reference=json.dumps(boundary))
+            self.assertEqual(recovered(json.dumps(valid), history), valid)
         for change in [dict(key=key + "-1"), dict(key=key[:-1] + "x"), dict(directory="/other"),
+                       dict(key=None), dict(key=request + "-00-1"), dict(key=request + "-0-01"),
+                       dict(key=request + "-0-" + "1" * 64),
                        dict(key=f"published-{history}-09223372036854775809-0-1"),
                        dict(key=f"published-{history}-{2**63 - 1}-0-1"),
                        dict(key=f"published-{history}-{2**64}-0-1"),

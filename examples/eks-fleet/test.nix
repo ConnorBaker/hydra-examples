@@ -297,7 +297,7 @@ let
     import sys
     import time
     from urllib.request import Request, urlopen
-    ${builtins.readFile ../../tests/fleet/runner.py}
+    ${builtins.readFile ../../modules/hydra/runner.py}
     ${builtins.readFile ../../tests/fleet/settlement.py}
     ${lib.optionalString (sharedEvaluation || accountingProbe || reverse == "late") (
       builtins.readFile ../../tests/fleet/transfer_audit.py

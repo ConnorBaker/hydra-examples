@@ -394,7 +394,7 @@ pkgs.testers.runNixOSTest (
             };
       };
     testScript = ''
-      ${builtins.readFile ../fleet/runner.py}
+      ${builtins.readFile ../../modules/hydra/runner.py}
       ${builtins.readFile ../fleet/settlement.py}
       ${builtins.readFile ../fleet/artifacts.py}
       ${builtins.readFile ../fleet/rescue.py}

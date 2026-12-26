@@ -4,6 +4,7 @@
   receiptA,
   receiptB,
   objects,
+  smoke,
 }:
 let
   inherit (pkgs) lib;
@@ -312,6 +313,7 @@ pkgs.runCommand "hydra-fleet-contract"
     test ! -e ${root}/flake.nix
     test -f ${renderer}
     bash ${./worker-identity.sh} ${../../examples/eks-fleet/installation.sh} ${receiptFile} ${objectFile}
+    export PYTHONPATH=${smoke}
     python3 -B -m unittest discover -v -s ${./.}
     touch "$out"
   ''

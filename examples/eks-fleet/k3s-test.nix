@@ -437,7 +437,7 @@ in
   );
 
   testScript = ''
-    ${builtins.readFile ../../tests/fleet/runner.py}
+    ${builtins.readFile ../../modules/hydra/runner.py}
     ${builtins.readFile ../../tests/fleet/settlement.py}
     ${lib.optionalString elastic "import shlex"}
     ${lib.optionalString (!elastic) (builtins.readFile ../../tests/fleet/artifacts.py)}

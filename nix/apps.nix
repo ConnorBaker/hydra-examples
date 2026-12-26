@@ -6,8 +6,8 @@ let
   # Only include the operator client, not diagnostic SQL and test injectors.
   smoke = pkgs.runCommand "hydra-eks-smoke" { } ''
     mkdir "$out"
-    cp ${../tests/fleet/smoke.py} "$out/smoke.py"
-    cp ${../tests/fleet/runner.py} "$out/runner.py"
+    cp ${../examples/eks-fleet/smoke.py} "$out/smoke.py"
+    cp ${../modules/hydra/runner.py} "$out/runner.py"
   '';
   deployEksFleet = pkgs.writeShellApplication {
     name = "hydra-deploy-eks-fleet";
