@@ -6,7 +6,7 @@
   fixedHydra,
   postgres ? import ../tests/fleet/postgres,
   systemd ? import ../tests/systemd-fleet,
-  k3s ? import ../examples/eks-fleet/k3s-test.nix,
+  k3s ? import ../tests/eks/k3s-test.nix,
 }:
 let
   historyHandover =

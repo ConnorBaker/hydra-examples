@@ -58,6 +58,7 @@ class Cluster:
             assert args[3] in ('app.kubernetes.io/name=eval-a', 'app.kubernetes.io/name=eval-b')
             return {'items': self.orphans}
         if args == ('create', '-f', '-'):
+            assert isinstance(obj, dict)
             name = obj['metadata']['name']
             assert obj['kind'] == 'Deployment' and name not in self.deps and obj['spec']['replicas'] == 2
             dep = self.deps[name] = deepcopy(obj)
@@ -78,6 +79,7 @@ class Cluster:
             dep['spec']['template'] = template
             self.writes.append(('template', name))
         elif args == ('apply', '-f', '-'):
+            assert isinstance(obj, dict)
             if obj['kind'] == 'List':
                 self.writes.append(('list', obj))
                 return

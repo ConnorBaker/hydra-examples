@@ -228,7 +228,7 @@ assert lib.hasInfix "password=a\\b'c\n" pgConf;
 assert lib.hasInfix "sslmode=verify-full\n" pgConf;
 assert
   !(builtins.any (o: o.kind == "PersistentVolumeClaim" || o.kind == "StorageClass") found.items);
-assert import ../../examples/eks-fleet/control-scaling-test.nix {
+assert import ./control-scaling-test.nix {
   inherit
     lib
     found

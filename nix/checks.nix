@@ -127,7 +127,7 @@ in
   grouped-patroni = import ../tests/ec2/patroni.nix { inherit hydra pkgs; };
   replay-guard = import ../tests/ec2/replay.nix { inherit hydra pkgs; };
   systemd-fleet = systemd { inherit hydra pkgs; };
-  eks-fleet-credentials = import ../examples/eks-fleet/credentials-test.nix {
+  eks-fleet-credentials = import ../tests/eks/credentials-test.nix {
     inherit pkgs;
     inherit (appsPkg) deployEksFleet;
   };

@@ -9,7 +9,7 @@
   blds,
 }:
 let
-  capacity = import ./service-capacity.nix { inherit lib; };
+  capacity = import ../../examples/eks-fleet/service-capacity.nix { inherit lib; };
   settings = {
     service_groups = {
       fleet-0 = "az-a";
@@ -23,7 +23,7 @@ let
   };
   mkOverlay =
     args:
-    import ./control-scaling.nix {
+    import ../../examples/eks-fleet/control-scaling.nix {
       inherit lib;
       settings = args;
     };

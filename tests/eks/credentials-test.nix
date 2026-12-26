@@ -17,7 +17,7 @@ pkgs.runCommand "hydra-eks-fleet-credentials"
     export PGSSLMODE=verify-full PGSSLROOTCERT="$PWD/ca.pem" PGPASSFILE="$PWD/pgpass"
     STATE_DIR=$PWD tmp=$PWD WRITER=$PGHOST TMP_SECRET=bootstrap IMAGE=test
     KCTL=(kubectl)
-    source ${./db-credentials.sh}
+    source ${../../examples/eks-fleet/db-credentials.sh}
     nix_eval() {
       # Keep runtime values outside the Nix store. Override only the CA mount location.
       nix --extra-experimental-features nix-command eval --store dummy:// --json --impure \
@@ -41,39 +41,8 @@ pkgs.runCommand "hydra-eks-fleet-credentials"
     bootstrap() {
       DB_MODE=$1
       bootstrap_secret > secret.json
-      bootstrap_overrides ${./bootstrap-login.sh} > pod.json
-      python3 - "$1" <<'PY'
-    import base64, json, os, subprocess, sys, tempfile
-    from pathlib import Path
-
-    data = json.load(open('secret.json'))['data']
-    spec = json.load(open('pod.json'))['spec']
-    pod = spec['containers'][0]
-    env = dict(os.environ)
-    with tempfile.TemporaryDirectory(dir=os.getcwd()) as root:
-        # Mount Pod volumes below the sandbox working directory. Execute the real
-        # container command and feed SQL on stdin, as kubectl run -i does.
-        def localize(text):
-            return text.replace('/run/pg-secret/', 'mount/').replace('/tmp/', 'scratch/')
-        for name in ['mount', 'scratch']:
-            Path(root, name).mkdir()
-        assert spec['volumes'][0]['secret']['secretName'] == 'bootstrap'
-        for key, value in data.items():
-            Path(root, 'mount', key).write_bytes(base64.b64decode(value))
-        for e in pod['env']:
-            if 'valueFrom' in e:
-                ref = e['valueFrom']['secretKeyRef']
-                assert ref['name'] == 'bootstrap'
-                env[e['name']] = base64.b64decode(data[ref['key']]).decode()
-            else:
-                env[e['name']] = localize(e['value'])
-        command = [localize(arg) for arg in pod['command']]
-        if sys.argv[1] == 'legacy':
-            env['PGPASSFILE'] = 'mount/pgpass'
-            command = ['psql','-Xqw','-v','ON_ERROR_STOP=1','-U','hydra_admin','-d','postgres']
-        with open('${../../modules/hydra/bootstrap-rds.sql}') as sql:
-            subprocess.run(command, env=env, cwd=root, stdin=sql, check=True)
-    PY
+      bootstrap_overrides ${../../examples/eks-fleet/bootstrap-login.sh} > pod.json
+      python3 -I ${./credential_pod.py} "$1" ${../../modules/hydra/bootstrap-rds.sql}
     }
     # The shared renderer enables server TCP probes only behind a local
     # Patroni proxy. Inspect the session, not a particular file spelling or
@@ -149,9 +118,9 @@ pkgs.runCommand "hydra-eks-fleet-credentials"
     sha256sum -c expected
     prepare_db_passwords install
     check_access
-    python3 -I ${./control-install-test.py} ${./control-install.py} ${./control-capacity.json}
-    bash ${./roster-test.sh} ${./installation.sh} ${./helper.sh}
+    python3 -I ${./control-install-test.py} ${../../examples/eks-fleet/control-install.py} ${../../examples/eks-fleet/control-capacity.json}
+    bash ${./roster-test.sh} ${../../examples/eks-fleet/installation.sh} ${../../examples/eks-fleet/helper.sh}
     export -f nix_eval
-    bash ${./operator-test.sh} ${pkgs.lib.getExe deployEksFleet} ${./installation.sh}
+    bash ${./operator-test.sh} ${pkgs.lib.getExe deployEksFleet} ${../../examples/eks-fleet/installation.sh}
     touch "$out"
   ''

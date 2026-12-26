@@ -1,4 +1,8 @@
-"""K3s driver fragment. Measure requests, not usage or EKS add-on overhead."""
+"""Measure requests, not usage or EKS add-on overhead."""
+
+import json
+
+from k3s_cluster import Cluster
 
 
 def service_quantity(row):
@@ -19,9 +23,9 @@ def pod_request(pod):
     return tuple(max([sum(r[i] for r in app)] + [r[i] for r in init]) for i in (0, 1))
 
 
-def service_snapshot():
+def service_snapshot(cluster: Cluster):
     # Do not copy the full PodList (particularly the environment) into logs.
-    pods = json.loads(kube1.succeed('''set -o pipefail
+    pods = json.loads(cluster.kube1.succeed('''set -o pipefail
       k3s kubectl get pods -A -o json | jq -ce '[.items[]
         | select(.spec.nodeName == "kube1" or .spec.nodeName == "kube2")
         | select(.status.phase != "Succeeded" and .status.phase != "Failed")
@@ -32,9 +36,9 @@ def service_snapshot():
            init: [.spec.initContainers[]? | (.resources.requests // {})],
            other: ((.spec.overhead | length > 0) or (.spec.resources | length > 0) or any(.spec.initContainers[]?; .restartPolicy))}]' ''').strip())
     roles = {'eval-a', 'eval-b', 'highs', 'coordinator', 'gateway', 'scaler'}
-    if not EXTERNAL_STAGING:
+    if not cluster.external_staging:
         roles.add('staging-cache')
-    services = [pod for pod in pods if pod['ns'] == NS and pod['role'] in roles]
+    services = [pod for pod in pods if pod['ns'] == cluster.namespace and pod['role'] in roles]
     platform = [pod for pod in pods if pod not in services and pod['node'] == 'kube1']
     ready = [pod for pod in services if pod['ready']]
     placement = {role: sorted(p['node'] for p in ready if p['role'] == role) for role in sorted(roles)}
@@ -43,12 +47,12 @@ def service_snapshot():
     return ready, platform
 
 
-def submission_budget(budget):
-    nodes = json.loads(kube1.succeed('''set -o pipefail
+def submission_budget(cluster: Cluster, budget):
+    nodes = json.loads(cluster.kube1.succeed('''set -o pipefail
       k3s kubectl get node kube1 kube2 -o json | jq -ce '[.items[] |
         {name: .metadata.name, zone: .metadata.labels["topology.kubernetes.io/zone"], alloc: .status.allocatable}]' '''))
     assert {n['name']: n['zone'] for n in nodes} == {'kube1': 'az-a', 'kube2': 'az-b'}, nodes
-    services, platform = service_snapshot()
+    services, platform = service_snapshot(cluster)
     # A successful evaluation in *each* lane follows. Require the removal to
     # take away a real evaluator, not just capacity that happened to be idle.
     assert {p['node'] for p in services if p['role'].startswith('eval-')} == {'kube1', 'kube2'}, services
@@ -70,10 +74,10 @@ def submission_budget(budget):
     return initial, alloc, limit, {'cpu': f'{extra[0]}m', 'memory': str(extra[1])}
 
 
-def check_survivor(initial, alloc, limit):
-    services, platform = service_snapshot()
+def check_survivor(cluster: Cluster, initial, alloc, limit):
+    services, platform = service_snapshot(cluster)
     assert all(p['node'] == 'kube1' and p['uid'] not in initial for p in services), services
-    assert any(p['ns'] == NS and p['name'] == 'submitter' and p['ready'] for p in platform), platform
+    assert any(p['ns'] == cluster.namespace and p['name'] == 'submitter' and p['ready'] for p in platform), platform
     for i in (0, 1):
         free = alloc[i] - sum(pod_request(p)[i] for p in platform)
         assert sum(pod_request(p)[i] for p in services) <= free <= limit[i], (free, limit, platform)
@@ -94,11 +98,11 @@ def healthy_clients(items, names):
     return identities
 
 
-def check_clients(previous=None):
+def check_clients(cluster: Cluster, previous=None):
     roles = {'scaler': {'scaler'}, 'coordinator': {'observer', 'scheduler', 'reconciler-a', 'reconciler-b'}}
     snapshot = {}
     for role, names in roles.items():
-        items = json.loads(kube1.succeed(f'{k} get pods -l app.kubernetes.io/name={role} -o json'))['items']
+        items = json.loads(cluster.kube1.succeed(f'{cluster.k} get pods -l app.kubernetes.io/name={role} -o json'))['items']
         snapshot[role] = healthy_clients(items, names)
     assert previous is None or previous == snapshot, (previous, snapshot)
     print('Ready with zero restarts: both scalers and both coordinators', snapshot, flush=True)
