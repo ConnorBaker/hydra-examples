@@ -98,6 +98,24 @@ in
   '';
 }
 // lib.optionalAttrs (system == "x86_64-linux") {
+  architecture =
+    pkgs.runCommand "hydra-architecture"
+      {
+        nativeBuildInputs = with pkgs; [
+          python3
+          nix
+          ruff
+          shellcheck
+        ];
+      }
+      ''
+        cd ${source}
+        export RAYON_NUM_THREADS=1
+        python3 -IB tests/architecture.py
+        ruff check --isolated --no-cache --select F821 tests
+        shellcheck -x tests/eks/credentials-test.sh tests/fleet/{staging,garage}.sh
+        touch "$out"
+      '';
   documentation = import ../tests/docs {
     inherit pkgs;
     src = source;

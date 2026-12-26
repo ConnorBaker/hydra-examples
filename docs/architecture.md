@@ -4,6 +4,34 @@ The [three examples](../README.md#choose-an-example) answer the same question: *
 
 This guide describes fresh grouped deployments on the [locked Hydra release](../flake.lock). For commands use the [EC2 runbook](ec2.md) or [EKS guide](../examples/eks-fleet/README.md). Fixed `demo/hello` deployments are a separate design.
 
+## Deployment boundaries
+
+```mermaid
+flowchart TB
+    subgraph ec2[Grouped EC2]
+        alb[Internal ALB] --> c[Three systemd controllers]
+        c --> e[Four listeners on separate hosts]
+        c --> w[Worker slots on independent hosts]
+    end
+    subgraph eks[Grouped EKS]
+        svc[Gateway Service] --> g[Gateway Pods]
+        q[Coordinator Pods] --> j[Listeners behind two Services]
+        q --> b[On-Demand and Spot worker Deployments]
+    end
+    c --> db[(PostgreSQL writer)]
+    e --> db
+    w --> db
+    g --> db
+    q --> db
+    j --> db
+    b --> db
+    w --> cache[Signed outputs in private S3]
+    b --> cache
+    cache --> r[Independent cold receiver]
+```
+
+These are alternatives, **not** two writers for one installation. Each fleet owns its own databases and cache. Arrows show dependencies, not every network hop. NixOS HA uses a Patroni writer and always-on workers. Managed EC2 uses RDS and elects one capacity supervisor to change slot power. EKS uses RDS; its worker scaler changes Pod demand separately from node supply. See [what scales](#what-scales).
+
 ## Follow one request
 
 Suppose a client asks `demo/b` to build `ci.job` and loses its connection during submission.
@@ -103,6 +131,20 @@ Distribution means independent machines can do work. Availability means the syst
 **No deployed evaluator scale-in.** An idle CPU can mean a producer is blocked on I/O. Safe planned removal must identify one listener, remove it from every route, refuse new Starts there, wait for pending and active work, then verify an instance-bound receipt and that exact process's exit. A detached producer may outlive the listener. A PodDisruptionBudget is not a drain receipt. The [retirement experiment](testing.md#exact-evaluator-removal) is not a host-termination mechanism.
 
 ## Evaluation recovery and release
+
+```mermaid
+flowchart TD
+    loss[Lost contact] --> evidence{What is durable?}
+    evidence -->|Registration| lookup[Look up the original run]
+    evidence -->|Journal prefix| replay[Compare reports and authorize successor]
+    evidence -->|Possibly used grant| hold[Retain the charge and fence the exact actor]
+    evidence -->|Published result| cold[Verify identity and signature in a cold store]
+    replay --> proof{Original producer settled?}
+    proof -->|No or unknown| wait[Keep the original charge]
+    proof -->|Yes| audit[Audit delivery and releases separately]
+```
+
+The branches can overlap. A verified signed output does not authorize releasing another producer or worker. A database promotion restores access, not evidence of process exit.
 
 The normal grouped policy enables repair and automatic selection, **not** automatic settlement. A peer can take over a suitable committed prefix using an authorized successor attempt. Compare report bytes, including newlines, not just job names or derivation paths. The [demo arguments](../modules/hydra/demo.nix) use single-process Iets with `--workers 1 --max-memory-size 0` to avoid variable timing fields. This disables process recycling, not system or Pod memory limits. A changed report cannot be fixed by editing an old journal.
 

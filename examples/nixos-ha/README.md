@@ -10,6 +10,8 @@ Self-managed NixOS without Kubernetes. The [fresh example](example.tfvars) has *
 
 The [writer-loss drills](../../docs/testing.md#writer-loss) validate local promotion and application recovery at specific failure points. They do not certify live AWS failover.
 
+**Fresh deployment path:** [plan and inventory](../../docs/ec2.md#plan-and-inventory) → [verify boot and database access](../../docs/ec2.md#trusted-boot-and-database-access) → [install, register and run both canary builds](../../docs/ec2.md#registration-and-canary) → [verify signed recovery on a cold receiver](../../docs/architecture.md#what-counts-as-recovery) → [drain and retire](../../docs/ec2.md#retiring-a-grouped-deployment). Verify the [Patroni writer route](../../docs/ec2.md#grouped-patroni-routing) before admission.
+
 ## Legacy fixed layout only
 
 Use `static_fleet = null` explicitly to retain the one execution host and `demo/hello` on `d289fb774`. Keep the existing variables and state for existing installations. There is no in-place conversion or automatic import into a grouped history.

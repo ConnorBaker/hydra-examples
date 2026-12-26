@@ -21,6 +21,8 @@ nix flake check --max-jobs 1 --cores 1 --no-write-lock-file -L
 
 `nix fmt` **writes** formatted files. Use the `treefmt`, `terraform-lint` and `nix-lint` checks for verification. [The flake](../flake.nix) distinguishes [`checks.x86_64-linux`](../nix/checks.nix) from [opt-in packages](../nix/packages.nix). Building the checks alone doesn't run every package or the candidate experiments.
 
+`nix build --no-link .#checks.x86_64-linux.architecture` checks the Git-filtered source. The [boundary test](../tests/architecture.py) parses Nix without evaluating it and limits remaining multiline strings by file, count and size. Read the reasons in `LIMITS` before reviewing an exception. Short store bindings, VM machine adapters, data and bounded shell fixtures are intentional. The guard also rejects examples imported by the common Hydra model, test dependencies in deployment code, inline Python assembly and implicit global state. The OpenTofu test app and two diagnostic package imports are explicit exceptions. Ruff checks undefined names in tests and ShellCheck checks the extracted credential, staging and VM cache scripts. These source checks catch common regressions, not arbitrary dynamic imports; keep the packaged and guest tests.
+
 For release evidence record the input revision and local differences, lock file, command, machine resources, exit status, exact derivation and registered output. A cached result can be valid for identical inputs but isn't a fresh run. For example, after a successful check:
 
 ```sh
@@ -143,7 +145,7 @@ With a zero warm floor, require two workers → zero → two → zero. Observe t
 
 ### Writer loss
 
-[Grouped Patroni](../tests/ec2/patroni.py) distinguishes `remote_apply` from `synchronous_commit=on`. Pause replay, require the readiness and promotion guards to refuse, resume and confirm catch-up. Verify both protected journal identities after promotion and read-only rejoin. Compare idle locks after losing a client proxy with and without server-side TCP probes.
+[Grouped Patroni](../tests/ec2/database_drills.py) distinguishes `remote_apply` from `synchronous_commit=on`. Pause replay, require the readiness and promotion guards to refuse, resume and confirm catch-up. Verify both protected journal identities after promotion and read-only rejoin. Compare idle locks after losing a client proxy with and without server-side TCP probes.
 
 The two [application drills](../tests/systemd-fleet/promotion.py) use the same three-member database cluster, independent operator and receiver routes, and real builds. Check active charges and report bytes across a writer crash. At the five boundaries distinguish a commit waiting for synchronous replication from a blocked insert. Test committed registration, placement before claim, denied publication and evaluator interruption. Rejoin each old writer before the next loss. Check rejected untrusted transitive input, no launch before the missing archive returns, discarded successful Garage replies, exact replay, one release per obligation and four independently recovered signed outputs. These tests do not establish exactly-once physical publication or promotion past an incomplete WAL tail.
 

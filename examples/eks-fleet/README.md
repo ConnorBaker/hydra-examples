@@ -16,6 +16,8 @@ The table describes the [fresh example](example.tfvars). Without its settings th
 | Builds & input staging | Stock sandboxed PostgreSQL worker Pods (`.#eks-fleet-worker-image`, `hydra-managed-warm-worker-postgres-pod`) in configurable On-Demand and Spot pools with Pod-local Nix stores and ephemeral `emptyDir` `/execution` (no host Nix daemon on builder nodes). Cold workers pull signed derivations via `advertisedDerivationCaches` (`require-sigs = true`) from either the built-in 2-replica `staging-cache` or `--staging-cache-url`. |
 | Durable S3 custody | Workers use Hydra's native `publicationCache.privateS3Cache` with `hydra-cache-writer` EKS Pod Identity and an immutable signing-key Secret outside the Nix sandbox. Cold recovery (`recover-cache`) uses the separate read-only `hydra-cache-reader` EKS Pod Identity role. |
 
+**Fresh deployment path:** [review service capacity](#service-capacity) and [worker costs](#builder-pools-and-cost-ceilings) → [provision and install](#provision-and-install) → [check readiness and run a burst](#observe-a-burst-and-run-live-aws-drills) → [recover the recorded output cold](#cold-recovery) → [drain and tear down](#teardown). If installation was interrupted, use the [restore rules](#reinstall-upgrade-and-restore), not the fresh path.
+
 ## Service capacity
 
 **Fixed profile (module defaults, not the fresh example).** Two On-Demand `c7i.2xlarge` service nodes run continuously, one per AZ. Together they provide 16 vCPUs and 32 GiB. Budget for **1,460 instance-hours/month at the regional `c7i.2xlarge` rate** (730-hour month), even with no builders. Review the replacement plan for existing node groups before applying.

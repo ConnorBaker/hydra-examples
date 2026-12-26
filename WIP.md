@@ -30,8 +30,8 @@ Keep [grouped `57fd6fd54` and fixed EC2 `d289fb774`](flake.lock). The three fres
 | C3 | Kubernetes tests | Integrated `cda16bc` by `20261226-004756-ebc226`; original 32 drills accounted for. K3s boots outstanding. |
 | C4 | Systemd tests | Integrated `ca3bfe1` by `20261226-004755-cbc3ea`; seven unit tests and five wrapper bindings passed, boot tests pending. |
 | C5 | Kubernetes adapter | Integrated `0e3a86c` by `20261226-011542-13adb0`; 529 resources identical. Overlay runtime checks pending. |
-| C6 | Roster contract | Integrated self by `20261226-012508-507f57`; both installer contracts passed on paired and shared inputs. |
-| C7 | Lead / parity and architecture | Pending. |
+| C6 | Roster contract | Integrated `d8ec508` by `20261226-012508-507f57`; both installer contracts passed on paired and shared inputs. |
+| C7 | Lead / parity and architecture | Integrated self by lead at `d8ec508`; source controls passed. Full runtime parity not established. |
 | D1 | Worker admission | Design: [H16](docs/upstream.md#h16-worker-readmission-before-dispatch) requests a barrier; no VM proof. Replacement stays off. |
 | D2 | Listener retirement | Design: 23 fresh local controls passed. Three-proxy VM and separate-host fencing outstanding. |
 | D3 | EKS bootstrap | Design: fresh-image capability and a live A checkpoint before B. No behavior change yet. |
@@ -89,3 +89,17 @@ The four Phase A components are integrated. Continue independent source work dur
 **C5** (base `ca3bfe1`, review `20261226-012022-b83711`). The installer source now allows 18 files instead of 11: exactly the seven [Kubernetes modules](modules/eks) were added and only the facade changed among the originals. Compared the complete serialized outputs with `a1859a7`, not the refactored renderer's own digests. The [ten profiles](tests/baseline/profiles.nix) include both routing modes, both staging modes, legacy and load, plus fresh four-slot elastic and external listener growth (three and five HPAs). All 529 objects matched; so did separate warm/legacy UID projections and ten refusal cases. Old-stream and budget source substitutions checked; packaged runs outstanding.
 
 **C6** (base `0e3a86c`, review `20261226-013130-a3ce89`). [One roster plan](modules/hydra/roster-plan.json) now supplies the controller spec and image constant, outside the installation fingerprint. Both transports retained six ordered payloads, callback status and checkpoints; independent controls cover all six interruption points per transport. The [permanent contract](tests/contracts/actions.py) exercises a lost selection reply, no premature checkpoint, EC2 replay, absent termination log, truncated and multiple inputs. Deliberate tightening: reject malformed B even with a valid A and matching digest **before** A's first roster call. No change to bootstrap order. Paired/shared CLI contracts, 74 refusal cases and 18 seeded mutations passed outside the sandbox.
+
+### C7 — program boundaries and parity
+
+Recount on `d8ec508` using the [original span convention](PLAN.md#what-grew-and-what-to-keep), including delimiters. No line-count target. Compare code ownership, not just file moves:
+
+| Original assignment | Before | Current |
+| --- | ---: | --- |
+| [EKS / EC2 / plan commands](nix/apps.nix) | 683 / 245 / 90 | 10 / 6 / 6 lines: 7 / 3 / 3 immutable bindings plus one file read each. Dispatch in [Bash](scripts/). |
+| [PostgreSQL driver](tests/fleet/postgres/default.nix) | 1,015 | No generated Python. Link an explicit package, select data and invoke `-m postgres` (11 shell/timeout lines). |
+| [K3s testScript](tests/eks/k3s-test.nix) | 778 | 17 lines: bind machines and invoke the imported scenario. |
+
+Also extracted the [credential drill](tests/eks/credentials-test.sh), [signed staging test](tests/fleet/staging.sh), [VM cache service](tests/fleet/garage.sh) and [timer](modules/ec2/gate-pass.py). The standalone [Patroni drills](tests/ec2/database_drills.py) no longer rely on concatenation; normalized bodies of all six subtests matched. See the [architecture check and exceptions](docs/testing.md#start-locally), [deployment boundaries](docs/architecture.md#deployment-boundaries) and [failure diagram](docs/architecture.md#evaluation-recovery-and-release). Each example starts with a fresh operator path, separate from legacy procedures.
+
+Reviews `20261226-013019-da492c` and `20261226-013634-afbc3d`: added controls for list-built programs, indirect Python readers and imports; isolated credential fixture environment names so missing packaged bindings fail. The direct check passed over 89 tracked Nix files, Ruff F821 and ShellCheck passed, and 57 check names (five additions), 55 package names, app interfaces and all ten frozen renderer profiles matched expectations. `gate-pass.py` is byte-identical to the old text; only its store path changes in grouped managed controllers and the capacity fixture. The C7 sandbox, exact outputs, mocked plans and guest matrix are separate gates. No parity claim from capacity deferrals.
