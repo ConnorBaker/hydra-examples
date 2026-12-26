@@ -32,17 +32,25 @@ def signatures(projection):
 
 
 def check_fixture():
-    probe = 'import ./tests/baseline/projection.nix (builtins.getFlake "git+file://${builtins.getEnv "PWD"}")'
-    current = json.loads(subprocess.check_output([
+    probe = """
+      let repo = builtins.getFlake "git+file://${builtins.getEnv "PWD"}";
+          base = import ./tests/baseline/projection.nix repo;
+      in { inherit base; profiles = import ./tests/baseline/profiles.nix { inherit repo base; }; }
+    """
+    result = json.loads(subprocess.check_output([
         'nix', 'eval', '--offline', '--impure', '--no-write-lock-file', '--builders', '',
         '--max-jobs', '0', '--cores', '1', '--json', '--expr', probe]))
+    current = result['base']
     if current['refused'] != [True, True]:
         raise ValueError('incompatible installation accepted')
-    actual = signatures(current)
-    expected = json.loads(Path(__file__).with_name('projection.json').read_text())
-    if actual != expected:
-        raise ValueError(f'changed render: {sorted(k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k))}')
-    print('Unchanged:', ', '.join(sorted(actual)), '· inspect renderer path separately:', current['renderer'])
+    for fixture, data in [('projection', current), ('profiles', result['profiles'])]:
+        actual = signatures(data)
+        expected = json.loads(Path(__file__).with_name(f'{fixture}.json').read_text())
+        if actual != expected:
+            changed = sorted(k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k))
+            raise ValueError(f'changed {fixture}: {changed}')
+    print('Unchanged: legacy, paired, refused, resources, shared and ten profiles · inspect renderer path separately:',
+          current['renderer'])
 
 
 def compare(before, after):

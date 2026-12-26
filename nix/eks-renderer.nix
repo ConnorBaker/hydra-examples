@@ -10,6 +10,13 @@ let
       ../examples/eks-fleet/config.nix
       ../examples/eks-fleet/manifests.nix
       ../examples/eks-fleet/private-postgres.nix
+      ../modules/eks/builders.nix
+      ../modules/eks/constructors.nix
+      ../modules/eks/control-plane.nix
+      ../modules/eks/daemon.nix
+      ../modules/eks/evaluators.nix
+      ../modules/eks/foundation.nix
+      ../modules/eks/networking.nix
       (lib.fileset.fileFilter (file: file.hasExt "nix") ../modules/hydra)
     ];
   };
