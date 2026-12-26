@@ -108,7 +108,9 @@ sha256sum -c expected
 prepare_db_passwords install
 check_access
 python3 -I "${CONTROL_TEST}" "${CONTROL_INSTALL}" "${CONTROL_CAPACITY}"
-bash "${ROSTER_TEST}" "${INSTALLATION_SCRIPT}" "${HELPER_SCRIPT}"
+# Supply the sourced helpers only, never the deployer under test.
+FLEET_OBJECT="$TEST_FLEET_OBJECT" PG_PRIVATE="$TEST_PG_PRIVATE" \
+  bash "${ROSTER_TEST}" "${INSTALLATION_SCRIPT}" "${HELPER_SCRIPT}"
 export -f nix_eval
 bash "${OPERATOR_TEST}" "${DEPLOY_EKS_FLEET}" "${INSTALLATION_SCRIPT}"
 touch "${out:?}"

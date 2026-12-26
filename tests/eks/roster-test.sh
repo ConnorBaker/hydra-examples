@@ -47,7 +47,12 @@ if [[ $# == 2 ]]; then
   # shellcheck disable=SC2329
   transport() {
     case $1 in
-      run) [[ $failure != create ]] ;;
+      run)
+        # A failed helper substitution must not silently pass an empty
+        # override to the mock transport with errexit disabled.
+        jq -e '.spec.initContainers[0].name == "prepare-postgres" and
+          .spec.containers[0].volumeMounts[1].name == "pg-private"' <<< "${5#--overrides=}" >/dev/null || return 1
+        [[ $failure != create ]] ;;
       get)
         if [[ $failure != get ]]; then echo Succeeded; return; fi
         if [[ ! -e $d/seen ]]; then touch "$d/seen"; echo Succeeded; return 19; fi

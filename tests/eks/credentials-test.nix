@@ -6,9 +6,11 @@ pkgs.runCommand "hydra-eks-fleet-credentials" {
   BOOTSTRAP_LOGIN = ../../examples/eks-fleet/bootstrap-login.sh;
   CREDENTIAL_POD = ./credential_pod.py;
   TEST_BOOTSTRAP_SQL = ../../modules/hydra/bootstrap-rds.sql;
+  TEST_FLEET_OBJECT = ../../examples/eks-fleet/fleet-object.jq;
   CONTROL_TEST = ./control-install-test.py;
   CONTROL_INSTALL = ../../examples/eks-fleet/control-install.py;
   CONTROL_CAPACITY = ../../examples/eks-fleet/control-capacity.json;
+  TEST_PG_PRIVATE = builtins.toJSON (import ../../examples/eks-fleet/private-postgres.nix);
   ROSTER_TEST = ./roster-test.sh;
   INSTALLATION_SCRIPT = ../../examples/eks-fleet/installation.sh;
   HELPER_SCRIPT = ../../examples/eks-fleet/helper.sh;
