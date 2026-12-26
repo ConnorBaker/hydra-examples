@@ -189,6 +189,23 @@ For both build drills check [signed artifacts](../tests/fleet/artifacts.py), nat
 
 For the fixed service profiles, the [budget check](../tests/eks/service_budget.py) compares node allocatable resources and measured Pod requests, including init containers. The submitter reserves the unused share of the overhead allowance. Require the initial evaluators on separate zones, record which one moves, roll coordinators on the survivor and verify new submissions there. This tests placement, not actual EKS overhead.
 
+### Upstream PostgreSQL evidence
+
+To distinguish a Hydra fixture result from a fleet run, verify the exact registered shard and inspect the retained log. Use the absolute path to the trusted Hydra checkout. This command evaluates the derivation and reads local evidence only; an absent output or log is not a pass.
+
+```sh
+set -eo pipefail
+rev=2d7e82797b49324a626f13d0dbf04c6288ab1939
+ref="git+file://$(realpath ../hydra)?rev=$rev#checks.x86_64-linux.lean-laws.shards.postgres-core"
+drv=$(nice -n19 nix eval --offline --builders '' --max-jobs 0 --cores 1 --no-write-lock-file --raw "$ref.drvPath")
+out=$(nix-store -q --outputs "$drv")
+nix-store --check-validity "$out"
+test "$(nix-store -q --deriver "$out")" = "$drv"
+nix log --offline "$drv"
+```
+
+Check the actual completion lines for `HostGroupFencedActivation`, `SharedGroupEvaluationBudget`, `SetupPrecommitRecovery`, `SealedMultiPageRecovery` and `PrejoinCrossVersionReplay`, not just their filenames. [H16](upstream.md#h16-worker-readmission-before-dispatch) lists the additional attachment, replacement and expansion cases; inspection is not an attach attempt. Run the downstream protocols separately.
+
 ## Recovery diagnostics
 
 Use these **local candidate experiments**, not production databases, for the [Hydra handoff](upstream.md). The commands here and below assume x86_64 Linux, a trusted local Git clone at `../hydra`, the named commits, cached inputs and a private temporary directory. Don't substitute a checkout, edit a lock or deploy a candidate. Review the source anchors and expected observations before porting a diagnostic to another revision. A test pinned to a historical commit always tests that commit.

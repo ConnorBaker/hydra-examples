@@ -12,6 +12,12 @@ Keep [grouped `57fd6fd54` and fixed EC2 `d289fb774`](flake.lock). The three fres
 
 [Hydra `d51f7ce16`](docs/upstream.md#revision-boundaries) is a tested candidate, not a pin. H12 sealed pages and drain, H13 gateway/redirect controls and H14 idle/busy migration passed locally. H13 same-name database replacement and H15 admission starvation, cold recovery and incorrect backlog reporting were reproduced on that SHA. Strict PostgreSQL replay on [`7a7eb9699`](docs/upstream.md#revision-boundaries) passed H12–H14. The separate H15 trials and concurrent takeover require their own evidence. Keep [upstream requests](docs/upstream.md) separate from this plan.
 
+## Follow-up · candidate `2d7e82797`
+
+Starting at `9f6d488`, the requested order is: refresh the handoff → run candidate H12–H15 → experimental managed EC2 activation → integrated acceptance matrix → separate pin decision. This reopens the **experiment** in D1, not deployment. The frozen criteria and the historical outcomes below remain unchanged. Capacity deferrals leave the affected checks open.
+
+1. **Handoff updated.** [H16](docs/upstream.md#h16-worker-readmission-before-dispatch) now records the activation primitive, early attachment refusal still needed, transactional replacement test and expansion question. Independent review `20261226-030713-7acef9`. The registered [PostgreSQL shard](docs/testing.md#upstream-postgresql-evidence) log shows activation and shared-budget controls passed; all 43 Lean fixture files and 37 selected production inputs matched the published sources. This is not downstream acceptance.
+
 ## Plan comparison · 2026-12-26
 
 At `f6cae76` all 20 cards have a recorded implementation or stop decision. **Not full acceptance.** A–C are integrated. The five large Nix bodies are now bindings and launchers; the Python drivers take explicit inputs. D1 stopped at the missing dispatch guarantee, D2 at an ownership counterexample, D3 changed fresh installation order, and D4 added isolated tests. The [external gates](PLAN.md#e--external-gates) are unchanged.
@@ -40,7 +46,7 @@ Using the [original counting convention](PLAN.md#what-grew-and-what-to-keep), th
 | C5 | Kubernetes adapter | Integrated `0e3a86c` by `20261226-011542-13adb0`; 529 resources identical. Overlay runtime checks pending. |
 | C6 | Roster contract | Integrated `d8ec508` by `20261226-012508-507f57`; both installer contracts passed on paired and shared inputs. |
 | C7 | Lead / parity and architecture | Integrated `19ac792` by lead at `d8ec508`; nine sandbox checks verified at `ed753fe`. Full runtime parity not established. |
-| D1 | Worker admission | Stopped at [H16](docs/upstream.md#h16-worker-readmission-before-dispatch): no supported dispatch barrier on the pin. Replacement stays off. |
+| D1 | Worker admission | [H16](docs/upstream.md#h16-worker-readmission-before-dispatch) exists on the candidate only. No dispatch barrier on the pin. Replacement stays off. |
 | D2 | Listener retirement | Counterexamples `21395a5` by `20261226-014032-4695c5` at `19ac792`; 31 controls. No distributed retirement. Candidate VM outstanding. |
 | D3 | EKS bootstrap | Integrated `30f9a24` by `20261226-014032-54f081` and lead at `19ac792`; corrected the standalone fixture in `cae4650`. Simulated writer and legacy controls passed. Guest acceptance pending. |
 | D4 | Lead / failure campaign | Integrated `f6cae76` from `cae4650`; ten unit cases passed. Five isolated fixtures, no guest acceptance yet. |
