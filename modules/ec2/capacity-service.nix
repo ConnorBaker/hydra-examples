@@ -21,9 +21,9 @@ in
     enable = lib.mkEnableOption "an elected managed-ec2 capacity replica";
     package = lib.mkOption {
       type = lib.types.package;
-      default = import ./fleet-operator.nix {
+      default = import ./static-operator.nix {
         inherit pkgs;
-        source = "/no-install-on-capacity-replica";
+        fleetSource = "/no-install-on-capacity-replica";
       };
       description = "Grouped fleet operator; provision its protected runtime directory with fleet replica.";
     };

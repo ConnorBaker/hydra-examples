@@ -58,10 +58,12 @@ let
       echo "{\"$action\":[{\"InstanceId\":\"$6\",\"PreviousState\":{\"Name\":\"$state\"},\"CurrentState\":{\"Name\":\"$to\"}}]}"
     '';
   };
-  operator = import ../../modules/ec2/fleet-operator.nix {
-    inherit pkgs aws;
-    source = "/no-deployment-in-vm";
-    plugin = pkgs.writeShellScriptBin "session-manager-plugin" "exit 99";
+  operator = import ../../modules/ec2/static-operator.nix {
+    fleetSource = "/no-deployment-in-vm";
+    pkgs = pkgs // {
+      awscli2 = aws;
+      ssm-session-manager-plugin = pkgs.writeShellScriptBin "session-manager-plugin" "exit 99";
+    };
   };
   cli = pkgs.writeShellScriptBin "fleet" ''
     exec ${lib.getExe operator} "$@" < ${pkgs.writeText "inventory.json" (builtins.toJSON inventory)}

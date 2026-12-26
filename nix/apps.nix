@@ -3,7 +3,10 @@ let
   inherit (pkgs) lib;
   # EC2 queries embed a quoted Nix string inside a shell argument.
   flakeLiteral = lib.escapeShellArg (lib.strings.escapeNixString source);
-  fleetOperator = import ../modules/ec2/fleet-operator.nix { inherit pkgs source; };
+  fleetOperator = import ../modules/ec2/static-operator.nix {
+    inherit pkgs;
+    fleetSource = source;
+  };
   staticOperator = import ../modules/ec2/static-operator.nix { inherit pkgs; };
   renderer = import ./eks-renderer.nix { inherit (pkgs) lib; };
   # Only include the operator client, not diagnostic SQL and test injectors.
