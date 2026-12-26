@@ -34,6 +34,7 @@ pkgs.runCommand "hydra-fixture-bridge"
     export PYTHONPATH=${python} RAYON_NUM_THREADS=1
     python3 -B -c 'from fixture import Inputs; import sys; v = Inputs.load(sys.argv[1]); assert not v.flags["active"] and len(v.data["selected"]) == 69' ${fixture}
     python3 -B ${./test_fixture.py}
+    PYTHONPATH=${../upstream-recovery} python3 -BPs -m unittest test_budget
     PYTHONPATH=${python}:${systemdTests} python3 -BPs -m unittest \
       systemd_fleet.test_driver systemd_fleet.test_delivery
     ruff check --no-cache --select F ${python}/*.py

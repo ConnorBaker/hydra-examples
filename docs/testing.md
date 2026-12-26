@@ -238,7 +238,7 @@ python3 -I -B tests/upstream-recovery/diagnose.py ../hydra all  # historical 04b
 python3 -I -B tests/upstream-recovery/draft_sql.py ../hydra  # SQL only, no Nix or Lean
 ```
 
-The reference strict run on `7a7eb9699` returned `{'h12': 0, 'h13': 0, 'h14': 0}`. Also check for two `129/129` cursors, 17 H13 controls (four replacement refusals followed by exact original recovery), twelve redirects, six separate same-history observations and four H14 restarts, two with migration. This does not exercise the packaged gateway, budget or listener trials.
+The strict runs on `7a7eb9699` and `2d7e82797` both returned `{'h12': 0, 'h13': 0, 'h14': 0}`. Also check for two `129/129` cursors, 17 H13 controls (four replacement refusals followed by exact original recovery), twelve redirects, six separate same-history observations and four H14 restarts, two with migration. This does not exercise the packaged gateway, budget or listener trials.
 
 Read every `BLOCKER` line and compare these invariants:
 
@@ -303,6 +303,8 @@ Repeat with `lane = "b";` (the same primary journal), then `budgetTrial = "pods"
 | `"backlog"` | No size. One registration before any visit. Require the measured count locally and either that count or explicit null remotely, no hold, Start or child. |
 | `"receiver"` | No size. With and without pooling. Before submission require `missing scheduled trigger`; after registration but before any visit require `missing grouped realization`. Both must exit 1 without stdout, changing the queue, writing artifacts or changing database dumps. Reject an earlier parser failure. |
 | `"trial"` (default) | No size. Five Starts on one lane, then two on the other, then race the last two registrations for one unit. Require eight held and one waiting before release, nine exact children after release, unchanged replay and no residual charge. This does not test a signed download. |
+
+The full trial finishes each cursor’s [retained window](https://github.com/ConnorBaker/hydra/blob/2d7e82797b49324a626f13d0dbf04c6288ab1939/packages/control/queue/implementations/postgres/HydraQueuePostgres/NamedEvaluationMaterialization/Roster.lean#L94-L111) and checks every invocation through at least twelve more simultaneous visits. A previously interrupted round may end in `1002` before the first full round with `1003`. An unconditional four visits to `1003` in twelve turns was an error in our test. Before releasing producers require exactly the eight expected physical attempts, not a ninth Begin without a report. Compare local slot charges and descriptors, claimant, assignment, per-lane and group CPU, no pending swap, and each child's placement enrollment keys before replay, immediately after it and after a reconciliation. [Negative controls](../tests/upstream-recovery/test_budget.py) also run in `fixture-bridge`.
 
 ## Exact evaluator removal
 

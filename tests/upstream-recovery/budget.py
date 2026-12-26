@@ -41,6 +41,33 @@ def database_digests():
     return {db: digest(db) for db in 'source_a source_b ledger_a ledger_b journal_a journal_b managed'.split()}
 
 
+def expected_visits(previous, retained, ids):
+    # The current cut cannot grow. Finish it before the first visit to the
+    # extended roster. Check twelve further advances, not just the newcomer.
+    assert ids == sorted(set(ids)) and previous in ids and retained == ids[-2]
+    assert previous <= retained
+    return ids[ids.index(previous) + 1:-1] + ids * (12 // len(ids) + 2)
+
+
+def pending_attempts(evidence, jobs, full):
+    # Inspect *all* physical attempts, not just those already at prefix one.
+    # Even a Begin without a first report for the ninth request is a failure.
+    assert not evidence['children'] and not evidence['builds']
+    assert not evidence['lanes']['b']['attempts']
+    for lane in 'ab':
+        data = evidence['lanes'][lane]
+        assert [r[:2] for r in data['runs']] == [[j.run_id, j.trigger_id] for j in jobs if j.lane == lane]
+        assert not data['successors']
+        assert [r[0] for r in data['ledger']] == sorted(full[lane]), 'unexpected evaluation ledger entry'
+    attempts = evidence['lanes']['a']['attempts']
+    held = full['a'] | full['b']
+    assert [r[:5] for r in attempts] == [[rid, 0, False, 1, None] for rid in sorted(held)]
+    for row in attempts:
+        [(ordinal, raw)] = row[5]
+        assert ordinal == 0 and json.loads(bytes.fromhex(raw))['attrPath'] == ['ci', 'prefix']
+    return {row[0] for row in attempts}
+
+
 @dataclass(kw_only=True)
 class BudgetTrial:
     work: Path
@@ -136,9 +163,18 @@ class BudgetTrial:
         return self.reconcile(lane, '--visit-roster')
 
     def local(self, lane):
-        rows = self.read_rows('ledger_' + lane,
-            'SELECT request_id FROM hydra_resource_reserved.slot_grants WHERE held').splitlines()
-        ids = set(map(int, rows))
+        # LEFT JOIN: a held slot without its proposal must not disappear.
+        rows = self.read_rows('ledger_' + lane, '''
+            SELECT json_build_array(request_id, generation, operation, g.assignment,
+                g.claimant, s.charges, convert_from(g.descriptor,'UTF8')::json->'demand')
+            FROM hydra_resource_reserved.slot_grants s
+            LEFT JOIN hydra_resource_reserved.recoverable_grants g USING(request_id,generation,operation)
+            WHERE s.held''').splitlines()
+        ids = set()
+        for row in rows:
+            rid, *charge = json.loads(row)
+            assert charge == [0, 3, 0, 4, [1], [dict(name='cpu', units=1)]], (lane, rid, charge)
+            ids.add(rid)
         assert len(ids) == len(rows), (lane, rows)
         return ids
 
@@ -161,6 +197,7 @@ class BudgetTrial:
             views[lane] = {name: row['queuedRegistrations'] for name, row in obs.items()}
             for name, ids in expected.items():
                 assert obs[name]['heldCount'] == len(ids) and obs[name]['ledgerHistory'] == self.histories[name]
+                assert obs[name]['usedUnits'] == [dict(name='cpu', units=len(ids))]
             used = sum(map(len, expected.values()))
             assert snapshot['usedUnits'] == [dict(name='cpu', units=used)]
             assert snapshot['availableUnits'] == [dict(name='cpu', units=8-used)]
@@ -168,7 +205,9 @@ class BudgetTrial:
             assert used == len(grants) <= 8
             assert {(g['id']['ledgerHistory'], int(g['id']['request'])) for g in grants} == {
                 (self.histories[name], rid) for name, ids in expected.items() for rid in ids}
-            assert all(g['held'] and int(g['id']['generation']) == 0 and int(g['id']['operation']) == 3
+            assert all(g['held'] is True and g['id']['generation'] == '0' and g['id']['operation'] == '3'
+                       and g['claimant'] == '4' and type(g['assignment']) is int and g['assignment'] == 0
+                       and g['swappingFrom'] is None
                        and g['demand'] == [dict(name='cpu', units=1)] for g in grants)
         print('H15: backlog expected', queued, 'from A/B', views['a'], views['b'], flush=True)
         for reader, view in views.items():
@@ -230,18 +269,7 @@ class BudgetTrial:
         # attempt zero and the unrelated prefix to the registered invocation.
         self.wait_for(lambda: self.prefixes() == held, 'prefixes inconsistent with holds', seconds=8)
         evidence = self.evidence()
-        assert not evidence['children'] and not evidence['builds']
-        assert not evidence['lanes']['b']['attempts']
-        registered = [[j.run_id, j.trigger_id] for j in jobs]
-        for lane, data in evidence['lanes'].items():
-            assert [r[:2] for r in data['runs']] == (registered if lane == self.lane else [])
-            assert not data['successors']
-        attempts = evidence['lanes']['a']['attempts']
-        assert [r[:5] for r in attempts] == [[rid, 0, False, 1, None] for rid in sorted(held)]
-        for row in attempts:
-            [(ordinal, raw)] = row[5]
-            assert ordinal == 0 and json.loads(bytes.fromhex(raw))['attrPath'] == ['ci', 'prefix']
-        started = {row[0] for row in attempts}
+        started = pending_attempts(evidence, jobs, EMPTY | {self.lane: held})
         expected = {j.run_id for j in jobs}
         assert started <= expected
         waiting = expected - started
@@ -285,6 +313,19 @@ class BudgetTrial:
             # work. Observation isn't permission to lose either control.
             assert self.pooled and self.size in (2, 4) and held, waiting
 
+    def placements(self, final, jobs):
+        lanes = {job.run_id: job.lane for job in jobs}
+        expected = []
+        for child, invocation, *_ in final['children']:
+            rule = self.receipts[lanes[invocation]]['managedWarmQueue']['rule']
+            expected.extend([child, 0, int(p['operation'])] for p in rule['placements'])
+        rows = self.read_rows('managed', """
+            SELECT json_build_array(request_id, generation, operation, scope, encode(sha256(evidence),'hex'))
+            FROM hydra_resource_reserved.proposal_enrollment ORDER BY request_id,generation,operation""")
+        actual = [json.loads(line) for line in rows.splitlines()]
+        assert expected and [row[:3] for row in actual] == sorted(expected), 'missing or extra enrolled placement'
+        return actual
+
     def race(self):
         def fill(lane, ids):
             def ready():
@@ -316,13 +357,20 @@ class BudgetTrial:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 return list(pool.map(drive, 'ab'))
 
-        seen = {'a': [], 'b': []}
-        for _ in range(12):
+        expected = {}
+        rounds = 12
+        for lane in 'ab':
+            position = self.read_rows('ledger_' + lane, """
+                SELECT convert_from(marker,'UTF8')::json->1 FROM hydra_resource_reserved.trigger_cursor""")
+            previous, retained = map(int, json.loads(position))
+            ids = [j.run_id for j in jobs if j.lane == lane]
+            expected[lane] = expected_visits(previous, retained, ids)
+            rounds = max(rounds, 12 + retained - previous)
+        for turn in range(rounds):
             for lane, reply in zip('ab', round_trip()):
-                seen[lane].append(reply.splitlines()[0])
+                rid = expected[lane][turn]
+                assert reply.splitlines()[0] == f'invocation {rid} advanced', (lane, turn, rid, reply)
             assert len(self.local('a') | self.local('b')) <= 8
-        for job, count in zip(contenders, (2, 4)):
-            assert seen[job.lane].count(f'invocation {job.run_id} advanced') == count, seen
         full = {lane: self.local(lane) for lane in 'ab'}
         active = full['a'] | full['b']
         assert len(active) == 8 and five | two <= active and len(active & {j.run_id for j in contenders}) == 1, full
@@ -332,9 +380,11 @@ class BudgetTrial:
         assert all(full[lane] <= all_ids[lane] for lane in 'ab')
         self.check(full, CLEAR | {waiting: 1})
         before = self.evidence()
+        pending_attempts(before, jobs, full)
         for job in jobs:
             job.replay()
-        assert self.evidence() == before and not before['children']
+        self.check(full, CLEAR | {waiting: 1})
+        assert self.evidence() == before
         print('H15: eighth unit to', winner, 'ninth queued on', waiting, 'across repeated process replacements', flush=True)
         (self.work / f'{winner}.nix.release').touch()
         def admitted():
@@ -354,9 +404,13 @@ class BudgetTrial:
                                                 None, shared=True, prefixes='ab', prefix='prefix')
         assert not charges and not final['builds']
         assert chosen == {j.run_id: '/nix/store/' + '1' * 32 + f'-fleet-budget-{j.lane}.drv' for j in jobs}
+        enrolled = self.placements(final, jobs)
         for job in jobs:
             job.replay()
-        round_trip()
-        self.check(EMPTY, CLEAR)
-        assert self.evidence() == final
+        # A new reconciliation can repair evidence. Check before AND after it.
+        for visit in (False, True):
+            if visit:
+                round_trip()
+            self.check(EMPTY, CLEAR)
+            assert self.evidence() == final and self.placements(final, jobs) == enrolled
         print('H15: ninth admitted after release; nine exact children and replays; no local or common charges', flush=True)
