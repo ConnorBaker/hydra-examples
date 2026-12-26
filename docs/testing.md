@@ -220,6 +220,8 @@ python3 -I -B tests/upstream-recovery/diagnose.py ../hydra all  # historical 04b
 python3 -I -B tests/upstream-recovery/draft_sql.py ../hydra  # SQL only, no Nix or Lean
 ```
 
+The reference strict run on `7a7eb9699` returned `{'h12': 0, 'h13': 0, 'h14': 0}`. Also check for two `129/129` cursors, 17 H13 controls (four replacement refusals followed by exact original recovery), twelve redirects, six separate same-history observations and four H14 restarts, two with migration. This does not exercise the packaged gateway, budget or listener trials.
+
 Read every `BLOCKER` line and compare these invariants:
 
 - **H12:** [interrupt](../tests/upstream-recovery/interrupt.lean.inc) after resolving or releasing on real PostgreSQL ledgers with in-memory reports. Compare to uninterrupted delivery. [Sealed pages](../tests/upstream-recovery/pages.lean.inc) use two 129-report attempts in the same real journal, only the last report matching. Lose the return after the first page commits. Compare cursor, parent, charges and full child binding after one and twelve visits. This doesn't kill a producer.
@@ -261,7 +263,7 @@ Use the [packaged command](#packaged-candidate-probes) with the same revision an
 
 The [trial overlay](../tests/upstream-recovery/budget-renderer.nix) gives each lane eight local units, **one** eight-unit pool and no per-lane cap. The [driver](../tests/upstream-recovery/budget.py) checks receipt bindings and calls the issuer before submitting work. Look for `H15: BLOCKER` **before** the timeout. On `d51f7ce16` both modes stopped at `fill('b', {1001, 1002})`, before contention for the last unit. Neither launches a fleet, builds a child or reads a cache.
 
-For the published fix comparison set `rev = "7a7eb96996a29741a6253fbf36b982a14815c2cf";` in the same expression. Use strict probes, keep the old revision as a separate control, and record actual starts and delivery before claiming acceptance.
+For the published fix comparison set `rev = "7a7eb96996a29741a6253fbf36b982a14815c2cf";` in the same expression. For the full trial add `budgetProbe = { case = "trial"; lane = "a"; strict = true; };`, then reverse the lanes and repeat for both modes. Keep the old revision as a separate control. Record actual Starts and delivery before claiming acceptance.
 
 ### Isolate the H15 failures
 
