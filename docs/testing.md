@@ -19,7 +19,7 @@ nix build --no-link -L --max-jobs 1 --cores 1 \
 nix flake check --max-jobs 1 --cores 1 --no-write-lock-file -L
 ```
 
-`nix fmt` **writes** formatted files. Use the `treefmt`, `terraform-lint` and `nix-lint` checks for verification. [The flake](../flake.nix) distinguishes `checks.x86_64-linux` from opt-in packages. Building the checks alone doesn't run every package or the candidate experiments.
+`nix fmt` **writes** formatted files. Use the `treefmt`, `terraform-lint` and `nix-lint` checks for verification. [The flake](../flake.nix) distinguishes [`checks.x86_64-linux`](../nix/checks.nix) from [opt-in packages](../nix/packages.nix). Building the checks alone doesn't run every package or the candidate experiments.
 
 For release evidence record the input revision and local differences, lock file, command, machine resources, exit status, exact derivation and registered output. A cached result can be valid for identical inputs but isn't a fresh run. For example, after a successful check:
 
@@ -30,6 +30,8 @@ result=$(nix build --offline --no-write-lock-file --no-link --print-out-paths "$
 nix-store --check-validity "$result" && test "$(nix-store -q --deriver "$result")" = "$drv" || exit 1
 nix log "$drv"                       # where the build log is retained
 ```
+
+[Commands](../nix/commands.nix) export the five applications. Use a Git flake reference, never `path:.` on a checkout with local state. Only EC2 needs the full Git flake at deployment time; the EKS installer uses the [filtered renderer](../nix/eks-renderer.nix). `test-terraform` intentionally needs the full source for the EC2 plan comparison, as do repository-wide checks. [Protocol fixtures](../nix/fixtures.nix) select installed and transition revisions; the [fixed EC2 input](../nix/fixed-fleet.nix) is synthetic. The [EC2](../tests/ec2/config.nix) and [EKS](../tests/eks/config.nix) assertion sets remain checks, not installation inputs.
 
 ### Refactor baseline
 
