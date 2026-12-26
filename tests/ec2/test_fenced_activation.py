@@ -42,7 +42,7 @@ class FencedActivation(unittest.TestCase):
         self.archive = None
         ctrl = Capacity(io, self.journal)
         ctrl.slots = slots
-        ctrl.save({'worker': self.name, 'phase': 'admitting', 'actor': actor, 'boot': 'new'})
+        ctrl.save({'worker': self.name, 'phase': 'admitting', 'actor': actor, 'boot': 'new', 'generation': 1})
         with self.assertRaises(TimeoutError):
             readmit(io, self.journal)
         self.activate.assert_called_once_with(self.binding)
@@ -86,6 +86,105 @@ class FencedActivation(unittest.TestCase):
         self.journal.save.assert_not_called()
         self.io.operator.apply.assert_not_called()
         self.assertEqual(self.state['change']['phase'], 'admitting')
+
+    def lost_registration(self):
+        self.archive = None
+        del self.state['change']['opening']
+
+    def test_grant_before_archive_after_lost_registration(self):
+        self.lost_registration()
+        self.f.target['generation'] = self.f.target['activationBinding']['generation'] = 2
+        self.refused('registration generation')
+        self.assertIsNone(self.archive)
+
+    def test_missing_or_invalid_registration_generation(self):
+        self.lost_registration()
+        intent = self.state['change']
+        for value in (None, False, True, 1.0, -1, 2**63):
+            with self.subTest(value=value), patch.dict(intent, generation=value):
+                self.refused('registration generation')
+        del intent['generation']
+        self.refused('registration generation')
+        self.assertIsNone(self.archive)
+
+    def test_changed_registration_generation_after_activation(self):
+        self.f.activate()
+        self.f.target['generation'] = self.f.target['activationBinding']['generation'] = 2
+        self.f.reply.update(currentGeneration=2, replayed=True)
+        self.state['change']['generation'] = 2
+        self.refused('foreign worker opening')
+
+    def test_inconsistent_charges_before_archive(self):
+        self.lost_registration()
+        view = self.io.demand.return_value
+        self.io.demand.side_effect = [view] + [dict(view, charged=1)] * 3
+        self.refused('inconsistent charge observation', error=SystemExit)
+        self.assertIsNone(self.archive)
+
+    def test_inconsistent_charges_before_activation(self):
+        view = self.io.demand.return_value
+        self.io.demand.side_effect = [view] + [dict(view, charged=1)] * 3
+        self.refused('inconsistent charge observation', error=SystemExit)
+
+    def test_inconsistent_charges_before_checkpoint(self):
+        self.f.activate()
+        self.f.reply.update(replayed=True)
+        view = self.io.demand.return_value
+        self.io.demand.side_effect = [view, view] + [dict(view, charged=1)] * 3
+        self.refused('inconsistent charge observation', attempted=True, error=SystemExit)
+
+    def test_invalid_archived_charge_without_activation_intent(self):
+        # After an archive-only crash, the digest is not yet in the journal.
+        del self.state['change']['opening']
+        for value in (False, 0.0, 1, -1, None):
+            with self.subTest(value=value), patch.dict(self.archive, charged=value):
+                self.refused('invalid retained admission')
+        del self.archive['charged']
+        self.refused('invalid retained admission')
+
+    def test_malformed_observer_count_is_not_a_transient_mismatch(self):
+        view = self.io.demand.return_value
+        for key in ('pending', 'charged'):
+            for value in (False, 0.0, -1, None):
+                with self.subTest(key=key, value=value):
+                    self.io.demand.side_effect = [view, {**view, key: value}]
+                    self.refused('invalid capacity observation')
+
+    def test_held_peer_at_archival_and_target_grant_during_activation(self):
+        self.lost_registration()
+        self.f.hot.update(held=True, action='keepHeld', readyForLaunch=False,
+                          blockingReasons=[{'kind': 'slotHeld', 'generation': 1}])
+        view = self.io.demand.return_value
+        view['charged'] = 1
+
+        def grant(binding):
+            self.assertEqual(binding, self.binding)
+            self.assertEqual(self.archive['charged'], 1)
+            self.f.activate()
+            self.f.target.update(generation=2, held=True, action='keepHeld', readyForLaunch=False,
+                                 blockingReasons=[{'kind': 'slotHeld', 'generation': 2}])
+            self.f.target['activationBinding']['generation'] = 2
+            view['charged'] = 2
+            return self.f.reply
+
+        self.activate.side_effect = grant
+        readmit(self.io, self.journal)
+        self.activate.assert_called_once_with(self.binding)
+        self.assertEqual(self.archive['charged'], 1)
+        self.assertIsNone(self.state['change'])
+        self.io.operator.apply.assert_called_once_with('checkpoint', renderer=self.io.control)
+
+    def test_transient_charge_mismatch_repeats_only_reads(self):
+        self.f.activate()
+        self.f.reply.update(replayed=True)
+        view = self.io.demand.return_value
+        self.io.demand.reset_mock()
+        self.io.demand.side_effect = [view, dict(view, charged=1), view, dict(view, charged=1), view]
+        readmit(self.io, self.journal)
+        self.assertEqual(self.io.demand.call_count, 5)
+        self.activate.assert_called_once_with(self.binding)
+        self.io.operator.apply.assert_called_once_with('checkpoint', renderer=self.io.control)
+        self.journal.save.assert_called_once()
 
     def test_reopened_peer_or_target_same_actor_revision_and_generation(self):
         for row in (self.f.hot, self.f.target):

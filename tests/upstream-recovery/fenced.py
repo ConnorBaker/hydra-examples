@@ -144,6 +144,7 @@ class LocalFleet:
             assert self.stage in ('lost-activation', 'standby', 'normal')
             version, state, [(actor, saved)] = current()
             assert version == 4 and actor == NEW
+            assert state['change']['generation'] == saved['context']['generation'] == saved['charged'] == 0
             assert state['change']['opening'] == hashlib.sha256(canonical(saved).encode()).hexdigest()
             assert payload == saved['proof']['admission']['members'][0]['activationBinding']
             if self.stage == 'normal':
@@ -152,7 +153,7 @@ class LocalFleet:
             assert 'register-managed-host-group' in cmd and self.stage in ('lost-registration', 'normal')
             version, state, rows = current()
             assert version == 3 and not rows
-            assert state['change'] == {'worker': WORKER, 'phase': 'admitting', 'actor': NEW, 'boot': 'new-boot'}
+            assert state['change'] == {'worker': WORKER, 'phase': 'admitting', 'actor': NEW, 'boot': 'new-boot', 'generation': 0}
         # Pass the production binary and its three immutable tool arguments via Bash positional parameters.
         cmd = cmd.replace('hydra-scheduler-postgres ', '"$@" ')
         raw = subprocess.check_output(['bash', '-c', cmd, 'controller', *self.scheduler],
@@ -309,7 +310,7 @@ def exercise(work, scheduler, process, recovery):
         start(work, scheduler, 'lost-registration', 71)
         version, intent, rows = current()
         assert version == 3 and rows == []
-        assert intent['change'] == {'worker': WORKER, 'phase': 'admitting', 'actor': NEW, 'boot': 'new-boot'}
+        assert intent['change'] == {'worker': WORKER, 'phase': 'admitting', 'actor': NEW, 'boot': 'new-boot', 'generation': 0}
         probe(False)
         print('H16: lost registration, both routes disabled; queued grant and direct grant refused', flush=True)
         start(work, scheduler, 'archive', 72)

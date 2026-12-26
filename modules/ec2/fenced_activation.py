@@ -35,7 +35,42 @@ def _load(cur, actor):
     return decode(row[0]) if row else None
 
 
+def _generation(row):
+    value = row.get('generation')
+    require(type(value) is int and 0 <= value < 2**63, 'invalid registration generation')
+    return value
+
+
+def _charged(report):
+    # Called only after validating every member, including the boolean held flag.
+    return sum(row['held'] for row in report['members'])
+
+
 class _Readmission(Capacity):
+    def save(self, change=None, *, initial=False):
+        # Capacity.resume writes this intent before sending registration. Pin
+        # the count from the last closed observation, not the registration reply.
+        if change and change['phase'] == 'admitting' and 'opening' not in change:
+            closed = self.members[change['worker']]
+            require(closed['held'] is False and closed['admitted'] is None and
+                    closed['activationRequired'] is True and closed['activated'] is False,
+                    'expected closed fenced worker')
+            change = dict(change, generation=_generation(closed))
+        super().save(change, initial=initial)
+
+    def sample(self, validate):
+        # As in Capacity.snapshot, a grant may land between the two reads.
+        # Never retry malformed evidence or repeat an RPC on a charge mismatch.
+        for _ in range(3):
+            report = self.io.operator.inspect(self.io.control)
+            view = self.io.demand()
+            require(all(type(view.get(k)) is int and view[k] >= 0 for k in ('pending', 'charged')),
+                    'invalid capacity observation')
+            result = validate(report, view['routes'])
+            if _charged(report) == view['charged']:
+                return result, view
+        raise SystemExit('inconsistent charge observation; inspect again')
+
     def run(self):
         require(self.policy.get('workerActivationBarrier') is True, 'requires activation-enabled fleet')
         self.journal.interlock()
@@ -73,30 +108,35 @@ class _Readmission(Capacity):
         io, cur = self.io, self.journal.cursor
         model = self.identity(name)
         actor, who = self.change['actor'], self.workers[name]['claimant']
-        inputs = io.inventory, name, model, io.owner, actor
+        generation = _generation(self.change)
+
+        def opening(report, routes):
+            proof = pending(io.inventory, name, model, io.owner, actor, report, self.policy, self.slots, routes)
+            require(_generation(member(report, who)) == generation, 'changed registration generation')
+            return proof
+
         context = {'binding': self.binding, 'worker': name, 'boot': self.change['boot'], 'model': _digest(model),
-                   'slots': self.slots}
+                   'slots': self.slots, 'generation': generation}
         saved = _load(cur, actor)
         if saved is None:
             require('opening' not in self.change, 'lost admission archive')
-            report, routes = io.operator.inspect(io.control), io.demand()['routes']
-            proof = pending(*inputs, report, self.policy, self.slots, routes)
+            proof, view = self.sample(opening)
             require(matches(self.identity(name), model), 'worker changed across inspection')
-            saved = {'context': context, 'routes': routes, 'proof': proof}
+            saved = {'context': context, 'routes': view['routes'], 'charged': view['charged'], 'proof': proof}
             _fence(cur)
             cur.execute('INSERT INTO fleet_capacity.openings (invocation,evidence) VALUES (%s,%s::jsonb)',
                         (actor, canonical(saved)))
             require(matches(_load(cur, actor), saved), 'admission readback failed')
         require(matches(saved['context'], context), 'foreign worker opening')
         proof = saved['proof']
-        require(matches(proof, pending(*inputs, proof['admission'], self.policy, self.slots, saved['routes'])),
+        require(matches(proof, opening(proof['admission'], saved['routes'])) and
+                matches(saved.get('charged'), _charged(proof['admission'])),
                 'invalid retained admission')
         binding = member(proof['admission'], who)['activationBinding']
         marker = _digest(saved)
         # A crash between INSERT and the versioned checkpoint leaves an orphan
         # proof, not permission to reconstruct it from a later inspection.
-        report, routes = io.operator.inspect(io.control), io.demand()['routes']
-        row = preflight(proof, report, self.policy, self.slots, routes)
+        row, _ = self.sample(lambda report, routes: preflight(proof, report, self.policy, self.slots, routes))
         require(not row['activated'] or 'opening' in self.change, 'activation without committed intent')
         if 'opening' not in self.change:
             self.save(dict(self.change, opening=marker))
@@ -106,12 +146,16 @@ class _Readmission(Capacity):
         # activation token in argv; the installed config is verified above.
         reply = one_shot(io, binding, 'activate-managed-host-group /run/hydra-fleet/host-group.json '
                                       '--binding "$cfg" --once')
-        report, routes = io.operator.inspect(io.control), io.demand()['routes']
-        confirm(proof, report, self.policy, self.slots, routes, reply)
+
+        def readback(report, routes):
+            confirm(proof, report, self.policy, self.slots, routes, reply)
+            return member(report, who)
+
+        verified, _ = self.sample(readback)
         if row['activated']:
             require(reply['replayed'] and reply['currentGeneration'] >= row['generation'], 'stale activation reply')
         require(matches(self.identity(name), model), 'worker changed after activation')
-        self.members[name] = member(report, who)
+        self.members[name] = verified
         return super().finish_resume(name)
 
 
