@@ -52,7 +52,7 @@ let
       esac
       echo "$4 $target" >> /run/provider/power-actions
       if [[ -e /run/drop-reply ]]; then
-        touch /run/provider/request-accepted
+        echo "$$" > /run/provider/request-accepted
         exec ${pkgs.coreutils}/bin/sleep 40
       fi
       echo "{\"$action\":[{\"InstanceId\":\"$6\",\"PreviousState\":{\"Name\":\"$state\"},\"CurrentState\":{\"Name\":\"$to\"}}]}"

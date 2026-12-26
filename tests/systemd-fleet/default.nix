@@ -5,6 +5,7 @@
   patroni ? false,
   boundaries ? false,
   capacity ? false,
+  failure ? null,
 }:
 let
   inherit (pkgs) lib;
@@ -221,6 +222,22 @@ let
   };
 in
 assert !boundaries || patroni;
+# Extra drills are private imports. Do not retarget the five named scenarios.
+assert
+  failure == null
+  || (
+    builtins.elem failure [
+      "controller"
+      "worker"
+      "producer"
+      "writer"
+      "supervisor"
+    ]
+    && !losePeer
+    && !boundaries
+    && patroni == (failure == "writer")
+    && capacity == (failure == "supervisor")
+  );
 pkgs.testers.runNixOSTest (
   { nodes, ... }:
   let
@@ -247,6 +264,8 @@ pkgs.testers.runNixOSTest (
       "systemd_fleet/__init__.py" = ./__init__.py;
       "systemd_fleet/boot.py" = ./boot.py;
       "systemd_fleet/capacity.py" = ./capacity.py;
+      "systemd_fleet/isolated.py" = ./isolated.py;
+      "systemd_fleet/worker_loss.py" = ./worker_loss.py;
       "systemd_fleet/driver.py" = ./driver.py;
       "systemd_fleet/evidence.py" = ./evidence.py;
       "systemd_fleet/promotion.py" = ./promotion.py;
@@ -270,6 +289,7 @@ pkgs.testers.runNixOSTest (
         lose_peer = losePeer;
       };
       data = {
+        inherit failure;
         garage_bucket = garageBucket;
         garage_region = garageRegion;
         garage_port = cachePort;
@@ -301,7 +321,9 @@ pkgs.testers.runNixOSTest (
     };
   in
   {
-    name = "hydra-systemd-fleet${lib.optionalString capacity "-capacity"}${lib.optionalString losePeer "-peer-loss"}${lib.optionalString patroni "-patroni"}${lib.optionalString boundaries "-boundaries"}";
+    name = "hydra-systemd-fleet${lib.optionalString capacity "-capacity"}${lib.optionalString losePeer "-peer-loss"}${lib.optionalString patroni "-patroni"}${lib.optionalString boundaries "-boundaries"}${
+      lib.optionalString (failure != null) "-isolated-${failure}"
+    }";
     nodes =
       lib.mapAttrs (name: host: {
         # A real release change only in the existing peer-loss variant.

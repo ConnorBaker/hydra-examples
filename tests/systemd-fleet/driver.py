@@ -14,7 +14,8 @@ from rescue import compare_reports, initial_reports, rescue_source, settled_flee
 from runner import DemoRun
 from settlement import ObservedGrant
 
-from . import capacity
+from . import capacity, isolated
+from .worker_loss import lose_worker
 from .boot import connect_operator, interrupted_preparation, restore_inputs, start
 from .evidence import Admissions, InitialBuilds, Installed, Prepared, Settlement
 from .promotion import (
@@ -34,7 +35,7 @@ from .promotion import (
     writer_tunnel,
 )
 from .receiver import reject_wrong_key
-from .recovery import audit_balances, recover
+from .recovery import audit_balances, grant_receiver, recover, start_receiver
 from .replacement import prepare_worker
 from .restore import (
     clone_database,
@@ -77,9 +78,11 @@ def scenario(inputs: Inputs, cleanup: ExitStack, machines: Machines):
     compare_iets(fleet)
     installed = install_fleet(fleet, prepared)
     expected_args = reboot_services(fleet, prepared, installed)
-    if not fleet.db_nodes:
+    if not fleet.db_nodes and not fleet.failure:
         stop_scheduler(fleet)
     admissions = admit_workers(fleet, prepared, installed)
+    if fleet.failure:
+        return isolated.run(fleet, prepared, admissions)
     builds = overlap(fleet, prepared, installed, admissions)
     settlement = recover_losses(fleet, prepared, admissions, builds, expected_args)
     if not fleet.db_nodes and not fleet.lose_peer:
@@ -1297,119 +1300,10 @@ def recover_losses(fleet: Fleet, prepared: Prepared, admissions: Admissions, bui
             before_loss.append(unused_run)
             unused_id = unused_run.run_id
 
-    # Exercise both directions on existing installations. Fix the intended
-    # victim and standby before the new trigger; do not infer them from a grant.
-    reverse_hosts = not (fleet.lose_peer or fleet.boundaries)
-    if reverse_hosts:
-        failed_host, failed_slot, failed_id = fleet.worker1, 'worker-a', '19'
-        fallback_host, fallback_slot, fallback_id = fleet.worker2, 'worker-b', '20'
-    else:
-        failed_host, failed_slot, failed_id = fleet.worker2, 'worker-b', '20'
-        fallback_host, fallback_slot, fallback_id = fleet.worker1, 'worker-a', '19'
-    assert builds.operations == {'19': 81, '20': 82}
-    for vm, slot_name, who in ((failed_host, failed_slot, failed_id), (fallback_host, fallback_slot, fallback_id)):
-        assert fleet.endpoints['workers'][slot_name]['host'] == vm.name
-        assert fleet.slots[slot_name]['claimant'] == fleet.configs[vm.name]['claimant'] == who
-
-    with fleet.machines.subtest("Crash an executing systemd host; replan only with positive termination evidence"):
-        # Reserve the other idle worker for fallback. Keep its gRPC endpoint up.
-        print(f'Charged host loss: {failed_host.name}/{failed_id} -> {fallback_host.name}/{fallback_id}', flush=True)
-        fleet.policy([fleet.active], [fallback_slot])
-        assert fleet.reconcile()[fallback_host.name]["closed"]
-        for vm in fleet.evaluators.values():
-            vm.succeed(f"cp {SOURCES}/interrupted.nix {SOURCES}/b.nix")
-        lost = DemoRun(fleet.gateway, "b", "systemd-host-loss", force=True)
-        failed_host.wait_until_succeeds(BUSY, timeout=timedelta(seconds=90))
-        dead, survivor = fleet.actors[failed_host.name], fleet.actors[fallback_host.name]
-        original = fleet.launch_rows("s.held")
-        assert len(original) == 1 and original[0][2:] == ["0", failed_id, "t", "claimed", dead, ""], original
-        request, generation = original[0][:2]
-        where = f"g.request_id={int(request)} AND g.generation={int(generation)}"
-        boot = failed_host.succeed("cat /proc/sys/kernel/random/boot_id").strip()
-        proc = failed_host.process
-        assert proc is not None and proc.poll() is None and fleet.invocation(failed_host) == dead
-        failed_host.succeed(BUSY)
-        failed_host.crash()
-        # QEMU's monitor quit waits for process exit. Loss of the route alone
-        # would NOT establish this (see the earlier partition).
-        assert proc.poll() is not None
-        proof = f"qemu-exit-{proc.pid}"
-        # The directory knows the original survivor. Keep reopening disabled
-        # first, then change only this policy. No test gate for this transition.
-        fleet.policy([fleet.active], [failed_slot])
-        blocked = fleet.reconcile()
-        held(blocked[failed_host.name], dead)
-        standby = blocked[fallback_host.name]
-        assert standby["action"] == "waitClosed" and standby["admitted"] is None, standby
-        assert standby["live"] == standby["directoryWorker"] == survivor, standby
-        fleet.policy([fleet.active], [failed_slot], reopen=True)
-        resumed = fleet.reconcile()
-        held(resumed[failed_host.name], dead)
-        assert resumed[fallback_host.name]["reopened"], resumed
-        assert serving(fleet.inspect_group()[fallback_host.name], survivor)
-        cmd = f"{SCHEDULER} replan-lost-managed-warm-group {DIRECTORY}/lane-b-schedule.json {lost.trigger_id} {failed_id}"
-        for args, reason in [
-            (f"{dead} {fallback_id} --host-termination qemu {boot} timeout", "invalid termination proof"),
-            (f"{dead} {fallback_id} --termination-evidence host-terminated:qemu:{boot}:{survivor}:{proof}", "actor mismatch"),
-            (f"{survivor} {fallback_id} --host-termination qemu {boot} {proof}", "different worker instance"),
-        ]:
-            refusal = fleet.active.fail(f"{cmd} {args} 2>&1")
-            assert reason in refusal, refusal
-            assert fleet.launch_rows(where) == original
-        if fleet.lose_peer:
-            with fleet.machines.subtest(
-                'Check the retained binding against the new controller and a simulated provider after QEMU exit'
-            ):
-                assert proc.poll() is not None
-                write(
-                    fleet.admin,
-                    'provider',
-                    dict(
-                        binding=admissions.captured[failed_host.name],
-                        inspection=fleet.inspect_report(),
-                        instance=fleet.ssm_ids[failed_host.name],
-                        state='terminated',
-                    ),
-                )
-                proof_read = json.loads(fleet.admin.succeed('simulate-ec2 < /tmp/provider.json'))
-                assert proof_read == dict(
-                    account='123456789012',
-                    region='us-east-2',
-                    instanceId=fleet.ssm_ids[failed_host.name],
-                    state='terminated',
-                    requestId='qemu-stub',
-                    invocation=dead,
-                    claimant=failed_id,
-                )
-                # A claimant-level hold is not the exact assignment. Check the
-                # entire live set separately. QEMU, not the stub, supplies proof.
-                assert fleet.launch_rows('s.held') == original
-        verified = f"{cmd} {dead} {fallback_id} --host-termination qemu {boot} {proof}"
-        replanned = json.loads(fleet.active.succeed(verified))
-        assert replanned == {
-            "action": "replanned",
-            "assignment": 1,
-            "claimant": fallback_id,
-            "operation": str(builds.operations[fallback_id]),
-        }, replanned
-        fallback_host.wait_until_succeeds(BUSY, timeout=timedelta(seconds=90))
-        evidence = f"host-terminated:qemu:{boot}:{dead}:{proof}"
-        retired = [request, generation, "0", failed_id, "f", "retired-claimed", dead, evidence]
-        expected = [retired, [request, generation, "1", fallback_id, "t", "claimed", survivor, ""]]
-        assert fleet.launch_rows(where) == expected, fleet.launch_rows(where)
-        # A late result on the retired assignment must be rejected by the
-        # completion store itself, not just by the CLI's replan preflight.
-        late = f"timeout 60 gate /tmp/{failed_host.name}.json late {request} {generation} 0"
-        fleet.active.succeed(late)
-        refusal = fleet.active.fail(verified + " 2>&1")
-        assert "not a pending held assignment" in refusal, refusal
-        assert fleet.launch_rows(where) == expected
-        assert fleet.reconcile()[failed_host.name]["closed"]
-        assert lost.wait(150) == fleet.outputs["interrupted"]
-        lost.replay()
-        fleet.active.succeed(late)
-        fallback_host.succeed(f"test $(cat {fleet.outputs['interrupted']}) = interrupted")
-        assert fleet.launch_rows(where)[0] == retired and not fleet.launch_rows("s.held")
+    cut = lose_worker(fleet, admissions, builds.operations, builds.physical)
+    failed_host, failed_slot, proc = cut.victim, cut.slot, cut.process
+    fallback_host, fallback_id, survivor = cut.fallback, cut.claimant, cut.actor
+    lost = cut.run
 
     with fleet.machines.subtest("Drain the survivor, replace it without a disk and reject its stale invocation"):
         fleet.policy([fleet.active], ["worker-a", "worker-b"])
@@ -1507,29 +1401,8 @@ def recover_losses(fleet: Fleet, prepared: Prepared, admissions: Admissions, bui
             assert len(routes) == 2 and any(entry[0] == "2" for entry in routes.values())
 
     with fleet.machines.subtest("Recover signed outputs on a separate read-only machine without either original worker"):
-        # Only grant SELECT on existing Hydra tables. This observer does not
-        # inherit the control role and cannot connect to the evaluator journals.
-        sql = [f"CREATE ROLE hydra_receiver LOGIN PASSWORD '{fleet.receiver_password}';"]
-        for db in fleet.receiver_databases:
-            sql.extend(
-                [
-                    f"GRANT CONNECT ON DATABASE {db} TO hydra_receiver;",
-                    rf"\connect {db}",
-                    "SELECT format('GRANT USAGE ON SCHEMA %I TO hydra_receiver; "
-                    "GRANT SELECT ON ALL TABLES IN SCHEMA %I TO hydra_receiver;', nspname, nspname) "
-                    "FROM pg_namespace WHERE starts_with(nspname, 'hydra_')",
-                    r"\gexec",
-                ]
-            )
-        fleet.dba_sql("\n".join(sql))
-        fleet.receiver.start()
-        fleet.receiver.wait_for_unit("multi-user.target")
-        secret(fleet.receiver, "aws", prepared.recv_creds)
-        fleet.receiver.succeed(f"ln -s /etc/hydra-receiver.conf {DIRECTORY}/pg.conf")
-        check_db = "PGSERVICEFILE=/etc/hydra-receiver.conf psql -XAt -v ON_ERROR_STOP=1 -d service=managed -c "
-        fleet.receiver.succeed(check_db + "'SELECT count(*) FROM hydra_resource_reserved.launches'")
-        denied = fleet.receiver.fail(check_db + "'DELETE FROM hydra_resource_reserved.launches WHERE false' 2>&1")
-        assert "permission denied" in denied, denied
+        grant_receiver(fleet)
+        start_receiver(fleet, prepared.recv_creds)
         earlier = [*before_loss, lost]
         for run in earlier:
             run.recover(partial(recover, fleet))
@@ -1605,12 +1478,6 @@ def recover_losses(fleet: Fleet, prepared: Prepared, admissions: Admissions, bui
         loss.recover(partial(recover, fleet))
         # Derive the expected winners independently, from the observed stores,
         # original InvocationIDs, exact replan and diskless replacement.
-        builds.physical[lost.run_id, 0] = ObservedGrant(
-            int(request), builds.operations[failed_id], int(failed_id), dead, evidence
-        )
-        builds.physical[lost.run_id, 1] = ObservedGrant(
-            int(request), int(replanned['operation']), int(replanned['claimant']), survivor
-        )
         builds.physical[loss.run_id, 0] = ObservedGrant(
             int(executing[0]), builds.operations[fallback_id], int(fallback_id), replacement
         )

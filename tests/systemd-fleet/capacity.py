@@ -13,7 +13,8 @@ from runner import DemoRun
 from settlement import assignments, exact_evaluations, read_evidence
 
 from .boot import connect_operator
-from .recovery import recover
+from .isolated import SingleLoss
+from .recovery import grant_receiver, recover, start_receiver
 from .setup import BUSY, DIRECTORY, SOURCES, STATE_DIR, Fleet, secret, staged, write
 
 CMD = f'fleet {STATE_DIR} '
@@ -28,6 +29,8 @@ def run(fleet: Fleet):
     drill.fail_over()
     drill.supervise()
     drill.recover_outputs()
+    if drill.window:
+        drill.window.check()
 
 
 class Capacity:
@@ -42,9 +45,11 @@ class Capacity:
     after: DemoRun
     service_id: str
     resumed_actors: dict[str, str]
+    prior_actions: list[str]
 
     def __init__(self, fleet: Fleet):
         self.fleet = fleet
+        self.window: SingleLoss | None = None
         nodes = fleet.machines.nodes
         self.spare, self.standby = nodes['spare'], nodes['standby']
         self.evaluator3, self.evaluator4 = nodes['evaluator3'], nodes['evaluator4']
@@ -355,11 +360,26 @@ class Capacity:
                 'stop-instances worker2',
                 'stop-instances worker1',
             ], calls
+            self.prior_actions = calls
             print('Bounded capacity: 2 -> 0 -> 2 -> 0, two new actors, six unique power transitions', flush=True)
+
+    def in_flight(self):
+        # Identify this specific provider call still withholding its reply,
+        # not a stale marker or another process sleeping on the same host.
+        calls = self.fleet.admin.succeed('cat /run/provider/power-actions').splitlines()
+        assert calls == [*self.prior_actions, 'start-instances worker1'], calls
+        self.fleet.admin.succeed(
+            'pid=$(cat /run/provider/request-accepted) && '
+            'grep -Fq /hydra-capacity.service /proc/$pid/cgroup && '
+            'pgrep -fx "/nix/store/[^ ]*/bin/sleep 40" | grep -Fx "$pid"'
+        )
 
     def fail_over(self):
         fleet = self.fleet
-        with fleet.machines.subtest('Keep a controller and one listener per journal down, with accepted and new work'):
+        if fleet.failure == 'supervisor':
+            self.window = SingleLoss(fleet, fleet.admin)
+        with fleet.machines.subtest('Lose only the elected supervisor before a fresh trigger' if self.window else
+                                    'Keep a controller and one listener per journal down, with accepted and new work'):
             # Keep the original all-controller canary acceptance above. The following
             # registrations are a NEW pair, not a weakened substitute for that canary.
             self.overflow('Standby')
@@ -378,19 +398,22 @@ class Capacity:
                 ),
                 timeout=timedelta(seconds=60),
             )
-            fleet.control.crash()
-            fleet.evaluator1.crash()
-            fleet.evaluator2.crash()
-            fleet.active = fleet.peer
-            for operator_host in (fleet.admin, self.standby):
-                operator_host.succeed('touch /run/control.offline')
-            self.overflow(SERVING_STATUS)
-            fleet.peer.wait_until_succeeds("curl -fsS http://localhost:8082/api/v1/ready | jq -e .ready")
-            self.before.replay()
-            self.after = DemoRun(self.ingress, 'b', lost['b'], force=True)
-            assert [self.before.run_id, self.after.run_id] == [3, 1003]
-            fleet.machines.retry(lambda _: self.command('capacity')['pending'] == 2, timeout=timedelta(seconds=120))
-            assert self.command('capacity') == dict(active=0, desired=2, pending=2, charged=0, change=None)
+            if self.window:
+                assert self.command('capacity') == dict(active=0, desired=1, pending=1, charged=0, change=None)
+            else:
+                fleet.control.crash()
+                fleet.evaluator1.crash()
+                fleet.evaluator2.crash()
+                fleet.active = fleet.peer
+                for operator_host in (fleet.admin, self.standby):
+                    operator_host.succeed('touch /run/control.offline')
+                self.overflow(SERVING_STATUS)
+                fleet.peer.wait_until_succeeds("curl -fsS http://localhost:8082/api/v1/ready | jq -e .ready")
+                self.before.replay()
+                self.after = DemoRun(self.ingress, 'b', lost['b'], force=True)
+                assert [self.before.run_id, self.after.run_id] == [3, 1003]
+                fleet.machines.retry(lambda _: self.command('capacity')['pending'] == 2, timeout=timedelta(seconds=120))
+                assert self.command('capacity') == dict(active=0, desired=2, pending=2, charged=0, change=None)
             self.standby.succeed('touch /run/worker1.stopped /run/worker2.stopped')
             # The replica still has the original two-running snapshot. No file copies
             # after track; power state comes only from the elected PostgreSQL journal.
@@ -411,8 +434,24 @@ class Capacity:
             assert len(self.service_id) == 32
             self.wait_pass('.phase == "standby"', 30)
             self.standby.fail('test -e /run/provider/power-actions')
+            self.in_flight()
             fleet.admin.crash()
+            if self.window:
+                self.window.check()
             print('Lost elected operator with one outstanding start; competing replica did not dispatch', flush=True)
+
+    def fresh_after_takeover(self):
+        # Withhold the simulated boot. The standby has to see the old intent
+        # and both requests, without issuing the uncertain start again.
+        assert self.window
+        self.window.check()
+        self.before.replay()
+        self.after = DemoRun(self.ingress, 'b', f"v2-{self.binding['wireHistory']}-loss-b", force=True)
+        assert [self.before.run_id, self.after.run_id] == [3, 1003]
+        self.wait_pass('.change.worker == "worker1" and .change.phase == "starting" and .observed == "stopped" '
+                       'and .pending == 2 and .desired == 2 and .charged == 0')
+        self.standby.fail('test -e /run/provider/power-actions')
+        self.window.check()
 
     def supervise(self):
         fleet = self.fleet
@@ -421,6 +460,8 @@ class Capacity:
             self.standby.fail('test -e /run/provider/power-actions')
             # Emulate only the AWS boundary: respond to requests from the unmodified
             # systemd service. Never issue an operator scale command after owner loss.
+            if self.window:
+                self.fresh_after_takeover()
             self.resumed_actors = {}
 
             def provider_boot(machine):
@@ -478,7 +519,7 @@ class Capacity:
                 if machine == restarted[-1]:
                     # The power effect has been requested but no guest has been
                     # shut down yet. Verify settlement independently of the service.
-                    assert json.loads(self.standby.succeed(CMD + 'audit')) == dict(controller='peer', settled=True)
+                    assert json.loads(self.standby.succeed(CMD + 'audit')) == dict(controller=fleet.active.name, settled=True)
                 assert self.standby.succeed('tail -1 /run/provider/power-actions').strip() == 'stop-instances ' + name
                 machine.fail('systemctl is-active hydra-worker')
                 machine.shutdown()
@@ -493,30 +534,20 @@ class Capacity:
             assert json.loads(self.standby.succeed(CMD + 'capacity')) == dict(
                 active=0, desired=0, pending=0, charged=0, change=None
             )
-            assert json.loads(self.standby.succeed(CMD + 'audit')) == dict(controller='peer', settled=True)
+            assert json.loads(self.standby.succeed(CMD + 'audit')) == dict(controller=fleet.active.name, settled=True)
             print('Same standby service invocation: observed, admitted, drained and returned to zero', flush=True)
-            self.overflow(SERVING_STATUS)
+            if self.window:
+                self.window.check()
+                self.overflow('Standby')
+            else:
+                self.overflow(SERVING_STATUS)
             assert self.gateway_id == self.spare.succeed('systemctl show --value -p InvocationID hydra-gateway')
             print('Survivor-only: old and new work, exact replay, fresh admissions and final settlement', flush=True)
 
     def recover_outputs(self):
         fleet = self.fleet
         with fleet.machines.subtest('Both powered-off workers left two independently recoverable signed outputs'):
-            # Only grant SELECT on existing Hydra tables. This observer does not
-            # inherit the control role and cannot connect to the evaluator journals.
-            sql = [f"CREATE ROLE hydra_receiver LOGIN PASSWORD '{fleet.receiver_password}';"]
-            for db in fleet.receiver_databases:
-                sql.extend(
-                    [
-                        f"GRANT CONNECT ON DATABASE {db} TO hydra_receiver;",
-                        rf"\connect {db}",
-                        "SELECT format('GRANT USAGE ON SCHEMA %I TO hydra_receiver; "
-                        "GRANT SELECT ON ALL TABLES IN SCHEMA %I TO hydra_receiver;', nspname, nspname) "
-                        "FROM pg_namespace WHERE starts_with(nspname, 'hydra_')",
-                        r"\gexec",
-                    ]
-                )
-            fleet.dba_sql("\n".join(sql))
+            grant_receiver(fleet)
             # The three pairs share only two output paths. Give each pair a fresh
             # receiver disk. Never count a warm path as another cold verification.
             batches = [list(fleet.runs.values()), list(self.probes.values()), [self.before, self.after]]
@@ -546,17 +577,14 @@ class Capacity:
             for index, batch in enumerate(batches):
                 if index:
                     fleet.receiver.shutdown()
-                fleet.receiver.start()
-                fleet.receiver.wait_for_unit('multi-user.target')
-                receiver_boots.add(fleet.receiver.succeed('cat /proc/sys/kernel/random/boot_id').strip())
+                receiver_boots.add(start_receiver(fleet, self.recv_creds))
                 assert len(receiver_boots) == index + 1
-                secret(fleet.receiver, 'aws', self.recv_creds)
-                fleet.receiver.succeed(f"ln -s /etc/hydra-receiver.conf {DIRECTORY}/pg.conf")
-                check_db = "PGSERVICEFILE=/etc/hydra-receiver.conf psql -XAt -v ON_ERROR_STOP=1 -d service=managed -c "
-                fleet.receiver.succeed(check_db + "'SELECT count(*) FROM hydra_resource_reserved.launches'")
-                denied = fleet.receiver.fail(check_db + "'DELETE FROM hydra_resource_reserved.launches WHERE false' 2>&1")
-                assert "permission denied" in denied, denied
+                if self.window:
+                    self.window.check()
                 for run in batch:
+                    if self.window:
+                        run.replay()
+                        assert run.wait(30) == fleet.outputs[run.lane]
                     run.recover(partial(recover, fleet))
                 assert len(fleet.recoveries.confirmations) == 2 * (index + 1)
                 print('Verified two cold signed recoveries with zero worker guests:', [item.run_id for item in batch], flush=True)

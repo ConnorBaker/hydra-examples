@@ -47,6 +47,7 @@ class Fleet:
         patroni = inputs.flags['patroni']
 
         data = inputs.data
+        self.failure = data.get('failure')
         self.endpoints = data['endpoints']
         self.slots = data['slots']
         self.ssm_ids = data['ssm_ids']

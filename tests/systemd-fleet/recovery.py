@@ -2,7 +2,7 @@ import json
 
 from runner import confirmed_recovery
 
-from .setup import DIRECTORY, OPERATOR_CMD, Fleet, write
+from .setup import DIRECTORY, OPERATOR_CMD, Fleet, secret, write
 
 
 def receiver_is_cold(fleet: Fleet, path):
@@ -52,3 +52,35 @@ def audit_balances(fleet: Fleet, ledger=None, *, unfinished=0, held=0):
     for cmd in commands:
         result = fleet.admin.fail(cmd + ' 2>&1')
         assert 'outstanding ledger obligations: ' + json.dumps(expected, sort_keys=True) in result, result
+
+
+def grant_receiver(fleet: Fleet):
+    # Only grant SELECT on existing Hydra tables. This observer does not
+    # inherit the control role and cannot connect to the evaluator journals.
+    sql = [f"CREATE ROLE hydra_receiver LOGIN PASSWORD '{fleet.receiver_password}';"]
+    for db in fleet.receiver_databases:
+        sql.extend(
+            [
+                f"GRANT CONNECT ON DATABASE {db} TO hydra_receiver;",
+                rf"\connect {db}",
+                "SELECT format('GRANT USAGE ON SCHEMA %I TO hydra_receiver; "
+                "GRANT SELECT ON ALL TABLES IN SCHEMA %I TO hydra_receiver;', nspname, nspname) "
+                "FROM pg_namespace WHERE starts_with(nspname, 'hydra_')",
+                r"\gexec",
+            ]
+        )
+    fleet.dba_sql("\n".join(sql))
+
+
+def start_receiver(fleet: Fleet, credentials):
+    fleet.receiver.start()
+    fleet.receiver.wait_for_unit("multi-user.target")
+    boot = fleet.receiver.succeed('cat /proc/sys/kernel/random/boot_id').strip()
+    assert boot
+    secret(fleet.receiver, "aws", credentials)
+    fleet.receiver.succeed(f"ln -s /etc/hydra-receiver.conf {DIRECTORY}/pg.conf")
+    check_db = "PGSERVICEFILE=/etc/hydra-receiver.conf psql -XAt -v ON_ERROR_STOP=1 -d service=managed -c "
+    fleet.receiver.succeed(check_db + "'SELECT count(*) FROM hydra_resource_reserved.launches'")
+    denied = fleet.receiver.fail(check_db + "'DELETE FROM hydra_resource_reserved.launches WHERE false' 2>&1")
+    assert "permission denied" in denied, denied
+    return boot

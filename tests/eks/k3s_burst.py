@@ -43,6 +43,15 @@ def evaluator_id(cluster: Cluster, lane):
     return cid
 
 
+def evaluator_deployment(cluster: Cluster, replicas: int):
+    dep = json.loads(cluster.kube1.succeed(f"{cluster.k} get deployment eval-a -o json"))
+    assert not dep["metadata"].get("deletionTimestamp") and dep["spec"]["replicas"] == replicas
+    uid = dep["metadata"]["uid"]
+    generation = dep["metadata"]["generation"]
+    assert uid and type(generation) is int and generation > 0
+    return uid, generation
+
+
 def run(fleet: FixedFleet):
     cluster = fleet.cluster
     infra, kube1, k = cluster.infra, cluster.kube1, cluster.k
@@ -183,7 +192,15 @@ def run(fleet: FixedFleet):
         # container, then keep its Deployment down until after recovery.
         original, successor = evaluator_id(cluster, "a"), evaluator_id(cluster, "b")
         assert original != successor
+        deployment, generation = evaluator_deployment(cluster, 1)
         victim = evaluator_victim(cluster, original, loss)
+
+        def still_absent():
+            # Reject even a transient 0 -> 1 -> 0 scale between observations.
+            assert evaluator_deployment(cluster, 0) == (deployment, generation + 1)
+            kube1.succeed(f"{k} get pods -l app.kubernetes.io/name=eval-a -o json | jq -e '.items == []'")
+            assert evaluator_id(cluster, "b") == successor
+
         kube1.succeed(
             f"k3s ctr --namespace k8s.io tasks kill --signal SIGKILL {original} && "
             f"{k} scale deployment/eval-a --replicas=0"
@@ -222,23 +239,23 @@ def run(fleet: FixedFleet):
 
         settled = retire_evaluator(cluster, victim, loss)
         assert settled == settled_fleet(infra, [*burst, loss], loss.run_id, recoveries=recoveries, reassigned=late.run_id, prefixes='a', physical=witnessed)
-        kube1.succeed(f"{k} scale deployment/eval-a --replicas=1")
-        cluster.rollout("eval-a", 120)
+        still_absent()
 
         kube1.wait_until_succeeds(
             f"test \"$({k} get deployment worker-a -o jsonpath='{{.spec.replicas}}')\" = 0 && "
             f"test \"$({k} get deployment worker-b -o jsonpath='{{.spec.replicas}}')\" = 0",
             timeout=timedelta(seconds=120),
         )
-        # Returning the old evaluator must not reselect the old attempt,
-        # redeliver a child, or rewrite an assignment or success receipt.
-        assert evaluator_id(cluster, "a") != original and evaluator_id(cluster, "b") == successor
+        # Exercise the old handle again with no primary, then submit a fresh
+        # B request. This is not evidence of general same-lane progress.
+        still_absent()
         loss.replay()
         assert loss.wait(30) == out_a
         assert settled == settled_fleet(infra, [*burst, loss], loss.run_id, recoveries=recoveries, reassigned=late.run_id, prefixes='a', physical=witnessed)
         check_clients(cluster, survivors)
 
     with cluster.subtest("Recover a fenced build after whole-action join without claiming worker loss"):
+        still_absent()
         joined, before_join_replan = claim_race.recover_joined_worker(cluster, witnessed, settled)
         assert observe(cluster, joined) == out_b
         all_runs = [*burst, loss, joined]
@@ -246,6 +263,7 @@ def run(fleet: FixedFleet):
             history_run.replay()
             expected_output = history_run.output
             assert history_run.wait(30) == expected_output
+        still_absent()
         joined.recover(fleet.recover)
         kube1.wait_until_succeeds(
             f"{k} get pods -l hydra.io/autoscale=true -o json | jq -e '.items == []'",
@@ -256,4 +274,18 @@ def run(fleet: FixedFleet):
                               prefixes='a', physical=witnessed)
         assert final["lanes"] == before_join_replan["lanes"] and final["children"] == before_join_replan["children"]
         assert [row for row in final["builds"] if row[0] != witnessed[joined.run_id, 0].request] == settled["builds"]
+        check_clients(cluster, survivors)
+        still_absent()
+
+    with cluster.subtest("Return the primary only after fresh B and signed recovery with A down"):
+        kube1.succeed(f"{k} scale deployment/eval-a --replicas=1")
+        cluster.rollout("eval-a", 120)
+        assert evaluator_deployment(cluster, 1) == (deployment, generation + 2)
+        assert evaluator_id(cluster, "a") != original and evaluator_id(cluster, "b") == successor
+        # No re-selection, redelivery or rewrite when the original route returns.
+        for run in all_runs:
+            run.replay()
+            assert run.wait(30) == (out_a if run.lane == "a" else out_b)
+        assert final == settled_fleet(infra, all_runs, loss.run_id, recoveries=recoveries, reassigned=late.run_id,
+                                      joined=joined.run_id, prefixes='a', physical=witnessed)
         check_clients(cluster, survivors)

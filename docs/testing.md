@@ -128,6 +128,34 @@ nix build --no-link -L --max-jobs 1 --cores 1 .#scheduler-profile-pair
 | `.#eks-fleet-k3s-controls` | 3 | Shared routing, real metrics and service-node loss, no builds |
 | `.#eks-fleet-k3s-load` | 11 | Eight parallel builds, two waiting requests, interruption and a separate no-show |
 
+### Isolated permanent loss
+
+Use one **fresh** scenario per role. These are private test selections, not deployment options, and do not replace the combined drills above. Start from a clean Git checkout with KVM and the grouped pin available. On a shared host reserve the whole guest set first. Run only one at a time; set `FAULT` to the row you want.
+
+```sh
+FAULT=controller nice -n19 nix build --offline --impure --no-link -L --no-write-lock-file \
+  --builders '' --max-jobs 1 --cores 1 --expr '
+  let root = builtins.getFlake ("git+file://" + builtins.getEnv "PWD");
+      inherit (root.inputs) hydra;
+      failure = builtins.getEnv "FAULT";
+  in import (root.outPath + "/tests/systemd-fleet") {
+    inherit hydra failure;
+    pkgs = root.inputs.nixpkgs.legacyPackages.x86_64-linux;
+    patroni = failure == "writer";
+    capacity = failure == "supervisor";
+  }'
+```
+
+| `FAULT` | Guests | Cut and required progress while absent |
+| --- | ---: | --- |
+| `controller` | 9 | Crash the primary during A's claimed build. Replay through its peer; require the new B derivation to be fetched from the peer by the actual winner. |
+| `producer` | 9 | Kill the A evaluator VM after its first committed report. Verify exact successor bytes, one delivery and explicit release against the original QEMU exit. Then submit B. Not arbitrary same-lane recovery. |
+| `worker` | 9 | Crash worker1 during B. Require the [same termination, late-result and replacement checks](../tests/systemd-fleet/worker_loss.py) as the longer campaign. Worker2 finishes B and fresh A. No machine replacement. |
+| `writer` | 12 | Pause reconciliation, acknowledge A and confirm synchronous replay before cutting power. The named standby must promote, keep the exact registration and serve all clients. Release the barrier and finish A then B. Never bypass a WAL refusal. |
+| `supervisor` | 13 | Lose only the elected supervisor after one accepted start with its reply withheld. Submit B after the standby sees the outstanding start for A, before simulated provider boot. No duplicate start. Require all six signed recoveries on three cold receiver disks. |
+
+The [driver](../tests/systemd-fleet/isolated.py) checks the original process exited and other running guests kept their identities. The receiver starts separately; persistent worker slots cycle deliberately in the [supervisor case](../tests/systemd-fleet/capacity.py). Check original and new handles, exactly one winning result each, no stranded charges, unchanged replay and cold recovery against the exact assignment. A failure at any boundary is not repaired by restarting the victim. The VM process is the test authority; these drills do not prove provider termination.
+
 ### Systemd restore and worker loss
 
 The [driver](../tests/systemd-fleet/driver.py) uses PostgreSQL 18 with TLS/SCRAM, Garage S3, two controllers, two PostgreSQL evaluators, two independent workers, a diskless operator and a separate cold receiver. It pins direct SSH identities and supplies disposable credentials. Keep preparation and recovery distinct:
@@ -154,7 +182,7 @@ The two [application drills](../tests/systemd-fleet/promotion.py) use the same t
 `fleet-contracts` runs [both staged routes](../tests/contracts/staged.sh) with the filtered Nix renderer, installer and image entry points. The test supplies simulated Kubernetes, database observations and Hydra processes. Require exactly two journal writes and one setup and attachment on success, zero new writes on pending/completed replay, and no attachment on an invalid or unavailable first observation. `eks-fleet-credentials` tests the packaged CLI, including old image and ambiguous Pod refusals before creating a temporary Secret. The [guest](../tests/eks/k3s_driver.py) additionally checks that a lost pending record cannot trigger setup and both successful writer UIDs survive roster recovery.
 
 - [Three guests](../tests/eks/k3s_controls.py): real metrics-server, five HPAs and external staging. Require `SuccessfulRescale` events with original Pods preserved, rejection of a changed evaluator template and normal eviction after crashing the second service node. All six service roles must return on the survivor. The planner grows from two to three and returns to two after stabilization; the primary listener pool stays at three. Submit both jobsets, verify delivery on the primary with no recovery attempts. No builder or active producer was lost. This is not API-server or EKS add-on failover.
-- [Five guests](../tests/eks/claim_race.py): fixed services, paired routing, built-in staging, two cold worker Deployments. Require both requests for a replica in one observation within 120 seconds. Keep `Activation +` and the sequential ledger observations if delayed. Race the actual operator against a late live claim. Preserve that launch. Inject a separate controlled journal fence, verify original container/cgroup exit and reject a wrong UID. Contrast a whole-action join and release before new placement. Roll coordinators on one service node. Require four recovered registrations, including a successor.
+- [Five guests](../tests/eks/claim_race.py): fixed services, paired routing, built-in staging, two cold worker Deployments. Require both requests for a replica in one observation within 120 seconds. Keep `Activation +` and the sequential ledger observations if delayed. Race the actual operator against a late live claim. Preserve that launch. Inject a separate controlled journal fence, verify original container/cgroup exit and reject a wrong UID. Contrast a whole-action join and release before new placement. Roll coordinators on one service node. Require four recovered registrations, including a successor. In the [paired drill](../tests/eks/k3s_burst.py) keep evaluator A at zero with no Pods through fresh B and its recovery; only then restore A and replay all four handles. The earlier service-node fault makes this a combined drill.
 - [Eleven guests](../tests/eks/k3s_load.py): fixed, paired fleet with [external HTTPS staging](../tests/fleet/external-staging.nix). Replace both scaler Pods; correlate eight running build processes with claims and leave two waiting. Terminate one claimed Pod, replan without a fallback, then place the released request with its verified original UID. Recover ten paths after scale-to-zero. On the surviving service node add a separate unscheduled eleventh job. Retire its unused grant, allow the original Pod to arrive late and require only the replacement to fetch the signed inputs and launch. Verify eleven outputs across thirteen assignments. Nodes already exist: no test of Spot supply or EC2 scale-out.
 
 For both build drills check [signed artifacts](../tests/fleet/artifacts.py), native results, winner and assignment-specific reference, not only Pod or queue counts. `GET` failures under publication and simultaneous activation delays are [separate investigations](upstream.md#other-issues). Never resubmit a trigger to make the test progress. Do not publish mutable test sources as deployment images.

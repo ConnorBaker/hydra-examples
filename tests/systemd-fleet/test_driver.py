@@ -9,6 +9,7 @@ from artifacts import RecoveryBook
 from fixture import Inputs, Machines
 
 from .capacity import Capacity
+from .isolated import SingleLoss
 from .promotion import fail_over
 from .recovery import recover
 from .setup import Fleet
@@ -104,6 +105,65 @@ class DriverTests(unittest.TestCase):
             eval_b_pw='b',
         )
         return Fleet(Inputs(paths, flags, data), machines)
+
+    def test_fault_needs_original_exit_and_every_other_guest(self):
+        for case in ('not-dead', 'returned', 'second-loss', 'changed-peer', 'exact'):
+            with self.subTest(case=case):
+                fleet = self.fleet(patroni=True)
+                host = fleet.db_nodes['db2']
+                cut = SingleLoss(fleet, host)
+                host.exit_on_crash = case != 'not-dead'
+                host.crash()
+                if case != 'returned':
+                    host.process = None
+                if case == 'second-loss':
+                    fleet.peer.process.exited = True
+                if case == 'changed-peer':
+                    fleet.peer.crash()
+                if case == 'exact':
+                    cut.check()
+                else:
+                    with self.assertRaises(AssertionError):
+                        cut.check()
+
+    def test_exactly_one_outstanding_provider_start(self):
+        fleet = self.fleet(capacity=True)
+        drill = Capacity(fleet)
+        drill.prior_actions = ['stop-instances worker1']
+        for count in (0, 2, 1):
+            fleet.admin.expect('cat /run/provider/power-actions',
+                               '\n'.join(drill.prior_actions + ['start-instances worker1'] * count))
+            if count == 1:
+                fleet.admin.expect('request-accepted')
+                drill.in_flight()
+            else:
+                with self.assertRaises(AssertionError):
+                    drill.in_flight()
+
+    def test_new_work_between_supervisor_exit_and_provider_boot(self):
+        fleet = self.fleet(capacity=True)
+        fleet.worker1.process = fleet.worker2.process = None
+        trial = Capacity(fleet)
+        trial.window = SingleLoss(fleet, fleet.admin)
+        trial.binding = {'wireHistory': 'a' * 64}
+        standby = trial.standby
+        for lane, rid, replay in [('a', 3, False), ('a', 3, True), ('b', 1003, False)]:
+            fleet.control.expect(f'/{lane}/trigger', dict(runId=rid, durable=True, accepted=True, replayed=replay))
+            fleet.control.expect(f'/{lane}/runs', dict(project='demo', name=lane, runs=[dict(id=rid, epoch='9')]))
+        from runner import DemoRun
+        trial.before = DemoRun(trial.ingress, 'a', 'original', force=True)
+        with self.assertRaises(AssertionError):
+            trial.fresh_after_takeover()
+        fleet.admin.crash()
+        fleet.admin.process = None
+        standby.expect('.pending == 2 and .desired == 2').expect('fail test -e /run/provider/power-actions')
+        trial.fresh_after_takeover()
+        self.assertEqual(trial.after.trigger_id, 'v2-' + 'a' * 64 + '-loss-b')
+        fleet.worker2.process = Process()
+        trial.window.check()
+        fleet.evaluator1.crash()
+        with self.assertRaises(AssertionError):
+            trial.window.check()
 
     def test_topologies(self):
         for options in ({}, {'lose_peer': True}, {'patroni': True}, {'patroni': True, 'boundaries': True}, {'capacity': True}):
