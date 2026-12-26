@@ -16,7 +16,7 @@ HISTORY = 'hydra_resource_reserved.report_policy_history'
 RECEIPTS = 'hydra_resource_reserved.installation_receipts'
 
 
-def check(work, setup, psql, *, pinned=False):
+def check(work, setup, psql, *, pinned=False, oid_pins=False):
     assert work.parent == Path(os.environ['PGHOST'])
     path = work / 'services'
     original = path.read_text()
@@ -24,7 +24,7 @@ def check(work, setup, psql, *, pinned=False):
     targets = None
     if pinned:
         helpers = runpy.run_path(str(Path(__file__).with_name('redirect.py')))
-        targets = helpers['Targets'](psql, path)
+        targets = helpers['Targets'](psql, path, oid_pins=oid_pins)
     try:
         for lane in ('a', 'b'):
             cases = ('control', 'src', 'led', 'history', 'offline')

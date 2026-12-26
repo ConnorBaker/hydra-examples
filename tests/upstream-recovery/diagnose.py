@@ -19,6 +19,7 @@ BASELINE = '04b6476b61eb1333cbe70ded64b82ca7bba88f5d'
 CANDIDATE = '6ba895d11954886390c43de3124fd38a3cda3b38'
 GROUP_BUDGET = 'b01985aeeb1ff326180a1b4903f48b1940a42fae'
 REVIEW = 'd51f7ce16c86fa9eaac082c60b400a27babf4ace'
+OID_PIN = '7a7eb96996a29741a6253fbf36b982a14815c2cf'
 
 
 @dataclass(frozen=True)
@@ -28,13 +29,14 @@ class Fixtures:
     pinned: bool = False
     cutover: bool = False
     migration: bool = False
+    oid_pins: bool = False
 
 
 # Select fixtures by the full, reviewed Git object, never by revision ordering
 # or the checkout's HEAD. The nine-character names are exact CLI aliases only.
 EARLY = Fixtures(pages_and_drain=True, partial=True, cutover=True)
 EXTENDED = replace(EARLY, pinned=True, migration=True)
-FIXTURES = {BASELINE: Fixtures(), CANDIDATE: EARLY, GROUP_BUDGET: EXTENDED, REVIEW: EXTENDED}
+FIXTURES = {BASELINE: Fixtures(), CANDIDATE: EARLY, GROUP_BUDGET: EXTENDED, REVIEW: EXTENDED, OID_PIN: replace(EXTENDED, oid_pins=True)}
 REVISIONS = {key: rev for rev in FIXTURES for key in (rev[:9], rev)}
 HERE = Path(__file__).resolve().parent
 
@@ -151,9 +153,10 @@ def run(repo, work, case, tools, psql, revision):
     if case == 'h12' and fixtures.pages_and_drain:
         blockers += detached(repo, work.parent / 'detached', tools, psql, revision)
     if case == 'h13':
-        runpy.run_path(str(HERE / 'redirect.py'))['check'](work, setup, psql, dbs, pinned=fixtures.pinned)
+        identity = dict(pinned=fixtures.pinned, oid_pins=fixtures.oid_pins)
+        runpy.run_path(str(HERE / 'redirect.py'))['check'](work, setup, psql, dbs, **identity)
         if fixtures.partial:
-            blockers += runpy.run_path(str(HERE / 'partial.py'))['check'](work, setup, psql, pinned=fixtures.pinned)
+            blockers += runpy.run_path(str(HERE / 'partial.py'))['check'](work, setup, psql, **identity)
     if case == 'h14' and fixtures.cutover:
         blockers += runpy.run_path(str(HERE / 'cutover.py'))['check'](
             work, psql, (tools, source), (library(repo, BASELINE), program(repo, case, BASELINE)),
@@ -199,6 +202,8 @@ def main():
     revision = REVISIONS[args.revision]
     if not __debug__:
         parser.error('Do not disable assertions')
+    if revision == OID_PIN and not args.strict:
+        parser.error('Use --strict for the OID pin candidate; no historical expectation assigned')
     repo = args.repo.resolve()
     tools = library(repo, revision)
     print(f'Candidate {revision}, tools {tools}', flush=True)

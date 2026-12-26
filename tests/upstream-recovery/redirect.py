@@ -10,7 +10,8 @@ from pathlib import Path
 class Targets:
     """Observe the private cluster both directly and through the fixture's services."""
 
-    def __init__(self, psql, services):
+    def __init__(self, psql, services, *, oid_pins=False):
+        self.oid_pins = oid_pins
         self.psql = psql
         self.services = services
 
@@ -46,8 +47,11 @@ class Targets:
         """))
         for key in ('src', 'led', 'man'):
             service = 'sr_man' if key == 'man' else f'sr_{key}_{lane}'
-            actual, _ = self.route(service, dbs[service])
+            actual, oid = self.route(service, dbs[service])
             assert planned[key + 'Identity'] == actual, (planned, actual)
+            if self.oid_pins:
+                value = planned[key + 'Oid']
+                assert type(value) is int and value == oid, (key, value, oid)
         return planned
 
     @staticmethod
@@ -59,11 +63,11 @@ class Targets:
         return {db: digest(db) for db in dbs}
 
 
-def check(work, setup, psql, dbs, *, pinned=False):
+def check(work, setup, psql, dbs, *, pinned=False, oid_pins=False):
     assert work.parent == Path(os.environ['PGHOST']) and len(dbs) == 8
     services = work / 'services'
     original = services.read_text()
-    targets = Targets(psql, services)
+    targets = Targets(psql, services, oid_pins=oid_pins)
     copies = {}
     before = targets.snapshot(dbs)
     for lane, name, action in [('a', 'setup-a.json', '--recover-receipt'),

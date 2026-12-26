@@ -165,7 +165,7 @@ Use these **local candidate experiments**, not production databases, for the [Hy
 
 Run the [Python diagnostic](../tests/upstream-recovery/diagnose.py) as a non-root user with Python 3, Git, Bash, Nix and PostgreSQL 18 binaries on `PATH`. Put `chmod`, `cp` and `sleep` in the same coreutils bin directory. The runner checks the registered `hydra-lean-runtime.productionLibrary` deriver offline; build those libraries separately first. Cross-version H14 requires `04b6476b6` as well as the selected revision. The runner uses `git show`, a disposable socket-only PostgreSQL cluster and, for H14, ephemeral loopback RouteCheck listeners.
 
-**Reproduction is not acceptance.** Choose a full reviewed commit or its exact nine-character alias, never a moving branch. The fixture table selects the extended H13 and H14 checks for both `b01985aee` and `d51f7ce16`. Run one command at a time. `all` covers only H12–H14 here, not packaged probes or VMs.
+**Reproduction is not acceptance.** Choose a full reviewed commit or its exact nine-character alias, never a moving branch. The fixture table selects the extended H13 and H14 checks for `b01985aee`, `d51f7ce16` and `7a7eb9699`. Run one command at a time. `all` covers only H12–H14 here, not packaged probes or VMs.
 
 ```sh
 umask 077
@@ -176,9 +176,11 @@ python3 -IB "$probe" ../hydra all --revision "$rev"
 python3 -IB "$probe" ../hydra h12 --revision "$rev" --strict
 python3 -IB "$probe" ../hydra h14 --revision "$rev" --strict
 python3 -IB "$probe" ../hydra h13 --revision "$rev" --strict
+# Separately, only with the registered candidate and migration baseline libraries:
+python3 -IB "$probe" ../hydra all --revision 7a7eb96996a29741a6253fbf36b982a14815c2cf --strict
 ```
 
-Check the full SHA in `Candidate`. By default, zero means the expected **historical observations**, including known blockers, were reproduced. `--strict` requires the selected acceptance fixtures and **zero** blockers. Check the summary and both output streams: a harness error, missing prerequisite or early assertion isn't a reproduced blocker. Keep these old controls:
+Check the full SHA in `Candidate`. `7a7eb9699` is strict-only; it has no historical failure allowance. Check the planned source, ledger and managed OIDs against independent connections at the original routes. By default, zero means the expected **historical observations**, including known blockers, were reproduced. `--strict` requires the selected acceptance fixtures and **zero** blockers. Check the summary and both output streams: a harness error, missing prerequisite or early assertion isn't a reproduced blocker. Keep these old controls:
 
 ```sh
 umask 077
@@ -228,6 +230,8 @@ Use the [packaged command](#packaged-candidate-probes) with the same revision an
 | `budgetTrial = "pods";` | Cold reservation with election. |
 
 The [trial overlay](../tests/upstream-recovery/budget-renderer.nix) gives each lane eight local units, **one** eight-unit pool and no per-lane cap. The [driver](../tests/upstream-recovery/budget.py) checks receipt bindings and calls the issuer before submitting work. Look for `H15: BLOCKER` **before** the timeout. On `d51f7ce16` both modes stopped at `fill('b', {1001, 1002})`, before contention for the last unit. Neither launches a fleet, builds a child or reads a cache.
+
+For the published fix comparison set `rev = "7a7eb96996a29741a6253fbf36b982a14815c2cf";` in the same expression. Use strict probes, keep the old revision as a separate control, and record actual starts and delivery before claiming acceptance.
 
 ### Isolate the H15 failures
 
