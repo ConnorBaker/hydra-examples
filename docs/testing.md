@@ -157,25 +157,20 @@ Use these **local candidate experiments**, not production databases, for the [Hy
 
 Run the [Python diagnostic](../tests/upstream-recovery/diagnose.py) as a non-root user with Python 3, Git, Bash, Nix and PostgreSQL 18 binaries on `PATH`. Put `chmod`, `cp` and `sleep` in the same coreutils bin directory. The runner checks the registered `hydra-lean-runtime.productionLibrary` deriver offline; build those libraries separately first. Cross-version H14 requires `04b6476b6` as well as the selected revision. The runner uses `git show`, a disposable socket-only PostgreSQL cluster and, for H14, ephemeral loopback RouteCheck listeners.
 
-**Reproduce the `d51f7ce16` review.** The checked-in runner only recognizes three earlier revisions. Its four Lean source fixtures were byte-identical at `b01985aee` and `d51f7ce16`. Set the candidate constant in a disposable copy so the extended H13 checks and H14 migration assertions also run. Do not just add a CLI choice: both checks depend on that constant. Run these separately to give each issue a fresh cluster:
+**Reproduction is not acceptance.** Choose a full reviewed commit or its exact nine-character alias, never a moving branch. The fixture table selects the extended H13 and H14 checks for both `b01985aee` and `d51f7ce16`. Run one command at a time. `all` covers only H12–H14 here, not packaged probes or VMs.
 
 ```sh
-(
-  set -eo pipefail
-  umask 077
-  probe=$(mktemp -d)
-  trap 'rm -r -- "$probe"' EXIT
-  cp tests/upstream-recovery/*.py tests/upstream-recovery/*.lean.inc "$probe/"
-  old=b01985aeeb1ff326180a1b4903f48b1940a42fae
-  rev=d51f7ce16c86fa9eaac082c60b400a27babf4ace
-  sed -i "s/^GROUP_BUDGET = '$old'$/GROUP_BUDGET = '$rev'/" "$probe/diagnose.py"
-  for case_id in h14 h13 h12; do
-    python3 -I -B "$probe/diagnose.py" ../hydra "$case_id" --revision "${rev:0:9}"
-  done
-)
+umask 077
+probe=tests/upstream-recovery/diagnose.py
+rev=d51f7ce16c86fa9eaac082c60b400a27babf4ace
+python3 -IB "$probe" ../hydra all --revision "$rev"
+# Acceptance, separately, with fresh clusters. H13 should exit 1 on this SHA.
+python3 -IB "$probe" ../hydra h12 --revision "$rev" --strict
+python3 -IB "$probe" ../hydra h14 --revision "$rev" --strict
+python3 -IB "$probe" ../hydra h13 --revision "$rev" --strict
 ```
 
-Check each `Candidate` line for the full SHA. For historical comparisons use the original runner unmodified:
+Check the full SHA in `Candidate`. By default, zero means the expected **historical observations**, including known blockers, were reproduced. `--strict` requires the selected acceptance fixtures and **zero** blockers. Check the summary and both output streams: a harness error, missing prerequisite or early assertion isn't a reproduced blocker. Keep these old controls:
 
 ```sh
 umask 077
@@ -185,11 +180,11 @@ python3 -I -B tests/upstream-recovery/diagnose.py ../hydra all  # historical 04b
 python3 -I -B tests/upstream-recovery/draft_sql.py ../hydra  # SQL only, no Nix or Lean
 ```
 
-`all` means H12–H14 **in this runner only**. Use `h12`, `h13` or `h14` to isolate a case. On a nonzero exit, distinguish a failed invariant from a harness or prerequisite error. **Zero means observations completed, not that recovery was safe.** Read every `BLOCKER` line, retain stdout and stderr, and compare these invariants:
+Read every `BLOCKER` line and compare these invariants:
 
 - **H12:** [interrupt](../tests/upstream-recovery/interrupt.lean.inc) after resolving or releasing on real PostgreSQL ledgers with in-memory reports. Compare to uninterrupted delivery. [Sealed pages](../tests/upstream-recovery/pages.lean.inc) use two 129-report attempts in the same real journal, only the last report matching. Lose the return after the first page commits. Compare cursor, parent, charges and full child binding after one and twelve visits. This doesn't kill a producer.
 - **H12 drain:** [pending Start](../tests/upstream-recovery/pending.lean.inc) pauses before producer registration. Require one pending, none active, no receipt and no later Start. Resume and replay an existing Begin without a launch. [Detached capture](../tests/upstream-recovery/detached.lean.inc) uses a shell manager and an independent process. Drain and replace the listener after one report. Require stable receipts, a readable prefix, no duplicate Start and completion by the **original** producer owner. This is not systemd cgroup isolation.
-- **H13:** [redirect after receipt](../tests/upstream-recovery/redirect.py) without changing config bytes. Require twelve precise refusals, exact replies after route restoration and eight unchanged dumps. Record the six read-only same-history copy observations separately. [Partial setup and attachment](../tests/upstream-recovery/partial.py) interrupt DDL without editing Hydra rows. Compare ordinary resumption, redirects, missing history and an offline journal. For `a_recreate_src`, `a_recreate_led`, `b_recreate_src` and `b_recreate_led`, preserve the original database under another name, create an empty namesake, confirm the OID changed and retry. The diagnostic currently **expects the unsafe continuation** and prints `H13 BLOCKER` after restoring the original route. For a fix, assert read-only refusal and successful continuation on the original instead. See [H13](upstream.md#h13-installation-and-run-handles).
+- **H13:** [redirect after receipt](../tests/upstream-recovery/redirect.py) without changing config bytes. Require twelve precise refusals, exact replies after route restoration and eight unchanged dumps. Record the six read-only same-history copy observations separately. [Partial setup and attachment](../tests/upstream-recovery/partial.py) interrupt DDL without editing Hydra rows. Compare ordinary resumption, redirects, missing history and an offline journal. For `a_recreate_src`, `a_recreate_led`, `b_recreate_src` and `b_recreate_led`, preserve the original database under another name, create an empty namesake, confirm the OID changed and retry. On `d51f7ce16` all four **unsafe continuations** must be visible even when the observation run exits zero. For acceptance require a specific refusal from both inspection and continuation, unchanged dumps, then exactly one installation on the restored original and byte-identical replay. See [H13](upstream.md#h13-installation-and-run-handles).
 - **H14:** [replay](../tests/upstream-recovery/replay.lean.inc) two unused holds with synthetic termination evidence, retry immediately, change the proof and retry with an idle and busy replacement. [Handover](../tests/upstream-recovery/cutover.py) compares a same-version restart with `04b6476b6` → candidate. Separate fleets for each trial; no early replay in process two. Check the original request, generation and operation for 301 and 302, replacement identity, migration, inconsistent proof refusal and unchanged operation 303. This is not provider truth or claimed-launch recovery.
 - **SQL only:** [extracted SQL](../tests/upstream-recovery/draft_sql.py) checks hashes, keeps an earlier unqualified join as a negative control and compares the recovery transactions on a minimal schema. It doesn't test registration or election.
 

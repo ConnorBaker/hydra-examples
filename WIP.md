@@ -17,7 +17,7 @@ Keep [grouped `57fd6fd54` and fixed EC2 `d289fb774`](flake.lock). The three fres
 | ID | Owner / outcome | State and evidence |
 | --- | --- | --- |
 | A0 | Lead / baseline | Captured `a1859a7` in `5f559ad`; see [A0](#a0--baseline). |
-| A1 | Recovery | Assigned `20261225-235854-ab660c`, base `5f559ad`. |
+| A1 | Recovery | Integrated (self) `20261225-235854-ab660c`; strict and historical runtime outstanding. |
 | A2 | Admission | Assigned `20261225-235854-9ddab8`, base `5f559ad`. |
 | A3 | Contracts | Assigned `20261225-235854-2fbd2f`, base `5f559ad`. |
 | A4 | Documentation | Assigned `20261225-235854-980bf3`, base `5f559ad`. |
@@ -45,9 +45,9 @@ Keep [grouped `57fd6fd54` and fixed EC2 `d289fb774`](flake.lock). The three fres
 
 The last complete run before this plan covered 52 checks, 55 packages (94 distinct registered outputs), 51 mocked plan cases and nine unchanged fixed systems. These are historical results, not a rerun.
 
-- Captured all five app types and names per system, `lib`, EKS renderer signatures, capacity module options, dev shells, targets (x86_64 Linux 52 checks / 55 packages; aarch64 Linux and Darwin 12 checks / no packages each). Nine fixed system derivations equal the historical set. All 55 packages unchanged. Verified 88 of 94 distinct outputs with their exact registered derivations; `apps-shellcheck`, `distributed-ec2`, `listener-retirement`, `nix-lint`, `terraform-lint`, `treefmt` changed since the historical run, not counted as passes.
+- Captured all five app types and names per system, `lib`, EKS renderer signatures, capacity module options, dev shells, targets (x86_64 Linux 52 checks / 55 packages; aarch64 Linux and Darwin 12 checks / no packages each). Nine fixed system derivations equal the historical set. All 55 packages unchanged. Verified **94 of 94** distinct outputs with their exact registered derivations. 88 were cached; `apps-shellcheck`, `distributed-ec2`, `listener-retirement`, `nix-lint`, `terraform-lint`, `treefmt` changed since the historical run and passed on rebuild.
 - [Projection](tests/baseline/projection.nix) with the pre-extraction synthetic receipts: paired, shared, legacy arguments, jobs `ci.job`/`out`, two refusals and 43 resources. [Digests](tests/baseline/projection.json) cover full payloads, including generated names and both installation identities. Review the [renderer allowlist](nix/eks-renderer.nix) separately from its packaging path.
-- Empty arguments in a disposable directory: both deployers, termination and history return 2, no stdout, usage on stderr. `test-terraform` is not a help command. All four disposable roots initialized offline (AWS 6.75.0, archive 2.8.1); mocked plan run initially deferred for capacity. PostgreSQL 18.7, KVM API 12 and exact registered production libraries verified for `04b6476b6`, `6ba895d11`, `b01985aee`, `d51f7ce16`.
+- Empty arguments in a disposable directory: both deployers, termination and history return 2, no stdout, usage on stderr. `test-terraform` is not a help command. All four disposable roots initialized offline (AWS 6.75.0, archive 2.8.1); after capacity deferral all **51 mocked tests** passed (9 + 10 + 19 + 13). PostgreSQL 18.7, KVM API 12 and exact registered production libraries verified for `04b6476b6`, `6ba895d11`, `b01985aee`, `d51f7ce16`.
 - Run [the comparison](docs/testing.md#refactor-baseline) on every integration. Pin changes and live infrastructure remain excluded.
 - Lead `20261221-192008-b07c13`, review `20261225-235518-6995fd`. Added formatter systems, option defaults and real saved legacy replay after review. Mutation controls caught changed defaults, systems, missing apps/checks and disabling legacy compatibility. Independent recheck passed.
 
@@ -58,3 +58,5 @@ Read-only D1 `20261225-235654-5a0fba`, D2 `20261225-235654-5a6f14`, D3 `20261225
 ### Wave A — `5f559ad`
 
 All four component checkouts start from this SHA. During setup the eight existing runner controls and 23 offline retirement tests passed. The latter do not cover a delayed stale proxy enable after withdrawal, owner death, or a missing process after an uncertain removal. D2 needs fencing of the actual route mutations, not another directory lock. D3 must positively negotiate image support before the first write and retain recoverable per-stage intents. Neither design has passed VM acceptance.
+
+- **A1** — [Recovery diagnostics](docs/testing.md#recovery-diagnostics). Review `20261226-001014-d5bf73` and recheck: count all 17 interrupted-install cases, four cutovers and successful recovery states, not just absence of `BLOCKER`. Thirteen local tests passed including fixture selection, exact OID refusal, mutation and replay controls. Reviewer and lead rejected missing trials and unlabelled `128/129`. Normal mode verifies historical observations; `--strict` requires complete selected coverage without blockers. Replay against all four registered libraries still required (host capacity). A future fixed SHA needs separate fixture review; its database refusal is not yet runtime-verified.

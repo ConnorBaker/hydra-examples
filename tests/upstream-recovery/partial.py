@@ -20,6 +20,7 @@ def check(work, setup, psql, *, pinned=False):
     assert work.parent == Path(os.environ['PGHOST'])
     path = work / 'services'
     original = path.read_text()
+    outcomes = {}
     targets = None
     if pinned:
         helpers = runpy.run_path(str(Path(__file__).with_name('redirect.py')))
@@ -32,9 +33,18 @@ def check(work, setup, psql, *, pinned=False):
                 if lane == 'a':
                     cases += ('lease',)
             for case in cases:
-                exercise(work, setup, psql, lane, case, original, targets)
+                label = f'{lane}_{case}'
+                assert label not in outcomes
+                outcomes[label] = exercise(work, setup, psql, lane, case, original, targets)
     finally:
         path.write_text(original)
+    expected = {f'{lane}_{case}' for lane in 'ab' for case in ('control', 'src', 'led', 'history', 'offline')}
+    if pinned:
+        expected |= {'a_man', 'b_man', 'a_lease', 'a_recreate_src', 'a_recreate_led',
+                     'b_recreate_src', 'b_recreate_led'}
+    assert outcomes.keys() == expected, outcomes.keys() ^ expected
+    assert all(type(blocked) is bool for blocked in outcomes.values()), outcomes
+    return sum(outcomes.values())
 
 
 def refused(result, reason):
@@ -116,7 +126,9 @@ def expand(work, invoke, sql, dbs, receipts):
 
 
 def exercise(work, setup, psql, lane, case, services, targets=None):
+    """Return True for a reproduced blocker, False for a verified control."""
     label = f'{lane}_{case}'
+    recreate = case.startswith('recreate_')
     path = work / 'services'
     keys = ('src_a', 'led_a', 'man') if targets and lane == 'a' else ('src_a', 'led_a', 'src_b', 'led_b', 'man')
     dbs = {f'sr_{key}': f'test_{label}_{key}' for key in keys}
@@ -142,10 +154,10 @@ def exercise(work, setup, psql, lane, case, services, targets=None):
         if verify:
             args.append('--verify-journal')
         if targets:
-            content = config.read_bytes()
+            content, routes = config.read_bytes(), path.read_bytes()
         result = subprocess.run(args, check=False, capture_output=True, timeout=30)
         if targets:
-            assert config.read_bytes() == content
+            assert config.read_bytes() == content and path.read_bytes() == routes
         return result
 
     first = work / 'work' / 'setup-a.json'
@@ -216,7 +228,7 @@ def exercise(work, setup, psql, lane, case, services, targets=None):
                     refused(invoke(config, action), reason)
                 assert targets.snapshot(dbs.values()) == snapshot
                 print('H13 control', label, 'leased intake refused; dumps unchanged', flush=True)
-                return
+                return False
             if case in ('src', 'led', 'man'):
                 # The managed redirect carries the actual precommit, so a
                 # missing intent cannot mask failure to check its identity.
@@ -237,7 +249,7 @@ def exercise(work, setup, psql, lane, case, services, targets=None):
             if case == 'offline':
                 for action in (inspect, resume):
                     offline(invoke(config, action, verify=True), data)
-            if case.startswith('recreate_'):
+            if recreate:
                 # Keep the empty first target for the restoration check. A
                 # replacement on this cluster can have the exact same name.
                 service = f'sr_{case.removeprefix("recreate_")}_{lane}'
@@ -246,8 +258,17 @@ def exercise(work, setup, psql, lane, case, services, targets=None):
                 subprocess.run(['createdb', stop_db], check=True, timeout=15)
                 replacement, new_oid = targets.route(service, stop_db)
                 assert replacement == identity and old_oid != new_oid
-                original_dump = snapshot.pop(stop_db)
+                original = snapshot
+                snapshot = {db: digest for db, digest in original.items() if db != stop_db}
                 snapshot.update(targets.snapshot([spare, stop_db]))
+                role = 'source' if stop_db == src else 'ledger'
+                replacement_db = stop_db + '_replacement'
+
+                def restore():
+                    sql(managed, f'ALTER DATABASE {stop_db} RENAME TO {replacement_db}')
+                    sql(managed, f'ALTER DATABASE {spare} RENAME TO {stop_db}')
+                    assert targets.route(service, stop_db) == (identity, old_oid)
+                    assert targets.snapshot([stop_db])[stop_db] == original[stop_db]
         elif case in ('src', 'led'):
             subprocess.run(['createdb', spare], check=True, timeout=15)
             displaced = src if case == 'src' else ledger
@@ -255,6 +276,20 @@ def exercise(work, setup, psql, lane, case, services, targets=None):
             assert not has(displaced, INTENT) and not has(spare, INTENT)
         verified = case == 'offline' and not targets
         status = invoke(config, inspect, verify=verified)
+        guarded = recreate and status.returncode == 1
+        if guarded:
+            # An arbitrary error isn't evidence of an identity fence. Require
+            # the same role-specific refusal from *both* operations, and check
+            # every dump (including the preserved original) after each one.
+            reason = (f'{role} database OID changed since precommit for "{stop_db}" '
+                      f'({identity["sysId"]}): expected OID {old_oid}, got OID {new_oid}')
+            for action in (inspect, resume):
+                refused(status if action == inspect else invoke(config, action), reason)
+                assert receipts() == before and targets.snapshot(snapshot) == snapshot, (label, action)
+            restore()
+            assert targets.snapshot(original) == original and not has(replacement_db, INTENT)
+            snapshot = original | targets.snapshot([replacement_db])
+            status = invoke(config, inspect)
         assert status.returncode == 0, status.stderr[:240]
         info = json.loads(status.stdout)
         assert info['status'] == 'interrupted_precommit' and info['resumable'] is True
@@ -269,6 +304,12 @@ def exercise(work, setup, psql, lane, case, services, targets=None):
         else:
             assert result.returncode == 0 and result.stdout, result.stderr[:300]
         assert receipts() == before + 1
+        if recreate:
+            # Treat the first continuation's reply as lost. Recovery, inspection
+            # and retry must replay it without a second installation or write.
+            committed = targets.snapshot(snapshot)
+            if guarded:
+                assert committed[replacement_db] == snapshot[replacement_db], label
         replay = invoke(config, recover)
         assert replay.returncode == 0 and replay.stdout, replay.stderr[:240]
         if not verified:
@@ -295,19 +336,21 @@ def exercise(work, setup, psql, lane, case, services, targets=None):
                 assert sql(ledger, f"SELECT encode(policy, 'hex') FROM {POLICY}") == original_policy
                 expand(work, invoke, sql, dbs, fleet + [receipt])
                 detail = 'completed missing history and trigger; expansion retained the original policy'
-            if case.startswith('recreate_'):
-                sql(managed, f'ALTER DATABASE {stop_db} RENAME TO {stop_db}_replacement')
-                sql(managed, f'ALTER DATABASE {spare} RENAME TO {stop_db}')
-                assert targets.route(service, stop_db) == (identity, old_oid)
-                role = 'source' if stop_db == src else 'ledger'
-                refused(invoke(config, recover), f'{role} database "{stop_db}" is missing Hydra schemas')
-                assert receipts() == before + 1 and not has(stop_db, INTENT)
-                assert targets.snapshot([stop_db])[stop_db] == original_dump
-                print('H13 BLOCKER', label, 'same name and cluster, OID', old_oid, '->', new_oid,
-                      'resumed on replacement; original now refuses receipt recovery', flush=True)
-                return
+            if recreate:
+                assert receipts() == before + 1 and targets.snapshot(committed) == committed, label
+                if guarded:
+                    assert targets.route(service, stop_db) == (identity, old_oid)
+                    detail = 'replacement refused without writes; original resumed once and replayed exactly'
+                else:
+                    restore()
+                    refused(invoke(config, recover), f'{role} database "{stop_db}" is missing Hydra schemas')
+                    assert receipts() == before + 1 and not has(stop_db, INTENT)
+                    assert targets.snapshot([stop_db])[stop_db] == original[stop_db]
+                    print('H13 BLOCKER', label, 'same name and cluster, OID', old_oid, '->', new_oid,
+                          'resumed on replacement; original now refuses receipt recovery', flush=True)
+                    return True
             print('H13 control', label, detail, flush=True)
-            return
+            return False
         actual_ledger = spare if case == 'led' else ledger
         assert has(actual_ledger, HISTORY) == (case != 'history')
         if case in ('src', 'led'):
@@ -328,3 +371,4 @@ def exercise(work, setup, psql, lane, case, services, targets=None):
         else:
             detail = 'exact receipt recovered; policy history present'
         print('H13', 'control' if case == 'control' else 'BLOCKER', label, detail, flush=True)
+        return case != 'control'

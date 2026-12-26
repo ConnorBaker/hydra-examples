@@ -6,14 +6,14 @@ Return the issue ID, public fix SHA, minimal invocation, before/after evidence a
 
 ## Revision boundaries
 
-**Tested 2026-12-25 UTC:** [Hydra `d51f7ce16`](https://github.com/ConnorBaker/hydra/commit/d51f7ce16c86fa9eaac082c60b400a27babf4ace), published branch tip at review. We ran the probes on x86_64 Linux with PostgreSQL 18 and verified the production library against its Nix derivation. Use the [recovery instructions](testing.md#recovery-diagnostics) and [packaged trials](testing.md#packaged-candidate-probes) from `hydra-examples`. The Python runner can exit zero **with a `BLOCKER`**. Neither a local pass nor a source match certifies a deployment.
+**Tested 2026-12-25 UTC:** [Hydra `d51f7ce16`](https://github.com/ConnorBaker/hydra/commit/d51f7ce16c86fa9eaac082c60b400a27babf4ace), published branch tip at review. We ran the probes on x86_64 Linux with PostgreSQL 18 and verified the production library against its Nix derivation. Use the [recovery instructions](testing.md#recovery-diagnostics) and [packaged trials](testing.md#packaged-candidate-probes) from `hydra-examples`. The default historical run can exit zero **with a `BLOCKER`**. Use `--strict` for acceptance. Neither a local pass nor a source match certifies a deployment.
 
 | Revision | Role in the comparison |
 | --- | --- |
 | [57fd6fd54](https://github.com/ConnorBaker/hydra/commit/57fd6fd54a3a5f9caa45639606a4cc288ccefe61) / [d289fb774](https://github.com/ConnorBaker/hydra/commit/d289fb7744b1b96fd493f43f8458244e10880e95) | Unchanged grouped `registration-v2` / fixed EC2 pins. The latter also tests the original registration stream. |
 | `04b6476b61eb1333cbe70ded64b82ca7bba88f5d` | Earlier PostgreSQL comparison; writes the old H14 incident. |
 | `6ba895d11954886390c43de3124fd38a3cda3b38` | Historical failures: interrupted second page, partial provisioning and incident upgrade. Fresh incident replay and listener fencing passed. |
-| `b01985aeeb1ff326180a1b4903f48b1940a42fae` | Earlier H12 and gateway passes. The checked-in diagnostic still names this candidate. |
+| `b01985aeeb1ff326180a1b4903f48b1940a42fae` | Earlier H12 and gateway passes. The [runner](testing.md#recovery-diagnostics) retains its extended fixtures. |
 | `d51f7ce16c86fa9eaac082c60b400a27babf4ace` | Runtime evidence below. The nine commits since `9b9427c98` did not change the 16 reviewed budget, recovery, service and fixture files. These tests confirm earlier work, not nine new fixes. |
 
 ## H15 Shared admission

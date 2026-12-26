@@ -1,22 +1,41 @@
 """Re-run the H12/H13/H14 review on an exact, locally cached Hydra candidate.
 
 Read fixture setup from the commit, never change a checkout or target an
-existing database. Report observations separately from the safety controls.
+existing database. By default reproduce the historical observations, including
+known blockers. Use --strict to require recovery, not just reproduction.
 """
-from contextlib import contextmanager
-from pathlib import Path
-from tempfile import TemporaryDirectory
 import argparse
 import os
+import runpy
 import shutil
 import subprocess
-import runpy
-
+import sys
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 BASELINE = '04b6476b61eb1333cbe70ded64b82ca7bba88f5d'
 CANDIDATE = '6ba895d11954886390c43de3124fd38a3cda3b38'
 GROUP_BUDGET = 'b01985aeeb1ff326180a1b4903f48b1940a42fae'
-REVISIONS = {rev[:9]: rev for rev in (BASELINE, CANDIDATE, GROUP_BUDGET)}
+REVIEW = 'd51f7ce16c86fa9eaac082c60b400a27babf4ace'
+
+
+@dataclass(frozen=True)
+class Fixtures:
+    pages_and_drain: bool = False
+    partial: bool = False
+    pinned: bool = False
+    cutover: bool = False
+    migration: bool = False
+
+
+# Select fixtures by the full, reviewed Git object, never by revision ordering
+# or the checkout's HEAD. The nine-character names are exact CLI aliases only.
+EARLY = Fixtures(pages_and_drain=True, partial=True, cutover=True)
+EXTENDED = replace(EARLY, pinned=True, migration=True)
+FIXTURES = {BASELINE: Fixtures(), CANDIDATE: EARLY, GROUP_BUDGET: EXTENDED, REVIEW: EXTENDED}
+REVISIONS = {key: rev for rev in FIXTURES for key in (rev[:9], rev)}
 HERE = Path(__file__).resolve().parent
 
 
@@ -43,7 +62,7 @@ def program(repo, case, revision):
     if case == 'h12':
         src = source('gateways/EvaluatorOutageProgress')
         probe = (HERE / 'interrupt.lean.inc').read_text()
-        if revision != BASELINE:
+        if FIXTURES[revision].pages_and_drain:
             src = 'import HydraEvaluationPostgres.Journal\nimport HydraEvaluationNixCache.Profiles\n' + src
             extra = ''.join((HERE / f'{name}.lean.inc').read_text() for name in ('pages', 'pending'))
             probe = probe.replace('  Hydra.Sql.Postgres.closePool', extra + '  Hydra.Sql.Postgres.closePool')
@@ -56,6 +75,29 @@ def program(repo, case, revision):
         let proof := "host-terminated:ec2:i-0022:claimant-22:proof-22"
 ''' + src[src.index('        let pool22 ←'):src.index('        let rec22 ←')]
             + (HERE / 'replay.lean.inc').read_text())
+
+
+def lean(args, *, evidence, **kwargs):
+    # The Lean probes report unsafe observations even on a successful exit.
+    result = subprocess.run(args, check=False, capture_output=True, text=True, timeout=180, **kwargs)
+    print(result.stdout, end='', flush=True)
+    print(result.stderr, end='', file=sys.stderr, flush=True)
+    result.check_returncode()
+    # Silence (e.g. a missing fixture splice) is not evidence of recovery.
+    for marker in evidence:
+        assert marker in result.stdout, f'missing fixture evidence: {marker}'
+    count = (result.stdout + result.stderr).count('BLOCKER')
+    if not count and 'Case 1 state:held:children' in evidence:
+        # Do not certify an uncharged parent left childless, even if a
+        # fixture stopped printing its diagnostic label.
+        for n in (1, 2, 3):
+            assert (f'Case {n} state:held:children first=true succeeded:false:1 '
+                    'nextTrue=11/11 final=succeeded:false:1') in result.stdout.splitlines()
+        if 'Multi-page 5:' in evidence:
+            for n in (4, 5):
+                assert (f'Multi-page {n}: cursor=129/129, first=succeeded:false:1, '
+                        'after twelve=succeeded:false:1') in result.stdout.splitlines()
+    return count
 
 
 def detached(repo, work, tools, psql, revision):
@@ -75,10 +117,11 @@ def detached(repo, work, tools, psql, revision):
         raise RuntimeError('Requires Bash and a common coreutils bin directory for chmod, cp and sleep')
     subprocess.run(['createdb', 'managed_capture'], check=True, timeout=20)
     (work / 'service.conf').write_text(f'[capture]\nhost={work.parent}\nport=5432\nuser=lab\ndbname=managed_capture\n')
-    subprocess.run([tools / 'hydra-lean', '-DwarningAsError=true', '--run', fixture, work,
-                    tools / 'hydra-lean-evaluator', psql, bash, Path(chmod).parent], cwd=work,
-                   env=os.environ | {'PGDATABASE': 'unavailable'}, check=True, timeout=180)
+    blockers = lean([tools / 'hydra-lean', '-DwarningAsError=true', '--run', fixture, work,
+                     tools / 'hydra-lean-evaluator', psql, bash, Path(chmod).parent], cwd=work,
+                    env=os.environ | {'PGDATABASE': 'unavailable'}, evidence=['Detached drain: listener removable'])
     print('Detached drain: replacement replayed without relaunch; seal confirmed against original owner', flush=True)
+    return blockers
 
 
 def run(repo, work, case, tools, psql, revision):
@@ -93,16 +136,29 @@ def run(repo, work, case, tools, psql, revision):
             subprocess.run(['createdb', db], check=True, timeout=20)
             settings.write(f'[{db}]\nhost={work.parent}\nport=5432\ndbname={db}\nuser=lab\n')
     fixture = work / f'{case}.lean'
-    fixture.write_text(program(repo, case, revision))
+    source = program(repo, case, revision)
+    fixture.write_text(source)
     setup = tools / 'hydra-managed-warm-setup-postgres'
     args = {'h12': ['postgres'], 'h13': [setup], 'h14': []}[case]
-    subprocess.run([tools / 'hydra-lean', '-DwarningAsError=true', '--run', fixture, *args, psql,
-                    services, work / 'work'], cwd=work, check=True, timeout=180)
+    fixtures = FIXTURES[revision]
+    evidence = {'h12': [f'Case {n} state:held:children' for n in (1, 2, 3)],
+                'h13': ['SetupReceiptRecovery:'],
+                'h14': ['Control: incident 1 retired=2', 'Idle replay:', 'Later grant:']}[case]
+    if case == 'h12' and fixtures.pages_and_drain:
+        evidence.extend(['Multi-page 4:', 'Multi-page 5:', 'Listener fence:'])
+    blockers = lean([tools / 'hydra-lean', '-DwarningAsError=true', '--run', fixture, *args, psql,
+                     services, work / 'work'], cwd=work, evidence=evidence)
+    if case == 'h12' and fixtures.pages_and_drain:
+        blockers += detached(repo, work.parent / 'detached', tools, psql, revision)
     if case == 'h13':
-        pinned = revision == GROUP_BUDGET
-        runpy.run_path(str(HERE / 'redirect.py'))['check'](work, setup, psql, dbs, pinned=pinned)
-        if revision != BASELINE:
-            runpy.run_path(str(HERE / 'partial.py'))['check'](work, setup, psql, pinned=pinned)
+        runpy.run_path(str(HERE / 'redirect.py'))['check'](work, setup, psql, dbs, pinned=fixtures.pinned)
+        if fixtures.partial:
+            blockers += runpy.run_path(str(HERE / 'partial.py'))['check'](work, setup, psql, pinned=fixtures.pinned)
+    if case == 'h14' and fixtures.cutover:
+        blockers += runpy.run_path(str(HERE / 'cutover.py'))['check'](
+            work, psql, (tools, source), (library(repo, BASELINE), program(repo, case, BASELINE)),
+            expect_migration=fixtures.migration)
+    return blockers
 
 
 @contextmanager
@@ -135,7 +191,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('repo', type=Path, help='local Hydra Git checkout containing the candidate')
     parser.add_argument('case', choices=['h12', 'h13', 'h14', 'all'])
-    parser.add_argument('--revision', choices=REVISIONS, default=BASELINE[:9])
+    parser.add_argument('--revision', choices=REVISIONS, default=BASELINE[:9], metavar='SHA',
+                        help='full SHA or exact alias: ' + ', '.join(rev[:9] for rev in FIXTURES))
+    parser.add_argument('--strict', action='store_true',
+                        help='fail after all selected cases on any blocker or missing acceptance fixture')
     args = parser.parse_args()
     revision = REVISIONS[args.revision]
     if not __debug__:
@@ -143,16 +202,26 @@ def main():
     repo = args.repo.resolve()
     tools = library(repo, revision)
     print(f'Candidate {revision}, tools {tools}', flush=True)
+    cases = ['h12', 'h13', 'h14'] if args.case == 'all' else [args.case]
     with cluster() as (work, psql):
-        for case in (['h12', 'h13', 'h14'] if args.case == 'all' else [args.case]):
-            run(repo, work / case, case, tools, psql, revision)
-            if case == 'h12' and revision != BASELINE:
-                detached(repo, work / 'detached', tools, psql, revision)
-            if case == 'h14' and revision != BASELINE:
-                runpy.run_path(str(HERE / 'cutover.py'))['check'](
-                    work / case, psql, (tools, program(repo, case, revision)),
-                    (library(repo, BASELINE), program(repo, case, BASELINE)),
-                    expect_migration=revision == GROUP_BUDGET)
+        observed = {case: run(repo, work / case, case, tools, psql, revision) for case in cases}
+    mode = 'Strict acceptance' if args.strict else 'Historical reproduction'
+    print(f'{mode}, observed blockers: {observed}', flush=True)
+    if args.strict:
+        fixtures = FIXTURES[revision]
+        complete = {'h12': fixtures.pages_and_drain, 'h13': fixtures.partial and fixtures.pinned,
+                    'h14': fixtures.cutover and fixtures.migration}
+        missing = [case for case in cases if not complete[case]]
+        if missing:
+            print('Incomplete acceptance fixtures:', ', '.join(missing), file=sys.stderr)
+        if missing or any(observed.values()):
+            raise SystemExit(1)
+    else:
+        # Keep the historical negative controls reproducible. Never use these
+        # counts to decide strict acceptance, even on a known-broken revision.
+        expected = {BASELINE: {'h12': 2, 'h14': 2}, CANDIDATE: {'h12': 1, 'h13': 8, 'h14': 3},
+                    GROUP_BUDGET: {'h13': 4}, REVIEW: {'h13': 4}}[revision]
+        assert observed == {case: expected.get(case, 0) for case in cases}, 'historical observations changed'
 
 
 if __name__ == '__main__':
