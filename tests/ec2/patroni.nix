@@ -115,7 +115,15 @@ pkgs.testers.runNixOSTest (
       }) cluster.nodes)
       // lib.mapAttrs client clients;
     testScript = ''
-      ${cluster.driver}
+      import sys
+      from functools import partial
+      from importlib import import_module
+      sys.path.insert(0, "${(import ../fleet/fixture.nix { inherit pkgs; }).python}")
+      db_addresses = ${builtins.toJSON cluster.addresses}
+      db_nodes = {node.name: node for node in (db1, db2, db3)}
+      patroni = import_module("patroni")
+      local_db = patroni.local_db
+      live_writer = partial(patroni.live_writer, db_nodes=db_nodes, db_addresses=db_addresses)
     ''
     + builtins.readFile ./patroni.py;
   }

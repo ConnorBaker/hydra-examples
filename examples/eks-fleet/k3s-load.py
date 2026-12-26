@@ -215,13 +215,13 @@ with subtest('Verify idle drain, historical replay and independent recovery of e
     assert {d['metadata']['name']: (d['metadata']['uid'], d['spec']['replicas']) for d in objects('deploy', workers_label)} == {
         name: (uid, 0) for name, uid in uids.items()}
     assert len({run.output for run in burst}) == 10 and len(physical) == 11
-    evidence = settled_fleet(infra, burst, None, reassigned=lost.run_id, physical=physical,
+    evidence = settled_fleet(infra, burst, None, recoveries=recoveries, reassigned=lost.run_id, physical=physical,
                              before_recovery=[run.run_id for run in burst])
     for run in burst:
         assert run.output and run.output.endswith('-hydra-fleet-' + run.trigger_id), run.output
         run.replay()
         run.recover(recover)
-    assert settled_fleet(infra, burst, None, reassigned=lost.run_id, physical=physical) == evidence
+    assert settled_fleet(infra, burst, None, recoveries=recoveries, reassigned=lost.run_id, physical=physical) == evidence
 
 
 def staging_reads(path):
@@ -234,7 +234,7 @@ def staging_reads(path):
 
 with subtest('Reschedule all ten services and roll coordinators without an in-cluster staging cache'):
     survivors = lose_service_node()
-    assert settled_fleet(infra, burst, None, reassigned=lost.run_id, physical=physical) == evidence
+    assert settled_fleet(infra, burst, None, recoveries=recoveries, reassigned=lost.run_id, physical=physical) == evidence
     last_drv = infra.succeed('readlink -f /var/lib/hydra-test-inputs/load-10.drv').strip()
     assert re.fullmatch('/nix/store/[0-9a-z]{32}-hydra-fleet-load-10[.]drv', last_drv), last_drv
     info_path = last_drv.split('/')[-1][:32] + '.narinfo'
@@ -352,9 +352,9 @@ with subtest('Retire an unclaimed grant, let its exact delayed Pod arrive and ru
     assert new == dict(assignment=1, operation=target['operation'], claimant=substitute, held=False,
                        launch='retired-claimed', actor=current_grant.actor, quiet='whole-action-joined'), new
     assert len(physical) == 13 and len({run.output for run in submitted.values()}) == 11
-    verified = settled_fleet(infra, list(submitted.values()), None, reassigned=lost.run_id,
+    verified = settled_fleet(infra, list(submitted.values()), None, recoveries=recoveries, reassigned=lost.run_id,
                              unused=late_run.run_id, physical=physical, before_recovery=[late_run.run_id])
     late_run.replay()
     late_run.recover(recover)
-    assert settled_fleet(infra, list(submitted.values()), None, reassigned=lost.run_id,
+    assert settled_fleet(infra, list(submitted.values()), None, recoveries=recoveries, reassigned=lost.run_id,
                          unused=late_run.run_id, physical=physical) == verified

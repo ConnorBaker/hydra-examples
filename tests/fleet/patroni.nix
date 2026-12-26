@@ -41,9 +41,5 @@ in
 {
   nodes = lib.mapAttrs database databases;
   proxy = import ../../modules/nixos/grouped-writer.nix { inherit hydra databases writer; };
-  driver = ''
-    db_addresses = ${builtins.toJSON (lib.mapAttrs (_: d: d.ip) databases)}
-    db_nodes = {node.name: node for node in (db1, db2, db3)}
-  ''
-  + builtins.readFile ./patroni.py;
+  addresses = lib.mapAttrs (_: d: d.ip) databases;
 }

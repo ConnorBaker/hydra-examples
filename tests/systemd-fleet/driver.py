@@ -21,9 +21,9 @@ with subtest("Pin SSH hosts, provision the fleet over SSH and back up the pendin
         admin.succeed(f"rm {state_dir}/admin-password")
         if db_nodes:
             dba_sql('ALTER ROLE hydra_admin NOLOGIN PASSWORD NULL;')
-            pub_creds, recv_creds = provision_garage()
+            pub_creds, recv_creds = storage.provision_garage()
         else:
-            pub_creds, recv_creds = check_storage()
+            pub_creds, recv_creds = storage.check_storage()
     signing_key = admin.succeed("nix key generate-secret --key-name artifacts-1")
     operator_inputs.update(garage=pub_creds, artifacts=signing_key)
     staging_keys = {}
@@ -1222,7 +1222,7 @@ with subtest("Lose the primary evaluator after a committed report and realize on
     physical[loss.run_id, 0] = ObservedGrant(int(executing[0]), operations[fallback_id],
                                              int(fallback_id), replacement)
     finished = [*earlier, loss]
-    snapshot = settled_fleet(writer_node, finished, loss.run_id, patroni=bool(db_nodes), reassigned=lost.run_id,
+    snapshot = settled_fleet(writer_node, finished, loss.run_id, recoveries=recoveries, patroni=bool(db_nodes), reassigned=lost.run_id,
                              unused=unused_id, physical=physical)
     if not db_nodes:
         # No outstanding *build* charge. Count evaluator obligations from
@@ -1238,7 +1238,7 @@ with subtest("Lose the primary evaluator after a committed report and realize on
     with subtest("Settle only the delivered successor and retire the predecessor on independent evidence"):
         snapshot = retire_original(active, loss, original_evaluator, delayed)
         if not delayed:
-            assert settled_fleet(writer_node, finished, loss.run_id, patroni=bool(db_nodes), reassigned=lost.run_id,
+            assert settled_fleet(writer_node, finished, loss.run_id, recoveries=recoveries, patroni=bool(db_nodes), reassigned=lost.run_id,
                                  unused=unused_id, physical=physical) == snapshot
         admin.succeed(operator_cmd + f'verify-released --controller {active.name}')
         refused = admin.fail(operator_cmd + f'verify-settled --controller {active.name} 2>&1')
@@ -1249,10 +1249,10 @@ with subtest("Lose the primary evaluator after a committed report and realize on
         with subtest("Rejoin the last writer only after successor completion and fourth cold recovery"):
             rejoin(old_writer, active)
             assert evaluation_prefix(old_writer, loss.run_id, before) == prefix
-            assert settled_fleet(old_writer, finished, loss.run_id, patroni=True, reassigned=lost.run_id, physical=physical) == snapshot
+            assert settled_fleet(old_writer, finished, loss.run_id, recoveries=recoveries, patroni=True, reassigned=lost.run_id, physical=physical) == snapshot
             loss.replay()
 
 if not db_nodes and not lose_peer:
     with subtest("Restore all six application roles and the operator from independent backups"):
         restore_all(directory_floor)
-        assert settled_fleet(infra, finished, loss.run_id, reassigned=lost.run_id, physical=physical) == snapshot
+        assert settled_fleet(infra, finished, loss.run_id, recoveries=recoveries, reassigned=lost.run_id, physical=physical) == snapshot

@@ -1,5 +1,9 @@
 # Both deployments must retain the same raw report through evaluator loss.
+import json
 import shlex
+
+from artifacts import _WINNERS
+from settlement import exact_builds, exact_evaluations, read_evidence
 
 
 def rescue_source(orig_a):
@@ -54,7 +58,7 @@ def compare_reports(infra, before, last, *, patroni=False):
     return True
 
 
-def settled_fleet(node, requests, rescued, *, patroni=False, reassigned=None, prefixes=None, physical=None,
+def settled_fleet(node, requests, rescued, *, recoveries, patroni=False, reassigned=None, prefixes=None, physical=None,
                   unused=None, joined=None, before_recovery=()):
     """Inspect all histories directly, without the serving process's read model."""
     def read_rows(db, sql):

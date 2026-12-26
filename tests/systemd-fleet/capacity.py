@@ -40,7 +40,7 @@ with subtest('Provision through the pinned forward, then install observer views 
     admin.fail(cmd + 'bootstrap')
     admin.succeed(f'rm {state_dir}/admin-password')
     dba_sql('ALTER ROLE hydra_admin NOLOGIN PASSWORD NULL;')
-    pub_creds, recv_creds = provision_garage()
+    pub_creds, recv_creds = storage.provision_garage()
     admin.succeed(cmd + 'prepare', cmd + 'finalize')
     admin.fail(cmd + 'checkpoint')
     admin.succeed(cmd + 'grants')

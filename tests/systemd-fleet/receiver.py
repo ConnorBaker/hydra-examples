@@ -38,6 +38,6 @@ with subtest('Reject the wrong artifact key both before first import and after l
     assert not receiver_is_cold(path)
     recover_with(reused_pub, reject=True)
     assert recover_with(cache_pub) == (first | {'status': 'skipped'})
-    assert settled_fleet(infra, finished, loss.run_id, reassigned=lost.run_id, unused=unused_id,
+    assert settled_fleet(infra, finished, loss.run_id, recoveries=recoveries, reassigned=lost.run_id, unused=unused_id,
                          physical=physical) == snapshot
     print('Same-name wrong artifact key refused cold and retained; same directory, exact confirmation and replay')

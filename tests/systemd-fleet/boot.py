@@ -56,7 +56,7 @@ with subtest("Start PostgreSQL TLS and Garage S3"):
         infra.wait_for_open_port(GARAGE_PORT)
         infra.fail("systemctl is-active postgresql.service")
     else:
-        start_storage()
+        storage.start_storage()
 for machine in applications:
     machine.start()
 for machine in applications:

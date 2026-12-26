@@ -394,12 +394,33 @@ pkgs.testers.runNixOSTest (
             };
       };
     testScript = ''
-      ${builtins.readFile ../../modules/hydra/runner.py}
-      ${builtins.readFile ../fleet/settlement.py}
-      ${builtins.readFile ../fleet/artifacts.py}
-      ${builtins.readFile ../fleet/rescue.py}
-      ${builtins.readFile ../fleet/late_report.py}
-      ${builtins.readFile ../fleet/release.py}
+      import json
+      import re
+      import shlex
+      import sys
+      import time
+      from importlib import import_module
+      from functools import partial
+      sys.path.insert(0, "${(import ../fleet/fixture.nix { inherit pkgs; }).python}")
+      DemoRun = import_module("runner").DemoRun
+      SELECTION = import_module("runner").SELECTION
+      confirmed_recovery = import_module("runner").confirmed_recovery
+      require = import_module("runner").require
+      ObservedGrant = import_module("settlement").ObservedGrant
+      _LEDGER = import_module("settlement")._LEDGER
+      assignments = import_module("settlement").assignments
+      exact_evaluations = import_module("settlement").exact_evaluations
+      read_evidence = import_module("settlement").read_evidence
+      unique_by = import_module("settlement").unique_by
+      publication_retried = import_module("settlement").publication_retried
+      RecoveryBook = import_module("artifacts").RecoveryBook
+      _WINNERS = import_module("artifacts")._WINNERS
+      compare_reports = import_module("rescue").compare_reports
+      initial_reports = import_module("rescue").initial_reports
+      rescue_source = import_module("rescue").rescue_source
+      settled_fleet = import_module("rescue").settled_fleet
+      verify_evaluator_release = import_module("release").verify_evaluator_release
+      exact_late_seal = import_module("late_report").exact_late_seal
       ${builtins.readFile ./retirement.py}
       from datetime import timedelta
       GARAGE_BUCKET = ${builtins.toJSON garageBucket}
@@ -418,7 +439,10 @@ pkgs.testers.runNixOSTest (
       DELIVERY_GRANTS = ${builtins.toJSON (builtins.readFile ../../modules/ec2/grant-settlement-audit.sql)}
       BOOTSTRAP_SQL = ${builtins.toJSON (builtins.readFile ../../modules/hydra/bootstrap-rds.sql)}
       TLS_CA = "${tlsCerts}/ca.pem"
-      ${builtins.readFile ../fleet/bootstrap.py}
+      storage = import_module("bootstrap").Storage(
+          infra=infra, garage_port=GARAGE_PORT, rds_host=RDS_HOST, tls_ca=TLS_CA,
+          bootstrap_sql=BOOTSTRAP_SQL, admin_pw=ADMIN_PW, ctrl_pw=CTRL_PW,
+          work_pw=WORK_PW, eval_a_pw=EVAL_A_PW, eval_b_pw=EVAL_B_PW)
       boundaries = ${if boundaries then "True" else "False"}
       lose_peer = ${if losePeer then "True" else "False"}
       ssm_ids = json.loads('${
@@ -436,12 +460,11 @@ pkgs.testers.runNixOSTest (
       parallel_iets = "${packages.hydra-iets}/bin/iets"
       evaluation_args = ${builtins.toJSON evaluationArgs}
       legacy_args = ${builtins.toJSON legacyEvaluationArgs}
-      ${
-        if patroni then
-          cluster.driver
-        else
-          "db_addresses = {}\ndb_nodes = {}\n" + builtins.readFile ../fleet/patroni.py
-      }
+      db_addresses = ${builtins.toJSON (lib.optionalAttrs patroni cluster.addresses)}
+      db_nodes = ${if patroni then "{node.name: node for node in (db1, db2, db3)}" else "{}"}
+      patroni = import_module("patroni")
+      local_db = patroni.local_db
+      live_writer = partial(patroni.live_writer, db_nodes=db_nodes, db_addresses=db_addresses)
       ${builtins.readFile ./promotion.py}
       ${lib.optionalString (!capacity) (builtins.readFile ./restore.py)}
       ${lib.optionalString (!capacity) (builtins.readFile ./unused.py)}

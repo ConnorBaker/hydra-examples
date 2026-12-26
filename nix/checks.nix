@@ -15,6 +15,7 @@
 }:
 let
   inherit (commands) ec2Python ec2Preflight;
+  inherit (fixtures) postgres systemd k3s;
   inherit (fixtures) previousTransfer legacyTransfer historyHandover;
 in
 {
@@ -100,6 +101,10 @@ in
     targets = builtins.mapAttrs (_: builtins.attrNames) { inherit (config) apps checks packages; };
   };
   fleet-contracts = import ../tests/contracts { inherit pkgs appsPkg; };
+  fixture-bridge = import ../tests/fleet/fixture-test.nix {
+    inherit pkgs hydra;
+    inherit (fixtures) fixedHydra;
+  };
   bootstrap-contract =
     pkgs.runCommand "hydra-bootstrap-contract"
       {
@@ -118,7 +123,7 @@ in
   builder-cache = import ../modules/nixos/cache-publisher/test.nix { inherit hydra pkgs; };
   grouped-patroni = import ../tests/ec2/patroni.nix { inherit hydra pkgs; };
   replay-guard = import ../tests/ec2/replay.nix { inherit hydra pkgs; };
-  systemd-fleet = import ../tests/systemd-fleet { inherit hydra pkgs; };
+  systemd-fleet = systemd { inherit hydra pkgs; };
   eks-fleet-credentials = import ../examples/eks-fleet/credentials-test.nix {
     inherit pkgs;
     inherit (appsPkg) deployEksFleet;
@@ -130,15 +135,15 @@ in
     ${pkgs.python3}/bin/python3 -B -m unittest discover -vs ${../tests/upstream-recovery/scale-in}
     touch "$out"
   '';
-  shared-evaluation = import ../examples/eks-fleet/test.nix {
+  shared-evaluation = postgres {
     inherit hydra pkgs;
     sharedEvaluation = true;
   };
-  postgres-client = import ../examples/eks-fleet/test.nix {
+  postgres-client = postgres {
     inherit hydra pkgs;
     clientProbe = true;
   };
-  eks-fleet-postgres-load = import ../examples/eks-fleet/test.nix {
+  eks-fleet-postgres-load = postgres {
     inherit hydra pkgs;
     load = true;
   };
@@ -163,7 +168,7 @@ in
     roster-revisit-zero
     ;
   # Characterize bounded safety, not continuous availability.
-  evaluator-outage-safety = import ../examples/eks-fleet/test.nix {
+  evaluator-outage-safety = postgres {
     inherit hydra pkgs;
     outage = true;
   };
@@ -179,35 +184,35 @@ in
       ${codec}/bin/hydra-lean --run ${../tests/fleet/Descriptor.lean} > "$out"
       cat "$out"
     '';
-  claim-fence = import ../examples/eks-fleet/test.nix {
+  claim-fence = postgres {
     inherit hydra pkgs;
     entryProbe = true;
   };
-  fallback-race = import ../examples/eks-fleet/test.nix {
+  fallback-race = postgres {
     inherit hydra pkgs;
     fallbackProbe = true;
   };
-  roster-expansion = import ../examples/eks-fleet/test.nix {
+  roster-expansion = postgres {
     inherit hydra pkgs;
     expansionProbe = true;
   };
-  reverse-succession = import ../examples/eks-fleet/test.nix {
+  reverse-succession = postgres {
     inherit hydra pkgs;
     reverse = "current";
   };
-  late-evaluator = import ../examples/eks-fleet/test.nix {
+  late-evaluator = postgres {
     inherit hydra pkgs;
     reverse = "late";
   };
-  reverse-capacity-control = import ../examples/eks-fleet/test.nix {
+  reverse-capacity-control = postgres {
     inherit hydra pkgs;
     reverse = "legacy";
   };
-  eks-fleet-postgres = import ../examples/eks-fleet/test.nix {
+  eks-fleet-postgres = postgres {
     inherit hydra pkgs;
     inherit (appsPkg) smoke;
   };
-  eks-fleet-k3s = import ../examples/eks-fleet/k3s-test.nix {
+  eks-fleet-k3s = k3s {
     inherit hydra nixpkgs pkgs;
     inherit (appsPkg) deployEksFleet;
     eksFleetImage = config.packages.eks-fleet-image;

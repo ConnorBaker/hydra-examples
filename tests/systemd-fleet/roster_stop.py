@@ -127,4 +127,4 @@ with subtest('Stop two restored reconcilers during the same cursor write with on
     audit_balances()
     for run in finished:
         run.replay()
-    assert settled_fleet(infra, finished, loss.run_id, reassigned=lost.run_id, physical=physical) == snapshot
+    assert settled_fleet(infra, finished, loss.run_id, recoveries=recoveries, reassigned=lost.run_id, physical=physical) == snapshot

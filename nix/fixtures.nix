@@ -4,18 +4,21 @@
   system,
   hydra,
   fixedHydra,
+  postgres ? import ../examples/eks-fleet/test.nix,
+  systemd ? import ../tests/systemd-fleet,
+  k3s ? import ../examples/eks-fleet/k3s-test.nix,
 }:
 let
   historyHandover =
     sharedEvaluation:
     let
       client = import ../modules/history { inherit pkgs; };
-      next = import ../examples/eks-fleet/test.nix {
+      next = postgres {
         inherit hydra pkgs sharedEvaluation;
         history = { inherit client; };
       };
     in
-    import ../examples/eks-fleet/test.nix {
+    postgres {
       hydra = fixedHydra;
       inherit pkgs;
       oldStream = true;
@@ -31,7 +34,7 @@ let
       installed = if oldest then prior else fixed;
     in
     assert !oldest || prior.narHash == "sha256-+j24P+y1LrdotuYFCf5/KxjGMg66+Sxbb+CJo41Y+aY=";
-    import ../examples/eks-fleet/test.nix {
+    postgres {
       hydra = installed;
       pkgs = installed.inputs.nixpkgs.legacyPackages.${system};
       accountingProbe = true;
@@ -43,7 +46,7 @@ let
   # client, not something a v2 client may apply to a v1 ledger.
   legacyTransfer =
     parallelJournal:
-    import ../examples/eks-fleet/test.nix {
+    postgres {
       hydra = fixedHydra;
       pkgs = fixedHydra.inputs.nixpkgs.legacyPackages.${system};
       inherit parallelJournal;
@@ -51,7 +54,7 @@ let
     };
   checkpoint =
     checkpointBarrier:
-    import ../examples/eks-fleet/test.nix {
+    postgres {
       inherit hydra pkgs checkpointBarrier;
     };
   # Only these tested releases predate verified poller diagnostics.
@@ -67,16 +70,20 @@ let
       ];
     in
     checkpoint (if legacy then "legacy-${gate}" else "poll-${gate}");
-  placement = profile: import ../examples/eks-fleet/test.nix { inherit hydra pkgs profile; };
+  placement = profile: postgres { inherit hydra pkgs profile; };
   expansion =
     migration:
-    import ../examples/eks-fleet/test.nix {
+    postgres {
       inherit hydra pkgs migration;
       expansionProbe = true;
     };
 in
 {
   inherit
+    fixedHydra
+    postgres
+    systemd
+    k3s
     historyHandover
     previousTransfer
     legacyTransfer

@@ -297,8 +297,14 @@ let
     import sys
     import time
     from urllib.request import Request, urlopen
-    ${builtins.readFile ../../modules/hydra/runner.py}
-    ${builtins.readFile ../../tests/fleet/settlement.py}
+    sys.path.insert(0, '${(import ../../tests/fleet/fixture.nix { inherit pkgs; }).python}')
+    from hashlib import sha256 as _sha256
+    from runner import DemoRun, SELECTION, require, unique_fields
+    from settlement import (_BUILDS, _CHILDREN, _REGISTRATIONS, assignments, exact_authorization,
+                            exact_citation, exact_evaluations, exact_producer, read_evidence, unique_by)
+    from release import verify_evaluator_release
+    from rescue import rescue_source
+    from late_report import exact_late_seal
     ${lib.optionalString (sharedEvaluation || accountingProbe || reverse == "late") (
       builtins.readFile ../../tests/fleet/transfer_audit.py
     )}
@@ -309,7 +315,6 @@ let
       delivery_sql = '${../../modules/ec2/grant-settlement-audit.sql}'
       ${builtins.readFile ../../tests/fleet/upgrade.py}
     ''}
-    ${builtins.readFile ../../tests/fleet/release.py}
     ${builtins.readFile ../../tests/fleet/evaluator_retirement.py}
     ${builtins.readFile ../../tests/fleet/evaluation.py}
     ${lib.optionalString sharedEvaluation (
@@ -349,14 +354,10 @@ let
           print('H5: both registrations, exact evaluations, citations and unclaimed charges unchanged', flush=True)
     ''}
     ${lib.optionalString (parallelJournal != null) (
-      builtins.readFile ../../tests/fleet/rescue.py
-      + builtins.readFile ../../tests/fleet/parallel_journal.py
+      builtins.readFile ../../tests/fleet/parallel_journal.py
     )}
     ${lib.optionalString repeatLoss (builtins.readFile ../../tests/fleet/exhaustion.py)}${
-      lib.optionalString (reverse == "late") (
-        builtins.readFile ../../tests/fleet/late_report.py
-        + builtins.readFile ../../tests/fleet/late_evaluator.py
-      )
+      lib.optionalString (reverse == "late") (builtins.readFile ../../tests/fleet/late_evaluator.py)
     }
     ${
       builtins.readFile ../../tests/fleet/activation.py

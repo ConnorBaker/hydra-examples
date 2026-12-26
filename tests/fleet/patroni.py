@@ -1,9 +1,12 @@
 # Independent of any HAProxy and of the DB leader's view of itself.
 
+from datetime import timedelta
+
+
 local_db = 'psql -XqAtw -v ON_ERROR_STOP=1 -h /var/lib/patroni -U postgres -d postgres'
 
 
-def live_writer(probe_host, excluded=None):
+def live_writer(probe_host, excluded=None, *, db_nodes, db_addresses):
     # Wait for exactly one primary with a streaming synchronous peer. Check
     # the Patroni REST result independently from HAProxy and SQL routing.
     candidates = [name for name in db_nodes if name != excluded]

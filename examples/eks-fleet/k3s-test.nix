@@ -437,11 +437,32 @@ in
   );
 
   testScript = ''
-    ${builtins.readFile ../../modules/hydra/runner.py}
-    ${builtins.readFile ../../tests/fleet/settlement.py}
-    ${lib.optionalString elastic "import shlex"}
-    ${lib.optionalString (!elastic) (builtins.readFile ../../tests/fleet/artifacts.py)}
-    ${lib.optionalString (!elastic) (builtins.readFile ../../tests/fleet/rescue.py)}
+    import json
+    ${lib.optionalString (!elastic) "import re"}
+    import shlex
+    import sys
+    import time
+    from importlib import import_module
+    sys.path.insert(0, "${(import ../../tests/fleet/fixture.nix { inherit pkgs; }).python}")
+    DemoRun = import_module("runner").DemoRun
+    SELECTION = import_module("runner").SELECTION
+    confirmed_recovery = import_module("runner").confirmed_recovery
+    require = import_module("runner").require
+    ObservedGrant = import_module("settlement").ObservedGrant
+    _BUILDS = import_module("settlement")._BUILDS
+    _CHILDREN = import_module("settlement")._CHILDREN
+    _LEDGER = import_module("settlement")._LEDGER
+    assignments = import_module("settlement").assignments
+    exact_evaluations = import_module("settlement").exact_evaluations
+    read_evidence = import_module("settlement").read_evidence
+    unique_by = import_module("settlement").unique_by
+    unique_processes = import_module("settlement").unique_processes
+    RecoveryBook = import_module("artifacts").RecoveryBook
+    compare_reports = import_module("rescue").compare_reports
+    initial_reports = import_module("rescue").initial_reports
+    rescue_source = import_module("rescue").rescue_source
+    settled_fleet = import_module("rescue").settled_fleet
+    verify_evaluator_release = import_module("release").verify_evaluator_release
     ${lib.optionalString (!elastic) (builtins.readFile ./build-process.py)}
     from datetime import timedelta
 
@@ -533,11 +554,14 @@ in
         assert phase == "Succeeded", f"{name} failed ({phase}): {out}"
         return out
 
-    ${builtins.readFile ../../tests/fleet/bootstrap.py}
+    storage = import_module("bootstrap").Storage(
+        infra=infra, garage_port=GARAGE_PORT, rds_host=RDS_HOST, tls_ca=TLS_CA,
+        bootstrap_sql=BOOTSTRAP_SQL, admin_pw=ADMIN_PW, ctrl_pw=CTRL_PW,
+        work_pw=WORK_PW, eval_a_pw=EVAL_A_PW, eval_b_pw=EVAL_B_PW)
     with subtest("Start infra (PostgreSQL 18 TLS + Garage S3) and bootstrap RDS SQL over verify-full"):
-        start_storage()
-        bootstrap_local()
-        pub_creds, recv_creds = check_storage()
+        storage.start_storage()
+        storage.bootstrap_local()
+        pub_creds, recv_creds = storage.check_storage()
     if EXTERNAL_STAGING:
         with subtest("Serve the external signed cache over verified HTTPS before starting K3s"):
             infra.wait_for_unit("hydra-test-inputs.service")
@@ -974,7 +998,6 @@ in
       "expected_slots = ${builtins.toJSON layout.slots}\n" + builtins.readFile ./k3s-load.py
     else
       ''
-        ${builtins.readFile ../../tests/fleet/release.py}
         ${builtins.readFile ./retirement.py}
         ${builtins.readFile ./claim-race.py}
         uid_a, uid_b = uids["worker-a"], uids["worker-b"]
@@ -1060,7 +1083,7 @@ in
             for run in burst:
                 run.recover(recover)
 
-            settled_fleet(infra, burst, None, reassigned=late.run_id, physical=witnessed, prefixes='a')
+            settled_fleet(infra, burst, None, recoveries=recoveries, reassigned=late.run_id, physical=witnessed, prefixes='a')
 
         with subtest("Verify scaler scales both workers back down to 0 replicas after idle grace period"):
             kube1.wait_until_succeeds(
@@ -1172,11 +1195,11 @@ in
             assert observe(loss) == out_a
             loss.replay()
             loss.recover(recover)
-            settled = settled_fleet(infra, [*burst, loss], loss.run_id, reassigned=late.run_id, prefixes='a', physical=witnessed)
+            settled = settled_fleet(infra, [*burst, loss], loss.run_id, recoveries=recoveries, reassigned=late.run_id, prefixes='a', physical=witnessed)
             assert evaluator_id("b") == successor
 
             settled = retire_evaluator(victim, loss)
-            assert settled == settled_fleet(infra, [*burst, loss], loss.run_id, reassigned=late.run_id, prefixes='a', physical=witnessed)
+            assert settled == settled_fleet(infra, [*burst, loss], loss.run_id, recoveries=recoveries, reassigned=late.run_id, prefixes='a', physical=witnessed)
             kube1.succeed(f"{k} scale deployment/eval-a --replicas=1")
             rollout("eval-a", 120)
 
@@ -1190,7 +1213,7 @@ in
             assert evaluator_id("a") != original and evaluator_id("b") == successor
             loss.replay()
             assert loss.wait(30) == out_a
-            assert settled == settled_fleet(infra, [*burst, loss], loss.run_id, reassigned=late.run_id, prefixes='a', physical=witnessed)
+            assert settled == settled_fleet(infra, [*burst, loss], loss.run_id, recoveries=recoveries, reassigned=late.run_id, prefixes='a', physical=witnessed)
             check_clients(survivors)
 
         with subtest("Recover a fenced build after whole-action join without claiming worker loss"):
@@ -1207,7 +1230,7 @@ in
                 timeout=timedelta(seconds=150),
             )
             assert worker_state() == {"worker-a": (uid_a, 0), "worker-b": (uid_b, 0)}
-            final = settled_fleet(infra, all_runs, loss.run_id, reassigned=late.run_id, joined=joined.run_id,
+            final = settled_fleet(infra, all_runs, loss.run_id, recoveries=recoveries, reassigned=late.run_id, joined=joined.run_id,
                                   prefixes='a', physical=witnessed)
             assert final["lanes"] == before_join_replan["lanes"] and final["children"] == before_join_replan["children"]
             assert [row for row in final["builds"] if row[0] != witnessed[joined.run_id, 0].request] == settled["builds"]

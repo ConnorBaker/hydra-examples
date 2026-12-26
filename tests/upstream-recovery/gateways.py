@@ -1,6 +1,7 @@
 # H13: embedded in the shared PostgreSQL driver, candidate only. Neither
 # gateway runs a reconciler. The driver advances the roster explicitly.
 def gateway_lookup():
+    import re
     from contextlib import closing
     from http.client import HTTPConnection
     from typing import NamedTuple

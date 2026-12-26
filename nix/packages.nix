@@ -8,6 +8,7 @@
   fixtures,
 }:
 let
+  inherit (fixtures) postgres systemd k3s;
   inherit (fixtures)
     previousTransfer
     checkpoint
@@ -23,39 +24,39 @@ in
   evaluator-upgrade = previousTransfer true false;
   evaluator-transition = previousTransfer false true;
   evaluator-transition-legacy = previousTransfer true true;
-  evaluator-accounting = import ../examples/eks-fleet/test.nix {
+  evaluator-accounting = postgres {
     inherit hydra pkgs;
     accountingProbe = true;
   };
   # Keep transient roster refusals visible even if the next
   # cycle delivers the exact ordinary request without repair.
-  evaluator-prestart = import ../examples/eks-fleet/test.nix {
+  evaluator-prestart = postgres {
     inherit hydra pkgs;
     reverse = "strict";
   };
-  evaluator-repair-only = import ../examples/eks-fleet/test.nix {
+  evaluator-repair-only = postgres {
     inherit hydra pkgs;
     reverse = "repair-only";
   };
   # Compare explicit settlement with the published opt-in,
   # from the outset or after the original delivery.
-  evaluator-auto-settle = import ../examples/eks-fleet/test.nix {
+  evaluator-auto-settle = postgres {
     inherit hydra pkgs;
     reverse = "auto-settle";
   };
-  evaluator-auto-repair = import ../examples/eks-fleet/test.nix {
+  evaluator-auto-repair = postgres {
     inherit hydra pkgs;
     reverse = "auto-repair";
   };
-  evaluator-interleaved = import ../examples/eks-fleet/test.nix {
+  evaluator-interleaved = postgres {
     inherit hydra pkgs;
     reverse = "interleaved";
   };
-  evaluator-headroom-control = import ../examples/eks-fleet/test.nix {
+  evaluator-headroom-control = postgres {
     inherit hydra pkgs;
     reverse = "headroom";
   };
-  evaluator-exhaustion = import ../examples/eks-fleet/test.nix {
+  evaluator-exhaustion = postgres {
     inherit hydra pkgs;
     reverse = "repeat";
   };
@@ -64,24 +65,24 @@ in
   checkpoint-poll-registration = checkpointPoll "registration";
   checkpoint-poll-report = checkpointPoll "report";
   checkpoint-poll-unavailable = checkpointPoll "unavailable";
-  historical-reads = import ../examples/eks-fleet/test.nix {
+  historical-reads = postgres {
     inherit hydra pkgs;
     load = true;
     historicalReads = true;
   };
-  parallel-transfer = import ../examples/eks-fleet/test.nix {
+  parallel-transfer = postgres {
     inherit hydra pkgs;
     parallelJournal = "match";
   };
-  parallel-mismatch = import ../examples/eks-fleet/test.nix {
+  parallel-mismatch = postgres {
     inherit hydra pkgs;
     parallelJournal = "mismatch";
   };
-  parallel-unmatched = import ../examples/eks-fleet/test.nix {
+  parallel-unmatched = postgres {
     inherit hydra pkgs;
     parallelJournal = "unmatched";
   };
-  parallel-conflict = import ../examples/eks-fleet/test.nix {
+  parallel-conflict = postgres {
     inherit hydra pkgs;
     parallelJournal = "conflict";
   };
@@ -141,37 +142,37 @@ in
   };
   scheduler-profile-cli =
     (import ../tests/fleet/scheduler-timing.nix { inherit hydra pkgs; }).typecheck;
-  scheduler-stop = import ../examples/eks-fleet/test.nix {
+  scheduler-stop = postgres {
     inherit hydra pkgs;
     shutdownProbe = true;
   };
-  charged-stop = import ../examples/eks-fleet/test.nix {
+  charged-stop = postgres {
     inherit hydra pkgs;
     chargedStop = true;
   };
   # Twelve VMs; real application work during writer promotion.
-  systemd-fleet-patroni = import ../tests/systemd-fleet {
+  systemd-fleet-patroni = systemd {
     inherit hydra pkgs;
     patroni = true;
   };
   # Independent install: move the crashes to delivery, placement,
   # publication backpressure and a nonterminal evaluator report.
-  systemd-fleet-patroni-boundaries = import ../tests/systemd-fleet {
+  systemd-fleet-patroni-boundaries = systemd {
     inherit hydra pkgs;
     patroni = true;
     boundaries = true;
   };
   # Repeat the full systemd drill losing the other controller.
-  systemd-fleet-peer-loss = import ../tests/systemd-fleet {
+  systemd-fleet-peer-loss = systemd {
     inherit hydra pkgs;
     losePeer = true;
   };
-  systemd-fleet-capacity = import ../tests/systemd-fleet {
+  systemd-fleet-capacity = systemd {
     inherit hydra pkgs;
     capacity = true;
   };
   # Two live K3s service nodes plus PostgreSQL. No builders.
-  eks-fleet-k3s-controls = import ../examples/eks-fleet/k3s-test.nix {
+  eks-fleet-k3s-controls = k3s {
     inherit hydra nixpkgs pkgs;
     inherit (appsPkg) deployEksFleet;
     elastic = true;
@@ -183,7 +184,7 @@ in
     eksFleetWorkerImage = config.packages.eks-fleet-worker-image;
   };
   # Eleven VMs; opt-in rather than part of every flake check.
-  eks-fleet-k3s-load = import ../examples/eks-fleet/k3s-test.nix {
+  eks-fleet-k3s-load = k3s {
     inherit hydra nixpkgs pkgs;
     inherit (appsPkg) deployEksFleet;
     load = true;
