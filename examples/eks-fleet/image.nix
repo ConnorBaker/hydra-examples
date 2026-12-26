@@ -79,6 +79,7 @@ let
       readonly COREUTILS_IN=${lib.escapeShellArg (builtins.unsafeDiscardStringContext (toString pkgs.coreutils))}
       readonly -a JOBS=(${lib.escapeShellArgs jobs})
       readonly EVALUATION_ARGS=${lib.escapeShellArg (builtins.toJSON (import ../../modules/hydra/demo.nix).evaluationArgs)}
+      readonly ROSTER_PLAN=${lib.escapeShellArg (builtins.toJSON (lib.importJSON ../../modules/hydra/roster-plan.json))}
       readonly STAGING_NGINX=${lib.escapeShellArg "${stagingNginx}"}
       readonly OBSERVE=${lib.escapeShellArg "${../../modules/hydra/observe.sh}"}
     ''

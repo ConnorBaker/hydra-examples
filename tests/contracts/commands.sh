@@ -24,6 +24,7 @@ hydra-managed-warm-setup-postgres() {
 hydra-evaluation-reconciler-postgres() {
   [[ $# == 2 ]] || return 1
   record "$1" "$2"
+  if [[ -e interrupt && $1 == --install-managed-successor-selection ]]; then return 42; fi
 }
 psql() {
   [[ $PGOPTIONS == *default_transaction_read_only=on* ]] || return 1

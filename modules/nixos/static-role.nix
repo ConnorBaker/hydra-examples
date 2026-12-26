@@ -140,6 +140,7 @@ let
       password = "@PASSWORD@";
     };
   }
+  // lib.optionalAttrs control { rosterPlan = lib.importJSON ../hydra/roster-plan.json; }
   // lib.optionalAttrs worker { replicas = lib.length staging.hosts; };
   planLib = import ./static-plan.nix (settings // { inherit lib; });
   installer = pkgs.writeShellApplication {

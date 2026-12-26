@@ -293,15 +293,22 @@ def roster(spec):
     if not done.exists():
         require(not (STATE / 'armed').exists(), 'do not reinstall the roster on an active controller')
         systemctl('start', 'hydra-fleet-config.service')
-        for lane in ('a', 'b'):
-            full = decode(files[f'reconcile-{lane}.json'])
-            successor = {k: v for k, v in full.items() if k != 'managedSuccessorPolicy'}
-            for action, cfg in [('managed-successors', successor),
-                                ('managed-successor-selection', successor), ('roster', full)]:
+        roster_plan = spec['rosterPlan']
+        lanes, steps = roster_plan['lanes'], roster_plan['steps']
+        require(isinstance(lanes, list) and lanes and isinstance(steps, list) and steps, 'invalid roster plan')
+        for step in steps:
+            require(isinstance(step['flag'], str) and step['flag'].startswith('--install-')
+                    and isinstance(step['omit'], list) and all(isinstance(k, str) for k in step['omit']),
+                    'invalid roster step')
+        configs = {lane: decode(files[f'reconcile-{lane}.json']) for lane in lanes}
+        require(all(isinstance(cfg, dict) for cfg in configs.values()), 'invalid roster configuration')
+        for lane in lanes:
+            for step in steps:
+                cfg = {k: v for k, v in configs[lane].items() if k not in step['omit']}
                 with tempfile.NamedTemporaryFile(dir=RUN) as f:
                     f.write(canonical(cfg))
                     f.flush()
-                    subprocess.run(['hydra-evaluation-reconciler-postgres', f'--install-{action}', f.name],
+                    subprocess.run(['hydra-evaluation-reconciler-postgres', step['flag'], f.name],
                                    stdout=subprocess.DEVNULL, check=True)
     checkpoint(done, receipt)
     print(data['record.json'].decode())

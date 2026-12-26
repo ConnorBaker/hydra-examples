@@ -21,6 +21,8 @@ The two demo jobsets can produce the same outputs on many runs. Six receipts may
 
 The [EKS adapter](../examples/eks-fleet/config.nix) and [grouped EC2 inventory](../modules/ec2/inventory.nix) both import [the same fleet model](../modules/hydra/default.nix). It defines placement, evaluation routing, setup and attachment, worker and recovery configuration and [installation checks](../modules/hydra/installation.nix). For example, the model selects the fields that bind B to A. The [EKS bootstrap helper](../examples/eks-fleet/entrypoint.sh) resolves those paths against A's actual receipt because it doesn't exist at Nix evaluation time.
 
+Both transports execute the same [ordered roster plan](../modules/hydra/roster-plan.json). For A, then B, install the successors and selection without `managedSuccessorPolicy`, then install the full roster with that policy. Only the image and the NixOS controller installer need this plan. It is not a new operator input or part of the history fingerprint. A failed call stops the sequence; the [contract test](../tests/contracts/actions.py) checks that neither transport records completion after losing a selection reply.
+
 The adapters still have different jobs. EKS maps slots to Kubernetes services and Deployment UIDs; EC2 binds them to hosts and systemd invocations. EKS provisions both jobsets in one helper before checking the full installation. [NixOS](../modules/nixos/static-plan.nix) also checks the first setup against live state before attaching B. Sharing the configuration does not imply identical recovery procedures.
 
 ## Where the state lives

@@ -45,6 +45,8 @@ def ec2_commands(install_role, case, shared):
     def reconciler(argv, *, stdout, check):
         assert len(argv) == 3 and argv[0] == 'hydra-evaluation-reconciler-postgres' and check
         trace.append([argv[1], json.loads(Path(argv[2]).read_text())])
+        if interrupt and argv[1] == '--install-managed-successor-selection':
+            raise subprocess.CalledProcessError(42, argv)
 
     spec = case['hosts']['control1']
     with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
@@ -74,10 +76,36 @@ def ec2_commands(install_role, case, shared):
         role.checkpoint(role.STATE / 'credentials', {'input-key': b'fixture'})
         role.checkpoint(role.STATE / 'config', {'record.json': role.canonical(saved),
                         'live.json': role.canonical(live), 'identity': spec['identity'].encode()})
+        # A valid A must not be installed before B has been parsed.
+        start = len(trace)
+        with patch.dict(case['files']['control1'], {'reconcile-b.json': None}), \
+                patch.object(sys, 'stdin', StringIO(json.dumps(live))):
+            try:
+                role.roster(spec)
+            except SystemExit as exc:
+                assert str(exc) == 'invalid roster configuration'
+            else:
+                raise AssertionError('accepted malformed B')
+        assert len(trace) == start and not (role.STATE / 'roster').exists()
+        # Losing the first selection reply must not issue the next step or
+        # checkpoint the whole plan. Exercise this separately from replay.
+        interrupt = True
+        with patch.object(sys, 'stdin', StringIO(json.dumps(live))):
+            try:
+                role.roster(spec)
+            except subprocess.CalledProcessError as exc:
+                assert exc.returncode == 42
+            else:
+                raise AssertionError('interrupted EC2 roster reported success')
+        assert not (role.STATE / 'roster').exists()
+        partial = trace[start:]
+        del trace[start:]
+        interrupt = False
         # A second call with the original checkpoint must not do DDL again.
         for _ in range(2):
             with patch.object(sys, 'stdin', StringIO(json.dumps(live))):
                 role.roster(spec)
+        assert len(partial) == 2 and trace[start:start + 2] == partial
     return trace
 
 
@@ -115,8 +143,27 @@ def eks_commands(entry, case, shared):
         payload = (json.dumps(configs, sort_keys=True, separators=(',', ':')) + '\n').encode()
         digest = sha256(payload).hexdigest()
         run('install-rosters', digest, payload=payload[:-1], refused=True)
+        log.unlink()
+        run('install-rosters', digest, payload=payload, refused=True)
+        assert not log.exists()
+        log.touch()
+        for invalid in (payload + payload, json.dumps(dict(configs, b=None)).encode()):
+            run('install-rosters', sha256(invalid).hexdigest(), payload=invalid, refused=True)
         assert not log.read_bytes()
+        before = trace.read_bytes()
+        flag = directory / 'interrupt'
+        flag.touch()
+        result = subprocess.run(['bash', wrapper, entry, 'install-rosters', digest], cwd=tmp,
+                                input=payload, capture_output=True, timeout=10)
+        assert result.returncode == 42 and not result.stdout and not log.read_bytes()
+        partial = trace.read_bytes()[len(before):].splitlines()
+        assert len(partial) == 2
+        # Independent clean run for the full trace; this is not authorization
+        # for an operator to retry a Kubernetes Job with an uncertain outcome.
+        flag.unlink()
+        trace.write_bytes(before)
         run('install-rosters', digest, payload=payload)
+        assert trace.read_bytes()[len(before):].splitlines()[:2] == partial
         scopes = b'[{"lane":"a","scope":"aa"},{"lane":"b","scope":"bb"}]\n'
         assert log.read_text() == digest + ':' + sha256(scopes).hexdigest()
         return [json.loads(line) for line in trace.read_text().splitlines()]

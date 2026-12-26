@@ -87,12 +87,30 @@ case "${1:-}" in
     # a read-only termination log *before* invoking any reconciler.
     input=$(sha256sum < "$work/input.json" | cut -d ' ' -f1)
     [[ $input == "$2" && -w /dev/termination-log ]]
-    for lane in a b; do
-      jq --arg l "$lane" '.[$l] | del(.managedSuccessorPolicy)' "$work/input.json" > "$work/succ-$lane.json"
-      hydra-evaluation-reconciler-postgres --install-managed-successors "$work/succ-$lane.json"
-      hydra-evaluation-reconciler-postgres --install-managed-successor-selection "$work/succ-$lane.json"
-      jq --arg l "$lane" '.[$l]' "$work/input.json" > "$work/rec-$lane.json"
-      hydra-evaluation-reconciler-postgres --install-roster "$work/rec-$lane.json"
+    # Check the lane inputs and jq's exit status before issuing any DDL.
+    # Only plan metadata goes through Bash; leave the reconciler's stdin at EOF.
+    rows=$(jq -ers --argjson plan "$ROSTER_PLAN" '
+      if length != 1 or (.[0] | type) != "object" then error("Expected one roster request") else .[0] end |
+      if ($plan.lanes | type) != "array" or ($plan.steps | type) != "array"
+      then error("Invalid roster plan") else . end |
+      $plan.lanes[] as $lane |
+      if (.[$lane] | type) != "object" then error("Missing roster configuration") else $plan.steps[] end |
+      if (.flag | startswith("--install-")) and (.omit | type == "array" and all(.[]; type == "string"))
+      then ([$lane, .flag] | @tsv) + "\t" + (.omit | tojson)
+      else error("Invalid roster step") end' "$work/input.json")
+    mapfile -t actions <<< "$rows"
+    rendered=
+    for action in "${actions[@]}"; do
+      IFS=$'\t' read -r lane flag omit <<< "$action"
+      # Consecutive steps with the same projection share the original file.
+      if [[ $rendered != "$lane:$omit" ]]; then
+        config="$work/succ-$lane.json"
+        if [[ $omit == '[]' ]]; then config="$work/rec-$lane.json"; fi
+        jq -e --arg l "$lane" --argjson omit "$omit" \
+          '.[$l] | delpaths($omit | map([.]))' "$work/input.json" > "$config"
+        rendered="$lane:$omit"
+      fi
+      hydra-evaluation-reconciler-postgres "$flag" "$config"
     done
     scopes=$(/bin/bash "$OBSERVE" roster | sha256sum | cut -d ' ' -f1)
     printf '%s:%s' "$input" "$scopes" > /dev/termination-log

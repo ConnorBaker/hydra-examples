@@ -162,6 +162,8 @@ def hosts(files, maps):
 def verify(case, shared):
     configs, actions, identity = expected(shared)
     privileges(case)
+    for host in case['ec2']['hosts'].values():
+        check('controller-only roster', 'rosterPlan' in host, host['role'] == 'control')
     for platform in ('ec2', 'eks'):
         candidate = case[platform]
         refusals = ['group', 'history', 'wire', 'election', 'cold', 'wrongProfile', 'wrongLedger',
@@ -223,6 +225,10 @@ def mutations(original):
             trace = case[platform]['actions']
             trace[4], trace[5] = trace[5], trace[4]
 
+    def omit_from_full_roster(case):
+        for platform in ('ec2', 'eks'):
+            del case[platform]['actions'][-1][1]['managedSuccessorPolicy']
+
     def swap_journals(case):
         trace = case['ec2']['actions']
         trace[0], trace[1] = trace[1], trace[0]
@@ -242,6 +248,7 @@ def mutations(original):
     reject('action parity', swap_journals)
     reject('service privileges', lambda c: c['ec2']['hosts']['worker1'].update(pg=c['ec2']['hosts']['control1']['pg']))
     reject('action contract', reorder)
+    reject('action contract', omit_from_full_roster)
     reject('action parity', lambda c: c['ec2']['actions'][4][1].update(managedSuccessorPolicy=POLICY))
     reject('action contract', lambda c: c['eks']['actions'][3][1]['existingManaged'].update(scope='foreign'))
     reject('wire configs', lambda c: c['eks']['configs']['reconcile-b.json']['managedSuccessor'].update(authority=AUTH['a']))
