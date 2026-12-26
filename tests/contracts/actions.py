@@ -1,0 +1,122 @@
+"""Capture the wire requests issued by the two production installers."""
+from contextlib import redirect_stdout
+from hashlib import sha256
+from importlib.util import module_from_spec, spec_from_file_location
+from io import StringIO
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+def ec2_commands(install_role, case, shared):
+    """Use real journal/provision/staged/roster, replacing host and process boundaries."""
+    module = spec_from_file_location('role', install_role)
+    role = module_from_spec(module)
+    module.loader.exec_module(role)
+    saved, live = case['saved'], case['live']
+    authorities = {}
+    trace = []
+
+    def plan(phase, request):
+        if phase == 'files':
+            assert request == {'saved': saved, 'live': live}
+            return case['files']['control1']
+        assert phase == 'setup'
+        lane = request['lane']
+        assert request == {'lane': lane, 'authority': authorities['a' if shared else lane],
+                           'firstReceipt': None if lane == 'a' else saved['receipt_a']}
+        return case['setup'][lane]
+
+    def issue(argv):
+        if argv[0] == 'hydra-evaluator-worker':
+            assert argv[1:] == ['--provision-journal', str(role.JOURNAL)]
+            trace.append([argv[1], json.loads(role.JOURNAL.read_text())])
+            return live['lanes'][slot]['journal']['authority'].encode()
+
+        assert argv[0] == 'hydra-managed-warm-setup-postgres'
+        assert argv[1:-1] in ([], ['--attach-group'])
+        trace.append([argv[1] if len(argv) == 3 else 'setup', json.loads(Path(argv[-1]).read_text())])
+        return role.canonical(saved['receipt_b' if len(argv) == 3 else 'receipt_a'])
+
+    def reconciler(argv, *, stdout, check):
+        assert len(argv) == 3 and argv[0] == 'hydra-evaluation-reconciler-postgres' and check
+        trace.append([argv[1], json.loads(Path(argv[2]).read_text())])
+
+    spec = case['hosts']['control1']
+    with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+        role.STATE = role.RUN = Path(tmp)
+        role.plan = plan
+        role.systemctl = lambda *args: None
+        role.check_snapshot = lambda *args: None
+        role.private = lambda *args, **kwargs: None  # not a root-owned host
+        role.subprocess = SimpleNamespace(check_output=issue, run=reconciler, DEVNULL=subprocess.DEVNULL)
+        role.public_key = lambda _: saved['bindings']['keys']['staging']['control1']
+        # Each physical evaluator provisions its own journal even when both
+        # jobsets initially use A. Feed the actual replies to provision().
+        for slot, name in [('a', 'evaluator1'), ('b', 'evaluator2')]:
+            host = case['hosts'][name]
+            role.STATE = Path(tmp) / name
+            role.STATE.mkdir()
+            role.JOURNAL = role.STATE / 'journal.json'
+            role.JOURNAL.write_bytes(role.canonical(host['journal']))
+            with redirect_stdout(StringIO()) as reply:
+                role.journal(host)
+            authorities[slot] = reply.getvalue().strip()
+        assert list(authorities.values()) == saved['authorities']
+        role.STATE = Path(tmp)
+        for lane in 'ab':
+            with patch.object(sys, 'stdin', StringIO(json.dumps(authorities))):
+                role.provision(spec, lane)
+        role.checkpoint(role.STATE / 'credentials', {'input-key': b'fixture'})
+        role.checkpoint(role.STATE / 'config', {'record.json': role.canonical(saved),
+                        'live.json': role.canonical(live), 'identity': spec['identity'].encode()})
+        # A second call with the original checkpoint must not do DDL again.
+        for _ in range(2):
+            with patch.object(sys, 'stdin', StringIO(json.dumps(live))):
+                role.roster(spec)
+    return trace
+
+
+def eks_commands(entry, case, shared):
+    wrapper = Path(__file__).with_name('commands.sh')
+    with TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        (directory / 'saved').write_text(json.dumps(case['saved']))
+        trace = directory / 'trace'
+        trace.touch()
+        log = directory / 'termination-log'
+        log.touch()
+
+        def run(*args, payload, refused=False):
+            before = trace.read_bytes()
+            result = subprocess.run(['bash', wrapper, entry, *args], cwd=tmp, input=payload,
+                                    capture_output=True, timeout=10)
+            if refused:
+                assert result.returncode > 0 and not result.stdout and trace.read_bytes() == before, args
+            elif result.returncode != 0:
+                raise AssertionError((args, result.returncode, result.stderr.decode()))
+            return result.stdout
+
+        boot = case['bootstrap']
+        request = json.dumps(boot).encode()
+        if not shared:
+            run('bootstrap-fleet-shared-v1', payload=request, refused=True)
+        else:
+            split = dict(boot, setup_b=dict(boot['setup_b'], host='foreign'))
+            run('bootstrap-fleet-shared-v1', payload=json.dumps(split).encode(), refused=True)
+        action = 'bootstrap-fleet-shared-v1' if shared else 'bootstrap-fleet'
+        actual = json.loads(run(action, payload=request))
+        assert actual == {k: case['saved'][k] for k in ('authorities', 'receipt_a', 'receipt_b')}
+        configs = {l: case['configs'][f'reconcile-{l}.json'] for l in 'ab'}
+        payload = (json.dumps(configs, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        digest = sha256(payload).hexdigest()
+        run('install-rosters', digest, payload=payload[:-1], refused=True)
+        assert not log.read_bytes()
+        run('install-rosters', digest, payload=payload)
+        scopes = b'[{"lane":"a","scope":"aa"},{"lane":"b","scope":"bb"}]\n'
+        assert log.read_text() == digest + ':' + sha256(scopes).hexdigest()
+        return [json.loads(line) for line in trace.read_text().splitlines()]

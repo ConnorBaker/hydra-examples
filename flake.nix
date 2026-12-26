@@ -526,6 +526,7 @@
                 src = inputs.self.outPath;
                 targets = builtins.mapAttrs (_: builtins.attrNames) { inherit (config) apps checks packages; };
               };
+              fleet-contracts = import ./tests/contracts { inherit pkgs appsPkg; };
               input-staging = import ./tests/fleet/staging.nix { inherit hydra pkgs; };
               builder-cache = import ./modules/nixos/cache-publisher/test.nix { inherit hydra pkgs; };
               grouped-patroni = import ./tests/ec2/patroni.nix { inherit hydra pkgs; };

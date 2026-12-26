@@ -1,0 +1,40 @@
+# shellcheck shell=bash
+# Run the actual image script. Replace only its external Hydra programs and
+# the read-only scope query; no kubeconfig, PostgreSQL instance or network.
+set -euo pipefail
+record() {
+  jq -c --arg action "$1" '[$action, .]' "$2" >> trace
+}
+hydra-evaluator-worker() {
+  [[ $# == 2 && $1 == --provision-journal ]] || return 1
+  record "$1" "$2"
+  jq -er --slurpfile cfg "$2" '
+    if $cfg[0].postgresJournal.service == "journal_a" then .authorities[0] else .authorities[1] end' saved
+}
+hydra-managed-warm-setup-postgres() {
+  if [[ $# == 1 ]]; then
+    record setup "$1"
+    jq -c .receipt_a saved
+  else
+    [[ $# == 2 && $1 == --attach-group ]] || return 1
+    record "$1" "$2"
+    jq -c .receipt_b saved
+  fi
+}
+hydra-evaluation-reconciler-postgres() {
+  [[ $# == 2 ]] || return 1
+  record "$1" "$2"
+}
+psql() {
+  [[ $PGOPTIONS == *default_transaction_read_only=on* ]] || return 1
+  case "$*" in
+    *service=ledger_a*) echo '{"lane":"a","scope":"aa"}' ;;
+    *service=ledger_b*) echo '{"lane":"b","scope":"bb"}' ;;
+    *) exit 1 ;;
+  esac
+}
+export -f psql
+entry=$1
+shift
+# shellcheck source=/dev/null
+source "$entry"
