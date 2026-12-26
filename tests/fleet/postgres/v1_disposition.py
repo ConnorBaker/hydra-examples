@@ -1,18 +1,31 @@
+import json
+import subprocess
+
+from settlement import read_evidence
+
+from .fleet import Fleet
+from .history import history_state
+from .runtime import wait_for
+
+
 # Original v1 client only. A sealed evaluation without the requested job
 # cannot settle, even after its dead predecessor has been retired.
-def v1_disposition(scenario, loss, proof, frozen, advance):
+def v1_disposition(fleet: Fleet, scenario, loss, proof, frozen, advance):
+    import static_operator as op
+
+    lab = fleet.lab
     from copy import deepcopy
     expected = deepcopy(frozen)
     retire, settle = 'retire-grouped-predecessor', 'settle-grouped-successor'
     missing = 'selection ticket is required before settlement'
 
     def unchanged():
-        assert read_evidence(read_rows) == expected
-        assert not read_rows('ledger_b', 'SELECT 1 FROM hydra_resource_reserved.successor_selection')
+        assert read_evidence(lab.read_rows) == expected
+        assert not lab.read_rows('ledger_b', 'SELECT 1 FROM hydra_resource_reserved.successor_selection')
         assert not expected['builds'] and not expected['children']
 
     def call(action, *args, refuse=None):
-        reply = subprocess.run([reconciler_bin, '--' + action, str(work / 'succ-b.json'), loss.trigger_id, *args],
+        reply = subprocess.run([fleet.reconciler, '--' + action, str(lab.work / 'succ-b.json'), loss.trigger_id, *args],
                                text=True, capture_output=True, timeout=15)
         if refuse:
             assert reply.returncode == 1 and not reply.stdout and refuse in reply.stderr, reply
@@ -33,17 +46,17 @@ def v1_disposition(scenario, loss, proof, frozen, advance):
         return True
 
     def balances(count):
-        rows = {db: json.loads(read_rows(db, 'SET ROLE hydra_observer; SELECT row_to_json(b) '
+        rows = {db: json.loads(lab.read_rows(db, 'SET ROLE hydra_observer; SELECT row_to_json(b) '
                                              'FROM fleet_evidence.balances b')) for db in op.LEDGERS}
         clear = dict(unfinished=0, held=0, unpaired=0)
         assert rows == dict(ledger_a=clear, ledger_b=dict(clear, unfinished=1, held=count), managed=clear), rows
         return rows
 
     def retirements():
-        return read_rows('ledger_b', '''SELECT request_id,generation,predecessor,successor,mode,convert_from(evidence,'UTF8')
+        return lab.read_rows('ledger_b', '''SELECT request_id,generation,predecessor,successor,mode,convert_from(evidence,'UTF8')
                                        FROM hydra_resource_reserved.predecessor_retirements''').splitlines()
 
-    live = observe()
+    live = lab.observe()
     for lane in 'ab':
         policy = live['lanes'][lane]['ledger']['policy'][1]
         assert policy[0]['stream'] == policy[1][0][0]['stream'] == 'registration-v1'
@@ -79,11 +92,11 @@ def v1_disposition(scenario, loss, proof, frozen, advance):
 
     # Real packaged verifier: reject the source *before* looking for a
     # target. Missing output is not a receipt and the old slot is not free.
-    state = work / 'retiring'
-    _, checkpoint = history_state(state)
+    state = lab.work / 'retiring'
+    _, checkpoint = history_state(fleet, state)
     checkpoint()
     archive = state / 'handover.json'
-    result = subprocess.run([history_client, 'seal', archive, state, work / 'absent-target', str(gw_port)],
+    result = subprocess.run([lab.paths['history_client'], 'seal', archive, state, lab.work / 'absent-target', str(fleet.gw_port)],
                             text=True, capture_output=True, timeout=30)
     assert result.returncode == 1 and not result.stdout and not archive.exists(), result
     assert result.stderr.strip() == 'outstanding ledger obligations: ' + json.dumps(held, sort_keys=True), result.stderr

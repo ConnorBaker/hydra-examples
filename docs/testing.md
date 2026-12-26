@@ -63,7 +63,7 @@ Removed targets, changed interfaces and fixed systems fail the comparison. Added
 - `bootstrap-contract` checks the [packaged EC2 preflights and shared SQL](../tests/ec2/bootstrap_contract.py) on private PostgreSQL 18. A separate session observes lock ownership through creation and release at reconnect. Test each reserved name in isolation, verify the seven owners and effective privileges, and repeat the shared installation. The single-jobset managed EC2 SQL remains separate.
 - `distributed-ec2` and `lambda-trigger`: [HTTP framing, canary, queue replay, power and installer controls](../tests/ec2/test_distributed.py), [real spare child processes with controlled observations](../tests/ec2/test_service_pool.py) and [batch handling](../examples/managed-ec2/lambda/test_trigger.py). `static-checkpoints` and `static-operator` cover interrupted provisioning and missing, incompatible or regressed evidence. `capacity-election` uses separate PostgreSQL sessions, privileges, owner loss, stale versions, rollback and heartbeat checks.
 - `eks-fleet-config` checks the rendered legacy and fresh fleets, resource budgets and invalid rosters. `eks-fleet-credentials` exercises actual bootstrap SQL over TLS/SCRAM, login repair and private service files. The operator tests with simulated OpenTofu and cluster replies check immutable keys, UIDs and refused submissions; they aren't a hosted install.
-- `ec2-termination` uses [botocore stubs](../tests/ec2/test_termination.py). `ec2-lifecycle` is an [in-memory model](../tests/ec2/test_lifecycle.py), not an ASG. `ec2-actuator` feeds [real queue projections](../tests/fleet/queue_snapshot.py) into a [separate PostgreSQL election lab](../tests/ec2/elected.py). The provider is [simulated](../tests/ec2/simulated_provider.py). Require a version and owner check, a durable named intent, unchanged survivors across groups, and positive termination, not group absence. Check delayed arrival, takeover and lost replies. A model ticket is not an AWS idempotency key.
+- `ec2-termination` uses [botocore stubs](../tests/ec2/test_termination.py). `ec2-lifecycle` is an [in-memory model](../tests/ec2/test_lifecycle.py), not an ASG. `ec2-actuator` feeds [real queue projections](../tests/fleet/postgres/queue_snapshot.py) into a [separate PostgreSQL election lab](../tests/ec2/elected.py). The provider is [simulated](../tests/ec2/simulated_provider.py). Require a version and owner check, a durable named intent, unchanged survivors across groups, and positive termination, not group absence. Check delayed arrival, takeover and lost replies. A model ticket is not an AWS idempotency key.
 
 ## PostgreSQL and protocol checks
 
@@ -79,12 +79,12 @@ nix build --no-link -L --max-jobs 1 --cores 1 \
 
 | Question | What to require |
 | --- | --- |
-| Does installation correspond to live state? | [PostgreSQL fixture](../examples/eks-fleet/test.nix): setup, attach, ordered roster and successor policies, private TLS logins, gateway, scheduling and issuer authentication. A rescued assignment reaches `missing successful grouped realization receipt` because there's no execution here. The load variant has ten requests, eight slots and a simulated Kubernetes API. |
-| Can unrelated jobsets share listeners? | [Shared evaluation](../tests/fleet/shared_evaluation.py): two source profiles, one primary, recovery through the same second journal after a replayable prefix, both transfers authenticated, original charges explicitly retired, fresh work on the returning primary and exact replay. Include uneven demand: the **separate-limits control** on the pin must queue A's fifth request while B can start. |
-| What happens without a replayable prefix? | [Outage safety](../tests/fleet/outage.py): compare absence before Start, death after selection and death after Begin but before the first report. Preserve registrations and child identity, original attempts and any unresolved charges. A passing containment test **does not** mean terminal progress. [Historical reads](../tests/fleet/historical.py) compare pending and terminal states while journals disappear and return. |
-| Can a different registration stream take over? | [Transition](../tests/fleet/transition.py): each incompatible v2 visit to v1 must return `P0001: missing bound scheduler roster`, once per lane, with old evidence and cursors unchanged. Original clients then finish release and delivery checks. Neither a timeout nor unexpected acceptance passes. `registration-guard` and `descriptor-wire` also check bindings and the Boolean `requiresAuthority`. For archive checks use the [history test commands](history-upgrade.md#reproduce-the-local-check). |
-| Can a claimant race retirement? | [Entry](../tests/fleet/entry.py) and [fallback](../tests/fleet/fallback.py): another transaction claims or occupies the replacement after preflight. The writer must preserve a live launch; with replacement required it must leave an unused grant intact if no replacement fits. Only a separate controlled journal fence permits the claimed-loss case. |
-| Can the roster grow? | [Expansion](../tests/fleet/migration.py): four to eight placements on a **predeclared** resource set. Require old children and held operations intact, one-shot and continuous revisits still transferring, both layout variants and retry controls. `roster-expansion` isn't authorization to resize a deployed root. |
+| Does installation correspond to live state? | [PostgreSQL fixture](../tests/fleet/postgres): setup, attach, ordered roster and successor policies, private TLS logins, gateway, scheduling and issuer authentication. A rescued assignment reaches `missing successful grouped realization receipt` because there's no execution here. The load variant has ten requests, eight slots and a simulated Kubernetes API. |
+| Can unrelated jobsets share listeners? | [Shared evaluation](../tests/fleet/postgres/shared_evaluation.py): two source profiles, one primary, recovery through the same second journal after a replayable prefix, both transfers authenticated, original charges explicitly retired, fresh work on the returning primary and exact replay. Include uneven demand: the **separate-limits control** on the pin must queue A's fifth request while B can start. |
+| What happens without a replayable prefix? | [Outage safety](../tests/fleet/postgres/outage.py): compare absence before Start, death after selection and death after Begin but before the first report. Preserve registrations and child identity, original attempts and any unresolved charges. A passing containment test **does not** mean terminal progress. [Historical reads](../tests/fleet/postgres/historical.py) compare pending and terminal states while journals disappear and return. |
+| Can a different registration stream take over? | [Transition](../tests/fleet/postgres/transition.py): each incompatible v2 visit to v1 must return `P0001: missing bound scheduler roster`, once per lane, with old evidence and cursors unchanged. Original clients then finish release and delivery checks. Neither a timeout nor unexpected acceptance passes. `registration-guard` and `descriptor-wire` also check bindings and the Boolean `requiresAuthority`. For archive checks use the [history test commands](history-upgrade.md#reproduce-the-local-check). |
+| Can a claimant race retirement? | [Entry](../tests/fleet/postgres/entry.py) and [fallback](../tests/fleet/postgres/fallback.py): another transaction claims or occupies the replacement after preflight. The writer must preserve a live launch; with replacement required it must leave an unused grant intact if no replacement fits. Only a separate controlled journal fence permits the claimed-loss case. |
+| Can the roster grow? | [Expansion](../tests/fleet/postgres/migration.py): four to eight placements on a **predeclared** resource set. Require old children and held operations intact, one-shot and continuous revisits still transferring, both layout variants and retry controls. `roster-expansion` isn't authorization to resize a deployed root. |
 
 ### Additional comparisons
 
@@ -97,11 +97,11 @@ nix build --no-link -L --max-jobs 1 .#checkpoint-{registration,report} .#checkpo
 nix build --no-link -L --max-jobs 1 .#scheduler-stop .#charged-stop .#postgres-linkage .#roster-{before-install,native-refusal}
 ```
 
-- [Evaluator release](../tests/fleet/release.py) and [headroom](../tests/fleet/exhaustion.py): reverse the source, retain previous charges, distinguish a fifth unit from retirement and require first-visit success even if older holds remain. Check late/conflicting reports. [Deterministic parallel replay](../tests/fleet/parallel_journal.py) compares the exact prefix, matching and missing selected outputs. The within-v1 [upgrade probe](../tests/fleet/upgrade.py) uses a test-only schema adapter, not an approved rollout.
-- [Checkpoint races](../tests/fleet/checkpoint.py): two reconcilers visit the same work. A failed visit can coexist with one correct transfer by the peer. Verify one child, exact cursor advancement and preserved grants. Distinguish `--poll-roster` verifying the committed child from `--visit-roster` reporting failure. A blocked verification read must retain the original failure classification.
+- [Evaluator release](../tests/fleet/release.py) and [headroom](../tests/fleet/postgres/exhaustion.py): reverse the source, retain previous charges, distinguish a fifth unit from retirement and require first-visit success even if older holds remain. Check late/conflicting reports. [Deterministic parallel replay](../tests/fleet/postgres/parallel_journal.py) compares the exact prefix, matching and missing selected outputs. The within-v1 [upgrade probe](../tests/fleet/postgres/upgrade.py) uses a test-only schema adapter, not an approved rollout.
+- [Checkpoint races](../tests/fleet/postgres/checkpoint.py): two reconcilers visit the same work. A failed visit can coexist with one correct transfer by the peer. Verify one child, exact cursor advancement and preserved grants. Distinguish `--poll-roster` verifying the committed child from `--visit-roster` reporting failure. A blocked verification read must retain the original failure classification.
 - [Scheduler shutdown](../tests/fleet/scheduler_stop.py): compare TERM to the main process versus the entire group during an idle wait and blocked SQL pass, both with and without charged work. Keep backend activity and transaction evidence. `postgres-linkage` checks runtime linkage; test TLS/SCRAM with the actual service files as well.
 
-For performance investigations use the [scheduler driver](../tests/fleet/scheduler_profile.py). Compare same-demand and variable-roster cases separately from heavy contention. Keep per-pass timings, database activity, proposal, grants and stderr. The singleton case tests protocol support, not the deployment minimum.
+For performance investigations use the [scheduler driver](../tests/fleet/postgres/scheduler_profile.py). Compare same-demand and variable-roster cases separately from heavy contention. Keep per-pass timings, database activity, proposal, grants and stderr. The singleton case tests protocol support, not the deployment minimum.
 
 ```sh
 nix build --no-link -L --max-jobs 1 --cores 1 \
@@ -196,7 +196,7 @@ Read every `BLOCKER` line and compare these invariants:
 
 ## Packaged candidate probes
 
-Unlike the Python runner, this builds the [PostgreSQL fixture](../examples/eks-fleet/test.nix). Select **one** experiment per build. Leave `sharedEvaluation = true;` in each. The `--impure` expression reads local paths; use only trusted inputs.
+Unlike the Python runner, this builds the [PostgreSQL fixture](../tests/fleet/postgres). Select **one** experiment per build. Leave `sharedEvaluation = true;` in each. The `--impure` expression reads local paths; use only trusted inputs.
 
 ```sh
 nix build --offline --builders '' --max-jobs 1 --cores 1 --no-write-lock-file \
@@ -204,7 +204,7 @@ nix build --offline --builders '' --max-jobs 1 --cores 1 --no-write-lock-file \
   let
     rev = "d51f7ce16c86fa9eaac082c60b400a27babf4ace";
     hydra = builtins.getFlake "git+file://${toString ../hydra}?rev=${rev}";
-  in assert hydra.rev == rev; import ./examples/eks-fleet/test.nix {
+  in assert hydra.rev == rev; import ./tests/fleet/postgres {
     inherit hydra;
     pkgs = hydra.inputs.nixpkgs.legacyPackages.x86_64-linux;
     sharedEvaluation = true;
@@ -221,7 +221,7 @@ Use the [packaged command](#packaged-candidate-probes) with the same revision an
 
 | Replacement | What it exercises |
 | --- | --- |
-| Delete the line | [Separate limits](../tests/fleet/shared_evaluation.py): four units per ledger. A's fifth waits, B starts, then all six deliver and replay. |
+| Delete the line | [Separate limits](../tests/fleet/postgres/shared_evaluation.py): four units per ledger. A's fifth waits, B starts, then all six deliver and replay. |
 | `budgetTrial = "hosts";` | Elected reconciliation without cold reservation. |
 | `budgetTrial = "pods";` | Cold reservation with election. |
 

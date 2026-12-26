@@ -1,11 +1,20 @@
-# Embedded only in the eight-slot PostgreSQL check. No Hydra writer is
+import json
+import os
+from pathlib import Path
+
+from settlement import _BUILDS, _CHILDREN
+
+from .runtime import Lab
+
+
+# Eight-slot PostgreSQL check. No Hydra writer is
 # scheduling between visits. Registrations can predate reservation.
-def submitted():
-    children = [json.loads(line) for line in read_rows('managed', _CHILDREN).splitlines()]
+def submitted(lab: Lab):
+    children = [json.loads(line) for line in lab.read_rows('managed', _CHILDREN).splitlines()]
     requests = {r[0] for r in children}
     assert len(children) == len(requests) == 10 and len({r[1] for r in children}) == 10
     reserved, grants = set(), {}
-    for line in read_rows('managed', _BUILDS).splitlines():
+    for line in lab.read_rows('managed', _BUILDS).splitlines():
         row = json.loads(line)
         request, generation, state, winner, operation, assignment, charged, claimant = row[:8]
         assert request in requests - reserved and (generation, state) == (0, 'pending')
@@ -22,14 +31,14 @@ def submitted():
     return children, reserved, grants
 
 
-def save_placements(samples):
+def save_placements(lab: Lab, samples):
     # No reassignment or settlement is allowed here. Compare actual request
     # bindings, not just occupancy or the unordered set of active operations.
     assert len(samples) == 5 and not samples[0][2]
     for (old, reserved, held), (after, retained, current) in zip(samples, samples[1:]):
         assert old == after and reserved <= retained and held.items() <= current.items()
     partial = next(g for _, _, g in samples if 0 < len(g) < 8)
-    assert len(samples[-1][2]) == 8 and samples[-1] == samples[-2] == submitted()
+    assert len(samples[-1][2]) == 8 and samples[-1] == samples[-2] == submitted(lab)
 
     def project(grants):
         return dict(waiting=10 - len(grants), held=sorted(v[2:] for v in grants.values()),

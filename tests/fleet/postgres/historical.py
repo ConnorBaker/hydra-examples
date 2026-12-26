@@ -1,12 +1,27 @@
+import json
+import socket
+import time
+from urllib.request import Request, urlopen
+
+from runner import SELECTION, DemoRun
+from settlement import exact_evaluations, read_evidence
+
+from .evaluation import require_fresh_evaluation
+from .fleet import Fleet, Services
+from .runtime import free_port, run, wait_for
+
+
 # H2: read the original run, never .latest, over the real HTTP boundary
 # while both lanes advance. The fixture producer only writes test reports;
 # no builder or Kubernetes access. No HTTP error retries in this probe.
-def historical_reads(gateway, transfer):
-    from concurrent.futures import ThreadPoolExecutor
-    from urllib.error import HTTPError
+def historical_reads(fleet: Fleet, services: Services, gateway, transfer):
+    install = fleet.install
+    lab = fleet.lab
     from collections import Counter
+    from concurrent.futures import ThreadPoolExecutor
     from copy import copy
     from threading import Barrier, Event, Lock
+    from urllib.error import HTTPError
 
     observed = {}
     guard = Lock()
@@ -14,8 +29,7 @@ def historical_reads(gateway, transfer):
     # Real independent gateway processes, same immutable portfolio. Do not
     # discover a new epoch, submit or use .latest to switch a reader.
     peer_port = free_port()
-    peer_proc = subprocess.Popen([gateway_bin, str(cfg_files['gateway.json']), str(peer_port)])
-    procs.append(peer_proc)
+    peer_proc = lab.spawn([lab.paths['gateway'], str(fleet.cfg_files['gateway.json']), str(peer_port)])
 
     def peer(path, payload):
         data = None if payload is None else json.dumps(payload).encode()
@@ -83,12 +97,12 @@ def historical_reads(gateway, transfer):
         # further roster visit has accounted for those reports. Compare them
         # with the first pair's terminal ledger entries. No build has run.
         def sealed():
-            return all(read_rows(f'journal_{r.lane}', f"""SELECT count(*) FROM hydra_evaluation_journal.attempts
+            return all(lab.read_rows(f'journal_{r.lane}', f"""SELECT count(*) FROM hydra_evaluation_journal.attempts
                        WHERE invocation={r.run_id} AND number=0 AND outcome IS NOT NULL""").strip() == '1'
                        for r in accepted)
 
         wait_for(sealed, 'second pair did not seal before outage')
-        frozen = read_evidence(read_rows)
+        frozen = read_evidence(lab.read_rows)
         assert len(frozen['children']) == len(accepted) == 4
         for lane in 'ab':
             runs = [r.run_id for r in accepted if r.lane == lane]
@@ -103,18 +117,17 @@ def historical_reads(gateway, transfer):
                 source = None if online else 'settled' if settled else 'unsettled'
                 for reader in (job, on_peer(job)):
                     sample(reader, f'live journals: {live}', online or settled, offline=source)
-            assert read_evidence(read_rows) == frozen, 'GET or restart changed journal, delivery, grant or accounting'
+            assert read_evidence(lab.read_rows) == frozen, 'GET or restart changed journal, delivery, grant or accounting'
 
         check('ab')
-        for listener in (eval_a_proc, eval_b_proc):
+        for listener in (services.eval_a, services.eval_b):
             assert listener.poll() is None
             listener.terminate()
             listener.wait(timeout=10)
         check('')
-        for i, port in enumerate(eval_ports):
-            listener = subprocess.Popen([evaluator_bin, '--serve-postgres', str(eval_cfg_paths[i]), f'127.0.0.1:{port}'],
-                                        env=env, process_group=0)
-            procs.append(listener)
+        for i, port in enumerate(install.eval_ports):
+            listener = lab.spawn([lab.paths['evaluator'], '--serve-postgres', str(install.eval_cfg_paths[i]), f'127.0.0.1:{port}'],
+                                        env=lab.evaluator_env)
 
             def listening():
                 assert listener.poll() is None
@@ -165,7 +178,7 @@ def historical_reads(gateway, transfer):
             pair = []
             for lane in 'ab':
                 trigger = f'read-{lane}-{round_no}'
-                (work / f'{lane}.nix').write_text(trigger)
+                (lab.work / f'{lane}.nix').write_text(trigger)
                 r = DemoRun(gateway, lane, trigger, force=True)
                 assert r.run_id == (1 if lane == 'a' else 1001) + round_no
                 pair.append(r)
@@ -189,19 +202,19 @@ def historical_reads(gateway, transfer):
             for r in pair:
                 for reader in (r, on_peer(r)):
                     assert sample(reader, 'selected', False)[2] == ('pending', 1)
-                (work / f'{r.lane}.nix.done').touch()
+                (lab.work / f'{r.lane}.nix.done').touch()
             if round_no == 1:
                 journal_outage()
-            compare(pool, reads, 32, lambda: both_lanes(require_fresh_evaluation), f'seal {round_no}')
+            compare(pool, reads, 32, lambda: both_lanes(lambda job: require_fresh_evaluation(fleet, job)), f'seal {round_no}')
             for r in pair:
-                (work / f'{r.lane}.nix.done').unlink()
+                (lab.work / f'{r.lane}.nix.done').unlink()
             for r in accepted:
                 sample(r, 'quiescent', True)
                 sample(on_peer(r), 'quiescent', True)
-        schedule = [scheduler_bin, 'schedule-managed-warm-shared-group', str(cfg_files['shared-schedule.json']), '--once']
+        schedule = [fleet.scheduler, 'schedule-managed-warm-shared-group', str(fleet.cfg_files['shared-schedule.json']), '--once']
         compare(pool, [accepted[::2], accepted[1::2]], 42,
                 lambda: [run(schedule) for _ in range(3)], 'placements', True)
-    settled = read_evidence(read_rows)
+    settled = read_evidence(lab.read_rows)
     expected = {r.run_id: (r.lane, r.trigger_id) for r in accepted}
     selected, holds = exact_evaluations(settled, expected, None, prefixes='ab', prefix='prefix')
     assert not holds and len(selected) == 10
@@ -211,20 +224,20 @@ def historical_reads(gateway, transfer):
     for r in accepted:
         r.replay()
         sample(r, 'replayed', True)
-    assert read_evidence(read_rows) == settled
+    assert read_evidence(lab.read_rows) == settled
     # Terminate the accepting process between requests. Read through the
     # survivor BEFORE submitting any replay, then verify both ledgers again.
-    assert gw_proc.poll() is None and peer_proc.poll() is None
-    gw_proc.kill()
-    assert gw_proc.wait(timeout=10) == -9
+    assert services.gateway.poll() is None and peer_proc.poll() is None
+    services.gateway.kill()
+    assert services.gateway.wait(timeout=10) == -9
     for r in accepted:
         sample(on_peer(r), 'primary down', True)
-    assert read_evidence(read_rows) == settled
+    assert read_evidence(lab.read_rows) == settled
     for r in accepted:
         other = on_peer(r)
         other.replay()
         sample(other, 'peer replay', True)
-    assert read_evidence(read_rows) == settled
+    assert read_evidence(lab.read_rows) == settled
     # Include every transient path sampled during writes, not just the
     # final reply or the human-readable derivation name.
     assert observed == {(reader, rid): {drv} for reader in (gateway, peer) for rid, drv in selected.items()}

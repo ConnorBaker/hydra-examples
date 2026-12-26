@@ -1,12 +1,32 @@
+import json
+import subprocess
+
+from rescue import rescue_source
+from runner import DemoRun
+from settlement import (
+    exact_authorization,
+    exact_evaluations,
+    exact_producer,
+    read_evidence,
+)
+
+from .evaluator_retirement import retire_evaluation, terminate_evaluator
+from .fleet import Fleet, Services
+from .runtime import run, wait_for
+from .v1_disposition import v1_disposition
+
+
 # Independent, fresh held-prefix fixtures. Real two-worker Iets and
 # journals. No .drv writes or build claims here: see the VM for that gate.
-def parallel_transfer(request, scenario):
+def parallel_transfer(fleet: Fleet, services: Services, request, scenario):
+    install = fleet.install
+    lab = fleet.lab
     assert scenario in ('match', 'mismatch', 'unmatched', 'conflict')
     changed = scenario in ('mismatch', 'conflict')
     absent = scenario in ('unmatched', 'conflict')
-    src = work / 'b.nix'
-    slow = work / 'slow'
-    selected = work / 'common.nix'
+    src = lab.work / 'b.nix'
+    slow = lab.work / 'slow'
+    selected = lab.work / 'common.nix'
     selected.write_text('{ ci.job = derivation { name = "parallel-selected"; system = "x86_64-linux"; '
                         'builder = "/bin/sh"; args = ["-c" "true"]; }; }')
     same = rescue_source(selected).replace('/tmp/slow-eval-a', str(slow))
@@ -19,7 +39,7 @@ def parallel_transfer(request, scenario):
     # Evaluate the control before triggering a producer. Both jobs must
     # be present in order and contain no volatile stats on either path.
     def run_iets():
-        raw = run([producer_bin, 'eval-jobs', *sources['b']['evaluationArgs'], str(src)])
+        raw = run([lab.paths['producer'], 'eval-jobs', *install.sources['b']['evaluationArgs'], str(src)])
         rows = raw.splitlines(keepends=True)
         assert [json.loads(row)['attrPath'] for row in rows] == [['ci', 'a_prefix'], ['ci', final]]
         assert all('stats' not in json.loads(row) for row in rows)
@@ -29,19 +49,19 @@ def parallel_transfer(request, scenario):
     slow.touch()
     loss = DemoRun(request, 'b', 'parallel-loss', force=True)
     assert loss.run_id == 1001
-    roster = [reconciler_bin, '--visit-roster', str(cfg_files['reconcile-b.json'])]
+    roster = [fleet.reconciler, '--visit-roster', str(fleet.cfg_files['reconcile-b.json'])]
 
     def started():
         run(roster)
-        return read_rows('ledger_b', '''SELECT frontier,total FROM hydra_resource_reserved.report_cursor
+        return lab.read_rows('ledger_b', '''SELECT frontier,total FROM hydra_resource_reserved.report_cursor
           WHERE request_id=1001''').strip() == '1|'
 
     wait_for(started, 'parallel first report did not commit while second job pending')
-    initial = read_evidence(read_rows)
+    initial = read_evidence(lab.read_rows)
     [first] = initial['lanes']['b']['attempts']
     assert first[3:6] == [1, None, control[:1]] and not initial['children']
     assert not initial['builds'] and not initial['lanes']['a']['attempts']
-    death = terminate_evaluator(eval_b_proc, 'b', loss.run_id)
+    death = terminate_evaluator(fleet, services.eval_b, 'b', loss.run_id)
     slow.unlink()
     if changed:
         src.write_text(same.replace('hydra-fleet-a-prefix', 'changed-first-report'))
@@ -57,13 +77,13 @@ def parallel_transfer(request, scenario):
             reason = 'invalid successor prefix' if changed else 'missing selected output'
             assert reply.returncode == 1 and 'visit failed (advanced): ' + reason in reply.stderr, (
                 reply.returncode, reply.stderr[-350:])
-            return read_rows('journal_a', 'SELECT next_ordinal FROM hydra_evaluation_journal.attempts '
+            return lab.read_rows('journal_a', 'SELECT next_ordinal FROM hydra_evaluation_journal.attempts '
                              'WHERE invocation=1001 AND number=1 AND outcome IS NOT NULL').strip() == '2'
-        return bool(read_rows('ledger_b', 'SELECT child FROM hydra_resource_reserved.successor_delivery').strip())
+        return bool(lab.read_rows('ledger_b', 'SELECT child FROM hydra_resource_reserved.successor_delivery').strip())
 
     wait_for(advance, 'parallel successor neither delivered nor explicitly rejected', seconds=45)
     loss.replay()
-    snapshot = read_evidence(read_rows)
+    snapshot = read_evidence(lab.read_rows)
     assert snapshot['lanes']['b']['attempts'] == [first]
     [other] = snapshot['lanes']['a']['attempts']
     assert other[:2] == [1001, 1] and other[5] == repeat
@@ -84,30 +104,30 @@ def parallel_transfer(request, scenario):
         assert frozen == [[0, bytes.fromhex(control[0][1]).decode()]], ('frozen', str(frozen)[:78])
         exact_authorization(dict(binding, policy=policy, trigger=trigger, descriptors=descriptors), registered, frozen)
         assert original[-1] == [[0, ['ci', 'a_prefix'], control[0][1]]] and not replacement[-1]
-        assert not read_rows('ledger_b', 'SELECT 1 FROM hydra_resource_reserved.successor_selection')
+        assert not lab.read_rows('ledger_b', 'SELECT 1 FROM hydra_resource_reserved.successor_selection')
         holds = [(r[2], r[4], r[6]) for r in snapshot['lanes']['b']['ledger']]
         assert holds == [('pending', 3, True), ('pending', 4, True)], holds
         for _ in range(2):
-            assert advance() and read_evidence(read_rows) == snapshot
-        if old_stream:
+            assert advance() and read_evidence(lab.read_rows) == snapshot
+        if lab.options.old_stream:
             assert absent and death[:3] == ('b', 1001, 3)
-            return v1_disposition(scenario, loss, death[3], snapshot, advance)
+            return v1_disposition(fleet, scenario, loss, death[3], snapshot, advance)
         # Isolate the polling option after rejection. It must not turn a
         # missing selection into a ticket or infer that the original died.
-        extra = work / 'auto-settle-b.json'
-        cfg = json.loads(cfg_files['reconcile-b.json'].read_text())
+        extra = lab.work / 'auto-settle-b.json'
+        cfg = json.loads(fleet.cfg_files['reconcile-b.json'].read_text())
         policy = cfg['managedSuccessorPolicy']
         assert policy == dict(repair=True, autoSelect=True, autoSettle=False)
         policy['autoSettle'] = True
         extra.write_text(json.dumps(cfg))
         for _ in range(2):
-            check = subprocess.run([reconciler_bin, '--visit-roster', str(extra)],
+            check = subprocess.run([fleet.reconciler, '--visit-roster', str(extra)],
                                    text=True, capture_output=True, timeout=20)
             reason = 'invalid successor prefix' if changed else 'missing selected output'
             assert check.returncode == 1 and 'visit failed (advanced): ' + reason in check.stderr, (
                 scenario, check.returncode, check.stderr[-350:])
-            assert read_evidence(read_rows) == snapshot, 'opt-in changed a rejected selection'
-            assert not read_rows('ledger_b', 'SELECT 1 FROM hydra_resource_reserved.predecessor_retirements')
+            assert read_evidence(lab.read_rows) == snapshot, 'opt-in changed a rejected selection'
+            assert not lab.read_rows('ledger_b', 'SELECT 1 FROM hydra_resource_reserved.predecessor_retirements')
         print('H8:', scenario, 'two opt-in visits refused selection; no ticket or release', flush=True)
         if absent:
             # A failed run may release capacity even after refused selection.
@@ -117,9 +137,9 @@ def parallel_transfer(request, scenario):
             state = loss.read()
             assert (state['status'], state['evaluation']['status'], state['builds']) == ('pending', 'succeeded', [])
             print('H8: unmatched, completed, no child. Pre-settlement:', holds, flush=True)
-            settled = retire_evaluation('b', 1001, loss.trigger_id, death, no_job=True)
+            settled = retire_evaluation(fleet, 'b', 1001, loss.trigger_id, death, no_job=True)
             assert not settled['builds'] and not settled['children']
-            assert not read_rows('ledger_b', 'SELECT 1 FROM hydra_resource_reserved.successor_selection')
+            assert not lab.read_rows('ledger_b', 'SELECT 1 FROM hydra_resource_reserved.successor_selection')
             assert settled['lanes']['b']['attempts'] == [first] and settled['lanes']['a']['attempts'] == [other]
             for _ in range(2):
                 result = subprocess.run(roster, text=True, capture_output=True, timeout=20)
@@ -127,21 +147,21 @@ def parallel_transfer(request, scenario):
                 after = loss.read()
                 print('H8 after unmatched retirement:', result.returncode, result.stderr[-190:],
                       after['status'], after['evaluation']['status'], after['builds'], flush=True)
-                assert read_evidence(read_rows) == settled
+                assert read_evidence(lab.read_rows) == settled
                 assert not result.returncode and not after['builds']
                 assert (after['status'], after['evaluation']['status']) == ('failed', 'succeeded')
             return
-        response = subprocess.run([reconciler_bin, '--settle-grouped-successor', str(work / 'succ-b.json'),
+        response = subprocess.run([fleet.reconciler, '--settle-grouped-successor', str(lab.work / 'succ-b.json'),
                                    loss.trigger_id], capture_output=True, text=True, timeout=25)
         assert response.returncode == 1 and 'selection ticket is required' in response.stderr
-        assert read_evidence(read_rows) == snapshot
+        assert read_evidence(lab.read_rows) == snapshot
         assert loss.read()['status'] != 'succeeded'
         print('H3: rejected changed prefix three times, no ticket, child or execution; held, not a recovery', flush=True)
         return
     expected = {1001: ('b', loss.trigger_id)}
     chosen, held = exact_evaluations(snapshot, expected, 1001)
     assert len(held) == 2 and chosen[1001] == json.loads(bytes.fromhex(control[1][1]))['drvPath']
-    retire_evaluation('b', 1001, loss.trigger_id, death)
-    assert exact_evaluations(read_evidence(read_rows), expected, 1001) == (chosen, [])
+    retire_evaluation(fleet, 'b', 1001, loss.trigger_id, death)
+    assert exact_evaluations(read_evidence(lab.read_rows), expected, 1001) == (chosen, [])
     loss.replay()
     print('H3: two Iets workers, identical prefix, one delivered child and no remaining evaluator holds', flush=True)

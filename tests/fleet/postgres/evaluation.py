@@ -1,12 +1,19 @@
-# Embedded into the PostgreSQL driver; use the same observation after both
+import socket
+import subprocess
+
+from settlement import read_evidence
+
+from .fleet import Fleet
+from .runtime import wait_for
+
+
+# Use the same PostgreSQL observation after both
 # takeover directions. See pinned lean-tests/gateways/GroupedSuccessorPoll.
-def read_rows(db, sql):
-    return run([psql, '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-d', db, '-c', sql])
-
-
-def require_fresh_evaluation(following, *, held_transfer=None, on_visit=None, shared=False):
+def require_fresh_evaluation(fleet: Fleet, following, *, held_transfer=None, on_visit=None, shared=False):
+    install = fleet.install
+    lab = fleet.lab
     lane, rid = following.lane, following.run_id
-    roster = [reconciler_bin, '--visit-roster', str(cfg_files[f'reconcile-{lane}.json'])]
+    roster = [fleet.reconciler, '--visit-roster', str(fleet.cfg_files[f'reconcile-{lane}.json'])]
     gap = False
 
     def settled():
@@ -29,22 +36,22 @@ def require_fresh_evaluation(following, *, held_transfer=None, on_visit=None, sh
                 # and 1002 must have exactly one grant and nothing else. In
                 # particular no Start on either journal or successor ticket.
                 assert lane == 'b' and rid == 1002
-                with socket.create_connection(('127.0.0.1', eval_ports[1]), timeout=2):
+                with socket.create_connection(('127.0.0.1', install.eval_ports[1]), timeout=2):
                     pass
-                now = read_evidence(read_rows)
+                now = read_evidence(lab.read_rows)
                 b = now['lanes']['b']
                 assert b['runs'].pop()[:2] == [rid, following.trigger_id]
                 new = b['ledger'].pop()
                 assert new[:11] == [rid, 0, 'pending', 3, 3, 0, True, None, None, None, False] and not new[12]
                 assert now == held_transfer, 'prior transfer changed, or new journal, ticket, child or placement'
-                assert not read_rows('ledger_b', f'SELECT 1 FROM hydra_resource_reserved.report_cursor WHERE request_id={rid}')
+                assert not lab.read_rows('ledger_b', f'SELECT 1 FROM hydra_resource_reserved.report_cursor WHERE request_id={rid}')
                 print('H8 pre-Start: B listening, both older holds unchanged, new grant alone, no cursor:', message, flush=True)
             else:
-                assert not read_rows('journal_' + ('a' if shared else lane),
+                assert not lab.read_rows('journal_' + ('a' if shared else lane),
                                      f'SELECT 1 FROM hydra_evaluation_journal.attempts WHERE invocation={rid}')
             gap = True
             return False
-        state = read_rows('ledger_' + lane,
+        state = lab.read_rows('ledger_' + lane,
                           f'SELECT state FROM hydra_resource_reserved.recoverable_requests WHERE request_id={rid}')
         return state.strip() == 'succeeded'
 

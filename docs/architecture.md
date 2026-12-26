@@ -61,7 +61,7 @@ Older paired installations omit the flag or set it false: A starts on A and can 
 
 Hydra [also supports a local journal](https://github.com/ConnorBaker/hydra/blob/57fd6fd54a3a5f9caa45639606a4cc288ccefe61/docs/manual/HydraDocs/Deployment/Evaluators.lean#L19-L35). These examples use [PostgreSQL peers](https://github.com/ConnorBaker/hydra/blob/57fd6fd54a3a5f9caa45639606a4cc288ccefe61/docs/manual/HydraDocs/Deployment/Evaluators.lean#L140-L168) so two machines can agree that an attempt has already begun. Provision a journal once. All its peers need the same protected identity, epoch, service binding, admission policy, executable, source inputs and profiles. A retry through a peer can return committed observations without launching another producer.
 
-A journal is not a checkpoint of the evaluator's stack, heap or pending I/O. A lost producer can leave an open attempt with no reports, or an already selected child with no final seal. Restarting the listener only restores access. The [outage check](../tests/fleet/outage.py) distinguishes a listener missing *before* Start from a crash *after* durable Begin.
+A journal is not a checkpoint of the evaluator's stack, heap or pending I/O. A lost producer can leave an open attempt with no reports, or an already selected child with no final seal. Restarting the listener only restores access. The [outage check](../tests/fleet/postgres/outage.py) distinguishes a listener missing *before* Start from a crash *after* durable Begin.
 
 ### Why a shared pool still has separate limits
 

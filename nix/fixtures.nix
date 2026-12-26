@@ -4,7 +4,7 @@
   system,
   hydra,
   fixedHydra,
-  postgres ? import ../examples/eks-fleet/test.nix,
+  postgres ? import ../tests/fleet/postgres,
   systemd ? import ../tests/systemd-fleet,
   k3s ? import ../examples/eks-fleet/k3s-test.nix,
 }:

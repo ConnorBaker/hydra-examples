@@ -1,6 +1,14 @@
+import json
+
+from settlement import read_evidence
+
+from .fleet import Fleet
+
+
 # Only a disposable database, after verified settlement. No changes to an
 # installation: roll back the hypothetical inconsistent restore in each case.
-def check_transfer_audit(lane, rid, mode, *, shared_primary=False):
+def check_transfer_audit(fleet: Fleet, lane, rid, mode, *, shared_primary=False):
+    lab = fleet.lab
     from hashlib import sha256
     key = sha256(str(rid).encode()).hexdigest()
     ledger = 'ledger_' + lane
@@ -9,7 +17,7 @@ def check_transfer_audit(lane, rid, mode, *, shared_primary=False):
     query = 'SET LOCAL ROLE hydra_observer; SELECT row_to_json(d) FROM fleet_evidence.delivery d;'
 
     def view(db, alteration=''):
-        return json.loads(read_rows(db, f'BEGIN; {alteration} {query} ROLLBACK'))
+        return json.loads(lab.read_rows(db, f'BEGIN; {alteration} {query} ROLLBACK'))
 
     def get_token(db):
         data = view(db)
@@ -17,7 +25,7 @@ def check_transfer_audit(lane, rid, mode, *, shared_primary=False):
         [token] = [t for t in data['tokens'] if t[0] == key]
         return token
 
-    originals = read_evidence(read_rows)
+    originals = read_evidence(lab.read_rows)
     reference = view(ledger)
     assert reference['invalid'] == 0, (ledger, [(t[0] == key, len(t), bool(t[-1])) for t in reference['tokens']])
     _, enrollment, chosen, pages, proof = get_token(ledger)
@@ -25,7 +33,7 @@ def check_transfer_audit(lane, rid, mode, *, shared_primary=False):
     assert mode == saved_mode
     assert get_token('source_' + lane) == [key, enrollment, None, None, trigger]
     assert get_token('managed') == [key, None, chosen, None, None]
-    assert retirement in observe('progress', services=str(restricted))[ledger]
+    assert retirement in lab.observe('progress', services=str(fleet.restricted))[ledger]
     original = get_token('journal_' + primary)
     assert original[4] == [0, mode == 'journal-quiescent', 2 if mode == 'journal-quiescent' else 1, frozen]
     if mode == 'external-termination':
@@ -122,6 +130,6 @@ def check_transfer_audit(lane, rid, mode, *, shared_primary=False):
                   prefix + 'ENABLE TRIGGER USER;')
         bad = view(ledger, change)
         assert bad['invalid'] == 1, (name, edit, bad['invalid'])
-    assert view(ledger) == reference and originals == read_evidence(read_rows)
+    assert view(ledger) == reference and originals == read_evidence(lab.read_rows)
     print(f'H8: {lane}/{rid} {mode}, observer matched source, transfer, both journals, child and retirement. '
           f'Wrong child digest distinguished, {len(cases)} altered rows refused and rolled back.', flush=True)

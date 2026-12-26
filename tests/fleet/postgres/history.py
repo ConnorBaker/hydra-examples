@@ -1,41 +1,59 @@
+import json
+import os
+import subprocess
+from hashlib import sha256
+from pathlib import Path
+
+from runner import DemoRun
+from settlement import exact_evaluations, read_evidence
+
+from .evaluation import require_fresh_evaluation
+from .fleet import Fleet
+from .runtime import run
+from .synthetic_worker import finish_builds
+
+
 # Private observer state for the disposable history and v1 retirement drills.
 # Capture the original installation once. Only the progress floor can advance.
-from hashlib import sha256
-sys.path.insert(0, op_path)
-import static_operator as op
+def history_state(fleet: Fleet, state):
+    import static_operator as op
 
-
-def history_state(state):
+    install = fleet.install
+    lab = fleet.lab
     state.mkdir(mode=0o700)
     # The service file identifies the right server even in the nested driver.
     services = state / 'observer.conf'
     services.write_text(''.join(f'[{db}]\ndbname={db}\nuser=hydra_observer\nhost={os.environ["PGHOST"]}\n'
                                 f'port={os.environ["PGPORT"]}\n' for db in op.DATABASES))
     services.chmod(0o600)
-    completed = dict(record=record, roster=observe('roster', services=str(services)))
+    completed = dict(record=install.record, roster=lab.observe('roster', services=str(services)))
     op.publish(state / 'completed.json', completed)
     floor = state / 'progress.json'
 
     def checkpoint():
-        facts = observe('progress', services=str(services))
+        facts = lab.observe('progress', services=str(services))
         op.publish(floor, dict(format=2, binding=sha256(op.canonical([completed, facts]).encode()).hexdigest(),
                                facts=facts), advance=floor.exists())
 
     return completed, checkpoint
 
 
-# Embedded only in the two-cluster history drill. The v1 driver remains
+# Two-cluster history drill. The v1 driver remains
 # alive with its gateway listening while a separate v2 installation runs.
-def handover_test(gateway, client, worker, next_cluster, *, shared):
-    assert not (old_stream and shared)
-    assert op.journal_routes(record) == {'a': ('a', 'b'), 'b': ('a', 'b') if shared else ('b', 'a')}
+def handover_test(fleet: Fleet, gateway, client, worker, next_cluster, *, shared):
+    import static_operator as op
+
+    install = fleet.install
+    lab = fleet.lab
+    assert not (lab.options.old_stream and shared)
+    assert op.journal_routes(install.record) == {'a': ('a', 'b'), 'b': ('a', 'b') if shared else ('b', 'a')}
     root = Path(os.environ['HANDOVER_ROOT'])
     old, new = root / 'v1', root / 'v2'
-    state = old if old_stream else new
-    completed, checkpoint = history_state(state)
+    state = old if lab.options.old_stream else new
+    completed, checkpoint = history_state(fleet, state)
     checkpoint()
     manifest = root / 'handover.json'
-    old_port = str(gw_port) if old_stream else os.environ['OLD_GATEWAY']
+    old_port = str(fleet.gw_port) if lab.options.old_stream else os.environ['OLD_GATEWAY']
     pair = [str(old), str(new), old_port]
 
     def command(*args, refuse=None, path=manifest):
@@ -77,7 +95,7 @@ def handover_test(gateway, client, worker, next_cluster, *, shared):
         decision = route(lane, trigger, force)
         if decision['stream'] == 'registration-v1':
             return decision
-        assert decision == dict(stream='registration-v2', wireHistory=qa['wireHistory'],
+        assert decision == dict(stream='registration-v2', wireHistory=install.qa['wireHistory'],
                                 path=f'/api/v1/jobsets/demo/{lane}/trigger', payload=dict(triggerId=trigger, force=force))
         sent.append(decision)
         return gateway(decision['path'], decision['payload'])
@@ -90,11 +108,11 @@ def handover_test(gateway, client, worker, next_cluster, *, shared):
 
     runs = {}
     old_trigger = '--help'  # opaque input, not a command-line option
-    if not old_stream:
+    if not lab.options.old_stream:
         seal = command('seal', *pair)
         assert seal == sha256(manifest.read_bytes()).hexdigest()
         wire = command('verify', seal, *pair)
-        assert wire == qa['wireHistory']
+        assert wire == install.qa['wireHistory']
         e1 = root / 'eks-v1'  # retry the same state directory after drain
         e2 = witnessed_eks(new)
         for dest, stream in [(e1, 'registration-v1'), (e2, 'registration-v2')]:
@@ -152,14 +170,14 @@ def handover_test(gateway, client, worker, next_cluster, *, shared):
             route(lane, old_trigger, lane != 'a', refuse='conflicting old submission')
             for trigger in ('delayed-old-id', 'v2-' + '0' * 64 + '-other'):
                 route(lane, trigger, True, refuse='unknown or unqualified')
-        unused = read_evidence(read_rows)
+        unused = read_evidence(lab.read_rows)
         assert not sent and not unused['children'] and all(not lane['runs'] for lane in unused['lanes'].values())
         print('History: sealed exact v1 archive; refused changed force, unknown IDs, wrong group, duplicate and damaged seal', flush=True)
 
     for lane in 'ab':
-        (work / f'{lane}.nix.done').touch()
+        (lab.work / f'{lane}.nix.done').touch()
         force = lane == 'a'
-        if old_stream:
+        if lab.options.old_stream:
             runs[lane] = DemoRun(gateway, lane, old_trigger, force)
         else:
             trigger = 'v2-' + wire + '-new-' + lane
@@ -170,7 +188,7 @@ def handover_test(gateway, client, worker, next_cluster, *, shared):
             assert lost == dict(accepted=True, durable=True, replayed=False, runId=runs[lane].run_id)
             assert sent[-2] == sent[-1]
     assert [r.run_id for r in runs.values()] == [1, 1001]
-    if old_stream:
+    if lab.options.old_stream:
         checkpoint()
         dest = witnessed_eks(old)
         command('checkpoint-eks', 'registration-v1', path=dest,
@@ -182,13 +200,13 @@ def handover_test(gateway, client, worker, next_cluster, *, shared):
     else:
         command('verify', seal, *pair, refuse='accepted triggers and successful evaluations differ')
     for r in runs.values():
-        require_fresh_evaluation(r, shared=shared)
-    run([scheduler_bin, 'schedule-managed-warm-shared-group', str(cfg_files['shared-schedule.json']), '--once'])
-    if old_stream:
+        require_fresh_evaluation(fleet, r, shared=shared)
+    run([fleet.scheduler, 'schedule-managed-warm-shared-group', str(fleet.cfg_files['shared-schedule.json']), '--once'])
+    if lab.options.old_stream:
         checkpoint()
         command('seal', *pair, refuse='outstanding ledger obligations')
         assert not manifest.exists()
-    snapshot = read_evidence(read_rows)
+    snapshot = read_evidence(lab.read_rows)
     selected, held = exact_evaluations(snapshot, {r.run_id: (r.lane, r.trigger_id) for r in runs.values()},
                                        None, prefixes='ab', prefix='prefix', shared=shared)
     assert not held and len(snapshot['builds']) == len(selected) == 2
@@ -196,11 +214,11 @@ def handover_test(gateway, client, worker, next_cluster, *, shared):
         assert not snapshot['lanes']['b']['attempts']
         assert [a[:2] for a in snapshot['lanes']['a']['attempts']] == [[1, 0], [1001, 0]]
         print('History: paired v1 archive, both new registrations on the shared v2 primary', flush=True)
-    finish_builds(worker, snapshot, selected)
+    finish_builds(fleet, worker, snapshot, selected)
     for lane, r in runs.items():
         r.wait(12)
         r.replay()
-        if old_stream:
+        if lab.options.old_stream:
             saved = gateway(f'{r.base}/runs/{r.epoch}/{r.run_id}', None)
             (root / f'old-{lane}').write_text(json.dumps(saved))
         else:
@@ -212,20 +230,20 @@ def handover_test(gateway, client, worker, next_cluster, *, shared):
             before = len(sent)
             assert deliver(lane, old_trigger, lane == 'a')['epoch'] == old_run['epoch']
             assert len(sent) == before
-    end = read_evidence(read_rows)
+    end = read_evidence(lab.read_rows)
     assert len(end['children']) == len(end['builds']) == 2
     assert all(row[2] == 'succeeded' and row[6] is False for row in end['builds'])
-    if old_stream:
+    if lab.options.old_stream:
         command('seal', *pair, refuse='checkpoint must cover the entire drain')
         assert not manifest.exists()
         checkpoint()
         print('History: refused registrations before work, held build grants and stale final checkpoint', flush=True)
         subprocess.run([next_cluster], cwd=root, env=os.environ | {'OLD_GATEWAY': old_port}, check=True, timeout=230)
-        assert end == read_evidence(read_rows)
-        assert completed['roster'] == observe('roster', services=str(state / 'observer.conf'))
+        assert end == read_evidence(lab.read_rows)
+        assert completed['roster'] == lab.observe('roster', services=str(state / 'observer.conf'))
         for r in runs.values():
             r.replay()
-        assert end == read_evidence(read_rows)
+        assert end == read_evidence(lab.read_rows)
         print('History: both v1 registrations, journals, claims, receipts and releases unchanged after v2 traffic', flush=True)
     else:
         assert len(sent) == 6 and sent[-2:] == [sent[0], sent[2]]

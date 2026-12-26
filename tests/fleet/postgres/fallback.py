@@ -1,18 +1,31 @@
+import json
+import os
+import subprocess
+import sys
+
+from runner import DemoRun
+from settlement import _BUILDS, unique_by
+
+from .fleet import Fleet
+from .runtime import run
+
+
 # Isolated PostgreSQL demo; the driver supplies gateway, wait_transferred,
 # scheduler configuration, the operator's exact read and response checker.
 # No real worker starts. No edits to grants. Only serial CLI calls.
-def fallback_race(lookup, replan):
+def fallback_race(fleet: Fleet, lookup, replan):
+    lab = fleet.lab
     def schedule(lane):
-        job = DemoRun(gateway, lane, f'cold-{lane}', force=True)
-        wait_transferred(lane, job.trigger_id)
-        run([scheduler_bin, 'schedule-managed-warm-shared-group', str(cfg_files['shared-schedule.json']), '--once'])
+        job = DemoRun(fleet.gateway, lane, f'cold-{lane}', force=True)
+        fleet.wait_transferred(lane, job.trigger_id)
+        run([fleet.scheduler, 'schedule-managed-warm-shared-group', str(fleet.cfg_files['shared-schedule.json']), '--once'])
         return job
 
     def inspect(job):
-        row = json.loads(run(['bash', lookup, job.lane, job.trigger_id], env=os.environ | {'PGSERVICEFILE': service_file}))
+        row = json.loads(run(['bash', lookup, job.lane, job.trigger_id], env=os.environ | {'PGSERVICEFILE': lab.service_file}))
         assert (row['invocation'], row['state'], row['generation']) == (str(job.run_id), 'pending', '0')
-        native = json.loads(run([scheduler_bin, 'inspect-assignment-managed-warm-group',
-            str(cfg_files[f'lane-{job.lane}-schedule.json']), job.trigger_id]))
+        native = json.loads(run([fleet.scheduler, 'inspect-assignment-managed-warm-group',
+            str(fleet.cfg_files[f'lane-{job.lane}-schedule.json']), job.trigger_id]))
         assert native.pop('project') == 'demo' and native.pop('jobset') == job.lane
         assert native | {'lane': job.lane} == row, native
         return row
@@ -33,11 +46,11 @@ def fallback_race(lookup, replan):
                             json.dumps(row), refusal)
         if not refusal:
             assert expected == '1'
-            return [scheduler_bin, 'replan-unused-managed-warm-group', str(cfg_files[f'lane-{job.lane}-schedule.json']),
+            return [fleet.scheduler, 'replan-unused-managed-warm-group', str(fleet.cfg_files[f'lane-{job.lane}-schedule.json']),
                     job.trigger_id, claimant, fallback]
 
     def grants():
-        return unique_by([json.loads(line) for line in read_rows('managed', _BUILDS).splitlines()],
+        return unique_by([json.loads(line) for line in lab.read_rows('managed', _BUILDS).splitlines()],
                          lambda r: (str(r[0]), r[5]))
 
     slots = {'19': '81', '20': '82'}

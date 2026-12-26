@@ -251,6 +251,7 @@ class BudgetTrial:
         return waiting
 
     def roster(self):
+        assert self.size is not None
         jobs = self.submit(self.lane, 1, self.size + 1)
 
         def cursors():

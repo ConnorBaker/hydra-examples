@@ -1,6 +1,19 @@
-# H13: embedded in the shared PostgreSQL driver, candidate only. Neither
+import json
+import socket
+from urllib.request import urlopen
+
+from postgres.evaluator_retirement import stop_evaluator_group
+from postgres.fleet import Fleet, Services
+from postgres.runtime import free_port, run, wait_for
+from runner import SELECTION, unique_fields
+from settlement import exact_evaluations, read_evidence
+
+
+# H13: shared PostgreSQL test, candidate only. Neither
 # gateway runs a reconciler. The driver advances the roster explicitly.
-def gateway_lookup():
+def gateway_lookup(fleet: Fleet, services: Services):
+    install = fleet.install
+    lab = fleet.lab
     import re
     from contextlib import closing
     from http.client import HTTPConnection
@@ -32,8 +45,7 @@ def gateway_lookup():
     epochs = {}
 
     def start(port):
-        proc = subprocess.Popen([gateway_bin, str(cfg_files['gateway.json']), str(port)])
-        procs.append(proc)
+        proc = lab.spawn([lab.paths['gateway'], str(fleet.cfg_files['gateway.json']), str(port)])
 
         def ready():
             assert proc.poll() is None
@@ -65,7 +77,7 @@ def gateway_lookup():
 
     def registered(job):
         # Independent oracle only. No history search or .latest in recovery.
-        row = read_rows('source_' + job.lane, f"""
+        row = lab.read_rows('source_' + job.lane, f"""
             SELECT json_build_array(convert_from(scope,'UTF8')::json, convert_from(trigger_id,'UTF8'),
                 convert_from(submission,'UTF8')::json, convert_from(binding,'UTF8')::json->'producer'->'historyEpoch',
                 convert_from(binding,'UTF8')::json->'producer'->'authority')
@@ -74,7 +86,7 @@ def gateway_lookup():
             return None
         scope, token, force, epoch, authority = json.loads(row)
         assert scope == ['demo', job.lane] and token == job.token and force is job.force, row
-        assert authority == authorities[0] and isinstance(epoch, str) and re.fullmatch(r'2[0-9]{1,39}', epoch), row
+        assert authority == install.authorities[0] and isinstance(epoch, str) and re.fullmatch(r'2[0-9]{1,39}', epoch), row
         return epoch
 
     def receipt(job, body, replayed=True):
@@ -89,25 +101,25 @@ def gateway_lookup():
     def frozen():
         # No visits in these windows. Include the allocator and roster cursors
         # in addition to all registrations, reports, grants and child bindings.
-        return read_evidence(read_rows), [(
-            read_rows('source_' + lane, 'SELECT last_value,is_called,lower_bound,upper_bound,manifest '
+        return read_evidence(lab.read_rows), [(
+            lab.read_rows('source_' + lane, 'SELECT last_value,is_called,lower_bound,upper_bound,manifest '
                       'FROM hydra_jobset_run_registry.invocations CROSS JOIN hydra_jobset_run_registry.allocation'),
-            read_rows('ledger_' + lane, 'SELECT revision,marker FROM hydra_resource_reserved.trigger_cursor')
+            lab.read_rows('ledger_' + lane, 'SELECT revision,marker FROM hydra_resource_reserved.trigger_cursor')
         ) for lane in 'ab']
 
     def prepare(job):
-        (work / f'{job.lane}.nix').write_text(job.label)
-        (work / f'{job.lane}.nix.done').touch()
+        (lab.work / f'{job.lane}.nix').write_text(job.label)
+        (lab.work / f'{job.lane}.nix.done').touch()
 
     def visit(lane):
-        run([reconciler_bin, '--visit-roster', str(cfg_files[f'reconcile-{lane}.json'])])
+        run([fleet.reconciler, '--visit-roster', str(fleet.cfg_files[f'reconcile-{lane}.json'])])
 
     def deliver(job):
         def settled():
             visit(job.lane)
-            return (read_rows('ledger_' + job.lane, 'SELECT state FROM hydra_resource_reserved.recoverable_requests '
+            return (lab.read_rows('ledger_' + job.lane, 'SELECT state FROM hydra_resource_reserved.recoverable_requests '
                               f'WHERE request_id={job.rid}').strip() == 'succeeded'
-                    and read_rows('managed', 'SELECT count(*) FROM hydra_realization_registration.bindings '
+                    and lab.read_rows('managed', 'SELECT count(*) FROM hydra_realization_registration.bindings '
                                   f'WHERE invocation={job.rid}').strip() == '1')
         wait_for(settled, f'no settlement and delivery for {job.label}')
 
@@ -116,12 +128,12 @@ def gateway_lookup():
     prepare(original)
     # Send the full request, but never read even the status line. Wait for a
     # separate PostgreSQL connection to see the committed intent before SIGKILL.
-    with closing(HTTPConnection('127.0.0.1', gw_port, timeout=10)) as lost:
+    with closing(HTTPConnection('127.0.0.1', fleet.gw_port, timeout=10)) as lost:
         post(lost, original.base + '/trigger', original.payload)
         epochs[original] = wait_for(lambda: registered(original), 'trigger did not commit')
-        assert gw_proc.poll() is None and peer.poll() is None
-        gw_proc.kill()
-        assert gw_proc.wait(timeout=10) == -9
+        assert services.gateway.poll() is None and peer.poll() is None
+        services.gateway.kill()
+        assert services.gateway.wait(timeout=10) == -9
 
     before = frozen()
     assert not before[0]['children'] and not before[0]['builds']
@@ -133,7 +145,7 @@ def gateway_lookup():
     # No replay yet. Finish the original before changing A's source so an
     # accidental read of its latest run would return a different derivation.
     deliver(original)
-    first = read_evidence(read_rows)
+    first = read_evidence(lab.read_rows)
     assert first['lanes']['a']['runs'] == before[0]['lanes']['a']['runs']
     for job in (later, other):
         prepare(job)
@@ -197,8 +209,8 @@ def gateway_lookup():
     # advanced. The survivor must also replay while the original is down.
     history(peer_port, original, recovered)
     check_gateway(peer_port)
-    replacement = start(gw_port)
-    check_gateway(gw_port)
+    replacement = start(fleet.gw_port)
+    check_gateway(fleet.gw_port)
     history(peer_port, original, recovered)
     assert frozen() == (settled, cursors)
 
@@ -206,35 +218,34 @@ def gateway_lookup():
     # only the shared primary after settlement. The separate recovery
     # journal must not start producing just to answer a historical read.
     def read_all(*, offline):
-        for port in (peer_port, gw_port):
+        for port in (peer_port, fleet.gw_port):
             for job in jobs:
                 history(port, job, lookup(port, job), offline=offline)
         assert frozen() == (settled, cursors), 'journal outage or return changed durable evidence'
 
-    assert eval_b_proc.poll() is None
-    stop_evaluator_group(eval_a_proc, 'a')
+    assert services.eval_b.poll() is None
+    stop_evaluator_group(fleet, services.eval_a, 'a')
     read_all(offline=True)
-    returning = subprocess.Popen(eval_a_proc.args, env=env, process_group=0)
-    procs.append(returning)
+    returning = lab.spawn(services.eval_a.args, env=lab.evaluator_env)
 
     def listening():
         assert returning.poll() is None
         with socket.socket() as sock:
-            return sock.connect_ex(('127.0.0.1', eval_ports[0])) == 0
+            return sock.connect_ex(('127.0.0.1', install.eval_ports[0])) == 0
 
     wait_for(listening, 'shared journal listener did not return')
     read_all(offline=False)
-    assert eval_b_proc.poll() is None and returning.poll() is None
+    assert services.eval_b.poll() is None and returning.poll() is None
     print('H13: six exact ledger fallbacks during primary outage, six live reads after restart; '
           'lookup, journal, grants, child bindings and cursors unchanged.', flush=True)
 
     for _ in range(2):
         for lane in 'ab':
             visit(lane)
-    assert read_evidence(read_rows) == settled
+    assert read_evidence(lab.read_rows) == settled
     assert peer.poll() is None and replacement.poll() is None
-    live = observe()
-    assert live == initial_state and nix_cfg('installation', dict(desired, live=live, saved=record)) == record
+    live = lab.observe()
+    assert live == install.initial_state and lab.nix_cfg('installation', dict(install.desired, live=live, saved=install.record)) == install.record
     print('H13: unread reply and gateway loss, exact peer lookup, intervening work and restart; '
           'both gateways read and replayed three handles with unchanged evidence. Force conflicts, '
           'malformed and foreign lookups refused. Three deliveries, no evaluator holds or builds run.', flush=True)

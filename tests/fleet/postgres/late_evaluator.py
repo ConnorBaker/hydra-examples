@@ -1,24 +1,39 @@
+import json
+import os
+import subprocess
+import time
+
+from late_report import exact_late_seal
+from runner import SELECTION, DemoRun
+from settlement import exact_evaluations, read_evidence
+
+from .evaluator_retirement import retire_evaluation
+from .fleet import Fleet, Services
+from .runtime import run, wait_for
+from .transfer_audit import check_transfer_audit
+
 # Included only by the disposable PostgreSQL check. Real packaged services
 # and TLS; the barrier producer substitutes for Iets and no builder runs.
 
-def late_evaluator(request):
+def late_evaluator(fleet: Fleet, services: Services, request):
+    lab = fleet.lab
     import signal
 
     def ledger(sql):
-        return read_rows('ledger_b', 'SET search_path=hydra_resource_reserved; ' + sql).strip()
+        return lab.read_rows('ledger_b', 'SET search_path=hydra_resource_reserved; ' + sql).strip()
 
     def visit():
-        return run([reconciler_bin, '--visit-roster', str(cfg_files['reconcile-b.json'])]).strip()
+        return run([fleet.reconciler, '--visit-roster', str(fleet.cfg_files['reconcile-b.json'])]).strip()
 
     # Both versions emit the exact same unrelated prefix. Keep only the
     # original behind its own barrier until the new selection is delivered.
-    delayed = work / 'b.nix.late'
+    delayed = lab.work / 'b.nix.late'
     delayed.mkdir()
     (delayed / 'b.nix').write_text('stale-original')
-    (work / 'b.nix').write_text('accepted-successor')
-    marker = work / 'b.nix.delay'
+    (lab.work / 'b.nix').write_text('accepted-successor')
+    marker = lab.work / 'b.nix.delay'
     marker.touch()
-    (work / 'b.nix.done').touch()
+    (lab.work / 'b.nix.done').touch()
     loss = DemoRun(request, 'b', 'late-return', force=True)
     assert loss.run_id == 1001
 
@@ -28,11 +43,11 @@ def late_evaluator(request):
 
     wait_for(started, 'original B prefix did not commit')
     marker.unlink()
-    initial = read_evidence(read_rows)
+    initial = read_evidence(lab.read_rows)
     assert initial['children'] == [] and initial['lanes']['a']['attempts'] == []
     for _ in range(2):
         visit()
-        assert read_evidence(read_rows) == initial, 'working original was superseded'
+        assert read_evidence(lab.read_rows) == initial, 'working original was superseded'
 
     def transferred():
         visit()
@@ -49,35 +64,35 @@ def late_evaluator(request):
     # Stop only this test's evaluator, not PostgreSQL or the producer. A
     # reachable, stalled peer is not termination evidence. SIGCONT even
     # on assertion failure so the driver's ordinary cleanup can reap it.
-    eval_b_proc.send_signal(signal.SIGSTOP)
+    services.eval_b.send_signal(signal.SIGSTOP)
     try:
-        pid, status = os.waitpid(eval_b_proc.pid, os.WUNTRACED)
-        assert pid == eval_b_proc.pid and os.WIFSTOPPED(status)
+        pid, status = os.waitpid(services.eval_b.pid, os.WUNTRACED)
+        assert pid == services.eval_b.pid and os.WIFSTOPPED(status)
         start = time.monotonic()
         wait_for(transferred, 'no delivery with original process stopped', seconds=50)
-        retained = read_evidence(read_rows)
+        retained = read_evidence(lab.read_rows)
         selected, charges = exact_evaluations(retained, {1001: ('b', loss.trigger_id)}, 1001,
                                                prefixes='ab', prefix='prefix')
         assert selected[1001].endswith('-fleet-accepted-successor.drv')
         assert retained['lanes']['b']['attempts'] == initial['lanes']['b']['attempts']
         print(f'H8: B stopped, not dead. A delivered in {time.monotonic()-start:.2f}s, charges {charges}', flush=True)
         visible('original paused')
-        refusal = subprocess.run([reconciler_bin, '--retire-grouped-predecessor', str(work / 'succ-b.json'),
+        refusal = subprocess.run([fleet.reconciler, '--retire-grouped-predecessor', str(lab.work / 'succ-b.json'),
                                   loss.trigger_id, '--predecessor-quiescent'], text=True, capture_output=True, timeout=25)
         assert refusal.returncode == 1 and 'predecessor journal unreachable' in refusal.stderr, refusal.stderr[-360:]
-        assert read_evidence(read_rows) == retained
+        assert read_evidence(lab.read_rows) == retained
     finally:
-        eval_b_proc.send_signal(signal.SIGCONT)
+        services.eval_b.send_signal(signal.SIGCONT)
         for suffix in ['release', 'done']:
             (delayed / ('b.nix.' + suffix)).touch()
 
     def sealed():
-        return read_rows('journal_b', 'SELECT next_ordinal FROM hydra_evaluation_journal.attempts '
+        return lab.read_rows('journal_b', 'SELECT next_ordinal FROM hydra_evaluation_journal.attempts '
                          'WHERE invocation=1001 AND number=0 AND outcome IS NOT NULL').strip() == '2'
 
     wait_for(sealed, 'original evaluator did not seal its late attempt')
-    assert eval_b_proc.poll() is None
-    late = read_evidence(read_rows)
+    assert services.eval_b.poll() is None
+    late = read_evidence(lab.read_rows)
     def check(snapshot):
         exact_late_seal(retained, snapshot, 'b', loss.run_id, accepted=selected[loss.run_id],
                         conflict='/nix/store/' + '1' * 32 + '-fleet-stale-original.drv')
@@ -108,22 +123,22 @@ def late_evaluator(request):
     visible('conflicting seal')
     for _ in range(2):
         visit()
-        assert read_evidence(read_rows) == late, 'revisit changed selection or accounting after late seal'
+        assert read_evidence(lab.read_rows) == late, 'revisit changed selection or accounting after late seal'
     # Same standalone successor config used for the two DDL commands.
     # Check real commands: repairing delivery is not releasing capacity.
     for _ in range(2):
-        response = run([reconciler_bin, '--repair-grouped-successor', str(work / 'succ-b.json'), loss.trigger_id])
+        response = run([fleet.reconciler, '--repair-grouped-successor', str(lab.work / 'succ-b.json'), loss.trigger_id])
         assert response.strip() == f"repaired {late['children'][0][0]} 0", response
-        assert read_evidence(read_rows) == late, 'repair changed an already delivered selection'
+        assert read_evidence(lab.read_rows) == late, 'repair changed an already delivered selection'
     visible('two delivery repairs')
     print('H8: conflicting terminal seal on B; exact ticket, one child and accounting unchanged through two repairs',
           flush=True)
 
     # Does the actual scheduler use the accepted child or re-read the late
     # attempt for assignment 0? Compare both the grant and the public read.
-    schedule = [scheduler_bin, 'schedule-managed-warm-shared-group', str(cfg_files['shared-schedule.json']), '--once']
+    schedule = [fleet.scheduler, 'schedule-managed-warm-shared-group', str(fleet.cfg_files['shared-schedule.json']), '--once']
     run(schedule)
-    current = read_evidence(read_rows)
+    current = read_evidence(lab.read_rows)
     assert current['children'] == late['children'] and current['lanes'] == late['lanes']
     [grant] = [row for row in current['builds'] if row[6]]
     assert grant[:4] == [late['children'][0][0], 0, 'pending', grant[4]] and grant[5] == 0
@@ -132,9 +147,9 @@ def late_evaluator(request):
     run(schedule)
     visible('two placement passes')
     loss.replay()
-    assert read_evidence(read_rows) == current, 'changed selection, assignment or charge on repeat'
+    assert read_evidence(lab.read_rows) == current, 'changed selection, assignment or charge on repeat'
     print('H8: one stable placement of the accepted derivation; no executor in this check', flush=True)
-    retire_evaluation('b', 1001, loss.trigger_id)
+    retire_evaluation(fleet, 'b', 1001, loss.trigger_id)
     loss.replay()
     visible('both producers released')
-    check_transfer_audit('b', 1001, 'journal-quiescent')
+    check_transfer_audit(fleet, 'b', 1001, 'journal-quiescent')

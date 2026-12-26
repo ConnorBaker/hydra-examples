@@ -272,7 +272,7 @@ nix run .#deploy-eks-fleet -- --context "$cluster" --state-dir "$fleet" replan-q
 
 Omit `--fallback` only to request retirement without replacement in `replan-unused` or `replan-lost`. If an earlier assignment lacks consistent retirement evidence, do not replan. A requested replacement must return **exactly** the next assignment, fallback claimant and operation. `claimed`, `unrecorded`, missing replies or a retirement without the requested replacement are not confirmations. Inspect again after an uncertain result. Never retry a write blindly. A confirmed replan is not build success.
 
-**Why the guards matter:** the [two-slot control](../../tests/fleet/fallback.py) lets another request occupy the fallback after preflight. The guarded command leaves the grant unchanged. Omitting only `--require-replacement` retires the **unclaimed** assignment without replacing it, leaving a pending request with no hold. Neither form can retire a claimed launch. Reproduce locally with `nix build --no-link -L .#checks.x86_64-linux.fallback-race`.
+**Why the guards matter:** the [two-slot control](../../tests/fleet/postgres/fallback.py) lets another request occupy the fallback after preflight. The guarded command leaves the grant unchanged. Omitting only `--require-replacement` retires the **unclaimed** assignment without replacing it, leaving a pending request with no hold. Neither form can retire a claimed launch. Reproduce locally with `nix build --no-link -L .#checks.x86_64-linux.fallback-race`.
 
 ### Separate failure drills
 

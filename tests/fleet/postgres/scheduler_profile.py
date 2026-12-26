@@ -1,9 +1,23 @@
-"""Optional PostgreSQL timing comparison. Embedded in the existing TLS driver.
+"""Optional PostgreSQL timing comparison. Uses the existing TLS setup.
 
 Each sample starts from a COPY of the same quiescent managed database.
 Never capture SQL, service files, worker descriptors or credentials in results.
 """
+import json
+import os
+import socket
 import statistics
+import subprocess
+import time
+from pathlib import Path
+
+from runner import DemoRun
+from settlement import _BUILDS, exact_evaluations, read_evidence
+
+from .activation import wake_workers
+from .evaluation import require_fresh_evaluation
+from .fleet import Fleet
+from .runtime import Lab, free_port, run, wait_for
 
 
 def instants(stderr):
@@ -42,8 +56,10 @@ def breakdown(start, stop, stamps, log, plan, solvers):
     return times
 
 
-def occupy_slots(count, probe, config):
-    active = read_rows('managed', """
+def occupy_slots(fleet: Fleet, count, probe, config):
+    install = fleet.install
+    lab = fleet.lab
+    active = lab.read_rows('managed', """
         SELECT json_build_array(request_id::text, operation::text, claimant::text, convert_from(descriptor,'UTF8'))
         FROM hydra_resource_reserved.recoverable_grants
         JOIN hydra_resource_reserved.slot_grants USING (request_id,generation,operation)
@@ -55,20 +71,19 @@ def occupy_slots(count, probe, config):
     for row in rows[:count]:
         rid, operation, claimant, descriptor = json.loads(row)
         port = free_port()
-        boundary = work / f'hold-{claimant}'
+        boundary = lab.work / f'hold-{claimant}'
         marker = Path(f'{boundary}.started')
         [route] = [r for r in local['routes'] if r['claimant'] == claimant]
         route.update(host='127.0.0.1', port=port)
-        cfg = nix_cfg('workerConfig', {
-            'receiptA': receipt_a, 'claimant': claimant,
-            'cacheBucket': 'fixture', 'region': 'us-east-2', 'signingKeyPath': str(work / 'no-signing'),
-            'serviceFile': service_file, 'host': '127.0.0.1', 'port': port, 'directory': str(boundary),
+        cfg = lab.nix_cfg('workerConfig', {
+            'receiptA': install.receipt_a, 'claimant': claimant,
+            'cacheBucket': 'fixture', 'region': 'us-east-2', 'signingKeyPath': str(lab.work / 'no-signing'),
+            'serviceFile': lab.service_file, 'host': '127.0.0.1', 'port': port, 'directory': str(boundary),
         })
-        spec = work / f'bound-{claimant}.json'
+        spec = lab.work / f'bound-{claimant}.json'
         spec.write_text(json.dumps(cfg))
-        args = [psql, str(spec), rid, operation, descriptor]
-        service = subprocess.Popen([probe, 'serve', *args], env=os.environ | {'LEAN_NUM_THREADS': '2'})
-        procs.append(service)
+        args = [lab.psql, str(spec), rid, operation, descriptor]
+        service = lab.spawn([probe, 'serve', *args], env=os.environ | {'LEAN_NUM_THREADS': '2'})
 
         def listening():
             assert service.poll() is None, (service.returncode, claimant)
@@ -86,34 +101,36 @@ def occupy_slots(count, probe, config):
     return running
 
 
-def traffic():
+def traffic(lab: Lab):
     # Separate connection to postgres, not one of the seven measured DBs.
     # Read only accumulated backend statistics; no SQL contents or logging.
     query = """SELECT count(*), sum(numbackends), sum(sessions), sum(active_time), json_object_agg(datname,sessions)
                FROM pg_stat_database WHERE datname IN
                ('managed','source_a','source_b','ledger_a','ledger_b','journal_a','journal_b')"""
-    stats = run([psql, '-XqAtw', '-d', 'postgres', '-c', query]).strip().split('|')
+    stats = run([lab.psql, '-XqAtw', '-d', 'postgres', '-c', query]).strip().split('|')
     assert stats[0] == '7', stats
     return int(stats[1]), int(stats[2]), float(stats[3]), json.loads(stats[4])
 
 
-def profile_pass(case, gateway, transfer, server, client, claim):
+def profile_pass(fleet: Fleet, case, gateway, transfer, server, client, claim):
+    install = fleet.install
+    lab = fleet.lab
     settings = dict(slots=2, demand=2, lanes=2, controllers=1, occupied=0, held=0, runs=3, native=0, recovery=0)
     assert set(case) <= settings.keys()
     settings.update(case)
     slots, demand, lanes, controllers, occupied, held_count, repeats, native, recovery = settings.values()
     assert not recovery or (native and controllers == 2)
-    assert slots == len(qa['rule']['placements']) and slots >= demand + held_count
+    assert slots == len(install.qa['rule']['placements']) and slots >= demand + held_count
     assert 0 <= occupied <= held_count <= 4 and 0 < demand <= 4
     assert controllers in (1, 2) and lanes in (1, 2) and (native or controllers == 1)
-    config = cfg_files['shared-schedule.json']
+    config = fleet.cfg_files['shared-schedule.json']
     action = 'schedule-managed-warm-shared-group'
     if lanes == 1:
-        config = cfg_files['lane-a-schedule.json']
+        config = fleet.cfg_files['lane-a-schedule.json']
         action = 'schedule-managed-warm-group'
         # Same cold policy, planner and page bounds; submit only A work.
         single = json.loads(config.read_text())
-        shared = json.loads(cfg_files['shared-schedule.json'].read_text())
+        shared = json.loads(fleet.cfg_files['shared-schedule.json'].read_text())
         single['remotePlanner'] = shared['remotePlanner']
         assert single['reserveWhileCold'] and single['routes'] == shared['routes']
         config.write_text(json.dumps(single))
@@ -121,23 +138,23 @@ def profile_pass(case, gateway, transfer, server, client, claim):
     assert 'HYDRA_SQL_DISABLE_FFI' not in os.environ
     env = os.environ | {'LEAN_NUM_THREADS': '2'}
     expected = {}
-    for lane in sources:
-        (work / f'{lane}.nix.done').touch()
+    for lane in install.sources:
+        (lab.work / f'{lane}.nix.done').touch()
 
     def queue(index):
         lane = 'ab'[index % lanes]
         trigger = f'sample-{index}'
-        (work / f'{lane}.nix').write_text(trigger)
+        (lab.work / f'{lane}.nix').write_text(trigger)
         fresh = DemoRun(gateway, lane, trigger, force=True)
         expected[fresh.run_id] = (lane, trigger)
         # Ledger settlement alone is not a delivery barrier. As for the
         # load fixture, finish materializing the named job before rewriting
         # the source or starting the next trial.
         transfer(lane, trigger)
-        require_fresh_evaluation(fresh)
+        require_fresh_evaluation(fleet, fresh)
 
     def grants():
-        rows = [json.loads(line) for line in read_rows('managed', _BUILDS).splitlines()]
+        rows = [json.loads(line) for line in lab.read_rows('managed', _BUILDS).splitlines()]
         authorized = [r for r in rows if r[5] is not None]
         assert all(r[6] and r[5] == 0 and r[2] == 'pending' for r in authorized), authorized
         for row in authorized:
@@ -151,32 +168,32 @@ def profile_pass(case, gateway, transfer, server, client, claim):
     for i in range(held_count):
         queue(i)
     if held_count:
-        run([scheduler_bin, *args], env=env)
+        run([fleet.scheduler, *args], env=env)
     reserved = grants()
     assert len(reserved) == held_count and all(r[-1] is None for r in reserved)
     for i in range(held_count, demand + held_count):
         queue(i)
     # Close all non-benchmark clients. A different scheduler or interaction
     # with another installation would invalidate the paired measurements.
-    for proc in procs:
+    for proc in lab.processes:
         proc.terminate()
-    for proc in procs:
+    for proc in lab.processes:
         proc.wait(timeout=10)
     # No user DB connections survive a sample. The gRPC workers only
     # access PostgreSQL in response to dispatch. One active occurrence
     # per hold stays behind its barrier across the cloned trials.
-    running = occupy_slots(occupied, claim, config) if occupied else []
+    running = occupy_slots(fleet, occupied, claim, config) if occupied else []
     initial = grants()
     assert len(initial) == held_count and {r[:-1] for r in initial} == {r[:-1] for r in reserved}
     assert {str(r[3]) for r in initial if r[-1] == 'claimed'} == {c for _, _, c in running}
-    saved = read_evidence(read_rows)
+    saved = read_evidence(lab.read_rows)
     selected, outstanding = exact_evaluations(saved, expected, None, prefixes='ab', prefix='prefix')
     assert not outstanding and len(selected) == held_count + demand
     for rid, path in selected.items():
         assert path.endswith('-fleet-' + expected[rid][1] + '.drv'), (path, expected[rid])
     keys = {r[0] for r in saved['children']}
     assert len(keys) == len(expected)
-    run([psql, '-X', '-c', 'CREATE DATABASE queued TEMPLATE managed'])
+    run([lab.psql, '-X', '-c', 'CREATE DATABASE queued TEMPLATE managed'])
     print('Profile inputs:', settings, ' CPUs available:', len(os.sched_getaffinity(0)), 'load:', os.getloadavg(), flush=True)
     times = []
     # Interleave packaged and measured passes. The paired-controller
@@ -186,43 +203,41 @@ def profile_pass(case, gateway, transfer, server, client, claim):
         # Only the destination is mutated by admission and scaling. Check
         # evaluation/registry rows before EVERY pass rather than assuming it.
         if n:
-            run([psql, '-X', '-v', 'ON_ERROR_STOP=1', '-c', 'DROP DATABASE managed',
+            run([lab.psql, '-X', '-v', 'ON_ERROR_STOP=1', '-c', 'DROP DATABASE managed',
                  '-c', 'CREATE DATABASE managed TEMPLATE queued'])
-        assert saved == read_evidence(read_rows) and grants() == initial
-        directory = work / f'pass-{n}'
+        assert saved == read_evidence(lab.read_rows) and grants() == initial
+        directory = lab.work / f'pass-{n}'
         directory.mkdir()
         output = directory / 'planner'
         timings = directory / 'solver'
         instrument = n % 2 == 1 and not native
         with output.open('w') as stream:
-            advice = subprocess.Popen([server if instrument else highs_bin, f'127.0.0.1:{highs_port}'],
+            advice = lab.spawn([server if instrument else lab.paths['highs'], f'127.0.0.1:{fleet.highs_port}'],
                                       stderr=stream, env=env | {'PROBE_TIMES': str(timings)})
-            procs.append(advice)
         children = []
         try:
             def online():
                 assert advice.poll() is None, output.read_text()[-800:]
                 try:
-                    with socket.create_connection(('127.0.0.1', highs_port), timeout=1):
+                    with socket.create_connection(('127.0.0.1', fleet.highs_port), timeout=1):
                         return True
                 except OSError:
                     return False
 
             wait_for(online, 'HiGHS did not start', seconds=35)
-            wait_for(lambda: not traffic()[0], 'unrelated active database session', seconds=5)
-            _, connections, active_ms, opened = traffic()
+            wait_for(lambda: not traffic(lab)[0], 'unrelated active database session', seconds=5)
+            _, connections, active_ms, opened = traffic(lab)
             load = os.getloadavg()[0]
             start = time.monotonic_ns()
             for i in range(controllers):
-                child = subprocess.Popen([client if instrument else scheduler_bin, *args],
+                child = lab.spawn([client if instrument else fleet.scheduler, *args],
                                          text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                          env=env, cwd=directory)
                 children.append(child)
-                procs.append(child)
             outcomes = [child.communicate(timeout=300) for child in children]
             stop = time.monotonic_ns()
-            wait_for(lambda: not traffic()[0], 'sessions survived the scheduler', seconds=5)
-            _, after, backend_ms, ended = traffic()
+            wait_for(lambda: not traffic(lab)[0], 'sessions survived the scheduler', seconds=5)
+            _, after, backend_ms, ended = traffic(lab)
             if controllers == 2:
                 print('Racing controllers:', [p.returncode for p in children], 'authorized:', sorted(grants()), flush=True)
             stale = 0
@@ -237,10 +252,10 @@ def profile_pass(case, gateway, transfer, server, client, claim):
                 else:
                     assert child.returncode == 0, (child.returncode, stdout[-500:], log[-1200:], output.read_text()[-500:])
             if controllers == 2:
-                after_race = read_evidence(read_rows)
+                after_race = read_evidence(lab.read_rows)
                 assert {r[0] for r in grants()} == keys
-                run([scheduler_bin, *args], env=env)
-                assert after_race == read_evidence(read_rows), 'follow-up changed a delivery or grant'
+                run([fleet.scheduler, *args], env=env)
+                assert after_race == read_evidence(lab.read_rows), 'follow-up changed a delivery or grant'
                 if stale == controllers:
                     print('H10: both schedulers refused after reservation; exact grants, clean solo retry without change', flush=True)
                     assert recovery, 'neither scheduling pass completed'
@@ -264,7 +279,7 @@ def profile_pass(case, gateway, transfer, server, client, claim):
             assert max(counts.values()) <= 12 * controllers, (counts, sample)
         final = grants()
         assert {r[0] for r in final} == keys and initial <= final, (initial, keys, final)
-        assert observe() == initial_state
+        assert lab.observe() == install.initial_state
         # Record client instrumentation independently of the actual packaged
         # first pass. Both must authorize exactly one slot per runnable job.
         sample['mode'] = 'timed' if instrument else 'packaged'
@@ -273,7 +288,7 @@ def profile_pass(case, gateway, transfer, server, client, claim):
             # Do not ask the scaler to reconcile an incompatible provider.
             assert all(proc.poll() is None and marker.read_text() == '1' for proc, marker, _ in running)
         else:
-            sample['activate'] = wake_workers({str(r[3]) for r in final})
+            sample['activate'] = wake_workers(fleet, {str(r[3]) for r in final})
         assert grants() == final
         print('Scheduler sample:', n, json.dumps(sample, sort_keys=True), flush=True)
         times.append(sample)
