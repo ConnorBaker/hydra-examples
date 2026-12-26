@@ -457,7 +457,7 @@ in
     WORK_PW = "work-pass\\with'chars-k3s"
     EVAL_A_PW = "evala-pass\\with'chars-k3s"
     EVAL_B_PW = "evalb-pass\\with'chars-k3s"
-    BOOTSTRAP_SQL = ${builtins.toJSON (builtins.readFile ./bootstrap-rds.sql)}
+    BOOTSTRAP_SQL = ${builtins.toJSON (builtins.readFile ../../modules/hydra/bootstrap-rds.sql)}
     TLS_CA = "${tlsCerts}/ca.pem"
     FOUNDATION_JSON = "${foundationManifest}"
     EXTERNAL_STAGING = ${if load then "True" else "False"}

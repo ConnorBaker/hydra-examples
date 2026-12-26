@@ -71,7 +71,7 @@ pkgs.runCommand "hydra-eks-fleet-credentials"
         if sys.argv[1] == 'legacy':
             env['PGPASSFILE'] = 'mount/pgpass'
             command = ['psql','-Xqw','-v','ON_ERROR_STOP=1','-U','hydra_admin','-d','postgres']
-        with open('${./bootstrap-rds.sql}') as sql:
+        with open('${../../modules/hydra/bootstrap-rds.sql}') as sql:
             subprocess.run(command, env=env, cwd=root, stdin=sql, check=True)
     PY
     }

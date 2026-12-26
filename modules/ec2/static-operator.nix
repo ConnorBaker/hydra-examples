@@ -29,7 +29,7 @@ let
       };
   # Acquire the same session lock as the shared SQL, without a gap between
   # the empty-cluster check and the first CREATE. The first reconnect in
-  # that script releases both holds only after all DBs have been created.
+  # that script releases the remaining hold after all DBs have been created.
   bootstrap = pkgs.writeText "static-bootstrap.sql" ''
     SELECT pg_advisory_lock(71564371);
     SELECT EXISTS (SELECT FROM pg_database WHERE datname IN
@@ -40,7 +40,7 @@ let
     \if :occupied
       \echo occupied
     \else
-      \i ${../../examples/eks-fleet/bootstrap-rds.sql}
+      \i ${../hydra/bootstrap-rds.sql}
       \echo initialized
     \endif
   '';
@@ -54,6 +54,7 @@ let
   };
 in
 pkgs.writeShellApplication {
+  passthru = { inherit bootstrap; };
   name = if grouped then "hydra-fleet-operator" else "hydra-static-operator";
   runtimeInputs = [
     pkgs.openssh

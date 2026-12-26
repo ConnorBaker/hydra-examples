@@ -527,6 +527,20 @@
                 targets = builtins.mapAttrs (_: builtins.attrNames) { inherit (config) apps checks packages; };
               };
               fleet-contracts = import ./tests/contracts { inherit pkgs appsPkg; };
+              bootstrap-contract =
+                pkgs.runCommand "hydra-bootstrap-contract"
+                  {
+                    nativeBuildInputs = [
+                      pkgs.postgresql
+                      pkgs.python3
+                    ];
+                  }
+                  ''
+                    timeout 90 python3 -IB ${./tests/ec2/bootstrap_contract.py} \
+                      ${appsPkg.staticOperator.bootstrap} ${appsPkg.fleetOperator.bootstrap} \
+                      ${./modules/hydra/bootstrap-rds.sql}
+                    touch "$out"
+                  '';
               input-staging = import ./tests/fleet/staging.nix { inherit hydra pkgs; };
               builder-cache = import ./modules/nixos/cache-publisher/test.nix { inherit hydra pkgs; };
               grouped-patroni = import ./tests/ec2/patroni.nix { inherit hydra pkgs; };

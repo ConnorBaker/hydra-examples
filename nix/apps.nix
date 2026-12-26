@@ -243,7 +243,7 @@ let
           bootstrap_secret | "''${KCTL[@]}" create -f - >/dev/null
           ov=$(bootstrap_overrides ${../examples/eks-fleet/bootstrap-login.sh})
           "''${KCTL[@]}" delete pod hydra-rds-bootstrap --ignore-not-found >/dev/null 2>&1 || true
-          "''${KCTL[@]}" run hydra-rds-bootstrap --rm -i --quiet --restart=Never "--image=$IMAGE" "--overrides=$ov" < "$TF_DIR/bootstrap-rds.sql"
+          "''${KCTL[@]}" run hydra-rds-bootstrap --rm -i --quiet --restart=Never "--image=$IMAGE" "--overrides=$ov" < ${../modules/hydra/bootstrap-rds.sql}
           if [[ $DB_MODE == repair ]]; then
             finish_db_repair
             echo "Repaired and verified the four database logins. Run rds-bootstrap normally before install."
@@ -1080,6 +1080,8 @@ in
     deployEksFleet
     deployEc2
     testTerraform
+    staticOperator
+    fleetOperator
     smoke
     ;
 }

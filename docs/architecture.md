@@ -25,7 +25,7 @@ The adapters still have different jobs. EKS maps slots to Kubernetes services an
 
 ## Where the state lives
 
-The seven databases normally share **one** PostgreSQL HA installation. They are separate authorization and transaction boundaries, not seven independent failure domains. The [bootstrap SQL](../examples/eks-fleet/bootstrap-rds.sql) separates application logins. The [installation validator](../modules/hydra/installation.nix) compares saved receipts, the requested policy and live state. Different stages can commit in different databases, so recovery cannot rely on a single status bit.
+The seven databases normally share **one** PostgreSQL HA installation. They are separate authorization and transaction boundaries, not seven independent failure domains. The [bootstrap SQL](../modules/hydra/bootstrap-rds.sql) separates application logins. The [installation validator](../modules/hydra/installation.nix) compares saved receipts, the requested policy and live state. Different stages can commit in different databases, so recovery cannot rely on a single status bit.
 
 | State | Durable evidence | What can change independently |
 | --- | --- | --- |

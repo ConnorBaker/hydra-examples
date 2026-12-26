@@ -416,7 +416,7 @@ pkgs.testers.runNixOSTest (
       AUDIT_GRANTS = ${builtins.toJSON (builtins.readFile ../../modules/ec2/grant-release-audit.sql)}
       RETIREMENT_GRANTS = ${builtins.toJSON (builtins.readFile ../../modules/ec2/grant-retirement-audit.sql)}
       DELIVERY_GRANTS = ${builtins.toJSON (builtins.readFile ../../modules/ec2/grant-settlement-audit.sql)}
-      BOOTSTRAP_SQL = ${builtins.toJSON (builtins.readFile ../../examples/eks-fleet/bootstrap-rds.sql)}
+      BOOTSTRAP_SQL = ${builtins.toJSON (builtins.readFile ../../modules/hydra/bootstrap-rds.sql)}
       TLS_CA = "${tlsCerts}/ca.pem"
       ${builtins.readFile ../fleet/bootstrap.py}
       boundaries = ${if boundaries then "True" else "False"}
