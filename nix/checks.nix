@@ -105,7 +105,7 @@ in
           python3
           nix
           ruff
-          shellcheck
+          shellcheck-minimal
         ];
       }
       ''

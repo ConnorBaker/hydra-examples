@@ -33,7 +33,7 @@ Keep [grouped `57fd6fd54` and fixed EC2 `d289fb774`](flake.lock). The three fres
 | C6 | Roster contract | Integrated `d8ec508` by `20261226-012508-507f57`; both installer contracts passed on paired and shared inputs. |
 | C7 | Lead / parity and architecture | Integrated `19ac792` by lead at `d8ec508`; source controls passed. Full runtime parity not established. |
 | D1 | Worker admission | Stopped at [H16](docs/upstream.md#h16-worker-readmission-before-dispatch): no supported dispatch barrier on the pin. Replacement stays off. |
-| D2 | Listener retirement | Counterexamples integrated self by `20261226-014032-4695c5` at `19ac792`; 31 controls. No distributed retirement. Candidate VM outstanding. |
+| D2 | Listener retirement | Counterexamples `21395a5` by `20261226-014032-4695c5` at `19ac792`; 31 controls. No distributed retirement. Candidate VM outstanding. |
 | D3 | EKS bootstrap | Assigned `20261226-014032-54f081` at `19ac792`; staged bootstrap on fresh images only. |
 | D4 | Lead / failure campaign | Pending. |
 
@@ -103,6 +103,8 @@ Recount on `d8ec508` using the [original span convention](PLAN.md#what-grew-and-
 Also extracted the [credential drill](tests/eks/credentials-test.sh), [signed staging test](tests/fleet/staging.sh), [VM cache service](tests/fleet/garage.sh) and [timer](modules/ec2/gate-pass.py). The standalone [Patroni drills](tests/ec2/database_drills.py) no longer rely on concatenation; normalized bodies of all six subtests matched. See the [architecture check and exceptions](docs/testing.md#start-locally), [deployment boundaries](docs/architecture.md#deployment-boundaries) and [failure diagram](docs/architecture.md#evaluation-recovery-and-release). Each example starts with a fresh operator path, separate from legacy procedures.
 
 Reviews `20261226-013019-da492c` and `20261226-013634-afbc3d`: added controls for list-built programs, indirect Python readers and imports; isolated credential fixture environment names so missing packaged bindings fail. The direct check passed over 89 tracked Nix files, Ruff F821 and ShellCheck passed, and 57 check names (five additions), 55 package names, app interfaces and all ten frozen renderer profiles matched expectations. `gate-pass.py` is byte-identical to the old text; only its store path changes in grouped managed controllers and the capacity fixture. The C7 sandbox, exact outputs, mocked plans and guest matrix are separate gates. No parity claim from capacity deferrals.
+
+The first combined sandbox attempt on `19ac792` required unavailable Pandoc dependencies to build the manual for `shellcheck`. Use the same pinned ShellCheck 0.11.0 without documentation (`shellcheck-minimal`) as `writeShellApplication`. The three scripts passed locally and a deliberately unquoted variable still triggered SC2086. No lint flags or checks removed.
 
 ### D — independent evidence
 
