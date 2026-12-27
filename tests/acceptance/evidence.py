@@ -206,8 +206,9 @@ def guest_seconds(name: str, log: str) -> float:
     return seconds
 
 
-ROOTS = ("examples/nixos-ha", "examples/managed-ec2", "examples/eks-fleet",
-         "examples/eks-fleet/dns", "modules/terraform/nixos-ec2")
+# Published plan coverage floors, independent of OpenTofu's selected files.
+ROOTS = {'examples/nixos-ha': 23, 'examples/managed-ec2': 15, 'examples/eks-fleet': 25,
+         'examples/eks-fleet/dns': 17, 'modules/terraform/nixos-ec2': 16}
 
 
 def check_plans(log: str, work: Path) -> None:
@@ -217,15 +218,20 @@ def check_plans(log: str, work: Path) -> None:
         raise ValueError("missing, repeated or reordered plan root or lint phase")
     for name, section in zip(ROOTS, parts[1:-1:2], strict=True):
         lines = section.splitlines()
-        discovered, result = [json.loads(s) for s in lines if s.startswith('{"test_')]
-        suites = discovered['test_abstract']
+        discovered, *runs, result = [json.loads(s) for s in lines if s.startswith('{"test_')]
+        suites = discovered.get('test_abstract', {})
         root = work / name
         files = {str(p.relative_to(root)) for d in (root, root / 'tests') for p in d.glob('*')
                  if p.name.endswith(('.tftest.hcl', '.tftest.json', '.tofutest.hcl', '.tofutest.json'))}
-        count = sum(map(len, suites.values()))
+        if suites.keys() != files or not all(isinstance(v, list) for v in suites.values()):
+            raise ValueError(f'incomplete OpenTofu discovery on {name}')
+        cases = {(path, test) for path, tests in suites.items() for test in tests if isinstance(test, str) and test}
+        count = len(cases)
+        if (count < ROOTS[name] or count != sum(map(len, suites.values())) or count != len(runs)
+                or {(r['path'], r['run']) for row in runs if (r := row.get('test_run')) and r['status'] == 'pass'} != cases):
+            raise ValueError(f'incomplete OpenTofu runs on {name}')
         expected = dict(status='pass', passed=count, failed=0, errored=0, skipped=0)
-        if (not count or suites.keys() != files or result != {'test_summary': expected}
-                or lines.count(f'Validated: {name}') != 1):
+        if result != {'test_summary': expected} or lines.count(f'Validated: {name}') != 1:
             raise ValueError(f'incomplete OpenTofu results on {name}')
         if name in ('examples/nixos-ha', 'examples/managed-ec2'):
             guard = f"{root.name}: grouped inventory, trust guards and layout refusals passed"

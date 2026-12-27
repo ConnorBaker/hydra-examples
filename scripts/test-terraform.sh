@@ -21,8 +21,8 @@ for dir in examples/nixos-ha examples/managed-ec2 examples/eks-fleet examples/ek
     jq -r 'select(.type == "diagnostic" or .type == "test_run") | .["@message"], (.diagnostic.detail // empty)' "$scratch/plan" >&2
     exit 1
   fi
-  # Keep the native discovery and result, not verbose plans or a human summary.
-  jq -c 'select(.test_abstract or .test_summary) | {test_abstract, test_summary} | map_values(select(. != null))' "$scratch/plan"
+  # Keep discovery, per-case status and result, not verbose plans or a human summary.
+  jq -c 'select(.test_abstract or .test_run or .test_summary) | {(.type): .[.type]}' "$scratch/plan"
   if [[ $dir == examples/nixos-ha || $dir == examples/managed-ec2 ]]; then
     jq -s 'map(select(.test_plan and (.["@testrun"] | startswith("static_"))) |
       {key: .["@testrun"], value: .test_plan.output_changes.deployment.after}) | from_entries' "$scratch/plan" > "$scratch/inventories"

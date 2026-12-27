@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from evidence import INVENTORY_GUESTS, PRIVATE_GUESTS, check_plans, guest_seconds
+from evidence import INVENTORY_GUESTS, PRIVATE_GUESTS, ROOTS, check_plans, guest_seconds
 
 
 def subtest(name):
@@ -186,14 +186,15 @@ class PlanEvidence(unittest.TestCase):
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.lines = []
-        for root in ('examples/nixos-ha', 'examples/managed-ec2', 'examples/eks-fleet',
-                     'examples/eks-fleet/dns', 'modules/terraform/nixos-ec2'):
+        for root, count in ROOTS.items():
             directory = self.work / root
             directory.mkdir(parents=True)
-            (directory / 'plan.tftest.hcl').touch()
-            self.lines.extend([f'=== {root} ===', f'Validated: {root}',
-                               '{"test_abstract":{"plan.tftest.hcl":["one","two"]}}',
-                               '{"test_summary":{"status":"pass","passed":2,"failed":0,"errored":0,"skipped":0}}'])
+            path = 'plan.tftest.hcl'
+            (directory / path).touch()
+            tests = [f'test_{i}' for i in range(count)]
+            self.lines.extend([f'=== {root} ===', f'Validated: {root}', json.dumps({'test_abstract': {path: tests}})])
+            self.lines.extend(json.dumps({'test_run': dict(path=path, run=t, status='pass')}) for t in tests)
+            self.lines.append(json.dumps({'test_summary': dict(status='pass', passed=count, failed=0, errored=0, skipped=0)}))
             if directory.name in ('managed-ec2', 'nixos-ha'):
                 self.lines.append(f'{directory.name}: grouped inventory, trust guards and layout refusals passed')
         self.lines.append('=== tflint ===')
@@ -210,7 +211,7 @@ class PlanEvidence(unittest.TestCase):
             extra = self.work / 'examples/eks-fleet/dns' / path
             extra.parent.mkdir(exist_ok=True)
             extra.touch()
-            with self.assertRaisesRegex(ValueError, 'incomplete OpenTofu results on examples/eks-fleet/dns'):
+            with self.assertRaisesRegex(ValueError, 'incomplete OpenTofu discovery on examples/eks-fleet/dns'):
                 check_plans(self.log, self.work)
             extra.unlink()
 
@@ -223,7 +224,17 @@ class PlanEvidence(unittest.TestCase):
                 with self.subTest(line=line, count=count), self.assertRaises(ValueError):
                     check_plans('\n'.join(self.lines[:i] + [line] * count + self.lines[i+1:]), self.work)
         for field, bad in [('passed', 0), ('passed', 3), ('failed', 1), ('skipped', 1), ('errored', 1), ('status', 'fail')]:
-            result = json.loads(self.lines[3])
+            result = json.loads(self.lines[3 + ROOTS['examples/nixos-ha']])
+            old = json.dumps(result)
             result['test_summary'][field] = bad
             with self.subTest(field=field, bad=bad), self.assertRaises(ValueError):
-                check_plans(self.log.replace(self.lines[3], json.dumps(result), 1), self.work)
+                check_plans(self.log.replace(old, json.dumps(result), 1), self.work)
+
+    def test_shortened_discovery_and_matching_results(self):
+        n = ROOTS['examples/nixos-ha']
+        rows = self.lines.copy()
+        rows[2] = rows[2].replace(f', "test_{n-1}"', '')
+        rows[n+3] = rows[n+3].replace(f'"passed": {n}', f'"passed": {n-1}')
+        del rows[n+2]
+        with self.assertRaisesRegex(ValueError, 'incomplete OpenTofu runs on examples/nixos-ha'):
+            check_plans('\n'.join(rows), self.work)
