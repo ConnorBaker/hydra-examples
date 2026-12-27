@@ -318,4 +318,11 @@ Only for separately authorized teardown: fence every caller, retries and externa
 
 1. If enabled, [review and destroy the separate DNS alias first](./dns/README.md), while the exact ALB is still discoverable. Verify the private zone has no unexpected records. Then remove the matching `gateway` Ingress while the AWS Load Balancer Controller is running and confirm ALB cleanup. A missing or replaced target requires reconciliation, not an unverified deletion.
 2. Check retention requirements before emptying ECR and all S3 object versions and delete markers. Do not remove an archive, image or cache that another history still needs.
-3. Review the destroy plan in the original backend/workspace and use the original inputs, including `-var-file=load.tfvars.json` if applicable. Use `tofu -chdir=examples/eks-fleet plan -destroy -var-file="$fleet/deployment.tfvars"` for review; destruction requires separate approval of the exact plan. Account for the RDS final snapshot and other retained resources separately.
+3. Save a destroy plan privately in the original backend and workspace, with the original inputs. For the load profile, also pass `-var-file=load.tfvars.json` after the deployment file.
+
+```sh
+tofu -chdir=examples/eks-fleet plan -destroy -input=false -var-file="$fleet/deployment.tfvars" -out="$fleet/teardown.tfplan"
+tofu -chdir=examples/eks-fleet show "$fleet/teardown.tfplan"
+```
+
+Review the RDS final snapshot and other retained resources separately. Destruction requires separate approval of **that saved plan**. A new `tofu destroy` computes a different plan; if the inputs, state or resources change, replan and obtain fresh approval.

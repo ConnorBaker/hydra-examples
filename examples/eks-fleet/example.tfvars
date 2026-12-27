@@ -2,12 +2,13 @@ name                    = "hydra-eks-fleet"
 eks_admin_principal_arn = "arn:aws:iam::123456789012:role/example-operator"
 eks_admin_cidrs         = ["192.0.2.10/32"]
 
-# Fresh fleet only: all jobsets start on eval-a; only authorized successors
-# use eval-b. Omit this setting when reapplying a paired installation.
+# Fresh fleet only. Never apply this sample to existing state; keep the
+# original tooling and inputs for that installation. Omitting this setting
+# selects paired routing instead of sharing eval-a for initial evaluations.
 shared_evaluation = true
 
-# New installation: up to four builders, all cold at idle. Omit builder_pools
-# when reapplying an original two-worker installation.
+# Four builder slots, all cold at idle. Omitting builder_pools selects
+# two slots, not the layout in this example.
 builder_pools = {
   steady = {
     id           = 1, capacity_type = "ON_DEMAND", instance_types = ["m7i.xlarge"]

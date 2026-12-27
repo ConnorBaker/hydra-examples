@@ -141,7 +141,7 @@ variable "db_instance_class" {
 }
 
 variable "builder_pools" {
-  description = "Stable pool and slot identities for a NEW fleet. Omit only for the original worker-a/worker-b installation. Zone indexes select the two private subnets."
+  description = "Choose stable identities for a new fleet. Null selects two slots, not the four in example.tfvars. Zone indexes select the two private subnets. Never change the layout of an existing fleet."
   type = map(object({
     id             = number
     capacity_type  = string

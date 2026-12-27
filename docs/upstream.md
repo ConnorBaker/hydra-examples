@@ -1,6 +1,6 @@
 # Where to test Hydra recovery
 
-[Support policy](support.md): fresh grouped installations, one Hydra revision. `nodes.hydra.locked.rev` in [flake.lock](../flake.lock) selects the build, not a branch or a sibling checkout. The [frozen maintainer handoff](https://github.com/ConnorBaker/hydra-examples/blob/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a/docs/upstream.md) records historical failures and comparisons, not current acceptance. In particular, an H14 receipt identifying only one library cannot establish both builds in an upgrade test.
+[Support policy](support.md): fresh grouped installations, one Hydra revision. `nodes.hydra.locked.rev` in [flake.lock](../flake.lock) selects the build, not a branch or a sibling checkout. The [frozen maintainer handoff](https://github.com/ConnorBaker/hydra-examples/blob/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a/docs/upstream.md) and [retired adapter patch](https://github.com/ConnorBaker/hydra-examples/blob/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a/docs/upstream/ccef35f08-examples.patch) record past comparisons, not current acceptance. Do not apply the patch to this release. In particular, an H14 receipt identifying only one library cannot establish both builds in an upgrade test.
 
 ## Revision boundaries
 
