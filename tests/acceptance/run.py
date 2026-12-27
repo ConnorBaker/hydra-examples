@@ -31,8 +31,7 @@ def fixture(name, pin, known):
     capacity(GUESTS.get(name, 0))
     target = evaluate('--file', str(HERE / 'fixture.nix'), PROBE_NAME=name,
                       PROBE_OPTIONS=json.dumps(PROBES.get(name)), HYDRA_PIN=json.dumps(pin))
-    if name in PRIVATE_GUESTS:
-        matrix.distinct_targets([*known, target])
+    matrix.distinct_targets([*known, target])
     return target
 
 

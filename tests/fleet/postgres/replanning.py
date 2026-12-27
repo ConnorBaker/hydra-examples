@@ -2,8 +2,8 @@ import json
 import os
 import subprocess
 import sys
-from urllib.request import Request, urlopen
 
+from runner import DemoRun
 from settlement import _BUILDS
 
 from .entry import inspect_assignment
@@ -142,14 +142,9 @@ def retry_after_loss(fleet: Fleet, burst: dict):
         "burst-b did not settle before burst-c",
         seconds=20,
     )
-    req_c = Request(
-        f"http://127.0.0.1:{fleet.gw_port}/api/v1/jobsets/demo/b/trigger",
-        data=json.dumps({"triggerId": "burst-c", "force": True}).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    with urlopen(req_c, timeout=10) as resp:
-        assert resp.status == 202
-    fleet.wait_transferred("b", "burst-c")
+    retry = DemoRun(fleet.gateway, 'b', 'burst-c', force=True)
+    assert retry.run_id == 1002
+    fleet.wait_transferred(retry.lane, retry.trigger_id)
     assert fleet.gateway("/api/v1/jobsets/demo/b", None)["jobset"]["latest"]["id"] == 1002
     burst["b"].replay()
     assert burst["b"].read()["id"] == 1001

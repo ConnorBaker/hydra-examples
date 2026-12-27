@@ -1,8 +1,6 @@
-import json
 import os
 import subprocess
 import time
-from urllib.request import Request, urlopen
 
 from runner import DemoRun
 from settlement import exact_evaluations, read_evidence
@@ -31,14 +29,8 @@ def takeover(fleet: Fleet, services: Services, burst_start):
     (lab.work / "a.nix.done").unlink()
     (lab.work / "a.nix.release").unlink()
 
-    req_failover = Request(
-        f"http://127.0.0.1:{fleet.gw_port}/api/v1/jobsets/demo/a/trigger",
-        data=json.dumps({"triggerId": "eval-loss-1", "force": True}).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    with urlopen(req_failover, timeout=10) as resp:
-        body_f = json.load(resp)
-        assert resp.status == 202 and body_f["runId"] == 2, body_f
+    failover = DemoRun(fleet.gateway, 'a', 'eval-loss-1', force=True)
+    assert failover.run_id == 2
 
     def prefix_ingested():
         run([fleet.reconciler, "--visit-roster", str(fleet.cfg_files["reconcile-a.json"])])

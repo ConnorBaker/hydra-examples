@@ -306,11 +306,9 @@ let
       setup = lib.getExe packages.hydra-managed-warm-setup-postgres;
       reconciler = lib.getExe packages.hydra-evaluation-reconciler-postgres;
       scheduler = lib.getExe packages.hydra-scheduler-postgres;
-      scaler = lib.getExe packages.hydra-managed-warm-scaler-postgres;
       highs = lib.getExe packages.hydra-scheduler-highs;
       evaluator = lib.getExe packages.hydra-evaluator-worker;
       gateway = lib.getExe packages.hydra-lean-runtime.components.hydra-web-gateway;
-      worker_pod = lib.getExe packages.hydra-managed-warm-worker-postgres-pod;
       issuer = lib.getExe packages.hydra-managed-warm-issuer-postgres;
       producer =
         if parallelJournal != null then
@@ -319,12 +317,17 @@ let
           lateProducer
         else
           producer;
-      fake_kubectl = fakeKubectl;
       bash = "${pkgs.bash}/bin/bash";
       observe = ../../../modules/hydra/observe.sh;
       observer_sql = ../../../modules/ec2/grant-observer.sql;
       retirement_sql = ../../../modules/ec2/grant-retirement-audit.sql;
       delivery_sql = ../../../modules/ec2/grant-settlement-audit.sql;
+    }
+    # Shared listener and budget cases return before the placement drills.
+    // lib.optionalAttrs (!sharedEvaluation) {
+      scaler = lib.getExe packages.hydra-managed-warm-scaler-postgres;
+      worker_pod = lib.getExe packages.hydra-managed-warm-worker-postgres-pod;
+      fake_kubectl = fakeKubectl;
       inspect = ../../../examples/eks-fleet/inspect-assignment.sh;
       replan = ../../../examples/eks-fleet/replan.py;
     }
