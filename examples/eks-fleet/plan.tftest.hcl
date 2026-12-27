@@ -321,6 +321,8 @@ run "elastic_controls" {
       length(aws_eks_addon.metrics) == 1 && aws_eks_addon.metrics[0].addon_name == "metrics-server" &&
       aws_eks_addon.metrics[0].resolve_conflicts_on_create == "NONE" &&
       aws_eks_addon.metrics[0].resolve_conflicts_on_update == "NONE" &&
+      aws_eks_node_group.builder["steady"].capacity_type == "ON_DEMAND" &&
+      aws_eks_node_group.builder["burst"].capacity_type == "SPOT" &&
       length(aws_eks_node_group.builder) == 2 &&
       alltrue([for g in aws_eks_node_group.builder : g.scaling_config[0].min_size == 0 && g.scaling_config[0].max_size == 2])
     )

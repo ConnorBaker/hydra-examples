@@ -38,6 +38,52 @@ in
 assert lib.assertMsg (cfg.validWarm warmWorkers) "Invalid warm baseline";
 let
   qa = receiptA.managedWarmQueue;
+  # Pair every source with its mount. Only the execution scratch volume is writable.
+  mount = name: mountPath: source: {
+    volume = {
+      inherit name;
+    }
+    // source;
+    mount = {
+      inherit name mountPath;
+    }
+    // lib.optionalAttrs (!(source ? emptyDir)) { readOnly = true; };
+  };
+  private = secretName: {
+    inherit secretName;
+    defaultMode = 256;
+  };
+  item = key: {
+    items = [
+      {
+        inherit key;
+        path = key;
+      }
+    ];
+  };
+  shared = [
+    (mount "postgres" pgDir { secret = private pgSecretWorker; })
+    (mount "cache-key" "/run/hydra-cache" { secret = private cacheKeySecret; })
+    (mount "execution" "/execution" { emptyDir = { }; })
+  ]
+  ++ lib.optional (inputCacheSecret != null) (
+    mount "input-cache" "/run/hydra/input-cache" {
+      secret = private inputCacheSecret // item "netrc";
+    }
+  )
+  ++ lib.optional (inputCacheCaSecret != null) (
+    mount "input-cache-ca" "/run/hydra/input-cache-ca" {
+      secret = {
+        secretName = inputCacheCaSecret;
+      }
+      // item "ca.crt";
+    }
+  )
+  ++ lib.optional (cacheCredentialsSecret != null) (
+    mount "s3-credentials" "/run/hydra/s3-credentials" {
+      secret = private cacheCredentialsSecret // item "credentials";
+    }
+  );
 in
 k8sList (
   lib.concatLists (
@@ -60,6 +106,7 @@ k8sList (
               ;
           };
         };
+        mounts = [ (mount "worker" "/run/hydra/worker" { configMap.name = cm.name; }) ] ++ shared;
         nixLines = [
           "substitute = false"
           "substituters ="
@@ -87,68 +134,7 @@ k8sList (
           };
           pod = mkPod {
             seccomp = false;
-            volumes = [
-              {
-                name = "worker";
-                configMap.name = cm.name;
-              }
-              {
-                name = "postgres";
-                secret = {
-                  secretName = pgSecretWorker;
-                  defaultMode = 256;
-                };
-              }
-              {
-                name = "cache-key";
-                secret = {
-                  secretName = cacheKeySecret;
-                  defaultMode = 256;
-                };
-              }
-              {
-                name = "execution";
-                emptyDir = { };
-              }
-            ]
-            ++ lib.optional (inputCacheSecret != null) {
-              name = "input-cache";
-              secret = {
-                secretName = inputCacheSecret;
-                defaultMode = 256;
-                items = [
-                  {
-                    key = "netrc";
-                    path = "netrc";
-                  }
-                ];
-              };
-            }
-            ++ lib.optional (inputCacheCaSecret != null) {
-              name = "input-cache-ca";
-              secret = {
-                secretName = inputCacheCaSecret;
-                items = [
-                  {
-                    key = "ca.crt";
-                    path = "ca.crt";
-                  }
-                ];
-              };
-            }
-            ++ lib.optional (cacheCredentialsSecret != null) {
-              name = "s3-credentials";
-              secret = {
-                secretName = cacheCredentialsSecret;
-                defaultMode = 256;
-                items = [
-                  {
-                    key = "credentials";
-                    path = "credentials";
-                  }
-                ];
-              };
-            };
+            volumes = map (v: v.volume) mounts;
             containers = [
               {
                 name = "worker";
@@ -207,42 +193,7 @@ k8sList (
                     value = "true";
                   }
                 ];
-                volumeMounts = [
-                  {
-                    name = "worker";
-                    mountPath = "/run/hydra/worker";
-                    readOnly = true;
-                  }
-                  {
-                    name = "postgres";
-                    mountPath = pgDir;
-                    readOnly = true;
-                  }
-                  {
-                    name = "cache-key";
-                    mountPath = "/run/hydra-cache";
-                    readOnly = true;
-                  }
-                  {
-                    name = "execution";
-                    mountPath = "/execution";
-                  }
-                ]
-                ++ lib.optional (inputCacheSecret != null) {
-                  name = "input-cache";
-                  mountPath = "/run/hydra/input-cache";
-                  readOnly = true;
-                }
-                ++ lib.optional (inputCacheCaSecret != null) {
-                  name = "input-cache-ca";
-                  mountPath = "/run/hydra/input-cache-ca";
-                  readOnly = true;
-                }
-                ++ lib.optional (cacheCredentialsSecret != null) {
-                  name = "s3-credentials";
-                  mountPath = "/run/hydra/s3-credentials";
-                  readOnly = true;
-                };
+                volumeMounts = map (v: v.mount) mounts;
               }
             ];
             extra = {

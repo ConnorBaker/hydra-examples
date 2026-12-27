@@ -23,8 +23,8 @@ let
   eksFiles = lib.fileset.toSource {
     root = ../examples/eks-fleet;
     fileset = lib.fileset.unions [
-      ../examples/eks-fleet/alb-values.yaml
-      ../examples/eks-fleet/autoscaler-values.yaml
+      ../examples/eks-fleet/alb-values.json
+      ../examples/eks-fleet/autoscaler-values.json
       ../examples/eks-fleet/bootstrap-login.sh
       ../examples/eks-fleet/dns/observe.sh
       ../examples/eks-fleet/control-capacity.json

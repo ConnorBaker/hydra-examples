@@ -1,0 +1,11 @@
+{
+  "cloudProvider": "aws",
+  "rbac": {
+    "serviceAccount": {
+      "name": "hydra-node-autoscaler"
+    }
+  },
+  "extraArgs": {
+    "scale-down-unneeded-time": "2m"
+  }
+}

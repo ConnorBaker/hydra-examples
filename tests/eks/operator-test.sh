@@ -22,7 +22,12 @@ installer=$1
     calls+=" $release"
     [[ $1 == --kube-context && $2 == "$CONTEXT" && ${*:3:4} == '-n kube-system upgrade --install' &&
        $8 == "$tmp/$release.tgz" && $9 == --values && ${*:11} == '--values - --wait --timeout=5m' ]] || return 1
-    grep -Fq "name: $release" "${10}" || return 1
+    if [[ $release == hydra-node-autoscaler ]]; then
+      jq -e '. == {cloudProvider:"aws", rbac:{serviceAccount:{name:"hydra-node-autoscaler"}},
+                   extraArgs:{"scale-down-unneeded-time":"2m"}}' "${10}" >/dev/null || return
+    else
+      jq -e '. == {serviceAccount:{name:"aws-load-balancer-controller"}}' "${10}" >/dev/null || return
+    fi
     jq -e --arg release "$release" '
       if $release == "hydra-node-autoscaler" then
         . == {awsRegion:"us-east-2", autoDiscovery:{clusterName:"demo,x=y", tags:[

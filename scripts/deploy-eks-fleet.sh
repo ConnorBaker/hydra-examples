@@ -112,7 +112,7 @@ parse_eks() {
 install_chart() {
   local release=$1 url=$2 digest=$3 defaults=$4 overrides=$5
   local chart="$tmp/$release.tgz"
-  curl -fsSL "$url" -o "$chart" || return 1
+  curl -fsSL "$url" -o "$chart" || return
   sha256sum --check --status <<< "$digest  $chart" || {
     echo "$release chart digest mismatch." >&2; return 1; }
   # Let Helm merge the file with a JSON document, not --set expressions.
@@ -127,18 +127,18 @@ install_addons() {
       "k8s.io/cluster-autoscaler/enabled",
       "k8s.io/cluster-autoscaler/\($cluster)",
       "HydraBuilderGroup"
-    ]}}') || return 1
+    ]}}') || return
   install_chart hydra-node-autoscaler \
     "https://github.com/kubernetes/autoscaler/releases/download/cluster-autoscaler-chart-9.61.0/cluster-autoscaler-9.61.0.tgz" \
     53a7e45c346626b9d0ff026f3aca9835b67f5abf95afbb9ef1318027ed528779 \
-    autoscaler-values.yaml "$overrides" || return 1
+    autoscaler-values.json "$overrides" || return
 
   if [[ -n "$HOSTNAME" && -n "$CERT_ARN" ]]; then
-    overrides=$(jq -cn --arg clusterName "$CLUSTER" --arg region "$REGION" --arg vpcId "$VPC_ID" '$ARGS.named') || return 1
+    overrides=$(jq -cn --arg clusterName "$CLUSTER" --arg region "$REGION" --arg vpcId "$VPC_ID" '$ARGS.named') || return
     install_chart aws-load-balancer-controller \
       "https://aws.github.io/eks-charts/aws-load-balancer-controller-3.8.0.tgz" \
       a221ea52eecf64f9a9006b608c029fc8c263c2a289af035d267a9c57a116aa79 \
-      alb-values.yaml "$overrides"
+      alb-values.json "$overrides"
   fi
 }
 
