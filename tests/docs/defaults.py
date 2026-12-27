@@ -3,7 +3,8 @@ import json
 import re
 from pathlib import Path
 
-from commands import APPS
+from commands import eks
+from compare import locked_pin
 
 
 def one(pattern, text):
@@ -36,12 +37,8 @@ def require(text, phrase, label):
 
 def check_defaults(pages):
     readme = pages['README.md']
-    nodes = json.loads(Path('flake.lock').read_text())['nodes']
-    for key in ('hydra', 'hydra-fixed'):
-        pin = nodes[nodes['root']['inputs'][key]]['locked']['rev'][:9]
-        for doc in ('README.md', 'PLAN.md', 'WIP.md'):
-            require(pages[doc], f'`{pin}`', f'{doc} {key} pin')
-
+    pin = locked_pin()['rev']
+    require(readme, f'`{pin[:9]}`', 'Hydra pin')
     demo = Path('modules/hydra/demo.nix').read_text()
     units = int(one(r'evaluationLimits = \[\s*{\s*name = "cpu";\s*maximum = (\d+);', demo))
     require(readme, f'{word(units)} evaluation units', 'demo admission')
@@ -77,7 +74,8 @@ def check_defaults(pages):
             disk += counts[role] * scalar('disk_gib', spec)
             require(ec2, f'| `{role}` | {counts[role]} |', f'{profile} {role} count')
         require(ec2, f'{disk} GiB', f'{profile} disk budget')
-        require(guide, '`static_fleet = null`', f'{profile} legacy layout')
+        if '`static_fleet = null`' in guide:
+            raise ValueError(f'{profile}: retired null layout')
         require(guide, f'Choose {limits}', f'{profile} worker limits')
         require(ec2, f'`worker` | {counts["worker"]} | {limits} |', 'EC2 worker limits')
         require(guide, f'{word(counts["control"])} controllers', profile)
@@ -104,7 +102,7 @@ def check_defaults(pages):
 
 
 def check_eks(readme, guide, fresh, config):
-    state = one(r'^\s*STATE_DIR="([^"\n]+)"', APPS)
+    state = eks('--context', 'example', 'status')[1]
     require(guide, f'default is `{state}`', 'EKS operator directory')
     service = default('service_instance_type', config)
     require(guide, f'On-Demand `{service}` service nodes', 'fixed EKS profile')

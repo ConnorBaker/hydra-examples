@@ -67,7 +67,7 @@ This is the `deployment` **value**, not an output envelope, a plan with unknown 
 
 Require an x86_64 NixOS image compatible with the target boot layout, EBS root, IMDSv2, a working SSM agent, private outbound connectivity and root key login over SSM. IAM alone does not set this up. No public SSH or trust on first use. Verify unique keys out of band and require persistence across a switch and stop/start.
 
-The provisioner is trusted to supply the NixOS system. `fleet install` streams the closure with `nix-store --export` and `nix-store --import` over pinned SSH. This is separate from verifying signed build outputs. Native `nix copy` over `ssh-ng` is not a drop-in replacement: the destination can reject unsigned, locally built system paths. Do not relax its signature policy or try another transport after an interrupted installation.
+The provisioner is trusted to supply the NixOS system. `fleet install NAME` streams the closure with `nix-store --export` and `nix-store --import` over pinned SSH. This is separate from verifying signed build outputs. Native `nix copy` over `ssh-ng` is not a drop-in replacement: the destination can reject unsigned, locally built system paths. Do not relax its signature policy or try another transport after an interrupted installation.
 
 Use **one** installer and one private operator directory. In the steps below, file paths such as `known_hosts` and `inputs/ca.pem` are relative to `$state`, not the repository root. A local directory lock does not coordinate copies. Keep secrets, backups, plans and SSH material outside the checkout and Nix store. Use operator ownership, directories 0700, files 0600 and no symlinks. Back up private state independently at every boundary.
 
