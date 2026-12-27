@@ -4,7 +4,7 @@ from pathlib import Path
 import secrets
 import subprocess
 
-from static_operator import DATABASES, LEDGERS, decode, initial_progress, matches, password, publish, read, require
+from static_operator import DATABASES, decode, initial_progress, matches, password, publish, read, require
 
 
 PSQL = ['psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1']
@@ -36,17 +36,12 @@ def owner(db):
     return 'eval-' + db[-1] if db.startswith('journal_') else 'control'
 
 
-def grant_files(db, managed):
-    # One psql -1 invocation per database. The same files run standalone for a
-    # DBA; fleet_database selects only the named database without a reconnect.
-    yield 'observer'
-    if db.startswith('ledger_'):
-        yield 'retirement-audit'
-    if db in LEDGERS:
-        yield 'release-audit'
-    yield 'settlement-audit'
-    if managed and db == 'managed':
-        yield 'capacity'
+def grant_file(name):
+    path = Path(__file__).with_name(f'grant-{name}.sql')
+    require(path.is_file(), f'missing grant file: {path.name}')
+    # Fail before publishing intent, even for an unreadable late file.
+    path.read_text(encoding='utf-8')
+    return ['-f', str(path)]
 
 
 def unprivileged(role):
@@ -75,17 +70,20 @@ def install(io):
     if io.managed:
         checks += f" AND to_regnamespace('fleet_capacity') IS NULL AND {unprivileged('hydra_capacity')}"
     # Preflight every login, view namespace and observer before the first write.
+    # grant-observer.sql checks current_database() and selects all subsequent
+    # audits in the same psql session. No Python copy of the routing rules.
+    audits = [arg for name in ('observer', 'retirement-audit', 'release-audit', 'settlement-audit')
+              for arg in grant_file(name)]
+    capacity = grant_file('capacity') if io.managed else []
     sessions = {}
     for db in DATABASES:
         role = owner(db)
         login = 'hydra_' + role.replace('-', '_')
         args = [*PSQL, '-U', login, '-d', db]
         opts = dict(env=env | {'PGPASSWORD': password(inputs / ('password-' + role))}, text=True, timeout=45)
-        command = [*args, '-1', '-v', f'fleet_database={db}']
-        for name in grant_files(db, io.managed):
-            path = Path(__file__).with_name(f'grant-{name}.sql')
-            require(path.is_file(), f'missing grant file: {path.name}')
-            command.extend(['-f', str(path)])
+        command = [*args, '-1', '-v', f'fleet_database={db}', *audits]
+        if db == 'managed':
+            command.extend(capacity)
         sessions[db] = command, opts
         query = f"SELECT current_user = '{login}' AND current_database() = '{db}' AND {checks}"
         result = subprocess.check_output([*args, '-c', query], **opts)

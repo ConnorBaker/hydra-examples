@@ -12,7 +12,9 @@ SELECT $ddl$
   GRANT SELECT ON fleet_evidence.balances TO hydra_observer
 $ddl$ AS balances \gset
 \if :{?fleet_database}
-  :balances;
+  \if :fleet_balances
+    :balances;
+  \endif
 \else
   \connect managed
   :balances;

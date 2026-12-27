@@ -374,12 +374,7 @@ class Grants(unittest.TestCase):
             self.assertEqual(env, self.io.database_env() | {
                 'PGPASSWORD': 'inputs/password-' + login[6:].replace('_', '-'),
                 'PGOPTIONS': '-c statement_timeout=15000 -c lock_timeout=5000'})
-            names = ['observer']
-            if db.startswith('ledger_'):
-                names.extend(['retirement-audit', 'release-audit'])
-            elif db == 'managed':
-                names.append('release-audit')
-            names.append('settlement-audit')
+            names = ['observer', 'retirement-audit', 'release-audit', 'settlement-audit']
             if managed and db == 'managed':
                 names.append('capacity')
             args = [*observer.PSQL, '-U', login, '-d', db, '-1', '-v', f'fleet_database={db}']
@@ -401,11 +396,16 @@ class Grants(unittest.TestCase):
     def test_unmanaged_owner_sessions(self):
         self.check_owner_sessions(False)
 
-    def test_missing_file_stops_before_any_grant(self):
+    def test_all_grants_readable_before_writes(self):
         with patch.object(observer, '__file__', str(self.state / 'observer.py')), \
                 patch.object(observer.subprocess, 'check_output', return_value='t'), \
                 patch.object(observer.subprocess, 'run') as write:
             with self.assertRaisesRegex(SystemExit, 'missing grant file: grant-observer.sql'):
+                observer.install(self.io)
+            for name in ('observer', 'retirement-audit', 'release-audit', 'settlement-audit'):
+                (self.state / f'grant-{name}.sql').touch()
+            (self.state / 'grant-capacity.sql').write_bytes(b'\xff')
+            with self.assertRaises(UnicodeDecodeError):
                 observer.install(self.io)
             write.assert_not_called()
             self.assertFalse((self.state / 'grants-started.json').exists())

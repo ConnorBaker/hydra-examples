@@ -9,7 +9,9 @@ SELECT $ddl$
   GRANT SELECT ON fleet_evidence.retirements TO hydra_observer
 $ddl$ AS retirement_view \gset
 \if :{?fleet_database}
-  :retirement_view;
+  \if :fleet_ledger
+    :retirement_view;
+  \endif
 \else
   \connect ledger_a
   :retirement_view;

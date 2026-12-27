@@ -7,7 +7,8 @@
 \if :{?fleet_database}
   -- Require exactly one known target before granting even CONNECT.
   SELECT kind = 'source' AS fleet_source, kind = 'ledger' AS fleet_ledger,
-         kind = 'journal' AS fleet_journal, kind = 'managed' AS fleet_managed
+         kind = 'journal' AS fleet_journal, kind = 'managed' AS fleet_managed,
+         kind IN ('ledger', 'managed') AS fleet_balances
   FROM (VALUES ('source_a','source'), ('source_b','source'),
                ('ledger_a','ledger'), ('ledger_b','ledger'),
                ('journal_a','journal'), ('journal_b','journal'),
@@ -65,6 +66,8 @@ $ddl$ AS journal_facts, $ddl$
     FROM hydra_resource_reserved.recoverable_requests WHERE state <> 'unknown'
   UNION ALL SELECT jsonb_build_array('enrollment', scope, request_id, generation, operation,
     encode(evidence,'hex')) FROM hydra_resource_reserved.proposal_enrollment
+  UNION ALL SELECT jsonb_build_array('released', request_id, generation, operation)
+    FROM hydra_resource_reserved.slot_grants WHERE NOT held
   UNION ALL
 $ddl$ AS reservation_facts, $ddl$
   SELECT jsonb_build_array('report', request_id, generation, operation, ordinal,
@@ -78,8 +81,6 @@ $ddl$ AS reservation_facts, $ddl$
   UNION ALL SELECT jsonb_build_array('evaluation', request_id, generation, operation, assignment,
     claimant, expected, encode(descriptor,'hex'), charges) FROM hydra_resource_reserved.recoverable_grants
     JOIN hydra_resource_reserved.slot_grants USING (request_id,generation,operation)
-  UNION ALL SELECT jsonb_build_array('released', request_id, generation, operation)
-    FROM hydra_resource_reserved.slot_grants WHERE NOT held
   UNION ALL SELECT jsonb_build_array('result', request_id, generation, winning_operation, state)
     FROM hydra_resource_reserved.recoverable_requests WHERE state IN ('succeeded','failed','cancelled')
   UNION ALL SELECT jsonb_build_array('terminal', request_id, generation, operation, total, encode(outcome,'hex'))
@@ -91,8 +92,6 @@ $ddl$ AS ledger_facts, $ddl$
   UNION ALL SELECT jsonb_build_array('grant', request_id, generation, operation, claimant, expected,
     encode(descriptor,'hex'), assignment, charges) FROM hydra_resource_reserved.recoverable_grants
     JOIN hydra_resource_reserved.slot_grants USING (request_id,generation,operation)
-  UNION ALL SELECT jsonb_build_array('released', request_id, generation, operation)
-    FROM hydra_resource_reserved.slot_grants WHERE NOT held
   UNION ALL SELECT jsonb_build_array('claim', request_id, generation, assignment,
     encode(boundary,'hex'), encode(occurrence,'hex'), encode(instance,'hex'))
     FROM hydra_resource_reserved.launches WHERE boundary IS NOT NULL
