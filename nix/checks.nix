@@ -122,11 +122,29 @@ in
         shellcheck -x tests/eks/credentials-test.sh tests/fleet/{staging,garage}.sh
         touch "$out"
       '';
-  documentation = import ../tests/docs {
-    inherit pkgs;
-    src = source;
-    targets = builtins.mapAttrs (_: builtins.attrNames) { inherit (config) apps checks packages; };
-  };
+  documentation =
+    pkgs.runCommand "hydra-guides"
+      {
+        nativeBuildInputs = [
+          pkgs.nix
+          pkgs.shfmt
+          (pkgs.python3.withPackages (p: [
+            p.markdown-it-py
+            p.mdit-py-plugins
+          ]))
+        ];
+        targets = builtins.toJSON (
+          builtins.mapAttrs (_: builtins.attrNames) {
+            inherit (config) apps checks packages;
+          }
+        );
+      }
+      ''
+        export HOME=$TMPDIR NIX_CONFIG='store = dummy://'
+        cd ${source}
+        python3 -IB tests/guides.py "$targets"
+        touch "$out"
+      '';
   fleet-contracts = import ../tests/contracts {
     inherit pkgs appsPkg;
   };

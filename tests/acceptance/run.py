@@ -27,6 +27,10 @@ def select(available, names):
     return names or list(available)
 
 
+def workloads(inventory):
+    return {'guests': GUESTS, 'probes': PROBES, 'builds': sorted(inventory.keys() - INVENTORY_GUESTS.keys())}
+
+
 def fixture(name, pin, known):
     capacity(GUESTS.get(name, 0))
     target = evaluate('--file', str(HERE / 'fixture.nix'), PROBE_NAME=name,
@@ -71,8 +75,7 @@ def run(args):
             step(destination / 'dispatch', dict(identity, programs=programs), partial(cli_contract, programs=programs))
         return
 
-    names = {'guests': GUESTS, 'probes': PROBES, 'builds': sorted(inventory.keys() - INVENTORY_GUESTS.keys())}
-    for name in select(names[group], args.names):
+    for name in select(workloads(inventory)[group], args.names):
         if group == 'probes' or name in PRIVATE_GUESTS:
             inventory[name] = fixture(name, pin, inventory.values())
         gib = GUESTS.get(name, 0)
@@ -80,23 +83,30 @@ def run(args):
         step(destination / name, job, partial(build, target=inventory[name], gib=gib, log=True), gib)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('phase', choices=['inventory', *BUILD_FILES])
     parser.add_argument('names', nargs='*', help='optional exact case names; omit for the entire phase')
     parser.add_argument('--state', type=Path, required=True, help='private evidence directory outside the checkout')
     parser.add_argument('--mirror', type=Path, help='approved offline provider mirror for plans')
     parser.add_argument('--lock', type=Path, help='shared schedule lock; defaults to the Git common directory')
-    args = parser.parse_intermixed_args()
-    if Path.cwd() != HERE.parents[1] or not __debug__:
-        parser.error('run at the repository root with assertions enabled')
+    args = parser.parse_intermixed_args(argv)
     if args.names and args.phase in ('inventory', 'cli', 'plans'):
         parser.error('this phase does not take individual case names')
+    if args.phase == 'plans' and not args.mirror:
+        parser.error('plans requires --mirror DIRECTORY')
+    return args
+
+
+def main():
+    args = parse()
+    if Path.cwd() != HERE.parents[1] or not __debug__:
+        raise ValueError('run at the repository root with assertions enabled')
     args.state = args.state.resolve()
     if args.state.is_relative_to(Path.cwd()):
-        parser.error('use a private state directory outside the checkout')
-    if args.phase == 'plans' and (not args.mirror or not args.mirror.is_dir()):
-        parser.error('plans requires --mirror DIRECTORY')
+        raise ValueError('use a private state directory outside the checkout')
+    if args.phase == 'plans' and not args.mirror.is_dir():
+        raise ValueError('plans requires --mirror DIRECTORY')
     if args.mirror:
         args.mirror = args.mirror.resolve()
     os.umask(0o077)
@@ -104,7 +114,7 @@ def main():
     args.state.mkdir(parents=True, exist_ok=True)
     info = args.state.stat()
     if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        parser.error('use your own private state directory (mode 0700)')
+        raise ValueError('use your own private state directory (mode 0700)')
     for key in list(os.environ):
         if key.startswith(('AWS_', 'TF_', 'TOFU_')):
             del os.environ[key]
