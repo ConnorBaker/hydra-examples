@@ -127,6 +127,7 @@ in
       {
         nativeBuildInputs = [
           pkgs.nix
+          pkgs.cacert # Lychee initializes its HTTP client even in --offline mode.
           pkgs.lychee
           pkgs.shfmt
           (pkgs.python3.withPackages (p: [ p.markdown-it-py ]))
