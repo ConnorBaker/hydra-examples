@@ -197,10 +197,7 @@ run "eight_slot_pools" {
   command = plan
   variables {
     eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    builder_pools = {
-      steady = { id = 1, capacity_type = "ON_DEMAND", instance_types = ["m7i.xlarge"], min_nodes = 0, max_nodes = 4, worker_slots = 4, warm_workers = 0 }
-      burst  = { id = 2, capacity_type = "SPOT", instance_types = ["m7i.xlarge", "m6i.xlarge"], min_nodes = 0, max_nodes = 4, worker_slots = 4, warm_workers = 0 }
-    }
+    builder_pools           = jsondecode(file("load.tfvars.json")).builder_pools
   }
   assert {
     condition = (
@@ -309,20 +306,11 @@ run "elastic_controls" {
   command = plan
   variables {
     eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    service_instance_type   = "c7i.4xlarge"
-    control_cpu_targets     = { gateway = 65, highs = 70, coordinator = 75 }
-    manage_metrics_server   = true
-    shared_evaluation       = true
-    builder_pools = {
-      steady = {
-        id           = 1, capacity_type = "ON_DEMAND", instance_types = ["m7i.xlarge"]
-        worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0
-      }
-      burst = {
-        id           = 2, capacity_type = "SPOT", instance_types = ["m7i.xlarge", "m7a.xlarge", "m6i.xlarge"]
-        worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0
-      }
-    }
+    service_instance_type   = jsondecode(file("example.tfvars.json")).service_instance_type
+    control_cpu_targets     = jsondecode(file("example.tfvars.json")).control_cpu_targets
+    manage_metrics_server   = jsondecode(file("example.tfvars.json")).manage_metrics_server
+    shared_evaluation       = jsondecode(file("example.tfvars.json")).shared_evaluation
+    builder_pools           = jsondecode(file("example.tfvars.json")).builder_pools
   }
   override_data {
     target = data.aws_ec2_instance_type.service
@@ -342,7 +330,9 @@ run "elastic_controls" {
     condition = (
       output.eks_fleet.shared_evaluation &&
       output.eks_fleet.listener_cpu_targets == null &&
-      output.eks_fleet.control_cpu_targets == tomap(var.control_cpu_targets)
+      output.eks_fleet.control_cpu_targets == tomap({ gateway = 65, highs = 70, coordinator = 75 }) &&
+      alltrue([for p in values(output.eks_fleet.worker_capacity) : p.worker_slots == 2 && p.warm_workers == 0]) &&
+      alltrue([for budget in output.builder_budget : budget.idle_nodes == 0 && budget.max_root_gib == 200])
     )
     error_message = "Export shared evaluation and only the three requested control targets for the fresh example."
   }

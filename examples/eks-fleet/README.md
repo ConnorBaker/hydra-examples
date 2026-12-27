@@ -1,12 +1,12 @@
 # EKS fleet
 
-Use this [fresh profile](example.tfvars) for independent service autoscaling and cold On-Demand and Spot builders. OpenTofu creates EKS, Multi-AZ RDS PostgreSQL 18, ECR, a private versioned cache, Pod Identity associations and separate service and builder node groups across two zones. The sample has **two always-on service nodes, four logical worker slots and no ALB**. No EBS PVCs. [Local K3s drills](../../docs/testing.md) do not certify hosted failover.
+Use this [fresh profile](example.tfvars.json) for independent service autoscaling and cold On-Demand and Spot builders. OpenTofu creates EKS, Multi-AZ RDS PostgreSQL 18, ECR, a private versioned cache, Pod Identity associations and separate service and builder node groups across two zones. The sample has **two always-on service nodes, four logical worker slots and no ALB**. No EBS PVCs. [Local K3s drills](../../docs/testing.md) do not certify hosted failover.
 
 ## Fresh installation
 
 Use an isolated account boundary, cluster, databases, cache and state. This guide is for `registration-v2`, not changing an installed fleet. See the [support policy](../../docs/support.md) for historical operations. Every provider action needs separate authorization.
 
-1. Review [service headroom](#service-capacity) and [builder limits](#builder-pools-and-cost-ceilings). Keep the example's explicit `shared_evaluation = true` and `builder_pools`; do not infer these choices from omitted variables.
+1. Review [service headroom](#service-capacity) and [builder limits](#builder-pools-and-cost-ceilings). Keep the example's explicit `"shared_evaluation": true` and `builder_pools`; do not infer these choices from omitted variables.
 2. [Review a plan, prepare access, publish both images and install](#provision-and-install). Keep all caller paths fenced. For an interruption, preserve the original Pods, keys, receipts and checkpoints; follow [staged bootstrap](#staged-bootstrap), not another fresh setup.
 3. [Check readiness and run both demo jobsets](#observe-a-burst-and-run-live-aws-drills). Require exact replay, [independent cold recovery](#cold-recovery) and [settlement](#verify-settlement) before [opening traffic](#open-traffic). Optional private DNS has a [separate OpenTofu root](./dns/README.md).
 4. For a stalled build [inspect the assignment](#choose-one-replan) first. To [retire](#teardown), fence submissions and retries, drain, verify and archive before reviewing destruction.
@@ -14,7 +14,7 @@ Use an isolated account boundary, cluster, databases, cache and state. This guid
 | Part | Deployment and ownership |
 | --- | --- |
 | State and journals | RDS PostgreSQL 18 Multi-AZ (`sslmode=verify-full` with AWS RDS CA bundle) hosting 7 databases isolated across 4 least-privilege roles (`hydra_control`, `hydra_worker` for `managed`-only privileged workers/scaler, `hydra_eval_a` for `journal_a`, `hydra_eval_b` for `journal_b`; `REVOKE ALL ON DATABASE ... FROM PUBLIC`). Zero EBS PVCs. |
-| Gateway and ingress | Two to three non-root `gateway` Pods with zone spread (`PodDisruptionBudget`, `/api/v1/ready`, portfolio `managedWarmQueues`). With both `hydra_hostname` and `certificate_arn`, the cluster root creates a private zone and `install` installs the checksum-pinned AWS Load Balancer Controller chart and internal HTTPS ALB `Ingress`. Only the separate DNS root owns the Route 53 A alias. |
+| Gateway and ingress | Two to three non-root `gateway` Pods with zone spread (`PodDisruptionBudget`, `/api/v1/ready`, portfolio `managedWarmQueues`). With both `hydra_hostname` and `certificate_arn`, the cluster root creates a private zone and `install` installs the checksum-pinned [AWS Load Balancer Controller](alb-values.yaml) chart and internal HTTPS ALB `Ingress`. Only the separate DNS root owns the Route 53 A alias. |
 | Coordination | Two to three active non-root `coordinator` Pods with zone spread (serializing safely through PostgreSQL; occasional transient contention retries in logs are expected) running `schedule-managed-warm-shared-group` (HiGHS over DNS), `advertise-managed-warm-group` (worker DNS route observation), and per-lane `hydra-evaluation-reconciler-postgres --poll-roster` (`trustDirectSuccess: true`; `managedSuccessorPolicy` enables `repair` and `autoSelect`, with `autoSettle: false`). |
 | Placement & scaling | Two to three non-root HiGHS gRPC replicas behind `highs.hydra-fleet.svc.cluster.local:50080` and two non-root leader-elected `hydra-managed-warm-scaler-postgres` replicas with minimal RBAC. |
 | Evaluation | Two Iets evaluator Deployments backed by PostgreSQL. All initial evaluations use `eval-a`; only authorized successors use `eval-b`. Neither is dedicated to a jobset. Delivery and [explicit release](../../docs/architecture.md#evaluation-recovery-and-release) are separate. |
@@ -23,15 +23,9 @@ Use an isolated account boundary, cluster, databases, cache and state. This guid
 
 ## Service capacity
 
-The [example](example.tfvars) selects larger service nodes, replicated listeners and elastic controls. These settings belong together:
+The [example](example.tfvars.json) sets `service_instance_type`, `control_cpu_targets` and `manage_metrics_server` together. Omitting them selects the smaller fixed profile, not this fleet.
 
-```hcl
-service_instance_type = "c7i.4xlarge"
-control_cpu_targets   = { gateway = 65, highs = 70, coordinator = 75 }
-manage_metrics_server = true
-```
-
-Budget **1,460 instance-hours/month** (730-hour month) at the regional `c7i.4xlarge` rate: two service node groups, each with one always-on On-Demand node in a different zone, 32 vCPU and 64 GiB total, plus disks and add-ons. The [smaller budget](service-capacity.json) for On-Demand `c7i.2xlarge` service nodes is **not** the sample. Changing instance types can replace nodes before the installer can refuse. Check that the `metrics-server` EKS community add-on is available in the selected region for the cluster version. The example requests it after the service nodes and CNI, without overwriting conflicting resources. For independently managed metrics, set `manage_metrics_server = false` from the start and supply a compatible `metrics.k8s.io/v1beta1` API. In both cases verify redundancy, actual Pod CPU samples and the platform budget before relying on automatic growth. Loss of metrics can prevent scaling; the service floor must stand on its own. Reserve this namespace exclusively for the fleet.
+Budget **1,460 instance-hours/month** (730-hour month) at the regional `c7i.4xlarge` rate: two service node groups, each with one always-on On-Demand node in a different zone, 32 vCPU and 64 GiB total, plus disks and add-ons. The [smaller budget](service-capacity.json) for On-Demand `c7i.2xlarge` service nodes is **not** the sample. Changing instance types can replace nodes before the installer can refuse. Check that the `metrics-server` EKS community add-on is available in the selected region for the cluster version. The example requests it after the service nodes and CNI, without overwriting conflicting resources. For independently managed metrics, set `"manage_metrics_server": false` from the start and supply a compatible `metrics.k8s.io/v1beta1` API. In both cases verify redundancy, actual Pod CPU samples and the platform budget before relying on automatic growth. Loss of metrics can prevent scaling; the service floor must stand on its own. Reserve this namespace exclusively for the fleet.
 
 | Deployment | Replicas | CPU request per Pod | Example CPU target |
 | --- | ---: | ---: | ---: |
@@ -41,15 +35,11 @@ Budget **1,460 instance-hours/month** (730-hour month) at the regional `c7i.4xla
 
 These are three independent `autoscaling/v2` HPAs, **not** queue-length or latency controllers. Specify all three target percentages as integers from 40 to 90. Each uses average CPU utilization relative to requests across the entire Pod, not a CPU limit or a per-container target. Allow at most one additional Pod per minute, one removal per two minutes after 10 minutes of downscale stabilization. Keep at least two replicas, a one-available disruption budget and a one-Pod rollout surge with no planned unavailability. The leader-elected scaler and optional staging cache remain at two replicas each. Workers remain under Hydra alone. Check database connections, contention and client retries under load before tuning. Low CPU does not prove idle work or a clean shutdown.
 
-**Choose routing before bootstrap.** The [fresh example](example.tfvars) sets `shared_evaluation = true`. Both Services load both profiles. `eval-a` is the shared primary; `eval-b` is the shared recovery authority, not spare capacity for ordinary work. The installer binds both physical authorities even though both initial receipts name only the primary. Keep the same choice on reinstall. See [routing and admission](../../docs/architecture.md#routing-by-attempt-not-jobset).
+**Choose routing before bootstrap.** The [fresh example](example.tfvars.json) sets `"shared_evaluation": true`. Both Services load both profiles. `eval-a` is the shared primary; `eval-b` is the shared recovery authority, not spare capacity for ordinary work. The installer binds both physical authorities even though both initial receipts name only the primary. Keep the same choice on reinstall. See [routing and admission](../../docs/architecture.md#routing-by-attempt-not-jobset).
 
 **Listener replication.** Each authority starts with two peers using that journal's epoch, protected identity, service file and immutable profiles. Provision each authority once. A surviving peer can accept new attempts and read committed reports; it cannot resume an arbitrary producer. Pod, node or route loss does not establish producer termination. Keep the [original release requirements](../../docs/architecture.md#evaluation-recovery-and-release).
 
-**Optional listener growth.** By default both evaluator pools stay at two in the elastic profile. For a **fresh** fleet with an independently provisioned HTTPS staging cache, add the following **in addition** to the service settings above:
-
-```hcl
-listener_cpu_targets = { eval-a = 55, eval-b = 70 }
-```
+**Optional listener growth.** By default both evaluator pools stay at two in the elastic profile. For a **fresh** fleet with an independently provisioned HTTPS staging cache, add `"listener_cpu_targets": {"eval-a": 55, "eval-b": 70}` to the JSON object alongside the service settings.
 
 The two additional HPAs can each add a third 500m, 1 GiB listener, at most one per minute. The thresholds are percentages of CPU requests, not proof of evaluation demand. Neither the authority count nor admission budget increases. `scaleDown.selectPolicy = Disabled` prevents a low-CPU signal from removing a producer: once a third listener starts, expect it to stay. A PDB alone does **not** stop replica-count decreases. The installer rejects conflicting autoscalers, an unsafe scale-down policy and a running built-in cache. Do not lower the ceiling, change profiles in place or use manual scaling.
 
@@ -67,7 +57,7 @@ Use `status` and `kubectl --context "$cluster" -n hydra-fleet get hpa -o wide`. 
 
 This recipe requires at least **two** logical workers and a combined `max_nodes` of at least **two**. A single two-slot pool capped at one node cannot run both workers because they must use different hosts. Neither the cap nor an installed placement guarantees available capacity or zone spread.
 
-Use [`example.tfvars`](example.tfvars) for a **new** fleet. It has two `steady` On-Demand slots and two `burst` Spot slots, all cold at idle. Each slot has one stable claimant, one operation, one DNS Service and a `Recreate` Deployment with **zero or one** Pod. The elected Hydra scaler activates those Deployments. The Kubernetes Cluster Autoscaler changes the physical size of each EKS managed node group. A pool label and taint constrain placement; required hostname anti-affinity prevents sharing a builder node. These are different controls:
+Use [`example.tfvars.json`](example.tfvars.json) for a **new** fleet. It has two `steady` On-Demand slots and two `burst` Spot slots, all cold at idle. Each slot has one stable claimant, one operation, one DNS Service and a `Recreate` Deployment with **zero or one** Pod. The elected Hydra scaler activates those Deployments. The [Cluster Autoscaler](autoscaler-values.yaml) changes the physical size of each EKS managed node group. A pool label and taint constrain placement; required hostname anti-affinity prevents sharing a builder node. These are different controls:
 
 - `worker_slots` defines the installed logical roster. Choose **2–32 total** before bootstrapping. Pool names and numeric `id` values (unique, 1–999) must remain stable. Slots are numbered from one within each pool; placement order is by ID then slot, not map order. `status` lists their claimants. Do not add slots, change IDs or rename pools. The installer does not resize an installed roster. Check **before** applying infrastructure: installer rejection cannot undo an EKS group replacement.
 - `min_nodes` and `max_nodes` bound physical capacity; `warm_workers` keeps the first slots active even without work. The expected idle node count is `max(min_nodes, warm_workers)`. Both baselines can be zero. A node minimum alone does not start any worker. `1 <= max_nodes <= worker_slots`; if slots outnumber nodes, activation can queue behind other workers until they retire. Keep `warm_workers < max_nodes` in that case. To saturate the roster, use one node per slot. Drain work before shrinking groups; do not manually edit Deployment replicas.
@@ -91,14 +81,14 @@ set -eo pipefail
 fleet=/private/new-eks-fleet
 [[ ! -e "$fleet" && ! -L "$fleet" ]] || exit 1
 install -d -m 0700 "$fleet"
-cp examples/eks-fleet/example.tfvars "$fleet/deployment.tfvars"
-"${EDITOR:-vi}" "$fleet/deployment.tfvars"
+cp examples/eks-fleet/example.tfvars.json "$fleet/deployment.tfvars.json"
+"${EDITOR:-vi}" "$fleet/deployment.tfvars.json"
 
 # Optional: configure an isolated backend using backend.s3.tf.example.
 tofu -chdir=examples/eks-fleet init
 # Select and verify the intended workspace before planning.
 tofu -chdir=examples/eks-fleet workspace show
-tofu -chdir=examples/eks-fleet plan -var-file="$fleet/deployment.tfvars" -out="$fleet/deployment.tfplan"
+tofu -chdir=examples/eks-fleet plan -var-file="$fleet/deployment.tfvars.json" -out="$fleet/deployment.tfplan"
 tofu -chdir=examples/eks-fleet show "$fleet/deployment.tfplan"
 ```
 
@@ -321,7 +311,7 @@ Only for separately authorized teardown: fence every caller, retries and externa
 3. Save a destroy plan privately in the original backend and workspace, with the original inputs. For the load profile, also pass `-var-file=load.tfvars.json` after the deployment file.
 
 ```sh
-tofu -chdir=examples/eks-fleet plan -destroy -input=false -var-file="$fleet/deployment.tfvars" -out="$fleet/teardown.tfplan"
+tofu -chdir=examples/eks-fleet plan -destroy -input=false -var-file="$fleet/deployment.tfvars.json" -out="$fleet/teardown.tfplan"
 tofu -chdir=examples/eks-fleet show "$fleet/teardown.tfplan"
 ```
 

@@ -8,12 +8,12 @@ To try Hydra without AWS, start with [Hydra’s local example](https://github.co
 
 ## Choose a recipe
 
-These are the supplied `example.tfvars` for **new** installations. Follow the linked README for your platform.
+Each recipe has an [OpenTofu JSON variable file](https://opentofu.org/docs/language/values/variables/#variable-definitions-tfvars-files) for a **new** fleet. Replace the placeholders in a private copy and keep the `.tfvars.json` suffix.
 
 | Example | Choose this when… | Always running | Build capacity |
 | --- | --- | --- | --- |
 | [NixOS HA](examples/nixos-ha/README.md) | You want to operate PostgreSQL yourself, without Kubernetes. | 12 EC2 machines: three Patroni/etcd members in three zones, three controllers, four evaluator listeners and two workers. | Two workers, configurable to 2–32 at first provisioning. Placement changes; the fleet stays up. |
-| [Managed EC2](examples/managed-ec2/README.md) | You want RDS and queue delivery without Kubernetes. | Multi-AZ RDS PostgreSQL 18 and seven controller/evaluator machines. Supply two trusted capacity supervisors separately. | Nine application instances provisioned including two workers. Keep one warm by default. With `warm_workers = 0` both can stop. Disks remain allocated. |
+| [Managed EC2](examples/managed-ec2/README.md) | You want RDS and queue delivery without Kubernetes. | Multi-AZ RDS PostgreSQL 18 and seven controller/evaluator machines. Supply two trusted capacity supervisors separately. | Nine application instances provisioned including two workers. The sample sets `"warm_workers": 1`. At zero, both can stop. Disks remain allocated. |
 | [EKS fleet](examples/eks-fleet/README.md) | You want Kubernetes service autoscaling and On-Demand/Spot builders. | EKS, Multi-AZ RDS PostgreSQL 18 and two service nodes. | Four logical slots (two On-Demand, two Spot), zero warm. Hydra activates Pods; Cluster Autoscaler adjusts builder nodes. |
 
 Both EC2 examples use an internal HTTPS load balancer and the same [EC2 installation and recovery guide](docs/ec2.md). Managed EC2 also accepts history-qualified SQS messages via Lambda. EKS offers optional private HTTPS ingress. None of these routes should be exposed as an unauthenticated public service.
@@ -42,7 +42,7 @@ Both jobsets can use the same evaluator machines. Each still has its own registr
 
 ## From a plan to a verified installation
 
-For a compatible release, use the recipe guide above and its **fresh** `example.tfvars`. The defaults when variables are omitted need not match the example. Use a private backend, independent operator records, Nix with flakes and an x86_64 Linux builder for NixOS systems or EKS images. Review compute, database, storage, network and recovery costs before approving resources. Live provisioning and failure drills require separate authorization.
+For a compatible release, use the recipe guide above and its **fresh** `example.tfvars.json`. The defaults when variables are omitted need not match the example. Use a private backend, independent operator records, Nix with flakes and an x86_64 Linux builder for NixOS systems or EKS images. Review compute, database, storage, network and recovery costs before approving resources. Live provisioning and failure drills require separate authorization.
 
 1. Review the plan and bind the inventory. Keep traffic and queue consumption fenced. Do not reuse infrastructure state or databases from another installation.
 2. Install one locked Hydra version. Preserve the original intent and receipts at each stage. Stop after an uncertain write and reconcile before proceeding.

@@ -12,7 +12,7 @@ Use this runbook for a **new** [NixOS HA](../examples/nixos-ha/README.md) or [ma
 
 ## Choose the layout
 
-Choose **before provisioning**. Use the full `static_fleet` object in the chosen example, not a null or omitted layout. Both example files set `shared_evaluation = true` and use `registration-v2`. Both jobsets start on the primary pool; only authorized successors use the recovery pool. [Routing and limits](architecture.md#routing-by-attempt-not-jobset) explain why neither a replica nor a larger machine changes admission. Shared listeners do not pool the two jobsets’ evaluation limits. Never change a live installation's layout, endpoints, routing, placement or inventory via variables. A plan can destroy working hosts before the installer has a chance to refuse.
+Choose **before provisioning**. Use the full `static_fleet` object in the chosen example, not a null or omitted layout. Both example files set `"shared_evaluation": true` and use `registration-v2`. Both jobsets start on the primary pool; only authorized successors use the recovery pool. [Routing and limits](architecture.md#routing-by-attempt-not-jobset) explain why neither a replica nor a larger machine changes admission. Shared listeners do not pool the two jobsets’ evaluation limits. Never change a live installation's layout, endpoints, routing, placement or inventory via variables. A plan can destroy working hosts before the installer has a chance to refuse.
 
 | `static_fleet` role | Fresh count | Supported at first provisioning | Behavior |
 | --- | ---: | --- | --- |
@@ -20,7 +20,7 @@ Choose **before provisioning**. Use the full `static_fleet` object in the chosen
 | `evaluator` | 4 | 2, 4, 6 or 8 | Half per journal. At two, there is no listener redundancy. Listener machines stay up. |
 | `worker` | 2 | 2–32 | Independent EBS-backed stores. Always up on NixOS HA. Managed EC2 varies running capacity after installation. |
 
-All nine application machines boot initially. The example roots request 776 GiB of encrypted gp3 application storage. [Layout limits](../modules/terraform/nixos-ec2/layout.tf) allow 32–1,024 GiB per machine, up to 44 application machines and 44 TiB. NixOS HA adds three 32 GiB Patroni/etcd hosts. Managed EC2 adds Multi-AZ RDS, queues and Lambda; budget separately for two operator hosts. In a 730-hour month, that is 8,760 EC2 instance-hours on NixOS HA, or 5,840–6,570 **application** instance-hours on managed EC2 with `warm_workers = 1` and healthy supervisors. Price each machine type separately; include the independent receiver, ALB, NAT, S3, traffic and logs. Stopping a worker retains the disk and its cost. Grouped application roots are deleted on termination; Patroni roots are retained. A new disk is not the old slot.
+All nine application machines boot initially. The example roots request 776 GiB of encrypted gp3 application storage. [Layout limits](../modules/terraform/nixos-ec2/layout.tf) allow 32–1,024 GiB per machine, up to 44 application machines and 44 TiB. NixOS HA adds three 32 GiB Patroni/etcd hosts. Managed EC2 adds Multi-AZ RDS, queues and Lambda; budget separately for two operator hosts. In a 730-hour month, that is 8,760 EC2 instance-hours on NixOS HA, or 5,840–6,570 **application** instance-hours on managed EC2 with `"warm_workers": 1` and healthy supervisors. Price each machine type separately; include the independent receiver, ALB, NAT, S3, traffic and logs. Stopping a worker retains the disk and its cost. Grouped application roots are deleted on termination; Patroni roots are retained. A new disk is not the old slot.
 
 ### Network and trust
 
@@ -32,7 +32,7 @@ All nine application machines boot initially. The example roots request 776 GiB 
 
 Use Bash from the repository root, Nix flakes, OpenTofu, AWS CLI, private connectivity and a dedicated trusted provisioner. Stop at each failed command or unexplained observation. `nix develop` supplies tools; the `nix run` wrappers bundle their own dependencies. Use a new name, network, database group, cache, queues, private directory and isolated OpenTofu backend/state. Never point fresh commands at an existing installation. Review [the optional backend template](../backend.s3.tf.example) before `init`.
 
-For an authorized installation, replace `private` with an **absolute path outside the checkout**. Verify the account, region, operator identity, workspace, NixOS AMI ID, SSH public key, private DNS name and ACM certificate. Set `nixos_ami_id` to the reviewed image. Leave `fleet_history` unset. Protect plan files like credentials. Do not continue from a partial install by choosing a new directory.
+For an authorized installation, replace `private` with an **absolute path outside the checkout**. Verify the account, region, operator identity, workspace, NixOS AMI ID, SSH public key, private DNS name and ACM certificate. Add `"nixos_ami_id": "ami-…"` with the reviewed image ID to the JSON object. Leave `fleet_history` unset. Protect plan files like credentials. Do not continue from a partial install by choosing a new directory.
 
 ```sh
 umask 077
@@ -42,13 +42,13 @@ root="examples/$profile"
 private=/private/new-group
 [[ ! -e "$private" && ! -L "$private" ]] || exit 1
 install -d -m 0700 "$private"
-cp "$root/example.tfvars" "$private/deployment.tfvars"
-"${EDITOR:-vi}" "$private/deployment.tfvars"
+cp "$root/example.tfvars.json" "$private/deployment.tfvars.json"
+"${EDITOR:-vi}" "$private/deployment.tfvars.json"
 TF_VAR_ssh_public_key="$(cat ~/.ssh/id_ed25519.pub)"
 export TF_VAR_ssh_public_key
 tofu -chdir="$root" init
 tofu -chdir="$root" workspace show
-tofu -chdir="$root" plan -var-file="$private/deployment.tfvars" -out="$private/first.tfplan"
+tofu -chdir="$root" plan -var-file="$private/deployment.tfvars.json" -out="$private/first.tfplan"
 tofu -chdir="$root" show "$private/first.tfplan"
 ```
 

@@ -89,7 +89,7 @@ let
         }
       );
     };
-  # example.tfvars, and its opt-in growth variant. The installer overlays
+  # example.tfvars.json, and its opt-in growth variant. The installer overlays
   # services after rendering; builders must not pass through the overlay.
   fresh =
     grow:

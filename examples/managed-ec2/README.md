@@ -1,8 +1,8 @@
 # Managed EC2 (RDS Multi-AZ + internal ALB + SQS/Lambda triggers)
 
-Use this recipe for persistent, independently powered NixOS builders without running PostgreSQL or Kubernetes yourself. The [fresh example](example.tfvars) boots **nine NixOS machines**: three controllers behind an internal HTTPS ALB, four evaluator listeners and two workers, plus Multi-AZ RDS PostgreSQL 18, private S3 and SQS/Lambda. Budget separately for **two trusted capacity supervisors** in independent failure domains and a clean recovery machine. This is not ASG membership or Spot replacement.
+Use this recipe for persistent, independently powered NixOS builders without running PostgreSQL or Kubernetes yourself. The [fresh example](example.tfvars.json) boots **nine NixOS machines**: three controllers behind an internal HTTPS ALB, four evaluator listeners and two workers, plus Multi-AZ RDS PostgreSQL 18, private S3 and SQS/Lambda. Budget separately for **two trusted capacity supervisors** in independent failure domains and a clean recovery machine. This is not ASG membership or Spot replacement.
 
-Choose 2–32 worker slots **before** provisioning. The sample uses 776 GiB of application gp3 storage. With the supervisors running, `warm_workers = 1` keeps one worker up when idle; `0` permits scale-to-zero. The seven controller/evaluator machines stay up and even stopped workers retain their EBS disks and charges. Include RDS, NAT, ALB, cache, queue, traffic and logs in the [plan review](../../docs/ec2.md#choose-the-layout).
+Choose 2–32 worker slots **before** provisioning. The sample uses 776 GiB of application gp3 storage. With the supervisors running, `"warm_workers": 1` keeps one worker up when idle; `0` permits scale-to-zero. The seven controller/evaluator machines stay up and even stopped workers retain their EBS disks and charges. Include RDS, NAT, ALB, cache, queue, traffic and logs in the [plan review](../../docs/ec2.md#choose-the-layout).
 
 ## Fresh installation
 

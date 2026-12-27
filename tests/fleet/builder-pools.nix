@@ -1,17 +1,6 @@
-# Shared OpenTofu-shaped test inputs. The fresh example and the initial
-# expansion roster keep the same pool IDs and cold policy as the load test.
+# The actual operator inputs; independent expected projections are frozen in tests/baseline.
 { lib }:
-let
-  loadPools = (lib.importJSON ../../examples/eks-fleet/load.tfvars.json).builder_pools;
-in
 {
-  inherit loadPools;
-  freshPools = lib.mapAttrs (
-    _: pool:
-    pool
-    // {
-      worker_slots = 2;
-      max_nodes = 2;
-    }
-  ) loadPools;
+  loadPools = (lib.importJSON ../../examples/eks-fleet/load.tfvars.json).builder_pools;
+  freshPools = (lib.importJSON ../../examples/eks-fleet/example.tfvars.json).builder_pools;
 }

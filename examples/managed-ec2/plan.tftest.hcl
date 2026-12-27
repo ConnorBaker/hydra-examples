@@ -38,11 +38,7 @@ mock_provider "aws" {
 }
 
 variables {
-  static_fleet = {
-    control   = { count = 3, instance_type = "m7i.large", disk_gib = 40 }
-    evaluator = { count = 4, instance_type = "r7i.large", disk_gib = 64 }
-    worker    = { count = 2, instance_type = "c7i.2xlarge", disk_gib = 200 }
-  }
+  static_fleet    = jsondecode(file("example.tfvars.json")).static_fleet
   ssh_public_key  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII3HyM8AJ1OFj0dHKk7aE93WlAsKTPOGn5kAhyxnoR8b fixture"
   nixos_ami_id    = "ami-00000000000000001"
   hydra_hostname  = "hydra.example.invalid"
@@ -64,6 +60,7 @@ run "managed_ec2" {
   assert {
     condition = (
       !contains(keys(output.deployment), "execution") &&
+      output.deployment.warm_workers == 1 &&
       output.deployment.static_fleet == var.static_fleet && output.deployment.shared_evaluation &&
       length(output.deployment.nodes) == 9 &&
       length(module.network.private_route_table_ids) == 2 &&
@@ -152,10 +149,13 @@ run "static_services" {
   command = plan
   variables {
     name              = "hydra-preview"
-    shared_evaluation = true
+    shared_evaluation = jsondecode(file("example.tfvars.json")).shared_evaluation
+    warm_workers      = jsondecode(file("example.tfvars.json")).warm_workers
   }
   assert {
     condition = (
+      var.static_fleet.control.count == 3 && var.static_fleet.evaluator.count == 4 && var.static_fleet.worker.count == 2 &&
+      sum([for role in var.static_fleet : role.disk_gib * role.count]) == 776 &&
       !contains(keys(output.deployment), "execution") && output.deployment.shared_evaluation == true &&
       length(output.deployment.nodes) == 9 &&
       module.https_ingress.target_count == 0 &&

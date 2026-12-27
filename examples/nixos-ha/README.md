@@ -1,6 +1,6 @@
 # NixOS HA (Patroni + etcd + internal ALB)
 
-Use this recipe to operate PostgreSQL, evaluator journals and persistent builders on NixOS without Kubernetes. The [fresh example](example.tfvars) runs **twelve EC2 machines**: three Patroni/etcd members, three controllers behind an internal HTTPS ALB, four evaluator listeners and two independent workers publishing signed closures to private S3.
+Use this recipe to operate PostgreSQL, evaluator journals and persistent builders on NixOS without Kubernetes. The [fresh example](example.tfvars.json) runs **twelve EC2 machines**: three Patroni/etcd members, three controllers behind an internal HTTPS ALB, four evaluator listeners and two independent workers publishing signed closures to private S3.
 
 Choose 2–32 always-on workers **before** provisioning. There is no stop/start supervisor. Budget for all twelve sample machines even when idle, 776 GiB of application gp3 storage and three 32 GiB database roots, plus NAT, ALB, cache, traffic, logs, backups and a separate recovery machine. [Controller standby](../../docs/ec2.md#controller-health) saves polling, not instance charges.
 
@@ -18,6 +18,6 @@ On an authorized disposable installation, rehearse writer loss with work on both
 
 ## Independent receiver
 
-For [cold recovery](../ec2-receiver/README.md), set `receiver_ipv4` in the private `deployment.tfvars` before the first plan (for example, `receiver_ipv4 = "10.42.1.200"` if available). Use one dedicated, canonical address in `10.42.0.0/24`, `10.42.1.0/24` or `10.42.2.0/24`, excluding `.0`–`.3`, `.255`, the reserved `10.42.0.99` and all deployed host addresses. The plan **does not reserve the address**. Provision the receiver separately and verify exclusive ownership, instance and volume identity, host key and reader privileges independently before installing the database hosts. Stop on an address conflict.
+For [cold recovery](../ec2-receiver/README.md), set `receiver_ipv4` in the private `deployment.tfvars.json` before the first plan (for example, `"receiver_ipv4": "10.42.1.200"` if available). Use one dedicated, canonical address in `10.42.0.0/24`, `10.42.1.0/24` or `10.42.2.0/24`, excluding `.0`–`.3`, `.255`, the reserved `10.42.0.99` and all deployed host addresses. The plan **does not reserve the address**. Provision the receiver separately and verify exclusive ownership, instance and volume identity, host key and reader privileges independently before installing the database hosts. Stop on an address conflict.
 
 Omitting the setting (or leaving it null) omits `deployment.receiver_ipv4` and adds no receiver access. When set, it adds only a [Patroni HBA rule](../../modules/nixos/patroni.nix) on each member: TLS and SCRAM for `hydra_receiver` from that `/32` to `source_a`, `source_b`, `ledger_a`, `ledger_b` and `managed`. It does not change `deployment.nodes`, provision a login, grant privileges or open the network. Arrange explicit private security-group and firewall access from that receiver to the verified writer on TCP 5432 only. Follow the receiver guide for independent writer verification, database grants and read-only cache access. An IP address does not prove identity.

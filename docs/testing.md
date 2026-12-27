@@ -21,7 +21,7 @@ nix build --no-link -L --no-update-lock-file --builders '' --max-jobs 1 --cores 
 nix run --no-update-lock-file --builders '' --max-jobs 1 --cores 1 .#test-terraform
 ```
 
-The [plan script](../scripts/test-terraform.sh) initializes OpenTofu with the backend disabled. It writes local plugin and initialization files and may download providers. Use `plans` below for isolated mirror-only tests. The [EC2 cross-check](../tests/ec2/plan.nix) substitutes distinct synthetic instance and volume IDs, evaluates NixOS systems and checks proxy configurations. Both EC2 roots render paired and shared [recovery bundles](../tests/ec2/receiver.nix). The [canary check](../tests/ec2/test_canary.py) simulates a lost reply, replays the submission and feeds the operator’s actual saved files to the receiver reader. It does **not** build or boot an AMI.
+The mock suites read the sample layouts directly from `example.tfvars.json` with OpenTofu’s `jsondecode(file(...))`. The Nix fixtures consume the same builder pools, with separate frozen expectations. The [plan script](../scripts/test-terraform.sh) initializes OpenTofu with the backend disabled. It writes local plugin and initialization files and may download providers. Use `plans` below for isolated mirror-only tests. The [EC2 cross-check](../tests/ec2/plan.nix) substitutes distinct synthetic instance and volume IDs, evaluates NixOS systems and checks proxy configurations. Both EC2 roots render paired and shared [recovery bundles](../tests/ec2/receiver.nix). The [canary check](../tests/ec2/test_canary.py) simulates a lost reply, replays the submission and feeds the operator’s actual saved files to the receiver reader. It does **not** build or boot an AMI.
 
 **Reserve a local KVM builder before running the full suite.** On x86_64 Linux, `nix flake check --no-update-lock-file --builders '' --max-jobs 1 --cores 1` includes [PostgreSQL workloads](../nix/checks.nix) and three [VM suites](#fleet-drills). The other [integration scenarios](../nix/fixtures.nix) and private probes are opt-in. Direct Nix commands bypass the runner's lock and resource checks.
 
@@ -112,8 +112,8 @@ The following private guests use the same pinned services as the smaller drills.
 
 | Selection | GiB | What changes from the smaller shared drill |
 | --- | ---: | --- |
-| `accept guests ha-roster` | 68 | [NixOS HA](../examples/nixos-ha/example.tfvars): three controllers, four listeners across two journals and two workers. Promote a writer during a build and accept new work without the former writer. No capacity supervisor. |
-| `accept guests eks-roster` | 60 | [EKS](../examples/eks-fleet/example.tfvars): two cold slots per builder pool. Evacuate services from one node, then require new work while the node remains cordoned. Use built-in staging, not the separate HPA or load test. |
+| `accept guests ha-roster` | 68 | [NixOS HA](../examples/nixos-ha/example.tfvars.json): three controllers, four listeners across two journals and two workers. Promote a writer during a build and accept new work without the former writer. No capacity supervisor. |
+| `accept guests eks-roster` | 60 | [EKS](../examples/eks-fleet/example.tfvars.json): two cold slots per builder pool. Evacuate services from one node, then require new work while the node remains cordoned. Use built-in staging, not the separate HPA or load test. |
 
 Run `eks-fleet-k3s-shared` separately for claimed-Pod loss. A cordoned service node is neither a terminated builder nor a failed Kubernetes API. A four-slot roster does not demonstrate four simultaneous builds.
 
