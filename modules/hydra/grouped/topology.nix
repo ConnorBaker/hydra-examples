@@ -107,7 +107,7 @@ let
       && entry.${quantity} >= 0
     ) entries
     && unique (map (entry: entry.name) entries);
-  demand = evaluationPlacement.demand;
+  inherit (evaluationPlacement) demand;
   validPlacement =
     exact [ "worker" "operation" "claimant" "demand" ] evaluationPlacement
     && nonblank evaluationPlacement.worker
