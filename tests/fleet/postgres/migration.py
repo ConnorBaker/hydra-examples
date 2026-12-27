@@ -133,8 +133,10 @@ def migrate(fleet: Fleet, services: Services, burst: dict, additions, evaluator)
         q = expected['managedWarmQueue']
         q['destination']['resourceLimits'] = args['realizationResourceLimits']
         q['rule'] = entry['rule']
-        # Old fresh setup omits these three optional fields. Verify the
-        # precise transition, not arbitrary equivalence of null and absent.
+        # Expansion serializes the typed queue, including absent options as
+        # null. Fresh setup omits them. This fixture never pools evaluator limits.
+        assert 'evaluationGroupBudget' not in q
+        q['evaluationGroupBudget'] = None
         q['destination'] |= dict(admissionPolicy=None, invocationRange=None)
         q['evaluator']['admissionPolicy'] = None
         assert updated == expected, (entry['receipt']['jobset'], 'changed receipt')
@@ -155,9 +157,10 @@ def migrate(fleet: Fleet, services: Services, burst: dict, additions, evaluator)
     arg.write_text(json.dumps(install.desired | dict(boot=updated, live=after)))
     nulls = subprocess.run([evaluator, 'installation', str(arg)], capture_output=True, text=True, timeout=20)
     assert nulls.returncode != 0 and not nulls.stdout, nulls.stderr[-250:]
-    print('H9: three explicit nulls rejected by original install check:', nulls.stderr[-200:], flush=True)
+    print('H9: four explicit nulls rejected by original install check:', nulls.stderr[-200:], flush=True)
     for entry in (ra, rb):
         q = entry['managedWarmQueue']
+        assert q.pop('evaluationGroupBudget') is None
         assert q['destination'].pop('admissionPolicy') is None
         assert q['destination'].pop('invocationRange') is None
         assert q['evaluator'].pop('admissionPolicy') is None
