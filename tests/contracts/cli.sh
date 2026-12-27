@@ -2,7 +2,7 @@
 # Packaged dispatch, before provider calls or local state. Run in an empty
 # directory; never invoke test-terraform (not even for usage).
 set -euo pipefail
-ec2=$1 eks=$2
+ec2=$1 eks=$2 termination=$3
 unexpected() { echo "${FUNCNAME[1]}" >>calls; return 91; }
 nix() { unexpected; }
 tofu() { unexpected; }
@@ -23,7 +23,16 @@ for app in "$ec2" "$eks"; do
   "$app" --help >out 2>err
   [[ -s out && ! -s err && ! -e calls ]]
 done
-refuse 2 'Usage: nix run .#deploy-ec2' "$ec2"
+# Bind no-argument usage to the same three exported programs on every builder.
+check_usage() {
+  refuse 2 "$2" timeout --kill-after=2s 20s "$1"
+  IFS= read -r first <err
+  [[ $first == "$2"* ]]
+  printf '%s: %s\n' "$1" "$first"
+}
+check_usage "$ec2" 'Usage: nix run .#deploy-ec2'
+check_usage "$eks" 'Usage: nix run .#deploy-eks-fleet'
+check_usage "$termination" 'usage: check-ec2-termination'
 refuse 2 'Usage: nix run .#deploy-ec2' "$ec2" invalid inventory file
 for profile in managed-ec2 nixos-ha; do
   mkdir -p "examples/$profile"
@@ -65,7 +74,6 @@ done
 mkdir -p examples/eks-fleet
 touch examples/eks-fleet/main.tf
 usage='Usage: nix run .#deploy-eks-fleet'
-refuse 2 "$usage" "$eks"
 refuse 2 "$usage" "$eks" --context
 refuse 2 "$usage" "$eks" --context fixture
 refuse 2 "$usage" "$eks" --context --state-dir state status

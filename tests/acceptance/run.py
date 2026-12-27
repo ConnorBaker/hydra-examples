@@ -44,41 +44,36 @@ def run(args):
     os.environ['EXAMPLES_REF'] = f'git+{Path.cwd().as_uri()}?rev={head}'
     pin = compare.locked_pin()
     root = args.state / head
-    group = args.phase
+    group = 'builds' if args.phase == 'cli' else args.phase
     identity = {'examples': head, 'hydra': pin, 'phase': group}
     step(root / 'inventory', dict(identity, phase='inventory'), partial(matrix.capture, pin=pin))
     current = json.loads((root / 'inventory/current.json').read_text())
     inventory = matrix.inventory(current, matrix.read_scenarios(), pin)
     if group == 'inventory':
         return
-    if group in ('cli', 'plans'):
-        names = sorted(matrix.APPS - {'test-terraform'}) if group == 'cli' else ['test-terraform']
-        for name in names:
-            capacity()
-            program, target = matrix.app_target(name, current['apps'][matrix.HOST][name])
-            job = dict(identity, name=name, program=program, target=target)
-            if group == 'plans':
-                job.update(mirror=str(args.mirror), providers=matrix.providers(args.mirror))
-            step(root / group / name, job, partial(matrix.application, job=job))
-        if group == 'plans':
-            return
-        # Dispatch is already exercised by the flake with these exact programs.
-        # Use its ordinary build receipt; never reissue an interrupted check.
-        group, names = 'builds', ['fleet-contracts']
-    else:
-        names = select(workloads(inventory)[group], args.names)
+    if group == 'plans':
+        capacity()
+        name = 'test-terraform'
+        program, target = matrix.app_target(name, current['apps'][matrix.HOST][name])
+        job = dict(identity, name=name, program=program, target=target,
+                   mirror=str(args.mirror), providers=matrix.providers(args.mirror))
+        return step(root / group / name, job, partial(matrix.plans, job=job))
 
+    names = ['fleet-contracts'] if args.phase == 'cli' else select(workloads(inventory)[group], args.names)
     for name in names:
         if group == 'probes' or name in PRIVATE_GUESTS:
             inventory[name] = fixture(name, pin, inventory.values())
         gib = GUESTS.get(name, 0)
-        job = dict(identity, phase=group, name=name, target=inventory[name])
+        job = dict(identity, name=name, target=inventory[name])
+        if name == 'fleet-contracts':
+            job['apps'] = {app: matrix.app_target(app, current['apps'][matrix.HOST][app])[1]
+                           for app in matrix.APPS - {'test-terraform'}}
         step(root / group / name, job, partial(build, target=inventory[name], gib=gib, log=True), gib)
 
 
 def parse(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('phase', choices=['inventory', *BUILD_FILES])
+    parser.add_argument('phase', choices=['inventory', 'cli', *BUILD_FILES])
     parser.add_argument('names', nargs='*', help='optional exact case names; omit for the entire phase')
     parser.add_argument('--state', type=Path, required=True, help='private evidence directory outside the checkout')
     parser.add_argument('--mirror', type=Path, help='approved offline provider mirror for plans')

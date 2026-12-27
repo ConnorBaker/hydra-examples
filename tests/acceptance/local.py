@@ -118,7 +118,6 @@ def digest(path):
 
 BUILD_FILES = {
     'builds': {'test.log'},
-    'cli': {'usage'},
     'plans': {'plans.log'} | {Path(root).name + '.providers' for root in ROOTS},
     'guests': {'test.log'},
     'probes': {'test.log'},
@@ -142,6 +141,8 @@ def validate(identity, result, files):
         if valid:
             # Check both registrations on every new or retained pass.
             registered(identity['target'])
+            for app in identity.get('apps', {}).values():
+                registered(app)
     else:
         raise ValueError(f'unknown phase {phase}')
     if not valid or expected != files.keys():

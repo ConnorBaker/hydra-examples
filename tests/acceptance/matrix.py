@@ -160,21 +160,6 @@ def app_target(name, app, *, query=True):
     return program, {'drv': drv, 'out': path}
 
 
-def application(directory, job):
-    result = build(directory, job['target'])
-    registered(job['target'])  # Check before execution as well as at receipt time.
-    with tempfile.TemporaryDirectory() as tmp:
-        if job['phase'] == 'plans':
-            run_plans(directory, Path(tmp), job)
-        else:
-            program = job['program']
-            call = subprocess.run([program], cwd=tmp, capture_output=True, timeout=20)
-            (directory / 'usage').write_bytes(call.stderr)
-            if call.returncode != 2 or call.stdout or not call.stderr.lower().startswith(b'usage:'):
-                raise ValueError(f'unexpected no-argument response from {program}')
-    return result
-
-
 def binaries(mirror):
     # Require an unpacked, operator-approved x86_64 Linux mirror, not a shared cache.
     base = mirror / 'registry.terraform.io/hashicorp'
@@ -188,6 +173,14 @@ def providers(mirror):
     if missing:
         raise ValueError(f'missing unpacked providers in {mirror}: {sorted(missing)}')
     return packages
+
+
+def plans(directory, job):
+    result = build(directory, job['target'])
+    registered(job['target'])
+    with tempfile.TemporaryDirectory() as tmp:
+        run_plans(directory, Path(tmp), job)
+    return result
 
 
 def run_plans(directory, work, job):

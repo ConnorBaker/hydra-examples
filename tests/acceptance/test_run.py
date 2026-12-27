@@ -63,14 +63,8 @@ class Receipts(unittest.TestCase):
         with self.assertRaises(local.Deferred):
             local.step(self.job, self.identity, action)
         self.assertFalse(self.job.exists())
-        app = target('deploy-ec2')
-        identity = dict(self.identity, phase='cli', target=app)
-
-        def usage(directory):
-            (directory / 'usage').write_text('Usage: command')
-            (directory / 'build.log').touch()
-            return {'status': 'already registered', 'target': app}
-        local.step(self.job, identity, usage)
+        app = target('fleet-contracts')
+        local.step(self.job, dict(self.identity, target=app), retained(app, 'completed'))
 
     def test_prior_result_rechecks_logs_and_registered_output(self):
         target = {'drv': 'case.drv', 'out': 'output'}
@@ -162,6 +156,20 @@ class Receipts(unittest.TestCase):
                     self.assertRaises(subprocess.CalledProcessError):
                 local.step(self.job, identity, action)
         action.assert_called_once()
+
+    def test_missing_cli_registration_prevents_pass_and_reuse(self):
+        app = target('deploy-ec2')
+        job = dict(self.identity, name='fleet-contracts', target=target('fleet-contracts'), apps={'deploy-ec2': app})
+        action = retained(job['target'], 'ok')
+        local.step(self.job, job, action)
+        with patch.object(local, 'registered', side_effect=[None, ValueError('missing app')] * 2) as check:
+            fresh = self.job.parent / 'fresh'
+            for path in (fresh, self.job):
+                with self.assertRaisesRegex(ValueError, 'missing app'):
+                    local.step(path, job, action)
+                check.assert_called_with(app)
+            self.assertFalse((fresh / 'passed.json').exists())
+        self.assertEqual(action.call_count, 2)
 
     def test_retained_guest_duration_must_match_its_log(self):
         target = {'drv': 'guest.drv', 'out': 'guest'}
@@ -291,12 +299,14 @@ class Selection(unittest.TestCase):
         def dispatch(path, identity, action, gib=0):
             if identity['phase'] == 'inventory':
                 return local.step(path, identity, action)
-            self.assertEqual(path, state / 'head' / args.phase / identity['name'])
-            self.assertEqual(identity['phase'], args.phase)
+            phase = 'builds' if args.phase == 'cli' else args.phase
+            self.assertEqual(path, state / 'head' / phase / identity['name'])
+            self.assertEqual(identity['phase'], phase)
             self.assertIs(action.func, run.build)
             self.assertEqual(action.keywords, {'target': identity['target'], 'gib': gib, 'log': True})
             jobs.append((identity['name'], identity['target'], gib))
 
+        self.enterContext(patch.object(run.matrix, 'output', side_effect=lambda *a: a[-1].removesuffix('.drv')))
         step = self.enterContext(patch.object(run, 'step', side_effect=dispatch))
         run.run(args)
         self.assertEqual(len(jobs), 66)
@@ -325,15 +335,12 @@ class Selection(unittest.TestCase):
         run.run(args)
         self.assertEqual(jobs, [('postgres-linkage', data['optIn']['postgres-linkage'], 0)])
         args.phase, args.names = 'cli', []
-        with patch.object(run.matrix, 'output', side_effect=lambda *args: args[-1].removesuffix('.drv')):
-            step.side_effect = None
-            step.reset_mock()
-            run.run(args)
-        self.assertEqual([c.args[0].relative_to(state / 'head').as_posix() for c in step.call_args_list], [
-            'inventory', 'cli/check-ec2-termination', 'cli/deploy-ec2', 'cli/deploy-eks-fleet', 'builds/fleet-contracts'])
-        self.assertEqual(step.call_args.args[1]['target'], selected['fleet-contracts'])
-        self.assertEqual(step.call_args.args[1]['phase'], 'builds')
-        step.side_effect = dispatch
+        jobs.clear()
+        run.run(args)
+        self.assertEqual(jobs, [('fleet-contracts', selected['fleet-contracts'], 0)])
+        apps = step.call_args.args[1]['apps']
+        self.assertEqual({k: v['drv'] for k, v in apps.items()}, {
+            k: app['inputs'][0] for k, app in data['apps'][HOST].items() if k != 'test-terraform'})
         repeat = state / 'head/inventory/repeat.json'
         changed = json.loads(repeat.read_text())
         del changed['optIn']['postgres-linkage']
@@ -381,24 +388,12 @@ class Selection(unittest.TestCase):
 
 
 class Applications(unittest.TestCase):
-    def test_application_checks_registration_before_dispatch_and_keeps_usage_deadline(self):
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        job = {'phase': 'cli', 'program': '/synthetic/bin/hydra-deploy-ec2', 'target': target('deploy-ec2')}
-        self.enterContext(patch.object(run.matrix, 'build'))
-        check = self.enterContext(patch.object(run.matrix, 'registered', side_effect=ValueError('missing output')))
-        call = self.enterContext(patch.object(subprocess, 'run'))
-        with self.assertRaisesRegex(ValueError, 'missing output'):
-            run.matrix.application(directory, job)
-        call.assert_not_called()
-        check.side_effect = None
-        call.return_value = subprocess.CompletedProcess([], 2, b'', b'Usage: deploy')
-        run.matrix.application(directory, job)
-        self.assertEqual(call.call_args.kwargs['timeout'], 20)
-        self.assertEqual((directory / 'usage').read_bytes(), b'Usage: deploy')
-        for status, out, err in [(0, b'', b'Usage:'), (2, b'output', b'Usage:'), (2, b'', b'error')]:
-            call.return_value = subprocess.CompletedProcess([], status, out, err)
-            with self.assertRaisesRegex(ValueError, 'unexpected no-argument'):
-                run.matrix.application(directory, job)
+    def test_check_registration_before_plans(self):
+        with patch.object(run.matrix, 'build'), patch.object(run.matrix, 'run_plans') as dispatch, \
+                patch.object(run.matrix, 'registered', side_effect=ValueError('missing output')), \
+                self.assertRaisesRegex(ValueError, 'missing output'):
+            run.matrix.plans(None, {'target': target('test-terraform')})
+        dispatch.assert_not_called()
 
     def test_evaluation_and_receipt_use_the_same_store(self):
         with patch.object(local, 'output', return_value='{}') as call:

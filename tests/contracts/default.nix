@@ -24,6 +24,6 @@ pkgs.runCommand "hydra-fleet-contracts"
     bash ${./command.sh} ${apps.deploy-ec2.program}
     mkdir cli
     cd cli
-    bash ${./cli.sh} ${apps.deploy-ec2.program} ${apps.deploy-eks-fleet.program}
+    bash ${./cli.sh} ${apps.deploy-ec2.program} ${apps.deploy-eks-fleet.program} ${apps.check-ec2-termination.program}
     touch "$out"
   ''

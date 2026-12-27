@@ -50,7 +50,7 @@ Choose **one command at a time**. Every phase checks or reuses inventory first. 
 | Example | What the phase checks |
 | --- | --- |
 | `accept inventory` | Evaluate the [inventory](../tests/baseline/outputs.nix) twice: public outputs on all advertised systems and opt-in Linux scenarios. Check the locked revision and source hash, unique targets, command paths and grouped contracts. No builds. |
-| `accept cli` | Three packaged operator commands without arguments: exit 2, usage on stderr only. Reuse `builds/fleet-contracts` for [dispatch refusals](../tests/contracts/cli.sh) before provider calls or state creation. |
+| `accept cli` | Shortcut for `accept builds fleet-contracts`. The [packaged check](../tests/contracts/cli.sh) requires all three operator commands to exit 2 without arguments, usage on stderr only, and refuses invalid dispatch before provider calls or state creation. Both paths use the same receipt. |
 | `accept plans --mirror /absolute/path/to/approved-mirror` | Run `test-terraform` in a disposable Git archive. Require validation and every declared mock case in both EC2 recipes, EKS, its DNS stage and the shared EC2 module, both installer guards and lint. |
 | `accept builds fleet-contracts eks-fleet-credentials` | Build selected non-VM x86_64 Linux targets. Without names, this includes both images, all non-VM checks and the opt-in database tests. |
 | `accept probes gateway drain` | Build private [PostgreSQL probes](../tests/acceptance/cases.py) with the same pin. No guest machines. |
