@@ -71,6 +71,10 @@ class Fleet:
     def lab(self):
         return self.install.lab
 
+    def start_evaluator(self, i):
+        return self.lab.spawn([self.lab.paths['evaluator'], '--serve-postgres', str(self.install.eval_cfg_paths[i]),
+                               f'127.0.0.1:{self.install.eval_ports[i]}'], env=self.lab.evaluator_env)
+
     def gw_ready(self):
         try:
             with urlopen(f'http://127.0.0.1:{self.gw_port}/api/v1/ready', timeout=2) as reply:
@@ -98,11 +102,7 @@ class Services:
     def start(cls, fleet: Fleet):
         lab = fleet.lab
 
-        def evaluator(i):
-            return lab.spawn([lab.paths['evaluator'], '--serve-postgres', str(fleet.install.eval_cfg_paths[i]),
-                              f'127.0.0.1:{fleet.install.eval_ports[i]}'], env=lab.evaluator_env)
-
-        a, b = evaluator(0), evaluator(1)
+        a, b = fleet.start_evaluator(0), fleet.start_evaluator(1)
         lab.spawn([lab.paths['highs'], f'127.0.0.1:{fleet.highs_port}'])
         gateway = lab.spawn([lab.paths['gateway'], str(fleet.cfg_files['gateway.json']), str(fleet.gw_port)])
         wait_for(fleet.gw_ready, 'portfolio web-gateway /api/v1/ready did not return 200')

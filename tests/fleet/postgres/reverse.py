@@ -7,7 +7,6 @@ from settlement import exact_evaluations, read_evidence
 from .evaluation import (
     change_polling,
     require_fresh_evaluation,
-    restart_evaluator,
     roster_command,
     wait_for_delivery,
     wait_for_prefix,
@@ -130,7 +129,7 @@ def reverse_succession(fleet: Fleet, services: Services, legacy, request):
         retained = None
         retire_evaluation(fleet, 'b', 1001, loss.trigger_id, death)
         loss.replay()
-    returning = restart_evaluator(fleet, 'b')
+    returning = fleet.start_evaluator(1)
     (lab.work / 'b.nix').write_text('attached-next')
     wait_listener(returning, install.eval_ports[1], 'B did not restart')
     strict = lab.options.reverse in ('strict', 'repair-only')

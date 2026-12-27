@@ -1,13 +1,12 @@
 import json
-import socket
 import time
 
 from runner import SELECTION, DemoRun
 from settlement import exact_evaluations, read_evidence
 
-from .evaluation import require_fresh_evaluation, restart_evaluator
+from .evaluation import require_fresh_evaluation
 from .fleet import Fleet, Services, gateway_request
-from .runtime import free_port, run, schedule_command, wait_for
+from .runtime import free_port, run, schedule_command, wait_for, wait_listener
 
 
 # H2: read the original run, never .latest, over the real HTTP boundary
@@ -120,14 +119,7 @@ def historical_reads(fleet: Fleet, services: Services, gateway, transfer):
             listener.wait(timeout=10)
         check('')
         for i, port in enumerate(install.eval_ports):
-            listener = restart_evaluator(fleet, 'ab'[i])
-
-            def listening():
-                assert listener.poll() is None
-                with socket.socket() as sock:
-                    return sock.connect_ex(('127.0.0.1', port)) == 0
-
-            wait_for(listening, 'journal did not return')
+            wait_listener(fleet.start_evaluator(i), port, 'journal did not return')
             check('ab'[:i+1])
         print('H2: both journals offline then A and B back, 32 GETs: terminal ledger fallback, '
               'unsettled evaluations pending only on the unreachable lane, unchanged histories', flush=True)

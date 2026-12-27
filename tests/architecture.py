@@ -18,7 +18,7 @@ LIMITS = {
     'tests/ec2/replay.nix': [29],                        # substitutions and fixture assembly
     'tests/eks/k3s-test.nix': [31],                      # VM-only replan adapter
     'tests/fleet/infra.nix': [18],                       # local TLS fixture
-    'tests/fleet/postgres/default.nix': [45, 23, 18],  # database setup, client and wrapper probes
+    'tests/fleet/postgres/default.nix': [31, 23, 18],  # database setup, client and wrapper probes
     'tests/systemd-fleet/capacity.nix': [36],            # mock cloud CLI
     'tests/systemd-fleet/default.nix': [22],             # machine bridge
     'tests/probes/scale-in/default.nix': [14],  # proxy configuration

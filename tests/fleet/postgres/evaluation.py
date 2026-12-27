@@ -10,13 +10,6 @@ from .runtime import run, wait_for
 FOREIGN_JOURNAL = 'hydra-journal-v1:' + 'f' * 64
 
 
-def restart_evaluator(fleet: Fleet, lane):
-    lab, install = fleet.lab, fleet.install
-    i = 'ab'.index(lane)
-    return lab.spawn([lab.paths['evaluator'], '--serve-postgres', str(install.eval_cfg_paths[i]),
-                      f'127.0.0.1:{install.eval_ports[i]}'], env=lab.evaluator_env)
-
-
 def roster_command(fleet: Fleet, lane):
     return [fleet.reconciler, '--visit-roster', str(fleet.cfg_files[f'reconcile-{lane}.json'])]
 

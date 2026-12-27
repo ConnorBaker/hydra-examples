@@ -4,7 +4,7 @@ import time
 from runner import DemoRun
 from settlement import exact_evaluations, read_evidence
 
-from .evaluation import reject_foreign_successor, require_fresh_evaluation, restart_evaluator, roster_command
+from .evaluation import reject_foreign_successor, require_fresh_evaluation, roster_command
 from .evaluator_retirement import retire_evaluation, terminate_evaluator
 from .fleet import Fleet, Services
 from .placement import settle_burst, wait_for_grant
@@ -61,7 +61,7 @@ def restore_authority(fleet: Fleet):
     # Distinguish a delivered child from terminal *evaluation* accounting.
     # Restore the first authority, admit a fresh request on the very same
     # lane, then re-visit the entire roster. No edits to completion tables.
-    restart_evaluator(fleet, 'a')
+    fleet.start_evaluator(0)
     (lab.work / 'a.nix').write_text('after-loss')
     following = DemoRun(fleet.gateway, 'a', 'after-loss', force=True)
     assert following.run_id == 3

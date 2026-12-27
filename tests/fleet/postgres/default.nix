@@ -400,6 +400,7 @@ pkgs.runCommand
       echo 'ssl = on' >> "$PGDATA/postgresql.conf"
       sed -i '1i hostnossl all all 127.0.0.1/32 reject' "$PGDATA/pg_hba.conf"
     ''}
+    echo "log_line_prefix = 'db=%d sqlstate=%e '" >> "$PGDATA/postgresql.conf"
     ${timeout} --kill-after=5s 20s ${postgres}/bin/pg_ctl -w -l "$TMPDIR/pg.log" start
     for db in source_a ledger_a source_b ledger_b managed journal_a journal_b; do
       ${postgres}/bin/createdb "$db"

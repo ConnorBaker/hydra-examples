@@ -144,7 +144,7 @@ class Lab:
 
     def service_rows(self, db, sql):
         # These checks exercise the configured service route, not the local socket.
-        return run([self.psql, 'service=' + db, '-tAc', sql], env=self.pg_env).strip()
+        return run(self.sql_command('service=' + db, sql), env=self.pg_env).strip()
 
     def sql_command(self, db, sql):
         return [self.psql, '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-d', db, '-c', sql]

@@ -6,7 +6,6 @@ from settlement import exact_evaluations, read_evidence
 from .evaluation import (
     refused_original,
     require_fresh_evaluation,
-    restart_evaluator,
     roster_command,
     wait_for_prefix,
 )
@@ -97,7 +96,7 @@ def repeat_takeover(fleet: Fleet, returning, request, headroom):
         retire_evaluation(fleet, 'b', 1003, second.trigger_id, death)
         second_holds = check_added(before, second, 1003)
         assert not second_holds
-    again = restart_evaluator(fleet, 'b')
+    again = fleet.start_evaluator(1)
     for _ in range(3):
         run(roster)
     expected_holds = previous_holds + (['1003|0', '1003|1'] if second_holds else [])

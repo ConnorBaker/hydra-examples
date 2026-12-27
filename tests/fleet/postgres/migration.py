@@ -291,8 +291,13 @@ def migrate(fleet: Fleet, services: Services, burst: dict, additions, evaluator)
         return
     for lane, job in burst.items():
         inspect = [fleet.scheduler, 'inspect-assignment-managed-warm-group', save(f'lane-{lane}-schedule.json')]
-        orig = json.loads(subprocess.run([*inspect, job.trigger_id], check=True, capture_output=True,
-                                         text=True, timeout=20).stdout)
+        reply = subprocess.run([*inspect, job.trigger_id], capture_output=True, text=True, timeout=20)
+        if reply.returncode:
+            # Preserve the server's database/SQLSTATE, never depend on its error wording.
+            log = (lab.work.parent / 'pg.log').read_text(errors='replace')
+            errors = [line.split(' ERROR:', 1)[0] for line in log.splitlines() if ' sqlstate=' in line and ' ERROR:' in line]
+            raise RuntimeError(f'H9: inspect {lane} exited {reply.returncode}: {reply.stderr[-260:]}; {errors[-5:]}')
+        orig = json.loads(reply.stdout)
         [old] = [r for r in grants['builds'] if str(r[0]) == orig['request']]
         assert orig['invocation'] == str(job.run_id) and orig['assignments'][0]['held']
         assert orig['winning'] == str(old[4])
