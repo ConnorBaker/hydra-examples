@@ -14,12 +14,16 @@ for dir in examples/nixos-ha examples/managed-ec2 examples/eks-fleet examples/ek
   echo "=== $dir ==="
   tofu -chdir="$dir" init -backend=false -input=false -upgrade=false
   tofu -chdir="$dir" validate
+  echo "Validated: $dir"
+  flags=(-json)
+  if [[ $dir == examples/nixos-ha || $dir == examples/managed-ec2 ]]; then flags+=(-verbose); fi
+  if ! tofu -chdir="$dir" test "${flags[@]}" > "$scratch/plan"; then
+    jq -r 'select(.type == "diagnostic" or .type == "test_run") | .["@message"], (.diagnostic.detail // empty)' "$scratch/plan" >&2
+    exit 1
+  fi
+  # Keep the native discovery and result, not verbose plans or a human summary.
+  jq -c 'select(.test_abstract or .test_summary) | {test_abstract, test_summary} | map_values(select(. != null))' "$scratch/plan"
   if [[ $dir == examples/nixos-ha || $dir == examples/managed-ec2 ]]; then
-    if ! tofu -chdir="$dir" test -json -verbose > "$scratch/plan"; then
-      jq -r 'select(.type == "diagnostic" or .type == "test_run") | .["@message"], (.diagnostic.detail // empty)' "$scratch/plan" >&2
-      exit 1
-    fi
-    jq -r 'select(.type == "test_summary") | .["@message"]' "$scratch/plan"
     jq -s 'map(select(.test_plan and (.["@testrun"] | startswith("static_"))) |
       {key: .["@testrun"], value: .test_plan.output_changes.deployment.after}) | from_entries' "$scratch/plan" > "$scratch/inventories"
     # shellcheck disable=SC2016
@@ -112,8 +116,6 @@ for dir in examples/nixos-ha examples/managed-ec2 examples/eks-fleet examples/ek
       test ! -e ".aws-local/$profile"
       echo "$profile: grouped inventory, trust guards and layout refusals passed"
     )
-  else
-    tofu -chdir="$dir" test
   fi
 done
 echo "=== tflint ==="

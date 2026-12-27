@@ -1,5 +1,6 @@
 """Check log contents. The caller verifies command status and output identity separately."""
 
+import json
 import math
 import re
 from itertools import zip_longest
@@ -210,19 +211,23 @@ ROOTS = ("examples/nixos-ha", "examples/managed-ec2", "examples/eks-fleet",
 
 
 def check_plans(log: str, work: Path) -> None:
-    """Match each success to the test declarations in that root of the Git archive."""
-    clean = _ANSI.sub("", log)
-    _, *parts = re.split(r"^=== (.+) ===$", clean, flags=re.MULTILINE)
+    """Use OpenTofu's discovery rather than parsing HCL or its human output."""
+    _, *parts = re.split(r"^=== (.+) ===$", log, flags=re.MULTILINE)
     if parts[::2] != [*ROOTS, "tflint"]:
         raise ValueError("missing, repeated or reordered plan root or lint phase")
     for name, section in zip(ROOTS, parts[1:-1:2], strict=True):
-        count = sum(len(re.findall(r'^[ \t]*run\s+"[^"\n]+"\s*\{', p.read_text(), re.MULTILINE))
-                    for p in (work / name).glob("*.tftest.hcl"))
-        summaries = re.findall(r"^(?:Success|Failure)! [0-9]+ passed,.*$", section, re.MULTILINE)
-        if (not count or summaries != [f"Success! {count} passed, 0 failed."]
-                or section.count("The configuration is valid.") != 1):
-            raise ValueError(f"expected validation and {count} mock passes on {name}")
-        if name in ("examples/nixos-ha", "examples/managed-ec2"):
-            guard = f"{Path(name).name}: grouped inventory, trust guards and layout refusals passed"
-            if section.splitlines().count(guard) != 1:
-                raise ValueError(f"missing or duplicate installer checks on {name}")
+        lines = section.splitlines()
+        discovered, result = [json.loads(s) for s in lines if s.startswith('{"test_')]
+        suites = discovered['test_abstract']
+        root = work / name
+        files = {str(p.relative_to(root)) for d in (root, root / 'tests') for p in d.glob('*')
+                 if p.name.endswith(('.tftest.hcl', '.tftest.json', '.tofutest.hcl', '.tofutest.json'))}
+        count = sum(map(len, suites.values()))
+        expected = dict(status='pass', passed=count, failed=0, errored=0, skipped=0)
+        if (not count or suites.keys() != files or result != {'test_summary': expected}
+                or lines.count(f'Validated: {name}') != 1):
+            raise ValueError(f'incomplete OpenTofu results on {name}')
+        if name in ('examples/nixos-ha', 'examples/managed-ec2'):
+            guard = f"{root.name}: grouped inventory, trust guards and layout refusals passed"
+            if lines.count(guard) != 1:
+                raise ValueError(f'missing or duplicate installer checks on {name}')

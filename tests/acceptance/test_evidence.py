@@ -1,5 +1,6 @@
 """Small synthetic controls for the acceptance log readers."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,27 +32,6 @@ K3S_FAULTS = [
     "Recover the original request only after the late Pod demonstrably terminates",
     "Verify Garage S3 access controls and cold recover-cache with read-only receiver credentials",
 ]
-# These counts belong only to the synthetic archive below.
-PLANS = """=== examples/nixos-ha ===
-Success! The configuration is valid.
-Success! 1 passed, 0 failed.
-nixos-ha: grouped inventory, trust guards and layout refusals passed
-=== examples/managed-ec2 ===
-Success! The configuration is valid.
-Success! 3 passed, 0 failed.
-managed-ec2: grouped inventory, trust guards and layout refusals passed
-=== examples/eks-fleet ===
-Success! The configuration is valid.
-Success! 4 passed, 0 failed.
-=== examples/eks-fleet/dns ===
-Success! The configuration is valid.
-Success! 2 passed, 0 failed.
-=== modules/terraform/nixos-ec2 ===
-Success! The configuration is valid.
-\x1b[32mSuccess!\x1b[0m 5 passed, 0 failed.
-=== tflint ==="""
-
-
 class GuestEvidence(unittest.TestCase):
     def test_driver_seconds_with_live_or_retained_prefix(self):
         for prefix in ("", "nixos-test-run-grouped-patroni> "):
@@ -205,34 +185,45 @@ class GuestEvidence(unittest.TestCase):
 class PlanEvidence(unittest.TestCase):
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for root, count in (("examples/nixos-ha", 1), ("examples/managed-ec2", 3), ("examples/eks-fleet", 4),
-                            ("examples/eks-fleet/dns", 2), ("modules/terraform/nixos-ec2", 5)):
+        self.lines = []
+        for root in ('examples/nixos-ha', 'examples/managed-ec2', 'examples/eks-fleet',
+                     'examples/eks-fleet/dns', 'modules/terraform/nixos-ec2'):
             directory = self.work / root
             directory.mkdir(parents=True)
-            (directory / 'plan.tftest.hcl').write_text(''.join(f'run "test_{i}" {{}}\n' for i in range(count)))
+            (directory / 'plan.tftest.hcl').touch()
+            self.lines.extend([f'=== {root} ===', f'Validated: {root}',
+                               '{"test_abstract":{"plan.tftest.hcl":["one","two"]}}',
+                               '{"test_summary":{"status":"pass","passed":2,"failed":0,"errored":0,"skipped":0}}'])
+            if directory.name in ('managed-ec2', 'nixos-ha'):
+                self.lines.append(f'{directory.name}: grouped inventory, trust guards and layout refusals passed')
+        self.lines.append('=== tflint ===')
+        self.log = '\n'.join(self.lines)
 
     def test_installer_confirmation_matches_the_producer(self):
         command = Path(__file__).resolve().parents[2] / 'scripts/test-terraform.sh'
         for profile in ('nixos-ha', 'managed-ec2'):
-            line, = (s for s in PLANS.splitlines() if s.startswith(profile + ':'))
+            line, = (s for s in self.lines if s.startswith(profile + ':'))
             self.assertIn('echo "' + line + '"', command.read_text().replace('$profile:', profile + ':'))
 
     def test_subset_cannot_pass_even_with_zero_failures(self):
-        extra = self.work / 'examples/eks-fleet/dns/extra.tftest.hcl'
-        for indent in ('', '  ', '\t'):
-            extra.write_text(indent + 'run "extra" {}')
-            with self.subTest(indent=indent), self.assertRaisesRegex(ValueError, '3 mock passes on examples/eks-fleet/dns'):
-                check_plans(PLANS, self.work)
-            check_plans(PLANS.replace('2 passed', '3 passed'), self.work)
+        for path in ('extra.tftest.hcl', 'tests/extra.tofutest.json'):
+            extra = self.work / 'examples/eks-fleet/dns' / path
+            extra.parent.mkdir(exist_ok=True)
+            extra.touch()
+            with self.assertRaisesRegex(ValueError, 'incomplete OpenTofu results on examples/eks-fleet/dns'):
+                check_plans(self.log, self.work)
+            extra.unlink()
 
     def test_complete(self):
-        self.assertIsNone(check_plans(PLANS, self.work))
+        self.assertIsNone(check_plans(self.log, self.work))
 
     def test_missing_repeated_failed_or_substituted(self):
-        for line in PLANS.splitlines():
+        for i, line in enumerate(self.lines):
             for count in (0, 2):
                 with self.subTest(line=line, count=count), self.assertRaises(ValueError):
-                    check_plans(PLANS.replace(line, "\n".join([line] * count), 1), self.work)
-        for bad in ("4 passed, 1 failed.", "5 passed, 0 failed.", "0 passed, 0 failed."):
-            with self.assertRaises(ValueError):
-                check_plans(PLANS.replace("4 passed, 0 failed.", bad), self.work)
+                    check_plans('\n'.join(self.lines[:i] + [line] * count + self.lines[i+1:]), self.work)
+        for field, bad in [('passed', 0), ('passed', 3), ('failed', 1), ('skipped', 1), ('errored', 1), ('status', 'fail')]:
+            result = json.loads(self.lines[3])
+            result['test_summary'][field] = bad
+            with self.subTest(field=field, bad=bad), self.assertRaises(ValueError):
+                check_plans(self.log.replace(self.lines[3], json.dumps(result), 1), self.work)
