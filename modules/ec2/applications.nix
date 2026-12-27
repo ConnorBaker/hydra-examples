@@ -48,7 +48,7 @@ let
         ++ lib.optional (!patroni) ./gate.nix
         ++ lib.optional (lib.length inventory.staging.hosts > 2) (
           import ./service-pool.nix {
-            inherit hydra name inventory;
+            inherit name inventory;
           }
         )
       );

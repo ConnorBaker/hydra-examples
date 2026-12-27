@@ -1,11 +1,9 @@
 """Operator for distinct grouped EC2 installations. No implicit admission on boot."""
-import argparse
 from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import shlex
@@ -32,15 +30,6 @@ class Fleet(Transport):
             self.db = db
         self.managed = inventory['profile'] == 'managed-ec2'
         self.operator = Operator(self, state)
-        # Provision once per physical journal, not per jobset or machine.
-        # The installer indexes initial writes by journal slot and iterates all
-        # values when enabling or restoring already-configured listeners.
-        listeners = {}
-        for name, host in sorted(inventory['hosts'].items()):
-            if host['role'] == 'evaluator':
-                lane = host['lane']
-                listeners[lane if lane not in listeners else lane + ':' + name] = name
-        self.operator.evaluators = listeners
         self.control = self.operator.primary
         self.controls = self.operator.controls
         self.port = '15432'
@@ -57,7 +46,7 @@ class Fleet(Transport):
         require(self.managed, 'power scaling is for managed-ec2 only')
         self.select()
         require(not initial or self.controls == self.operator.controls, 'initial tracking requires all controllers')
-        with coordination.elected(self, ssh_options(self)) as journal:
+        with coordination.elected(self) as journal:
             yield journal
 
     def database_env(self):
@@ -68,9 +57,8 @@ class Fleet(Transport):
     def forward(self, name):
         require(name in self.operator.controls, 'not a controller')
         dest = self.database_env()['PGHOST'] if self.managed else '127.0.0.1'
-        args = ssh_options(self) + ['-N', '-o', 'ExitOnForwardFailure=yes', '-L',
-                                    f'127.0.0.1:15432:{dest}:5432', 'root@' + self.targets[name]]
-        subprocess.run(['ssh', *args], cwd=self.state, check=True)
+        args = self.ssh.postgres_forward(self.targets[name], dest, '15432')
+        subprocess.run(args, cwd=self.state, check=True)
 
     def provider(self, action, target):
         # Do not issue a second provider write on an ambiguous transport result.
@@ -217,13 +205,6 @@ class Fleet(Transport):
             result[name] = proof
         self.operator.apply('checkpoint', renderer=self.control)
         return dict(wireHistory=wire, admissions=result)
-
-
-def ssh_options(tx):
-    return ['-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
-            '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateHostKeys=no', '-o', 'GlobalKnownHostsFile=/dev/null',
-            '-o', 'UserKnownHostsFile=known_hosts', '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=30',
-            '-i', 'identity', *tx.proxy]
 
 
 def one_shot(io, cfg, args):
@@ -474,7 +455,7 @@ class Capacity:
 
 def canary(io):
     """Submit one pair before opening traffic. Resume the exact pair after interruption."""
-    from runner import DemoRun
+    from runner import DemoRun, gateway_status, receipt_handle
     controls = io.operator.controls
     intent = io.state / 'canary.json'
     wire = io.checked()['wireHistory']
@@ -486,10 +467,14 @@ def canary(io):
     require(data['wireHistory'] == wire and re.fullmatch('[0-9a-f]{20}', data['nonce']), 'foreign canary')
 
     def request(path, payload):
-        cmd = 'curl --noproxy "*" -fsS --max-time 12 '
+        cmd = r"curl -q --noproxy '*' -fsS --max-time 12 --write-out '\n%{http_code}' "
         if payload is not None:
             cmd += '--json @- '
-        return decode(io.run(controller, cmd + shlex.quote('http://127.0.0.1:8082' + path), payload))
+        # io.run requires successful transport even after the body arrived.
+        reply = io.run(controller, cmd + shlex.quote('http://127.0.0.1:8082' + path), payload)
+        body, sep, status = reply.rpartition('\n')
+        require(sep and status == str(gateway_status(path)), 'unexpected canary HTTP status')
+        return decode(body)
 
     controller = io.control
     runs = {}
@@ -498,11 +483,9 @@ def canary(io):
         # A crash can leave a durable registration without its reply. Asking
         # twice with the same body is safe; the second MUST be a replay.
         path = f'/api/v1/jobsets/demo/{lane}/trigger'
-        first = request(path, dict(triggerId=trigger, force=True))
-        require(first['durable'] is True and first['accepted'] is True and type(first['replayed']) is bool
-                and type(first['runId']) is int, 'unexpected canary receipt')
+        first = receipt_handle(request(path, dict(triggerId=trigger, force=True)), replay=None)
         run = DemoRun(request, lane, trigger, force=True, expect_replay=True)
-        require(run.run_id == first['runId'], 'changed canary receipt')
+        require((run.epoch, run.run_id) == first, 'changed canary receipt')
         witness = io.state / f'canary-{lane}.json'
         handle = dict(triggerId=trigger, force=True, epoch=run.epoch, runId=run.run_id)
         if not witness.exists():
@@ -559,18 +542,8 @@ def watch(io):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('transport', choices=['ec2'])
-    parser.add_argument('state', type=Path)
-    sub = parser.add_subparsers(required=True, dest='action')
-    for name in ('bootstrap', 'prepare', 'resume-prepare', 'configure', 'finalize', 'preflight', 'checkpoint',
-                 'verify', 'verify-released', 'verify-settled', 'activate', 'reinstall', 'restore-controllers',
-                 'restore-services', 'first-start', 'admissions', 'track', 'capacity', 'audit', 'scale', 'watch', 'canary', 'credentials', 'grants'):
-        sub.add_parser(name)
-    sub.add_parser('forward').add_argument('controller')
-    sub.add_parser('install').add_argument('host')
-    sub.add_parser('replica').add_argument('destination', type=Path)
-    args = parser.parse_args()
+    from cli import parse_operator
+    args = parse_operator('fleet')
     os.umask(0o077)
     private(args.state, directory=True)
     state = args.state.resolve()
@@ -591,7 +564,7 @@ def main():
             return install(io)
         if args.action == 'install':
             from ec2_boot import install
-            return install(io, args.host, ssh_options)
+            return install(io, args.host)
         if args.action == 'first-start':
             result = io.start()
         elif args.action == 'admissions':

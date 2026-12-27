@@ -228,6 +228,42 @@ class OperatorTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'operator state exists'):
             self.operator.apply('resume-prepare')
 
+    def test_replicated_journals_recover_on_original_host_but_enable_every_listener(self):
+        # Replica names sort after the original pair. Reordering JSON object
+        # members between attempts must not move an outstanding writer intent.
+        hosts = self.io.inventory['hosts']
+        expanded = hosts | {'replica-b': hosts['eb'], 'replica-a': hosts['ea']}
+        self.io.inventory = {'hosts': expanded}
+        self.io.lost = 'journal-a'
+        with self.assertRaisesRegex(TimeoutError, 'journal-a'):
+            op.Operator(self.io, self.state).apply('prepare')
+        calls = self.io.calls.copy()
+        switched = expanded | {'ea': hosts['eb'], 'eb': hosts['ea']}
+        self.io.inventory = {'hosts': switched}
+        with self.assertRaisesRegex(SystemExit, 'changed preparation'):
+            op.Operator(self.io, self.state).apply('resume-prepare')
+        self.assertEqual(self.io.calls, calls)
+        self.io.inventory = {'hosts': dict(reversed(expanded.items()))}
+        operator = op.Operator(self.io, self.state)
+        operator.apply('resume-prepare')
+        self.assertEqual([(host, verb) for host, verb in self.io.calls if verb.startswith('journal')],
+                         [('ea', 'journal'), ('ea', 'journal-receipt'), ('eb', 'journal')])
+        self.assertEqual(self.io.issued, list(operator.steps))
+        operator.apply('configure')
+        with self.assertRaisesRegex(TimeoutError, 'lost SSH reply'):
+            operator.apply('finalize')
+        operator.apply('finalize')
+        operator.apply('checkpoint')
+        self.assertFalse(self.io.alive)
+        services = ['ea', 'eb', 'replica-a', 'replica-b', 'c1', 'c2']
+        for action in ('activate', 'restore-services'):
+            self.io.calls.clear()
+            self.io.alive.clear()
+            operator.apply(action)
+            self.assertEqual(self.io.alive, services)
+        for verb in ('files', 'check-inputs', 'credentials', 'config'):
+            self.assertCountEqual([host for host, op in self.io.calls if op == verb], services, verb)
+
     def test_uncertain_journal_never_replayed(self):
         self.io.lost = 'journal-a'
         with self.assertRaises(TimeoutError):
@@ -1347,12 +1383,21 @@ class OperatorTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, 'host pins'):
                 op.Transport(config, self.state, False)
         pins.write_text(f'{targets[0]} ssh-ed25519 one\n{targets[1]} ssh-ed25519 two\n')
+        with patch.dict(config, region='us-east-2\nProxyCommand false'), self.assertRaisesRegex(SystemExit, 'region'):
+            op.Transport(config, self.state, False)
+        with patch.dict(config['hosts']['c1'], instance_id='*'), self.assertRaisesRegex(SystemExit, 'EC2 target'):
+            op.Transport(config, self.state, False)
         transport = op.Transport(config, self.state, False)
         with patch.object(op.subprocess, 'run') as run:
             run.return_value.returncode = 0
             transport.run('c2', 'hydra-fleet-install receive credentials', {'password': 'only-stdin'})
         args = run.call_args.args[0]
         self.assertEqual(args[-2], 'root@' + targets[1])
+        self.assertEqual(run.call_args.kwargs['cwd'], self.state)
+        self.assertEqual(run.call_args.kwargs['timeout'], 240)
+        self.assertIn('ConnectTimeout=15', args)
+        self.assertNotIn('ServerAliveInterval=30', args)
+        self.assertIn('ControlPath=none', args)
         self.assertIn('StrictHostKeyChecking=yes', args)
         self.assertIn('ssm start-session --target %h', ' '.join(args))
         self.assertNotIn('only-stdin', str(args))

@@ -22,9 +22,11 @@ def identifier(value):
 
 def validate(row, lane, trigger):
     require(isinstance(row, dict) and set(row) == {
-        'lane', 'trigger', 'invocation', 'request', 'generation', 'state', 'winning', 'occupied', 'assignments',
-    } and row['lane'] == lane and row['trigger'] == trigger and
-        all(identifier(row[k]) for k in ('invocation', 'request', 'generation')) and
+        'project', 'jobset', 'trigger', 'invocation', 'request', 'generation',
+        'state', 'winning', 'occupied', 'assignments',
+    } and row['project'] == 'demo' and lane in ('a', 'b') and row['jobset'] == lane and
+        trigger and row['trigger'] == trigger and
+        all(identifier(row[k]) for k in ('invocation', 'request')) and row['generation'] == '0' and
         row['state'] in ('unknown', 'pending', 'succeeded', 'failed', 'cancelled') and
         (row['winning'] is None or identifier(row['winning'])) and isinstance(row['assignments'], list),
         'Wrong registry or request identity.')
@@ -73,6 +75,9 @@ def inspect(mode, lane, trigger, claimant, operation, actor, fallback, data):
     row = json.loads(data, object_pairs_hook=distinct)
     count = validate(row, lane, trigger)
     if mode == 'inspect':
+        # Only project the lane after checking the registration identity.
+        del row['project']
+        row['lane'] = row.pop('jobset')
         return json.dumps(row, separators=(',', ':'))
     # A competing claim can still arrive after this snapshot. Keeping the
     # response check below is essential even after successful preflight.

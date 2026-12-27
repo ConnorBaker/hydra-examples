@@ -10,7 +10,7 @@ from functools import partial
 
 from artifacts import RecoveryBook
 from fixture import Inputs, Machines
-from rescue import compare_reports, initial_reports, rescue_source, settled_fleet
+from rescue import compare_reports, initial_reports, one_rescue_record, rescue_source, settled_fleet
 from runner import DemoRun
 from settlement import ObservedGrant
 
@@ -81,8 +81,10 @@ def scenario(inputs: Inputs, cleanup: ExitStack, machines: Machines):
     if not fleet.db_nodes and not fleet.failure:
         stop_scheduler(fleet)
     admissions = admit_workers(fleet, prepared, installed)
-    if fleet.failure:
-        return isolated.run(fleet, prepared, admissions)
+    # Capacity returned above. Both shared Patroni guests cut only the writer.
+    shared_writer = inputs.flags['shared_evaluation']
+    if fleet.failure or shared_writer:
+        return isolated.run(fleet, prepared, admissions, shared_writer=shared_writer)
     builds = overlap(fleet, prepared, installed, admissions)
     settlement = recover_losses(fleet, prepared, admissions, builds, expected_args)
     if not fleet.db_nodes and not fleet.lose_peer:
@@ -253,14 +255,14 @@ def provision(fleet: Fleet) -> Prepared:
             host.wait_until_succeeds(
                 f"curl -fsS http://localhost:{fleet.staging_port}/nix-cache-info", timeout=timedelta(seconds=30)
             )
-        for lane, vm in fleet.evaluators.items():
+        for lane, vm in fleet.listeners:
             vm.succeed(f"test $(grep -c '^\\[' {DIRECTORY}/pg.conf) = 1", f"grep -Fx '[journal_{lane}]' {DIRECTORY}/pg.conf")
         fleet.jobs = {"probe-a": "a", "probe-b": "b", "systemd-eval-loss": "resumed", "systemd-host-loss": "interrupted"}
         if fleet.lose_peer:
             fleet.jobs["systemd-no-show"] = "delayed"
         fleet.drvs = {lane: fleet.primary.succeed(f"readlink -f {SOURCES}/{lane}.drv").strip() for lane in fleet.jobs.values()}
         fleet.outputs = {lane: fleet.primary.succeed(f"nix-store -q --outputs {drv}").strip() for lane, drv in fleet.drvs.items()}
-        assert len(set(staging_keys.values())) == 2
+        assert len(set(staging_keys.values())) == len(fleet.controls)
         for vm, _ in fleet.workers:
             for host in fleet.controls:
                 vm.succeed(f"curl -4fsS --max-time 5 http://{host.name}:{fleet.staging_port}/nix-cache-info")
@@ -345,6 +347,10 @@ def install_fleet(fleet: Fleet, prepared: Prepared) -> Installed:
     pinned = ''
     with fleet.machines.subtest("Provision a fixed, elected two-claimant fleet without a Kubernetes scaler"):
         journals = {lane: vm.succeed("hydra-fleet-install journal-receipt").strip() for lane, vm in fleet.evaluators.items()}
+        for lane, vm in fleet.listeners:
+            if vm is not fleet.evaluators[lane]:
+                vm.succeed("test ! -e /var/lib/hydra-fleet-install/journal-started",
+                           "test ! -e /var/lib/hydra-fleet-install/journal")
         provision = "hydra-fleet-install setup-receipt b < /tmp/authorities.json"
         write(fleet.primary, "authorities", journals | {"b": journals["a"]})
         fleet.primary.fail(provision)
@@ -401,7 +407,9 @@ def install_fleet(fleet: Fleet, prepared: Prepared) -> Installed:
         )
         # A record with the wrong public key may still agree with a real DB.
         # Require the *local* signed replica to match before committing it.
-        swapped = {fleet.primary.name: staging_keys[fleet.backup.name], fleet.backup.name: staging_keys[fleet.primary.name]}
+        swapped = staging_keys | {
+            fleet.primary.name: staging_keys[fleet.backup.name], fleet.backup.name: staging_keys[fleet.primary.name]
+        }
         wrong_keys = prepared.keys | {"staging": swapped}
         wrong_record = fleet.plan("installation", boot=boot, live=live, keys=wrong_keys)
         install(fleet.primary, "config", bundle | {"record.json": wrong_record}, reject=True, reason="staging signer")
@@ -544,7 +552,7 @@ def install_fleet(fleet: Fleet, prepared: Prepared) -> Installed:
 
 def reboot_services(fleet: Fleet, prepared: Prepared, installed: Installed):
     with fleet.machines.subtest("Reboot every control and evaluation host from persistent checkpoints alone"):
-        for lane, vm in fleet.evaluators.items():
+        for lane, vm in fleet.listeners:
             vm.wait_for_open_port(fleet.endpoints["evaluators"][lane]["port"], timeout=timedelta(seconds=30))
         for host in fleet.controls:
             host.wait_until_succeeds("curl -fsS http://localhost:8080/api/v1/ready | jq -e .ready", timeout=timedelta(seconds=45))
@@ -556,7 +564,7 @@ def reboot_services(fleet: Fleet, prepared: Prepared, installed: Installed):
                 old_id = host.succeed(f'systemctl show -p InvocationID --value {unit}').strip()
                 assert re.fullmatch('[0-9a-f]{32}', old_id)
                 stopping[host.name, unit] = old_id
-        reboot_group = (*fleet.controls, *fleet.evaluators.values())
+        reboot_group = (*fleet.controls, *(vm for _, vm in fleet.listeners))
         boot_ids = {vm.name: vm.succeed("cat /proc/sys/kernel/random/boot_id") for vm in reboot_group}
         for vm in reboot_group:
             vm.succeed(f"touch {DIRECTORY}/volatile-marker")
@@ -584,9 +592,10 @@ def reboot_services(fleet: Fleet, prepared: Prepared, installed: Installed):
             if fleet.lose_peer
             else fleet.evaluation_args
         )
-        for lane, vm in fleet.evaluators.items():
+        for lane, vm in fleet.listeners:
             vm.wait_for_open_port(fleet.endpoints["evaluators"][lane]["port"], timeout=timedelta(seconds=45))
             actual = json.loads(vm.succeed(f"cat {DIRECTORY}/evaluator.json"))
+            assert actual["postgresJournal"]["service"] == "journal_" + lane
             assert actual["prelaunchAuthority"] == installed.authorities[fleet.lanes.index(lane)]
             assert actual["iets"] == (fleet.parallel_iets if fleet.lose_peer else fleet.iets)
             assert {p["key"]: p["evaluationArgs"] for p in actual["profiles"]} == {
@@ -830,7 +839,7 @@ def admit_workers(fleet: Fleet, prepared: Prepared, installed: Installed) -> Adm
                 )
                 assert 'worker invocation mismatch' in error, error
                 assert all(m['admitted'] is None for m in fleet.inspect_group().values())
-                for ctl, (vm, claimant) in zip(fleet.controls, fleet.workers, strict=True):
+                for ctl, (vm, claimant) in zip(fleet.floor, fleet.workers, strict=True):
                     command = initial_command(ctl, vm, fleet.actors[vm.name])
                     for issued in (True, False):
                         receipt = json.loads(fleet.admin.succeed(command))
@@ -850,7 +859,7 @@ def admit_workers(fleet: Fleet, prepared: Prepared, installed: Installed) -> Adm
                     fleet.registered(ctl, vm, fleet.actors[vm.name], reopened=False)
                 secret(fleet.admin, 'known_hosts', prepared.pins, STATE_DIR)
         else:
-            for controller, (vm, _) in zip(fleet.controls, fleet.workers, strict=True):
+            for controller, (vm, _) in zip(fleet.floor, fleet.workers, strict=True):
                 fleet.registered(controller, vm, fleet.actors[vm.name])
                 fleet.registered(controller, vm, fleet.actors[vm.name], reopened=False)
         # Compare exactly one competing pass per controller. A second timer
@@ -867,7 +876,7 @@ def admit_workers(fleet: Fleet, prepared: Prepared, installed: Installed) -> Adm
                 timeout=timedelta(seconds=45),
             )
             results.append(json.loads(host.succeed("cat /run/host-pass.json")))
-        assert sorted(r["elected"] for r in results) == [False, True], results
+        assert sorted(r["elected"] for r in results) == [False] * (len(fleet.controls) - 1) + [True], results
         winner = next(r for r in results if r["elected"])
         assert all(m["action"] == "advertise" and m["directoryUpdated"] for m in fleet.members(winner).values()), winner
         for name, m in fleet.inspect_group().items():
@@ -1430,13 +1439,8 @@ def recover_losses(fleet: Fleet, prepared: Prepared, admissions: Admissions, bui
         loss = DemoRun(fleet.gateway, loss_lane, "systemd-eval-loss", force=True)
         assert loss.run_id not in {r.run_id for r in earlier}
 
-        def recorded(table, condition=""):
-            query = f"SELECT count(*) FROM hydra_resource_reserved.{table} WHERE request_id={loss.run_id} {condition}"
-            cmd = f"psql -XAt -d ledger_{loss_lane} -c " + shlex.quote(query)
-            return fleet.dba(cmd).strip() == "1"
-
         fleet.machines.retry(
-            lambda _: recorded("report_cursor", "AND frontier >= 1 AND total IS NULL"), timeout=timedelta(seconds=60)
+            lambda _: one_rescue_record(fleet.read_release_rows, loss, successor=False), timeout=timedelta(seconds=60)
         )
         original_evaluator = evaluator_identity(fleet, origin, loss)
         if fleet.lose_peer:
@@ -1456,7 +1460,9 @@ def recover_losses(fleet: Fleet, prepared: Prepared, admissions: Admissions, bui
             resume_original = pause_original(fleet, origin, loss, before)
         else:
             origin.crash()
-        fleet.machines.retry(lambda _: recorded("report_successors"), timeout=timedelta(seconds=90))
+        fleet.machines.retry(
+            lambda _: one_rescue_record(fleet.read_release_rows, loss, successor=True), timeout=timedelta(seconds=90)
+        )
         fleet.machines.retry(
             lambda last: compare_reports(fleet.writer_node, before, last, patroni=bool(fleet.db_nodes)),
             timeout=timedelta(seconds=60),

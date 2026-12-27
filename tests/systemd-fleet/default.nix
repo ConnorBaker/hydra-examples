@@ -5,14 +5,18 @@
   patroni ? false,
   boundaries ? false,
   capacity ? false,
+  fullRoster ? false,
+  sharedEvaluation ? capacity,
   failure ? null,
 }:
 let
   inherit (pkgs) lib;
+  groupedPostgres = ../../modules/hydra/grouped;
   packages = hydra.packages.${pkgs.stdenv.hostPlatform.system};
+  pooled = capacity || fullRoster;
   roles =
     import ./hosts.nix
-    // lib.optionalAttrs capacity {
+    // lib.optionalAttrs pooled {
       spare = {
         role = "control";
         az = "zone-1";
@@ -38,8 +42,7 @@ let
     }
   ) ssm.hosts;
   inventory = import ../../modules/nixos/fleet-inventory.nix {
-    inherit lib;
-    sharedEvaluation = capacity;
+    inherit lib groupedPostgres sharedEvaluation;
     hosts =
       if capacity then
         elasticHosts
@@ -64,7 +67,7 @@ let
       };
   };
   inherit (inventory) settings;
-  fleet = import ../../modules/hydra (settings // { inherit lib; });
+  fleet = (import groupedPostgres).mkFleet (settings // { inherit lib; });
   lean = packages.hydra-lean-runtime.interpreterFor [
     "services/managed-warm-worker-postgres/HydraManagedWarmWorkerPostgresMain.lean"
   ];
@@ -79,7 +82,7 @@ let
   render = pkgs.writeShellScriptBin "render" ''
     exec ${pkgs.nix}/bin/nix-instantiate --eval --strict --json --expr "
       let settings = builtins.fromJSON (builtins.readFile ${options});
-          cfg = import ${../../modules/hydra} (settings // { lib = import ${pkgs.path}/lib; });
+          cfg = (import ${groupedPostgres}).mkFleet (settings // { lib = import ${pkgs.path}/lib; });
           args = builtins.fromJSON (builtins.readFile /tmp/args.json);
       in cfg.$1 args"
   '';
@@ -117,7 +120,7 @@ let
     endpoint = "http://infra:${toString cachePort}";
     compression = "none";
   };
-  fixture = lib.optionalAttrs capacity { shared_evaluation = true; } // {
+  fixture = lib.optionalAttrs sharedEvaluation { shared_evaluation = true; } // {
     inherit cache writer;
     inherit (inventory) hosts endpoints staging;
   };
@@ -177,22 +180,25 @@ let
   # the local gateway. No AWS runtime or queue emulation is involved.
   delivery = (import ./delivery.nix { inherit pkgs; }).deliver;
   control = {
-    imports = lib.optionals capacity [
-      ../../modules/ec2/ingress.nix
-      ../../modules/ec2/gate.nix
-      { environment.systemPackages = [ pkgs.iptables ]; }
-      ({ name, ... }: {
-        imports = [ (import ../../modules/ec2/service-pool.nix { inherit hydra name inventory; }) ];
-      })
-      ({ nodes, ... }: {
-        imports = [
-          (import ../../modules/ec2/evaluator-pool.nix {
-            inherit inventory;
-            addresses = lib.mapAttrs (name: _: nodes.${name}.networking.primaryIPAddress) inventory.hosts;
-          })
-        ];
-      })
-    ];
+    imports =
+      lib.optionals pooled [
+        ../../modules/ec2/ingress.nix
+        ({ name, ... }: {
+          imports = [ (import ../../modules/ec2/service-pool.nix { inherit name inventory; }) ];
+        })
+        ({ nodes, ... }: {
+          imports = [
+            (import ../../modules/ec2/evaluator-pool.nix {
+              inherit inventory;
+              addresses = lib.mapAttrs (name: _: nodes.${name}.networking.primaryIPAddress) inventory.hosts;
+            })
+          ];
+        })
+      ]
+      ++ lib.optionals capacity [
+        ../../modules/ec2/gate.nix
+        { environment.systemPackages = [ pkgs.iptables ]; }
+      ];
     # Explicit name so the driver can discard only this VM's stopped disk.
     virtualisation.diskImage = "./controller.qcow2";
     # Save the entire multi-line JSON result of the latest oneshot in the
@@ -204,6 +210,7 @@ let
     // lib.genAttrs [ "hydra-scheduler" "hydra-reconcile-a" "hydra-reconcile-b" ] (unit: {
       # No change to ordering, signalling or the normal kill deadline.
       # Record even unsuccessful stops; the driver checks after reboot.
+      serviceConfig.ReadWritePaths = [ "/var/lib/hydra-stop-probes" ];
       postStop = ''
         route=absent
         if ${pkgs.iproute2}/bin/ip -4 -o addr show dev eth1 scope global | ${pkgs.gnugrep}/bin/grep -q ' inet '; then
@@ -218,11 +225,18 @@ let
       render
       pkgs.curl
       pkgs.jq
-    ];
+    ]
+    ++ lib.optional fullRoster pkgs.iproute2;
   };
 in
 assert !boundaries || patroni;
-# Extra drills are private imports. Do not retarget the five named scenarios.
+assert
+  !fullRoster
+  || (sharedEvaluation && patroni && !capacity && !losePeer && !boundaries && failure == null);
+# Only the capacity and independent writer drills consume shared histories.
+assert !capacity || (sharedEvaluation && !patroni);
+assert !sharedEvaluation || capacity || (patroni && !boundaries && !losePeer && failure == null);
+# Extra isolated drills are private imports.
 assert
   failure == null
   || (
@@ -287,6 +301,8 @@ pkgs.testers.runNixOSTest (
       flags = {
         inherit capacity boundaries patroni;
         lose_peer = losePeer;
+        shared_evaluation = sharedEvaluation;
+        full_roster = fullRoster;
       };
       data = {
         inherit failure;
@@ -321,7 +337,9 @@ pkgs.testers.runNixOSTest (
     };
   in
   {
-    name = "hydra-systemd-fleet${lib.optionalString capacity "-capacity"}${lib.optionalString losePeer "-peer-loss"}${lib.optionalString patroni "-patroni"}${lib.optionalString boundaries "-boundaries"}${
+    name = "hydra-systemd-fleet${lib.optionalString capacity "-capacity"}${lib.optionalString losePeer "-peer-loss"}${lib.optionalString patroni "-patroni"}${
+      lib.optionalString (patroni && sharedEvaluation) "-shared"
+    }${lib.optionalString fullRoster "-full-roster"}${lib.optionalString boundaries "-boundaries"}${
       lib.optionalString (failure != null) "-isolated-${failure}"
     }";
     nodes =
@@ -462,12 +480,12 @@ pkgs.testers.runNixOSTest (
           fleet_driver.scenario, "${inputs}",
           machines=fixture.Machines(
               nodes={
-                  "admin": admin, "infra": infra, "receiver": receiver,
-                  "control": control, "peer": peer,
+                  "admin": admin, "infra": infra, "receiver": receiver, "control": control, "peer": peer,
                   "evaluator1": evaluator1, "evaluator2": evaluator2,
                   "worker1": worker1, "worker2": worker2,
                   ${lib.optionalString patroni ''"db1": db1, "db2": db2, "db3": db3,''}
-                  ${lib.optionalString capacity ''"spare": spare, "standby": standby, "evaluator3": evaluator3, "evaluator4": evaluator4,''}
+                  ${lib.optionalString pooled ''"spare": spare, "evaluator3": evaluator3, "evaluator4": evaluator4,''}
+                  ${lib.optionalString capacity ''"standby": standby,''}
               },
               subtest=subtest,
               retry=retry,

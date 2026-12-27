@@ -161,71 +161,17 @@
         "tribuchet": "tribuchet"
       },
       "locked": {
-        "lastModified": 1798014446,
-        "narHash": "sha256-CmUrHr1rxRgmMg/GkUnXlfuIBFGF1QFIppMrBJQiRX4=",
+        "lastModified": 1798336975,
+        "narHash": "sha256-dMSPMogpm+ZLjOojGwxSAFNfg5X+7R5Kyg3zsuKS/Zo=",
         "owner": "ConnorBaker",
         "repo": "hydra",
-        "rev": "57fd6fd54a3a5f9caa45639606a4cc288ccefe61",
+        "rev": "ce70b077bea732e5d4a6668d5edbeb52f2855bae",
         "type": "github"
       },
       "original": {
         "owner": "ConnorBaker",
         "repo": "hydra",
-        "rev": "57fd6fd54a3a5f9caa45639606a4cc288ccefe61",
-        "type": "github"
-      }
-    },
-    "hydra-fixed": {
-      "inputs": {
-        "crane": [
-          "hydra",
-          "crane"
-        ],
-        "flake-compat": [
-          "hydra",
-          "flake-compat"
-        ],
-        "iets": [
-          "hydra",
-          "iets"
-        ],
-        "nix": [
-          "hydra",
-          "nix"
-        ],
-        "nix-eval-jobs": [
-          "hydra",
-          "nix-eval-jobs"
-        ],
-        "nix-grpc-store": [
-          "hydra",
-          "nix-grpc-store"
-        ],
-        "nixpkgs": [
-          "hydra",
-          "nixpkgs"
-        ],
-        "treefmt-nix": [
-          "hydra",
-          "treefmt-nix"
-        ],
-        "tribuchet": [
-          "hydra",
-          "tribuchet"
-        ]
-      },
-      "locked": {
-        "lastModified": 1797966117,
-        "narHash": "sha256-UYQiUpJhJg4nvgwOTLtUjL08Uy1ovS5PxBnSueZgC8o=",
-        "owner": "ConnorBaker",
-        "repo": "hydra",
-        "rev": "d289fb7744b1b96fd493f43f8458244e10880e95",
-        "type": "github"
-      },
-      "original": {
-        "owner": "ConnorBaker",
-        "repo": "hydra",
-        "rev": "d289fb7744b1b96fd493f43f8458244e10880e95",
+        "rev": "ce70b077bea732e5d4a6668d5edbeb52f2855bae",
         "type": "github"
       }
     },
@@ -447,7 +393,6 @@
       "inputs": {
         "flake-parts": "flake-parts",
         "hydra": "hydra",
-        "hydra-fixed": "hydra-fixed",
         "nixpkgs": [
           "hydra",
           "nixpkgs"

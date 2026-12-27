@@ -8,9 +8,10 @@ import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 
-from evidence import ROOTS
+from cases import SHARED_EVALUATION, check_probe
+from evidence import ROOTS, guest_seconds
 
-OFFLINE = ['--offline', '--no-write-lock-file', '--builders', '', '--cores', '1']
+OFFLINE = ['--offline', '--no-update-lock-file', '--no-write-lock-file', '--builders', '', '--cores', '1']
 
 
 class Deferred(Exception):
@@ -46,9 +47,12 @@ def capacity(gib=0):
             raise Deferred('another guest is running')
         if re.search(r'^lean$|^lake$|clang|cc1|^python|kani-driver|^cbmc|rustc', command):
             competing += int(rss)
-    mem = Path('/proc/meminfo').read_text()
+    try:
+        mem = Path('/proc/meminfo').read_text()
+        pressure = Path('/proc/pressure/memory').read_text()
+    except OSError as error:
+        raise Deferred('cannot read memory headroom or pressure') from error
     memory = re.search(r'MemAvailable:\s+(\d+)', mem)
-    pressure = Path('/proc/pressure/memory').read_text()
     averages = re.search(r'full avg10=([\d.]+) avg60=([\d.]+)', pressure)
     if not memory or not averages:
         raise Deferred('cannot establish memory headroom')
@@ -67,13 +71,17 @@ def capacity(gib=0):
 
 
 def evaluate(*args, **variables):
-    return json.loads(output('nix', 'eval', *OFFLINE, '--max-jobs', '0', '--impure', '--json', *args,
+    # Nix can keep evaluation-only .drv files in tarmac. The subsequent
+    # nix-store output and receipt checks use the normal store, not that cache.
+    return json.loads(output('nix', 'eval', *OFFLINE, '--eval-store', 'auto',
+                             '--max-jobs', '0', '--impure', '--json', *args,
                              env=os.environ | variables))
 
 
 def registered(target):
     path = target['out']
-    subprocess.run(['nix-store', '--check-validity', path], check=True)
+    # A registered output can still name a garbage-collected derivation.
+    subprocess.run(['nix-store', '--check-validity', target['drv'], path], check=True)
     if output('nix-store', '-q', '--deriver', path) != target['drv']:
         raise ValueError(f'wrong deriver for {path}')
 
@@ -114,15 +122,13 @@ def validate(identity, result, files):
     phase = identity['phase']
     status = result.get('status')
     if phase == 'inventory':
-        expected = {'before.json', 'current.json'}
+        expected = {'current.json', 'repeat.json'}
+        if expected == files.keys() and files['current.json'] != files['repeat.json']:
+            raise ValueError('non-deterministic inventory; compare current.json and repeat.json')
         valid = status == 'compared'
-    elif 'programs' in identity:
+    elif phase == 'cli' and 'programs' in identity:
         expected = {'cli.log'}
         valid = status == 'executed'
-    elif 'library' in identity:
-        expected = {'test.log'}
-        valid = status == 'executed'
-        registered(identity['library'])
     else:
         expected = {'build.log'}
         if phase == 'plans':
@@ -130,13 +136,13 @@ def validate(identity, result, files):
             expected.update(Path(root).name + '.providers' for root in ROOTS)
         elif phase == 'cli':
             expected.add('usage')
-        elif phase in ('guests', 'candidate'):
+        elif phase in ('builds', 'guests', 'probes'):
             expected.add('test.log')
+        else:
+            raise ValueError(f'unknown phase {phase}')
         if status == 'newly registered':
             expected.add('dry-run')
         valid = status in ('newly registered', 'already registered') and result.get('target') == identity['target']
-        if phase == 'guests' and not result.get('guest_seconds', 0) > 0:
-            raise ValueError('no guest completion time')
         if valid:
             registered(identity['target'])
     if not valid or expected != files.keys():
@@ -167,6 +173,19 @@ def step(directory, identity, action, gib=0):
     if previous and (data.get('identity') != identity or data.get('files') != files):
         raise ValueError(f'stale or changed evidence: {directory}')
     validate(identity, data, files)
+    # Recheck the evidence itself, not just the digest in a retained receipt.
+    if 'test.log' in files:
+        phase, name = identity['phase'], identity['name']
+        log = (directory / 'test.log').read_text(errors='replace')
+        if phase == 'guests':
+            seconds = guest_seconds(name, log)
+            if previous and (type(data.get('guest_seconds')) is not float or data['guest_seconds'] != seconds):
+                raise ValueError('guest duration differs from its log')
+            data['guest_seconds'] = seconds
+        elif phase == 'probes' or name == SHARED_EVALUATION:
+            check_probe(name, log)
+        elif 'BLOCKER' in log:
+            raise ValueError(f'{name}: BLOCKER in build log')
     if not previous:
         receipt.write_text(json.dumps(dict(data, identity=identity, files=files), sort_keys=True, indent=2) + '\n')
     print(directory.name, 'retained:' if previous else 'completed:', data['status'], flush=True)

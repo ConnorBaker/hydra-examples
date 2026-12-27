@@ -7,7 +7,7 @@ import re
 
 
 READ = re.compile(r'/api/v1/(?:ready|jobsets/demo/[ab]/runs(?:/[0-9]+/[1-9][0-9]*)?)')
-WRITE = re.compile(r'/api/v1/jobsets/demo/[ab]/trigger')
+POST = re.compile(r'/api/v1/jobsets/demo/[ab]/trigger(?:/lookup)?')
 
 
 def fields(items):
@@ -23,7 +23,7 @@ def trigger(raw, wire):
             type(data['force']) is bool and isinstance(data['triggerId'], str) and
             re.fullmatch(f'v2-{wire}-[a-zA-Z0-9_-]{{1,32}}', data['triggerId'])):
         raise ValueError('wrong trigger')
-    return json.dumps(data).encode()
+    return raw
 
 
 def forward(verb, path, body, port):
@@ -33,7 +33,8 @@ def forward(verb, path, body, port):
     try:
         conn.request(verb, path, body, {'Content-Type': 'application/json'})
         response = conn.getresponse()
-        if 200 <= response.status < 300 or 400 <= response.status < 600:
+        expected = 202 if path.endswith('/trigger') else 200
+        if response.status == expected or 400 <= response.status < 600:
             return response.status, response.read()
     except (OSError, http.client.HTTPException):
         pass
@@ -53,7 +54,7 @@ def guard(wire, port=8080):
         path, verb = request.path, request.method
         if request.raw_path != path:
             raise web.HTTPBadRequest()
-        if verb == 'POST' and WRITE.fullmatch(path):
+        if verb == 'POST' and POST.fullmatch(path):
             if (request.content_type != 'application/json' or len(request.headers.getall('Content-Type', [])) != 1
                     or 'Transfer-Encoding' in request.headers or 'Content-Encoding' in request.headers
                     or not 1 <= (request.content_length or 0) <= 1024):

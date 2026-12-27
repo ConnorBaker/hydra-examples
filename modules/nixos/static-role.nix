@@ -19,6 +19,7 @@ name:
   ...
 }:
 let
+  groupedPostgres = ../hydra/grouped;
   host = inventory.hosts.${name};
   inherit (host) role;
   inherit (inventory) endpoints staging;
@@ -27,6 +28,7 @@ let
   roles = import ./fleet.nix {
     inherit
       lib
+      pkgs
       packages
       endpoints
       lanes
@@ -65,13 +67,6 @@ let
     iets = "${iets}/bin/iets";
     psql = "${pkgs.postgresql}/bin/psql";
   };
-  renderer = lib.fileset.toSource {
-    root = ../.;
-    fileset = lib.fileset.unions [
-      ./static-plan.nix
-      ../hydra
-    ];
-  };
   model = pkgs.writeText "hydra-static.json" (builtins.toJSON settings);
   plan = pkgs.writeShellApplication {
     name = "hydra-fleet-plan";
@@ -87,10 +82,10 @@ let
       # shellcheck disable=SC2016
       ${pkgs.nix}/bin/nix-instantiate --eval --strict --json --expr '
         let
-          # The model already roots the binaries. Only the runtime JSON decoder
-          # needs a context-free string, not the derivation that embeds it.
-          plan = import ${renderer}/nixos/static-plan.nix (
-            builtins.fromJSON (builtins.unsafeDiscardStringContext (builtins.readFile ${model})) // { lib = import ${pkgs.path}/lib; });
+          # The model roots the binaries. Only the JSON decoder needs a context-free string.
+          settings = builtins.fromJSON (builtins.unsafeDiscardStringContext (builtins.readFile ${model}));
+          deps = { lib = import ${pkgs.path}/lib; groupedPostgres = ${groupedPostgres}; };
+          plan = import ${./static-plan.nix} (settings // deps);
           arg = builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_ARGUMENT"));
           phase = builtins.getEnv "HYDRA_PHASE";
         in if phase == "files" then plan.files "${name}" arg else builtins.getAttr phase plan arg'
@@ -140,9 +135,11 @@ let
       password = "@PASSWORD@";
     };
   }
-  // lib.optionalAttrs control { rosterPlan = lib.importJSON ../hydra/roster-plan.json; }
+  // lib.optionalAttrs control {
+    inherit (import groupedPostgres) rosterPlan;
+  }
   // lib.optionalAttrs worker { replicas = lib.length staging.hosts; };
-  planLib = import ./static-plan.nix (settings // { inherit lib; });
+  planLib = import ./static-plan.nix (settings // { inherit lib groupedPostgres; });
   installer = pkgs.writeShellApplication {
     name = "hydra-fleet-install";
     runtimeInputs = [

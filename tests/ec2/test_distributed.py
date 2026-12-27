@@ -7,14 +7,13 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import distributed as d
 import ec2_boot
 import grouped
 import ingress
 import observer
-import trigger
 
 
 WIRE = 'b' * 64
@@ -28,6 +27,7 @@ class Ingress(unittest.IsolatedAsyncioTestCase):
         from aiohttp.test_utils import TestClient, TestServer
         self.app = await self.enterAsyncContext(TestClient(TestServer(ingress.guard(WIRE))))
         self.post = BASE + '/a/trigger'
+        self.lookup = self.post + '/lookup'
         self.message = dict(triggerId=TRIGGER, force=False)
         self.conn = Mock()
         self.conn.getresponse.return_value.status = 200
@@ -43,17 +43,22 @@ class Ingress(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_local_history_and_exact_routes(self):
         good = json.dumps(self.message).encode()
-        for data in [dict(self.message, force=0), dict(self.message, lane='a'),
-                     *[dict(self.message, triggerId=v) for v in ['old', TRIGGER.upper(), TRIGGER + 'x' * 33,
-                        'v2-' + WIRE + '-', 'v2-' + 'c' * 64 + '-other', 1]]]:
-            await self.request(self.post, json.dumps(data).encode())
-        for bad in (b'[', good[:-1] + b',"force":true}', b'\xff', b' ' * 1025):
-            await self.request(self.post, bad)
-        await self.request(self.post, good, chunked=True)
-        await self.request(self.post + '?lane=b', good)
-        await self.request(self.post.replace('/a/', '/%61/'), good)
-        for headers in [{'Content-Encoding': 'gzip'}, {'Content-Type': 'text/plain'}]:
-            await self.request(self.post, good, headers=headers)
+        for path in (self.post, self.lookup):
+            for data in [dict(triggerId=TRIGGER), dict(self.message, force=0), dict(self.message, force='false'),
+                         dict(self.message, lane='a'), dict(self.message, epoch='21'), dict(self.message, runId=1),
+                         *[dict(self.message, triggerId=v) for v in ['old', TRIGGER.upper(), TRIGGER + 'x' * 33,
+                            'v2-' + WIRE + '-', 'v2-' + 'c' * 64 + '-other', 1]]]:
+                await self.request(path, json.dumps(data).encode())
+            for bad in (b'[', good[:-1] + b',"force":true}', b'\xff', b' ' * 1025):
+                await self.request(path, bad)
+            await self.request(path, good, chunked=True)
+            await self.request(path + '?lane=b', good)
+            await self.request(path.replace('/a/', '/%61/'), good)
+            for headers in [{'Content-Encoding': 'gzip'}, {'Content-Type': 'text/plain'}]:
+                await self.request(path, good, headers=headers)
+            await self.request(path, b'', 404, 'GET')
+            await self.request(path + '/', good, 404)
+            await self.request(path.replace('/a/', '/c/'), good, 404)
         # An incomplete body never reaches the gateway.
         import asyncio
         reader, writer = await asyncio.open_connection(self.app.host, self.app.port)
@@ -63,24 +68,46 @@ class Ingress(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(reader.read(), 8)
         writer.close()
         await writer.wait_closed()
-        for path in [BASE + '/c/trigger', self.post + '/', BASE + '/a/runs', '/api/v1/ready']:
+        for path in [self.post + '/restart', self.lookup + '/lookup', BASE + '/a/runs', '/api/v1/ready']:
             await self.request(path, good, 404)
         self.client.assert_not_called()
-        await self.request(self.post, good, 200)
+        self.conn.getresponse.return_value.status = 202
+        await self.request(self.post, good, 202)
         self.client.assert_called_once_with('127.0.0.1', 8080, timeout=7)
         self.conn.request.assert_called_once_with('POST', self.post, good, {'Content-Type': 'application/json'})
+        self.conn.getresponse.return_value.status = 200
+        for lane in 'ab':
+            path = BASE + '/' + lane + '/trigger/lookup'
+            body = json.dumps(dict(self.message, force=lane == 'b'), separators=(',', ':')).encode()
+            await self.request(path, body, 200)
+            self.conn.request.assert_called_with('POST', path, body, {'Content-Type': 'application/json'})
         await self.request(BASE + '/b/runs/23456/1001', b'', 200, 'GET')
         await self.request('/api/v1/ready', b'', 200, 'GET')
-        self.conn.getresponse.return_value.status = 307
-        await self.request(self.post, good, 502)
+
+    async def test_refusals_and_ambiguous_replies_never_retried(self):
+        good = json.dumps(self.message).encode()
+        response = self.conn.getresponse.return_value
+        for path, wrong in [(self.post, 200), (self.lookup, 202)]:
+            for status in (wrong, 307, 400, 404, 409, 503):
+                self.conn.request.reset_mock()
+                response.status = status
+                await self.request(path, good, status if status >= 400 else 502)
+                self.conn.request.assert_called_once()
+        response.status = 200
+        for error in (TimeoutError(), ingress.http.client.IncompleteRead(b'{"ok":true}')):
+            self.conn.request.reset_mock()
+            response.read.side_effect = error
+            await self.request(self.lookup, good, 502)
+            self.conn.request.assert_called_once()
+        self.conn.request.reset_mock()
         self.conn.request.side_effect = TimeoutError()
         await self.request(self.post, good, 502)
-        self.assertEqual(self.conn.request.call_count, 5)
+        self.conn.request.assert_called_once()
 
 
 class Delivery(unittest.TestCase):
     @patch.dict(os.environ, FLEET_HISTORY=WIRE, JOBSETS='https://demo.invalid' + BASE)
-    @patch.object(trigger.OPENER, 'open')
+    @patch.object(grouped.OPENER, 'open')
     def test_batch_refuses_unknown_ids_and_preserves_exact_retry(self, send):
         self.message = dict(triggerId=TRIGGER, force=False)
 
@@ -88,21 +115,28 @@ class Delivery(unittest.TestCase):
             return dict(messageId=i, body=json.dumps(dict(self.message, lane='b') | changes))
 
         class Response(io.BytesIO):
-            status = 200
+            status = 202
             headers = ingress.http.client.HTTPMessage()
 
-        receipt = b'{"runId":1001,"durable":true,"accepted":true,"replayed":true}'
-        send.side_effect = [TimeoutError(), Response(receipt), Response(receipt)]
+        def receipt(run_id):
+            body = dict(runId=run_id, epoch='21', durable=True, accepted=True, replayed=True)
+            return Response(json.dumps(body).encode())
+
+        send.side_effect = [TimeoutError(), receipt(1), receipt(1001)]
         bad = [record('wrong', triggerId='old'), record('lane', lane='hello'), record('force', force='true'),
-               record('other', triggerId=TRIGGER.replace('b', 'c')), record('extra', url='x'),
-               dict(messageId='duplicate', body='{"lane":"b",' + record('x')['body'][1:])]
-        event = dict(Records=[record('lost'), *bad, record('done', lane='a')])
+               record('other', triggerId=TRIGGER.replace('b', 'c')), record('extra', url='x')]
+        for batch in (bad[:3], bad[3:]):
+            failed = [dict(itemIdentifier=r['messageId']) for r in batch]
+            self.assertEqual(grouped.handler(dict(Records=batch), None)['batchItemFailures'], failed)
+        send.assert_not_called()
+        duplicate = dict(messageId='duplicate', body='{"lane":"b",' + record('x')['body'][1:])
+        event = dict(Records=[record('lost'), duplicate, record('done', lane='a')])
         failed = grouped.handler(event, None)['batchItemFailures']
         self.assertEqual(failed, [dict(itemIdentifier=r['messageId']) for r in event['Records'][:-1]])
         self.assertEqual(grouped.handler(dict(Records=[record('lost')]), None)['batchItemFailures'], [])
         self.assertEqual(send.call_count, 3)
-        for call, lane in zip(send.call_args_list, 'bab'):
-            request = call.args[0]
+        for delivery, lane in zip(send.call_args_list, 'bab', strict=True):
+            request = delivery.args[0]
             self.assertEqual(request.full_url, 'https://demo.invalid' + BASE + '/' + lane + '/trigger')
             self.assertEqual(json.loads(request.data), self.message)
         with self.assertRaises(ValueError):
@@ -125,28 +159,185 @@ class Installer(unittest.TestCase):
             entry.unlink()
         self.assertEqual(status(), 0)
 
-    def test_failed_import_or_host_change_never_switches(self):
-        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+class ClosureTransfer(unittest.TestCase):
+    dependency = '/nix/store/' + 'b' * 32 + '-runtime'
+
+    def setUp(self):
+        self.state = state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         settings = state / 'deployment'
         d.publish(settings, dict(ssh_public_key='ssh-ed25519 synthetic'))
         self.enterContext(patch.dict(os.environ, HYDRA_SETTINGS=str(settings)))
-        target = 'i-' + '1' * 17
-        closure = '/nix/store/' + 'a' * 32 + '-nixos-system-worker1-test'
-        tx = Mock(inventory=dict(hosts={'worker1': {}}, databases={}), state=state, targets={'worker1': target})
-        for error in ('import', 'export', 'identity', 'state'):
-            with self.subTest(error=error), patch.object(ec2_boot, 'subprocess') as sp:
-                tx.reset_mock()
-                tx.instance.side_effect = ['running', 'stopped' if error == 'identity' else 'running']
-                tx.run.side_effect = ['', '', SystemExit('disk no longer fresh') if error == 'state' else '']
-                sp.check_output.side_effect = ['ssh-ed25519 synthetic', closure, closure]
-                sp.Popen.return_value.__enter__.return_value.returncode = int(error == 'export')
-                if error == 'import':
-                    sp.run.side_effect = subprocess.CalledProcessError(1, 'import')
-                with self.assertRaises(subprocess.CalledProcessError if error == 'import' else SystemExit):
-                    ec2_boot.install(tx, 'worker1', lambda _: ['-F', '/dev/null'])
-                self.assertNotIn('switch-to-configuration', str(tx.run.call_args_list))
-                tx.describe.assert_not_called()
-                self.assertEqual(sp.run.call_args.args[0][-2:], ['root@' + target, 'nix-store --import >/dev/null'])
+        self.target = target = 'i-' + '1' * 17
+        self.closure = closure = '/nix/store/' + 'a' * 32 + '-nixos-system-control1-test'
+        node = dict(role='control', ip='10.42.0.60', az='zone', root_volume='vol-1', instance_id=target)
+        inventory = dict(hosts={'control1': node}, databases={}, profile='managed-ec2', region='us-east-2',
+                         ami='ami-1', endpoints={}, writer='writer.test', cache={}, staging={})
+        for name, data in [('identity', 'fixture'), ('expected-account', '123456789012'),
+                           ('known_hosts', f'{target} ssh-ed25519 pin')]:
+            (state / name).write_text(data)
+            (state / name).chmod(0o600)
+        self.io = d.Fleet(inventory, state)
+        self.disk = dict(VolumeId='vol-1', Status='attached')
+        self.host = dict(InstanceId=target, PrivateIpAddress=node['ip'], Placement=dict(AvailabilityZone=node['az']),
+                         RootDeviceType='ebs', RootDeviceName='/root', ImageId='ami-1', State=dict(Name='running'),
+                         MetadataOptions=dict(HttpTokens='required'),
+                         BlockDeviceMappings=[dict(Ebs=self.disk, DeviceName='/root')])
+        self.io.provider = Mock(return_value=dict(Reservations=[dict(OwnerId=self.io.owner, Instances=[self.host])]))
+        descriptor = dict(name='control1', registration='registration-v2', host=node, endpoints={},
+                          writer='writer.test', cache={}, staging={})
+        self.validity = f'nix-store --check-validity {closure}'
+        self.switch = (f'nix-env -p /nix/var/nix/profiles/system --set {closure} && '
+                       f'{closure}/bin/switch-to-configuration switch')
+        self.io.run = Mock(side_effect=['', '', '', '', closure, json.dumps(descriptor)])
+        self.sp = self.enterContext(patch.object(ec2_boot, 'subprocess'))
+        self.sp.check_output.side_effect = ['ssh-ed25519 synthetic', closure, f'{self.dependency}\n{closure}\n']
+        self.source = self.sp.Popen.return_value.__enter__.return_value
+        self.source.returncode = 0
+        self.enterContext(patch('sys.stdout', io.StringIO()))
+
+    def assert_stream(self, tx, name, closure):
+        self.sp.Popen.assert_called_once_with(['nix-store', '--export', self.dependency, closure], stdout=self.sp.PIPE)
+        args = tx.ssh.command(tx.targets[name], 'nix-store --import >/dev/null', transfer=True)
+        self.assertEqual(self.sp.run.call_args_list[0],
+                         call(args, cwd=tx.state, stdin=self.source.stdout, check=True, timeout=3600))
+        self.assertEqual(self.sp.check_output.call_args_list[0].args[0][-1], str(tx.state / 'identity'))
+        self.assertEqual(self.sp.check_output.call_args_list[1].kwargs['env']['HYDRA_HOST'], name)
+
+    def assert_application_attempt(self, *commands):
+        self.assert_stream(self.io, 'control1', self.closure)
+        self.sp.run.assert_called_once()
+        self.assertEqual(self.io.run.call_args_list,
+                         [call('control1', cmd) for cmd in (ec2_boot.fresh_disk(), *commands)])
+
+    def test_install_stream_before_revalidation_and_one_switch(self):
+        def transfer(*args, **kwargs):
+            self.io.provider.assert_called_once_with('describe-instances', self.target)
+            self.io.run.assert_called_once_with('control1', ec2_boot.fresh_disk())
+
+        self.sp.run.side_effect = transfer
+        argv = ['operator', 'ec2', str(self.state), 'install', 'control1']
+        with patch.multiple(d.sys, argv=argv, stdin=io.StringIO('{}')), patch.object(d.os, 'umask'), \
+                patch.object(d, 'Fleet', return_value=self.io):
+            d.main()
+        self.assertEqual(self.io.provider.call_args_list, [call('describe-instances', self.target)] * 2)
+        self.assert_application_attempt(self.validity, ec2_boot.fresh_disk(), self.switch,
+                                        'readlink -f /run/current-system', 'hydra-fleet-install describe')
+
+    def database(self):
+        db = self.state / 'database'
+        db.mkdir(mode=0o700)
+        target = 'i-' + '2' * 17
+        (db / 'identity').touch(mode=0o600)
+        (db / 'known_hosts').write_text(f'{target} ssh-ed25519 other')
+        (db / 'known_hosts').chmod(0o600)
+        inventory = dict(self.io.inventory, profile='nixos-ha', databases={'db1': dict(instance_id=target)})
+        fleet = d.Fleet(inventory, self.state)
+        fleet.instance = Mock(return_value='running')
+        fleet.run = Mock(side_effect=AssertionError('unexpected application transport'))
+        closure = self.closure.replace('control1', 'db1')
+        self.sp.check_output.side_effect = ['ssh-ed25519 synthetic', closure, f'{self.dependency}\n{closure}\n']
+        fleet.db.run = Mock(side_effect=['', '', '', '', closure])
+        return fleet, closure
+
+    def test_database_stream_and_bundle_use_separate_transport(self):
+        fleet, closure = self.database()
+
+        def bundle(state):
+            self.assertEqual(state, self.state)
+            self.sp.run.assert_called_once()
+            self.assertEqual(fleet.instance.call_args_list, [call('db1')] * 2)
+            self.assertEqual(fleet.db.run.call_args_list, [
+                call('db1', ec2_boot.fresh_disk()), call('db1', f'nix-store --check-validity {closure}'),
+                call('db1', ec2_boot.fresh_disk())])
+            return b'bundle'
+
+        with patch.object(ec2_boot, 'database_bundle', bundle):
+            ec2_boot.install(fleet, 'db1')
+        self.assert_stream(fleet.db, 'db1', closure)
+        self.assertEqual(self.sp.run.call_count, 2)
+        args = self.sp.run.call_args.args[0]
+        self.assertEqual(args[0], 'ssh')
+        self.assertEqual(args[-2], 'root@' + fleet.db.targets['db1'])
+        self.assertEqual(self.sp.run.call_args.kwargs, dict(cwd=fleet.db.state, input=b'bundle', check=True, timeout=90))
+        fleet.db.run.assert_called_with('db1', 'readlink -f /run/current-system')
+
+    def test_failed_validity_blocks_bundle_and_switch(self):
+        fleet, closure = self.database()
+        fleet.db.run.side_effect = ['', SystemExit('invalid closure')]
+        with patch.object(ec2_boot, 'database_bundle') as bundle, self.assertRaisesRegex(SystemExit, 'invalid closure'):
+            ec2_boot.install(fleet, 'db1')
+        bundle.assert_not_called()
+        self.assert_stream(fleet.db, 'db1', closure)
+        self.sp.run.assert_called_once()
+        self.assertEqual(fleet.db.run.call_args_list, [
+            call('db1', ec2_boot.fresh_disk()), call('db1', f'nix-store --check-validity {closure}')])
+
+    def test_wrong_instance_stops_before_transfer(self):
+        self.host['InstanceId'] = 'i-' + '2' * 17
+        with self.assertRaisesRegex(SystemExit, 'unexpected EC2 host'):
+            ec2_boot.install(self.io, 'control1')
+        self.io.run.assert_not_called()
+        self.sp.Popen.assert_not_called()
+        self.sp.run.assert_not_called()
+
+    def test_wrong_client_key_or_untrusted_host_stops_before_transfer(self):
+        self.sp.check_output.side_effect = ['ssh-ed25519 other']
+        with self.assertRaisesRegex(SystemExit, 'not be authorized'):
+            ec2_boot.install(self.io, 'control1')
+        self.io.run.assert_not_called()
+        self.sp.check_output.side_effect = ['ssh-ed25519 synthetic', self.closure, self.closure]
+        self.io.run.side_effect = SystemExit('host key mismatch')
+        with self.assertRaisesRegex(SystemExit, 'host key mismatch'):
+            ec2_boot.install(self.io, 'control1')
+        self.sp.Popen.assert_not_called()
+        self.sp.run.assert_not_called()
+
+    def test_failed_import_never_retries_or_switches(self):
+        self.sp.run.side_effect = subprocess.CalledProcessError(1, 'import')
+        with self.assertRaises(subprocess.CalledProcessError):
+            ec2_boot.install(self.io, 'control1')
+        self.assert_application_attempt()
+
+    def test_interrupted_import_never_retries_or_switches(self):
+        self.sp.run.side_effect = subprocess.TimeoutExpired('import', 3600)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            ec2_boot.install(self.io, 'control1')
+        self.assert_application_attempt()
+
+    def assert_stops_after_transfer(self, reason, *commands):
+        with self.assertRaisesRegex(SystemExit, reason):
+            ec2_boot.install(self.io, 'control1')
+        self.assert_application_attempt(*commands)
+
+    def test_failed_export_never_retries_or_switches(self):
+        self.source.returncode = 1
+        self.assert_stops_after_transfer('export failed')
+
+    def test_interrupted_export_never_retries_or_switches(self):
+        self.source.returncode = -15  # SIGTERM
+        self.assert_stops_after_transfer('export failed')
+
+    def test_changed_volume_blocks_activation(self):
+        self.sp.run.side_effect = lambda *args, **kwargs: self.disk.update(VolumeId='vol-2')
+        self.assert_stops_after_transfer('unexpected EC2 host', self.validity)
+
+    def test_changed_instance_blocks_activation(self):
+        self.sp.run.side_effect = lambda *args, **kwargs: self.host.update(InstanceId='i-' + '2' * 17)
+        self.assert_stops_after_transfer('unexpected EC2 host', self.validity)
+
+    def test_stopped_instance_blocks_activation(self):
+        self.sp.run.side_effect = lambda *args, **kwargs: self.host['State'].update(Name='stopped')
+        self.assert_stops_after_transfer('EC2 host changed', self.validity)
+
+    def test_reoccupied_disk_blocks_activation(self):
+        self.io.run.side_effect = ['', '', SystemExit('disk no longer fresh')]
+        self.assert_stops_after_transfer('disk no longer fresh', self.validity, ec2_boot.fresh_disk())
+
+    def test_wrong_active_generation_is_not_success_or_permission_to_repeat(self):
+        self.io.run.side_effect = ['', '', '', '', self.closure + '-other']
+        self.assert_stops_after_transfer('wrong active system', self.validity, ec2_boot.fresh_disk(), self.switch,
+                                         'readlink -f /run/current-system')
 
 
 class Grants(unittest.TestCase):
@@ -524,47 +715,6 @@ class Power(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'managed-ec2 only'):
             d.Capacity(self.io, self.journal)
         self.io.provider.assert_not_called()
-
-    def test_canary_crash_after_acceptance(self):
-        self.io.operator.controls = ['ctl', 'peer']
-        self.io.admissions.return_value = dict(wireHistory=WIRE)
-        submissions = {}
-        reads = set()
-        epoch = '9999'
-
-        def run(controller, cmd, payload):
-            self.assertIn('127.0.0.1:8082/api/v1/jobsets/demo/', cmd)
-            lane, path = cmd.split('/demo/')[1].split('/', 1)
-            rid = 1 if lane == 'a' else 1001
-            if payload:
-                self.assertEqual(path, 'trigger')
-                self.assertTrue(payload['force'])
-                self.assertTrue(payload['triggerId'].startswith(f'v2-{WIRE}-canary-{lane}-'))
-                replay = lane in submissions
-                self.assertEqual(submissions.setdefault(lane, payload.copy()), payload)
-                if not replay and lane == 'a':
-                    raise TimeoutError()
-                return json.dumps(dict(accepted=True, durable=True, replayed=replay, runId=rid))
-            body = dict(project='demo', name=lane)
-            if path == 'runs':
-                return json.dumps(dict(body, runs=[dict(epoch=epoch, id=rid), dict(epoch='0', id=42)]))
-            self.assertEqual(path, f'runs/{epoch}/{rid}')
-            reads.add((controller, lane))
-            selection = dict(name=['ci', 'job'], output='out')
-            build = dict(status='succeeded', selection=selection, reportedPath='/nix/store/' + '0'*32 + '-' + lane)
-            item = dict(id=rid, evaluation=dict(status='succeeded'), status='succeeded', builds=[build])
-            return json.dumps(dict(body, epoch=epoch, run=item, selections=[selection]))
-
-        self.io.run.side_effect = run
-        with self.assertRaises(TimeoutError):
-            d.canary(self.io)
-        result = d.canary(self.io)
-        self.assertEqual(result, d.canary(self.io))
-        self.assertEqual(reads, {(ctl, lane) for lane in 'ab' for ctl in ['ctl', 'peer']})
-        self.assertEqual(set(submissions), set('ab'))
-        epoch = '10000'
-        with self.assertRaisesRegex(SystemExit, 'changed canary identity'):
-            d.canary(self.io)
 
     def test_instance_binding(self):
         self.io.inventory.update(hosts={'w': dict(ip='10.42.0.60', instance_id='i-1', az='z', root_volume='vol-1')},

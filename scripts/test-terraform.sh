@@ -8,7 +8,7 @@ export TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-for dir in examples/nixos-ha examples/managed-ec2 examples/eks-fleet modules/terraform/nixos-ec2; do
+for dir in examples/nixos-ha examples/managed-ec2 examples/eks-fleet examples/eks-fleet/dns modules/terraform/nixos-ec2; do
   echo "=== $dir ==="
   tofu -chdir="$dir" init -backend=false -input=false -upgrade=false
   tofu -chdir="$dir" validate
@@ -22,11 +22,12 @@ for dir in examples/nixos-ha examples/managed-ec2 examples/eks-fleet modules/ter
       {key: .["@testrun"], value: .test_plan.output_changes.deployment.after}) | from_entries' "$scratch/plan" > "$scratch/inventories"
     # shellcheck disable=SC2016
     HYDRA_PLANS="$scratch/inventories" nix --extra-experimental-features 'nix-command flakes' eval --impure --json --expr '
-      import '"$EC2_PLAN"' {
-        inherit ((builtins.getFlake '"$NIX_FLAKE"').lib) mkStaticEc2;
+      import '"$EC2_TESTS/plan.nix"' {
+        inherit ((builtins.getFlake '"$NIX_FLAKE"').lib) mkStaticEc2 mkEc2Receiver;
         plans = builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_PLANS"));
       }
     ' > "$scratch/checked"
+    PYTHONPATH="$EC2_PYTHON" python3 -BPs "$EC2_TESTS/test_canary.py" "$scratch/checked"
     jq -e 'def systems($n): length == $n
         and all(.[]; test("^/nix/store/[a-z0-9]{32}-nixos-system-.*[.]drv$"))
         and ([.[]] | unique | length) == $n;
@@ -48,39 +49,66 @@ for dir in examples/nixos-ha examples/managed-ec2 examples/eks-fleet modules/ter
     elif grep -q registry_writer "$scratch/worker.cfg"; then
       exit 1
     fi
-    # Run the packaged operator in an isolated directory. Neither
-    # inventory nor a rejected fixed install may touch real state.
+    # Exercise the packaged commands away from any real operator inputs.
+    # Invalid layouts must fail before creating credentials.
     (
       profile=${dir#examples/}
       cd "$scratch"
-      mkdir -p "$dir" ".aws-local/$profile"
+      mkdir -p "$dir"
       touch "$dir/main.tf"
-      jq '.deployment' checked > ".aws-local/$profile/deployment.json"
-      "$DEPLOY_EC2" "$profile" inventory ".aws-local/$profile/deployment.json" > rendered
+      settings="$profile.json"
+      jq '.deployment' checked > "$settings"
+      "$DEPLOY_EC2" "$profile" inventory "$settings" > rendered
       jq -e --slurpfile result rendered '.summary == $result[0]' checked >/dev/null
-      # Pass the packaged static entry point the *same* inventory.
       # Missing host trust must fail before any network operation.
       mkdir -m 700 "state-$profile"
       install -m 600 /dev/null "state-$profile/identity"
       printf '%s\n' 'not-in-inventory ssh-ed25519 synthetic' > "state-$profile/known_hosts"
       chmod 600 "state-$profile/known_hosts"
-      if "$DEPLOY_EC2" "$profile" static ".aws-local/$profile/deployment.json" "state-$profile" verify 2>error; then exit 1; fi
+      check_static() {
+        local plan=$1 expected=$2
+        if "$DEPLOY_EC2" "$profile" static "$plan" "state-$profile" verify >rejected 2>error; then exit 1; fi
+        test ! -s rejected
+        grep -Fq "$expected" error
+        # The full argument list must reach the same guard.
+        if "$DEPLOY_EC2" "$profile" static "$plan" "state-$profile" \
+            register-initial --controller control1 --worker worker1 --invocation aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa >rejected 2>error; then exit 1; fi
+        test ! -s rejected
+        grep -Fq "$expected" error
+      }
+      if [[ $profile == nixos-ha ]]; then
+        check_static "$settings" 'static requires exactly two evaluators'
+        # Reuse plan.nix's distinct mock IDs by host on the two-listener plan.
+        jq --slurpfile pooled "$settings" '.static_direct | .nodes |= with_entries(
+          .key as $host | .value += ($pooled[0].nodes[$host] | {instance_id,root_volume}))' inventories >direct.json
+        check_static direct.json 'invalid SSH host pins'
+      else
+        check_static "$settings" 'static requires nixos-ha'
+      fi
+      # Pooled listeners on both profiles must still reach the real fleet operator.
+      if "$DEPLOY_EC2" "$profile" fleet "$settings" "state-$profile" install control1 2>error; then exit 1; fi
       grep -Fq 'invalid SSH host pins' error
-      # Full argument list must reach the very same trust guard.
-      if "$DEPLOY_EC2" "$profile" static ".aws-local/$profile/deployment.json" "state-$profile" \
-          register-initial --controller control1 --worker worker1 --invocation aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 2>error; then exit 1; fi
-      grep -Fq 'invalid SSH host pins' error
-      if "$DEPLOY_EC2" "$profile" credentials 2>error; then exit 1; fi
-      grep -q 'Grouped plans require fleet' error
-      if "$DEPLOY_EC2" "$profile" fleet ".aws-local/$profile/deployment.json" "state-$profile" install control1 2>error; then exit 1; fi
-      grep -Fq 'invalid SSH host pins' error
+      # The retired top-level command cannot be a fallback for fleet.
+      if "$DEPLOY_EC2" "$profile" credentials >rejected 2>error; then exit 1; fi
+      test ! -s rejected
+      grep -Fq 'Usage: nix run .#deploy-ec2' error
       mkdir -m 700 "new-$profile"
-      "$DEPLOY_EC2" "$profile" fleet ".aws-local/$profile/deployment.json" "new-$profile" credentials
+      shopt -s nullglob dotglob
+      for invalid in '.static_fleet = null' 'del(.static_fleet)' '.execution = null' '.execution = "10.42.0.20"'; do
+        jq "$invalid" "$settings" > invalid.json
+        if "$DEPLOY_EC2" "$profile" inventory invalid.json >rejected 2>error; then exit 1; fi
+        [[ ! -s rejected && -s error ]]
+        if "$DEPLOY_EC2" "$profile" fleet invalid.json "new-$profile" credentials >rejected 2>error; then exit 1; fi
+        [[ ! -s rejected && -s error ]]
+        files=("new-$profile"/*)
+        [[ -d new-$profile && ${#files[@]} == 0 ]]
+      done
+      "$DEPLOY_EC2" "$profile" fleet "$settings" "new-$profile" credentials
       test -s "new-$profile/inputs/artifacts"
-      if "$DEPLOY_EC2" "$profile" fleet ".aws-local/$profile/deployment.json" "new-$profile" credentials 2>error; then exit 1; fi
+      if "$DEPLOY_EC2" "$profile" fleet "$settings" "new-$profile" credentials 2>error; then exit 1; fi
       grep -Fq 'empty operator state' error
-      test ! -e ".aws-local/$profile/cache-signing-key"
-      echo "$profile: both grouped inventories, negative binding checks and fixed installer guard passed"
+      test ! -e ".aws-local/$profile"
+      echo "$profile: grouped inventory, trust guards and layout refusals passed"
     )
   else
     tofu -chdir="$dir" test

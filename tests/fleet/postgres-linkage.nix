@@ -6,7 +6,12 @@ let
   lean = packages.hydra-lean-runtime.interpreterFor [
     "services/managed-warm-worker-postgres/HydraManagedWarmWorkerPostgresMain.lean"
   ];
-  inherit (pkgs.lib) getExe;
+  # Query the documented help path; a missing CONFIG is a parser error,
+  # not a uniform interface across the services.
+  help = package: [
+    (pkgs.lib.getExe package)
+    "--help"
+  ];
   commands = pkgs.writeText "postgres-linkage.json" (
     builtins.toJSON {
       psql = [
@@ -17,12 +22,12 @@ let
         "${lean}/bin/hydra-lean"
         "--version"
       ];
-      scaler = [ (getExe packages.hydra-managed-warm-scaler-postgres) ];
-      scheduler = [ (getExe packages.hydra-scheduler-postgres) ];
-      reconciler = [ (getExe packages.hydra-evaluation-reconciler-postgres) ];
-      evaluator = [ (getExe packages.hydra-evaluator-worker) ];
-      worker = [ (getExe packages.hydra-managed-warm-worker-postgres) ];
-      pod = [ (getExe packages.hydra-managed-warm-worker-postgres-pod) ];
+      scaler = help packages.hydra-managed-warm-scaler-postgres;
+      scheduler = help packages.hydra-scheduler-postgres;
+      reconciler = help packages.hydra-evaluation-reconciler-postgres;
+      evaluator = help packages.hydra-evaluator-worker;
+      worker = help packages.hydra-managed-warm-worker-postgres;
+      pod = help packages.hydra-managed-warm-worker-postgres-pod;
     }
   );
 in

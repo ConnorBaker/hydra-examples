@@ -6,25 +6,32 @@
 }:
 { lib, pkgs, ... }:
 let
-  grouped = (settings.static_fleet or null) != null;
-  first = if grouped then settings.nodes.control1.ip else settings.nodes.front1.ip;
-  second = if grouped then settings.nodes.control2.ip else settings.nodes.front2.ip;
   members = lib.mapAttrs (_: node: node.ip) (
     lib.filterAttrs (_: node: node.role == "database") settings.nodes
   );
-  clients = lib.attrValues (
-    lib.mapAttrs (_: node: node.ip) (lib.filterAttrs (_: node: node.role != "database") settings.nodes)
-  );
+  clients = lib.filterAttrs (_: node: node.role != "database") settings.nodes;
+  inherit (clients) control1 control2;
+  # Keep the receiver out of the application inventory. The guest fixture
+  # supplies it directly as a client instead. Remove controls by name so
+  # the upstream distinct-address check still sees any IP aliases.
+  extraClients =
+    lib.attrValues (
+      removeAttrs clients [
+        "control1"
+        "control2"
+      ]
+    )
+    ++ lib.optional (settings ? receiver_ipv4) {
+      role = "receiver";
+      ip = settings.receiver_ipv4;
+    };
   db = import (hydra + "/examples/nixos-ha/automatic") (
     members
     // {
-      inherit
-        hydra
-        first
-        second
-        interface
-        ;
-      extraClients = lib.subtractLists [ first second ] clients;
+      inherit hydra interface;
+      first = control1.ip;
+      second = control2.ip;
+      extraClients = map (client: client.ip) extraClients;
       # No virtual IP is installed; only the upstream database roles are used.
       virtualIP = "10.42.0.99";
       authority = "aws-hydra";
@@ -92,7 +99,7 @@ let
   };
   # The DBA enables this login only for the operator's fresh bootstrap.
   # Do not install a second long-lived administrator password on all hosts.
-  groupedBootstrap = pkgs.writeShellScript "hydra-grouped-bootstrap" ''
+  bootstrap = pkgs.writeShellScript "hydra-grouped-bootstrap" ''
     exec ${pkgs.postgresql}/bin/psql -X -q -v ON_ERROR_STOP=1 "$1" \
       -c 'CREATE ROLE hydra_admin NOLOGIN CREATEDB CREATEROLE'
   '';
@@ -106,7 +113,7 @@ let
         (allow "source_a,source_b,ledger_a,ledger_b,managed" "hydra_control")
         (allow "source_a,source_b,ledger_a,ledger_b,managed,journal_a,journal_b" "hydra_observer")
       ]
-      ++ lib.optionals (node.ip == first) [
+      ++ lib.optionals (node.ip == control1.ip) [
         # The operator connects through the first control's loopback proxy
         # for fresh bootstrap, application login probes and pre-grant reads.
         (allow "postgres,managed" "hydra_admin")
@@ -128,30 +135,23 @@ let
     "server.key"
     "admin"
     "replication"
-  ]
-  ++ lib.optional (!grouped) "app-password";
-  bootstrap = pkgs.writeShellScript "hydra-postgres-bootstrap" ''
-    set -eu
-    password=$(cat /run/hydra-db/app-password)
-    case "$password" in *[!0-9a-f]*|"") exit 1;; esac
-    HYDRA_APP_PASSWORD="$password" ${pkgs.postgresql}/bin/psql -X -q -v ON_ERROR_STOP=1 "$1" <<'SQL'
-    \getenv app_password HYDRA_APP_PASSWORD
-    SELECT format('CREATE ROLE hydra LOGIN PASSWORD %L', :'app_password')
-    WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'hydra')
-    \gexec
-    SELECT 'CREATE DATABASE hydra OWNER hydra'
-    WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'hydra')
-    \gexec
-    REVOKE ALL ON DATABASE hydra FROM PUBLIC;
-    SQL
-  '';
+  ];
 in
+assert lib.assertMsg (
+  builtins.isAttrs (settings.static_fleet or null)
+  && !(settings ? execution)
+  && (settings.nodes.control1.role or null) == "control"
+  && (settings.nodes.control2.role or null) == "control"
+) "Patroni requires a grouped fleet with control1 and control2";
+assert lib.assertMsg (
+  lib.count (node: node.role == "receiver") extraClients <= 1
+) "Expected at most one independent receiver";
 {
   imports = [ db.${name} ];
-  environment.systemPackages = lib.optional grouped readiness;
+  environment.systemPackages = [ readiness ];
 
   services.patroni.settings = {
-    bootstrap.post_bootstrap = lib.mkForce (toString (if grouped then groupedBootstrap else bootstrap));
+    bootstrap.post_bootstrap = lib.mkForce (toString bootstrap);
     postgresql = {
       parameters = {
         ssl = "on";
@@ -165,11 +165,12 @@ in
           "hostssl replication replicator ${address}/32 scram-sha-256"
           "hostssl all postgres ${address}/32 scram-sha-256"
         ]) (lib.attrValues members)
-        ++ (
-          if grouped then
-            lib.concatMap access (lib.attrValues settings.nodes)
-          else
-            map (address: "hostssl hydra hydra ${address}/32 scram-sha-256") clients
+        ++ lib.concatMap access (
+          [
+            control1
+            control2
+          ]
+          ++ extraClients
         )
       );
     };

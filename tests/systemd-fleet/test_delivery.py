@@ -30,8 +30,8 @@ class BatchTests(unittest.TestCase):
                     continue
                 try:
                     submit(record, 'unused')
-                except HTTPError:
-                    pass
+                except HTTPError as error:
+                    error.close()
             return 'handled'
 
         records = [dict(messageId=mid) for mid in ('skip', 'accepted', 'conflict')]

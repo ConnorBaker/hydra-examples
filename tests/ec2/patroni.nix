@@ -3,15 +3,16 @@
 { hydra, pkgs }:
 let
   inherit (pkgs) lib;
+  groupedPostgres = ../../modules/hydra/grouped;
   inherit (import ../fleet/infra.nix { inherit pkgs; }) writer tlsCerts;
   # Use the same wire model and evaluator as the application hosts. Only
   # journal provisioning runs here; no evaluator or worker listener is needed.
   system = pkgs.stdenv.hostPlatform.system;
   inventory = import ../../modules/nixos/fleet-inventory.nix {
-    inherit lib;
+    inherit lib groupedPostgres;
     hosts = import ../systemd-fleet/hosts.nix;
   };
-  fleet = import ../../modules/hydra (inventory.settings // { inherit lib; });
+  fleet = (import groupedPostgres).mkFleet (inventory.settings // { inherit lib; });
   postgres = fleet.postgres "${tlsCerts}/ca.pem";
   journalFiles = lib.genAttrs fleet.profiles (lane: {
     config = pkgs.writeText "journal-${lane}.json" (

@@ -1,13 +1,28 @@
 """Local negative controls. No Nix, database, guest or provider is started."""
+from copy import deepcopy
+from io import StringIO
 import json
+import os
+import subprocess
 import tempfile
 import unittest
-from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import local
 import run
+from test_cases import DRAIN, SATURATION, SHARED
+from test_evidence import PATRONI, guest, subtest
+from test_matrix import HOST, PIN, outputs, target
+
+
+def retained(target, text):
+    def record(directory):
+        (directory / 'build.log').touch()
+        (directory / 'test.log').write_text(text)
+        return {'status': 'already registered', 'target': target}
+    return Mock(side_effect=record)
 
 
 class Receipts(unittest.TestCase):
@@ -15,7 +30,8 @@ class Receipts(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.job = Path(tmp.name) / 'job'
-        self.identity = {'examples': 'one', 'phase': 'public', 'name': 'job'}
+        self.identity = {'examples': 'one', 'hydra': PIN, 'phase': 'builds', 'name': 'job'}
+        self.registered = local.registered
         self.enterContext(patch.object(local, 'registered'))
         self.enterContext(patch.object(local, 'revision', return_value='one'))
         self.guard = self.enterContext(patch.object(local, 'capacity'))
@@ -60,6 +76,7 @@ class Receipts(unittest.TestCase):
 
         def test(directory):
             (directory / 'build.log').write_text('complete')
+            (directory / 'test.log').write_text('verified')
             (directory / 'dry-run').touch()
             return {'status': 'newly registered', 'target': target}
         action = Mock(side_effect=test)
@@ -67,7 +84,7 @@ class Receipts(unittest.TestCase):
         with patch.object(local, 'registered') as check:
             local.step(self.job, identity, action)
             check.assert_called_once_with(target)
-        for key in ('examples', 'phase', 'name', 'target'):
+        for key in ('examples', 'hydra', 'phase', 'name', 'target'):
             with self.assertRaisesRegex(ValueError, 'stale'):
                 local.step(self.job, identity | {key: 'other'}, action)
         receipt = self.job / 'passed.json'
@@ -82,97 +99,235 @@ class Receipts(unittest.TestCase):
             local.step(self.job, identity, action)
         action.assert_called_once()
 
+    def test_missing_derivation_does_not_redispatch(self):
+        target = {'drv': 'case.drv', 'out': 'output'}
+        identity = dict(self.identity, target=target)
+
+        action = retained(target, 'verified')
+        local.step(self.job, identity, action)
+        for absent in target.values():
+            def check_validity(command, *, check):
+                self.assertTrue(check)
+                self.assertEqual(command[:2], ['nix-store', '--check-validity'])
+                if absent in command[2:]:
+                    raise subprocess.CalledProcessError(1, command)
+            with self.subTest(missing=absent), patch.object(local, 'registered', self.registered), \
+                    patch.object(local, 'output', return_value=target['drv']), \
+                    patch.object(subprocess, 'run', side_effect=check_validity), \
+                    self.assertRaises(subprocess.CalledProcessError):
+                local.step(self.job, identity, action)
+        action.assert_called_once()
+
+    def test_retained_guest_duration_must_match_its_log(self):
+        target = {'drv': 'guest.drv', 'out': 'guest'}
+        identity = dict(self.identity, phase='guests', name='grouped-patroni', target=target)
+
+        action = retained(target, '\n'.join(PATRONI))
+        local.step(self.job, identity, action)
+        local.step(self.job, identity, action)
+        receipt = self.job / 'passed.json'
+        data = json.loads(receipt.read_text())
+        self.assertEqual(data['guest_seconds'], 12.69)
+        for value in (True, float('inf'), 0.01, '12.69'):
+            receipt.write_text(json.dumps(data | {'guest_seconds': value}))
+            with self.subTest(seconds=value), self.assertRaises(ValueError):
+                local.step(self.job, identity, action)
+        action.assert_called_once()
+
+    def test_retained_guest_rechecks_routing_even_with_matching_digest(self):
+        target = {'drv': 'writer.drv', 'out': 'writer'}
+        identity = dict(self.identity, phase='guests', name='loss-writer', target=target)
+        markers = [subtest('Lose only writer after accepting the first handle'),
+                   subtest('New request and independent recovery while writer remains absent'),
+                   'Paired Patroni: registration survived promotion; replay and cold signed recovery']
+
+        action = retained(target, '\n'.join(guest(*markers)))
+        local.step(self.job, identity, action)
+        log = self.job / 'test.log'
+        log.write_text('\n'.join(guest(*markers, 'Shared Patroni: both lanes on journal_b')))
+        receipt = self.job / 'passed.json'
+        data = json.loads(receipt.read_text())
+        data['files']['test.log'] = local.digest(log)
+        receipt.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, 'unexpected guest'):
+            local.step(self.job, identity, action)
+        action.assert_called_once()
+
+    def test_build_and_probe_evidence_on_recording_and_reuse(self):
+        for phase, name, valid, stale in [
+            ('builds', 'shared-evaluation', SHARED + '\n' + SATURATION, SHARED),
+            ('probes', 'drain', DRAIN, ''),
+            ('builds', 'fleet-contracts', 'ok', 'BLOCKER: invalid'),
+        ]:
+            identity = dict(self.identity, phase=phase, name=name, target=target(name))
+
+            with self.subTest(phase=phase, name=name, retained=False):
+                bad = self.job.parent / (name + '-bad')
+                with self.assertRaises(ValueError):
+                    local.step(bad, identity, retained(identity['target'], stale))
+                self.assertFalse((bad / 'passed.json').exists())
+            with self.subTest(phase=phase, name=name, retained=True):
+                directory = self.job.parent / name
+                action = retained(identity['target'], valid)
+                local.step(directory, identity, action)
+                local.step(directory, identity, action)
+                log = directory / 'test.log'
+                log.write_text(stale)
+                receipt = directory / 'passed.json'
+                data = json.loads(receipt.read_text())
+                data['files']['test.log'] = local.digest(log)
+                receipt.write_text(json.dumps(data))
+                with self.assertRaises(ValueError):
+                    local.step(directory, identity, action)
+                action.assert_called_once()
+
+    def test_inventory_requires_two_identical_captures(self):
+        identity = dict(self.identity, phase='inventory')
+        for other, value in [('before', '{}'), ('repeat', '{"changed":true}'), ('repeat', '{}')]:
+            def capture(directory):
+                (directory / 'current.json').write_text('{}')
+                (directory / (other + '.json')).write_text(value)
+                return {'status': 'compared'}
+            if other == 'repeat' and value == '{}':
+                local.step(self.job, identity, capture)
+                local.step(self.job, identity, Mock(side_effect=AssertionError))
+            else:
+                with self.assertRaisesRegex(ValueError, 'incomplete|non-deterministic'):
+                    local.step(self.job.parent / (other + '-bad'), identity, capture)
+
+    def test_no_old_or_logless_pass(self):
+        target = {'drv': 'case.drv', 'out': 'output'}
+        result = {'status': 'already registered', 'target': target}
+        for phase in ('builds', 'guests', 'probes', 'candidate', 'admission'):
+            identity = dict(self.identity, phase=phase, target=target)
+            with self.subTest(phase=phase), self.assertRaises(ValueError):
+                local.validate(identity, result, {'build.log': 'a'})
+        with self.assertRaisesRegex(ValueError, 'unknown phase'):
+            local.validate(dict(self.identity, phase='public', target=target), result, {'build.log': 'a', 'test.log': 'b'})
+
 
 class Selection(unittest.TestCase):
-    def test_cases_require_exact_names(self):
-        for bad in [['..'], ['strict', 'strict'], ['missing']]:
-            with self.assertRaises(ValueError):
-                run.select(['strict'], bad)
-        self.assertEqual(run.select(['strict'], []), ['strict'])
+    def test_missing_memory_pressure_defers_admission(self):
+        with patch.object(local, 'output', return_value=''), \
+                patch.object(Path, 'read_text', side_effect=['MemAvailable: 48000000 kB', FileNotFoundError()]), \
+                self.assertRaises(local.Deferred):
+            local.capacity()
 
-    def test_public_inventory_and_alias_controls(self):
-        matrix = run.matrix
-        scenarios = json.loads((run.HERE.parent / 'fleet/scenarios.json').read_text())
-        guests = set(run.PUBLIC_GUESTS) - set(scenarios)
-        added = {'architecture', 'documentation', 'bootstrap-contract', 'fixture-bridge', 'fleet-contracts'}
-        names = set(scenarios) | guests | added
-        names.update(f'unit-{i}' for i in range(99 - len(names)))
-        targets = {k: {'drv': k + '.drv', 'out': k} for k in names}
-        packages = {k: targets[k] for k, c in scenarios.items() if c['target'] == 'packages'}
-        checks = {k: t for k, t in targets.items() if k not in packages or scenarios[k].get('alias')}
-        interfaces = {'checks': {'x86_64-linux': sorted(checks)}, 'packages': {'x86_64-linux': sorted(packages)}}
-        renderer = {
-            'evaluatorConfig': {'sources': False, 'journalService': False, 'psql': True,
-                                'iets': True, 'epoch': True, 'authority': True},
-            'pgSecretControl': 'string', 'installationFingerprint': {'receiptA': False},
-            'setupAConfig': {'authorityA': False}, 'setupBConfig': {'receiptA': False},
-            'fleetConfigs': {'sources': False}, 'scalerConfig': {'deploymentUids': False},
-        }
-        current: dict = {'checks': checks, 'packages': packages, 'programs': dict.fromkeys(matrix.APPS),
-                         'managed': {}, 'fixed': dict.fromkeys(range(9)), 'interface': {'targets': interfaces, 'renderer': renderer}}
-        before = deepcopy(current)
-        old = before['interface']['renderer']
-        old.update(pgSecret='string', safetyFingerprint={}, evaluatorConfig={})
-        old['setupAConfig'].update(serviceFile=True, evalHostA=True, port=True)
-        old['setupBConfig'].update(serviceFile=True, evalHostB=True, port=True)
-        old['fleetConfigs'].update(serviceFile=True, evalHosts=True, evalPorts=True, workerHosts=True,
-                                   workerPorts=True, plannerHost=True, plannerPort=True)
-        old['scalerConfig'].update(serviceFile=True)
-        for name in added:
-            del before['checks'][name]
-            before['interface']['targets']['checks']['x86_64-linux'].remove(name)
-        alias = next(iter(checks.keys() & packages.keys()))
-        with patch('builtins.print'):
-            self.assertEqual(matrix.inventory(before, current, scenarios), targets)
-            for change in (lambda m: m['checks'].pop('unit-1'),
-                           lambda m: m['checks'].update({'unit-1': targets['unit-0']}),
-                           lambda m: m['checks'].update({alias: targets['unit-1']}),
-                           lambda m: m['fixed'].pop(0),
-                           lambda m: m['interface']['renderer'].update(pgSecret='string'),
-                           lambda m: m['interface']['renderer'].pop('pgSecretControl'),
-                           lambda m: m['interface']['renderer']['fleetConfigs'].update(workerPorts=True),
-                           lambda m: m['interface']['targets']['checks']['x86_64-linux'].append('unit-1'),
-                           lambda m: m['interface']['targets']['packages'].update(extra=[])):
-                modified = deepcopy(current)
-                change(modified)
-                with self.assertRaises(ValueError):
-                    matrix.inventory(before, modified, scenarios)
+    def test_cases_require_exact_names(self):
+        for bad in [['..'], ['gateway', 'gateway'], ['strict']]:
+            with self.assertRaises(ValueError):
+                run.select(run.PROBES, bad)
+        self.assertEqual(run.select(run.PROBES, []), list(run.PROBES))
+
+    def test_retired_phase_is_not_a_command(self):
+        with patch('sys.argv', ['run.py', 'public', '--state', '.']), patch('sys.stderr', new_callable=StringIO) as err:
+            with self.assertRaises(SystemExit):
+                run.main()
+        self.assertIn('invalid choice', err.getvalue())
+
+    def test_all_builds_and_guests_use_the_repeated_inventory(self):
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        args = SimpleNamespace(state=state, phase='builds', names=[])
+        data = outputs(run.matrix.read_scenarios())
+        selected = data['checks'][HOST] | data['packages'][HOST] | data['optIn']
+        self.enterContext(patch.dict(os.environ))
+        self.enterContext(patch.object(run, 'revision', return_value='head'))
+        self.enterContext(patch.object(local, 'revision', return_value='head'))
+        self.enterContext(patch.object(local, 'capacity'))
+        self.enterContext(patch.object(run.compare, 'check_plan'))
+        self.enterContext(patch.object(run.compare, 'locked_pin', return_value=PIN))
+        self.enterContext(patch.object(run.compare, 'check_fixture', return_value={}))
+        self.enterContext(patch.object(run.matrix, 'capacity'))
+        evaluate = self.enterContext(patch.object(run.matrix, 'evaluate', side_effect=[deepcopy(data), deepcopy(data)]))
+        fixture = self.enterContext(patch.object(run, 'fixture', side_effect=lambda name, *_: target(name)))
+        jobs = []
+
+        def dispatch(path, identity, action, gib=0):
+            if identity['phase'] == 'inventory':
+                return local.step(path, identity, action)
+            self.assertEqual(path, state / 'head' / args.phase / identity['name'])
+            self.assertEqual(identity['phase'], args.phase)
+            self.assertIs(action.func, run.build)
+            self.assertEqual(action.keywords, {'target': identity['target'], 'gib': gib, 'log': True})
+            jobs.append((identity['name'], identity['target'], gib))
+
+        self.enterContext(patch.object(run, 'step', side_effect=dispatch))
+        run.run(args)
+        self.assertEqual(len(jobs), 66)
+        self.assertEqual(jobs, [(n, selected[n], 0) for n in sorted(selected) if n not in run.GUESTS])
+        fixture.assert_not_called()
+        for capture in ('current', 'repeat'):
+            raw = json.loads((state / 'head/inventory' / (capture + '.json')).read_text())
+            self.assertEqual(raw, data | {'contracts': {}})
+        jobs.clear()
+        args.phase = 'guests'
+        run.run(args)
+        self.assertEqual(len(jobs), 19)
+        self.assertEqual(jobs, [(n, selected[n], gib) for n, gib in run.INVENTORY_GUESTS.items()] +
+                         [(n, target(n), gib) for n, gib in run.PRIVATE_GUESTS.items()])
+        self.assertEqual([c.args[0] for c in fixture.call_args_list], list(run.PRIVATE_GUESTS))
+        jobs.clear()
+        args.phase = 'probes'
+        run.run(args)
+        self.assertEqual(jobs, [(n, target(n), 0) for n in run.PROBES])
+        for phase, name in [('builds', 'eks-fleet-k3s-load'), ('builds', 'ha-roster'), ('guests', 'postgres-linkage')]:
+            args.phase, args.names = phase, [name]
+            with self.subTest(phase=phase, name=name), self.assertRaisesRegex(ValueError, 'unknown'):
+                run.run(args)
+        args.phase, args.names = 'builds', ['postgres-linkage']
+        jobs.clear()
+        run.run(args)
+        self.assertEqual(jobs, [('postgres-linkage', data['optIn']['postgres-linkage'], 0)])
+        repeat = state / 'head/inventory/repeat.json'
+        changed = json.loads(repeat.read_text())
+        del changed['optIn']['postgres-linkage']
+        repeat.write_text(json.dumps(changed, indent=2, sort_keys=True) + '\n')
+        with self.assertRaisesRegex(ValueError, 'changed evidence'):
+            run.run(args)
+        self.assertEqual(evaluate.call_count, 2)
+
+    def test_private_guests_check_capacity_before_evaluation_and_cannot_alias(self):
+        public = {'drv': '/nix/store/' + 'a' * 32 + '-small.drv', 'out': '/nix/store/' + 'b' * 32 + '-small'}
+        private = {k: v.replace('small', 'full') for k, v in public.items()}
+        for name, gib in [('ha-roster', 68), ('eks-roster', 60)]:
+            with patch.object(run, 'capacity', side_effect=local.Deferred('busy')) as guard, \
+                    patch.object(run, 'evaluate') as evaluate, self.assertRaises(local.Deferred):
+                run.fixture(name, PIN, [public])
+            guard.assert_called_once_with(gib)
+            evaluate.assert_not_called()
+            with patch.object(run, 'capacity'), patch.object(run, 'evaluate', return_value=private) as evaluate:
+                self.assertEqual(run.fixture(name, PIN, [public]), private)
+                self.assertEqual(evaluate.call_args.kwargs['PROBE_NAME'], name)
+                self.assertEqual(json.loads(evaluate.call_args.kwargs['HYDRA_PIN']), PIN)
+                for key in public:
+                    evaluate.return_value = private | {key: public[key]}
+                    with self.subTest(case=name, alias=key), self.assertRaisesRegex(ValueError, 'duplicate'):
+                        run.fixture(name, PIN, [public])
+
+    def test_lock_requires_one_exact_pin(self):
+        original = {'owner': 'ConnorBaker', 'repo': 'hydra', 'type': 'github', 'rev': PIN['rev']}
+        node = {'original': original, 'locked': original | PIN}
+        nodes = {'hydra': node, 'root': {'inputs': {'hydra': 'hydra'}}}
+
+        def read(entries):
+            lock = json.dumps({'root': 'root', 'nodes': entries})
+            with patch.object(Path, 'read_text', return_value=lock):
+                return run.compare.locked_pin()
+
+        self.assertEqual(read(nodes), PIN)
+        with self.assertRaises(ValueError):
+            read(nodes | {'other': node})
+        for change in ({'rev': '2' * 40}, {'narHash': ''}, {'owner': 'other'}, {'repo': 'other'}):
+            with self.assertRaises(ValueError):
+                read(nodes | {'hydra': node | {'locked': node['locked'] | change}})
 
 
 class Applications(unittest.TestCase):
-    def test_export_must_belong_to_the_selected_derivation(self):
-        matrix = run.matrix
-        program = '/store/app/bin/deploy'
-        exported = {'program': program, 'inputs': ['app.drv']}
-        with patch.object(matrix, 'evaluate', return_value=exported), patch.object(matrix, 'output') as query:
-            query.return_value = '/store/app'
-            self.assertEqual(matrix.app_target('deploy'), (program, {'drv': 'app.drv', 'out': '/store/app'}))
-            query.assert_called_once_with('nix-store', '-q', '--outputs', 'app.drv')
-            query.return_value = '/store/other'
-            with self.assertRaises(ValueError):
-                matrix.app_target('deploy')
-
-    def test_provider_selection_is_bound_to_root_version_and_content(self):
-        matrix = run.matrix
-        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        mirror = work / 'mirror'
-        with self.assertRaises(ValueError):
-            matrix.providers(mirror)
-        for name in ('aws', 'archive'):
-            folder = Path('registry.terraform.io/hashicorp') / name / '1.0/linux_amd64'
-            (mirror / folder).mkdir(parents=True)
-            (mirror / folder / f'terraform-provider-{name}').write_text(name)
-            for root in matrix.ROOTS:
-                if name == 'aws' or root == 'examples/managed-ec2':
-                    dest = work / root / '.terraform/providers' / folder
-                    dest.parent.mkdir(parents=True)
-                    dest.symlink_to(mirror / folder)
-        approved = matrix.providers(mirror)
-        matrix.verify_providers(work, work, approved)
-        for path in approved:
-            for wrong in ({path: 'changed'}, {path.replace('/1.0/', '/2.0/'): approved[path]}):
-                with self.assertRaises(ValueError):
-                    matrix.verify_providers(work, work, {k: v for k, v in approved.items() if k != path} | wrong)
-        dest.unlink()
-        with self.assertRaises(ValueError):
-            matrix.verify_providers(work, work, approved)
+    def test_evaluation_and_receipt_use_the_same_store(self):
+        with patch.object(local, 'output', return_value='{}') as call:
+            local.evaluate('--expr', '{}')
+        args = call.call_args.args
+        self.assertEqual(args[:2], ('nix', 'eval'))
+        self.assertIn('--offline', args)
+        self.assertEqual(args[args.index('--eval-store') + 1], 'auto')
+        self.assertEqual(args[args.index('--max-jobs') + 1], '0')

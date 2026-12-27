@@ -13,7 +13,6 @@ from settlement import (
 from .evaluator_retirement import retire_evaluation, terminate_evaluator
 from .fleet import Fleet, Services
 from .runtime import run, wait_for
-from .v1_disposition import v1_disposition
 
 
 # Independent, fresh held-prefix fixtures. Real two-worker Iets and
@@ -109,9 +108,6 @@ def parallel_transfer(fleet: Fleet, services: Services, request, scenario):
         assert holds == [('pending', 3, True), ('pending', 4, True)], holds
         for _ in range(2):
             assert advance() and read_evidence(lab.read_rows) == snapshot
-        if lab.options.old_stream:
-            assert absent and death[:3] == ('b', 1001, 3)
-            return v1_disposition(fleet, scenario, loss, death[3], snapshot, advance)
         # Isolate the polling option after rejection. It must not turn a
         # missing selection into a ticket or infer that the original died.
         extra = lab.work / 'auto-settle-b.json'

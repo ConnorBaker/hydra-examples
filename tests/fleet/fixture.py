@@ -40,8 +40,15 @@ class Machines:
         object.__setattr__(self, 'nodes', MappingProxyType(dict(self.nodes)))
 
 
+def require_assertions():
+    """Check the interpreter that actually runs a drill, not its launcher."""
+    if not __debug__:
+        raise RuntimeError('Fleet fixtures require Python assertions')
+
+
 def run(scenario, filename, *, machines=None):
     """Own resources for one invocation, including on a failed assertion or SystemExit."""
+    require_assertions()
     inputs = Inputs.load(filename)
     with ExitStack() as cleanup:
         return scenario(inputs, cleanup, machines)

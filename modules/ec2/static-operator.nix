@@ -21,11 +21,15 @@ let
         "runner.py" = ../hydra/runner.py;
         "static_operator.py" = ./static_operator.py;
         "host_identity.py" = ./host_identity.py;
+        "ssh_transport.py" = ./ssh_transport.py;
+        "cli.py" = ./cli.py;
       }
     else
       pkgs.linkFarm "hydra-static-operator-python" {
         "__main__.py" = ./static_operator.py;
         "host_identity.py" = ./host_identity.py;
+        "ssh_transport.py" = ./ssh_transport.py;
+        "cli.py" = ./cli.py;
       };
   # Acquire the same session lock as the shared SQL, without a gap between
   # the empty-cluster check and the first CREATE. The first reconnect in
@@ -62,7 +66,10 @@ pkgs.writeShellApplication {
     pkgs.postgresql
     observer
   ]
-  ++ pkgs.lib.optional grouped pkgs.openssl
+  ++ pkgs.lib.optionals grouped [
+    pkgs.coreutils # SSH LocalCommand signals readiness with touch.
+    pkgs.openssl
+  ]
   ++ pkgs.lib.optionals (fixture == null) [
     pkgs.awscli2
     pkgs.ssm-session-manager-plugin

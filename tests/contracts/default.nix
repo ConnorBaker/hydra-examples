@@ -10,6 +10,7 @@
 }:
 let
   inherit (pkgs) lib;
+  inherit (import ../../nix/eks-renderer.nix { inherit lib; }) renderer;
   fixture = pkgs.writeText "fleet-contract.json" (
     builtins.toJSON (import ./projection.nix { inherit lib; })
   );
@@ -28,10 +29,7 @@ pkgs.runCommand "hydra-fleet-contracts"
     umask 077
     python3 -B ${./.}/verify.py ${fixture} ${../../modules/nixos/install_role.py} ${entry}
     FLEET_OBJECT=${../../examples/eks-fleet/fleet-object.jq} bash ${./.}/staged.sh ${fixture} ${../../examples/eks-fleet/installation.sh} \
-      ${import ../../nix/eks-renderer.nix { inherit lib; }} ${pkgs.path}/lib ${entry}
-    # The fixed API uses demo/hello and an independent run/epoch contract.
-    mkdir fixed
-    (cd fixed; bash ${../ec2/fixed-smoke.sh} ${lib.getExe appsPkg.deployEc2})
+      ${renderer} ${pkgs.path}/lib ${entry}
     bash ${./command.sh} ${lib.getExe appsPkg.deployEc2}
     mkdir cli
     cd cli

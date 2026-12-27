@@ -15,7 +15,7 @@ let
     };
   };
   # Use the same allowlisted renderer as deploy-eks-fleet, not a flake lookup.
-  renderer = import ../../nix/eks-renderer.nix { inherit lib; };
+  inherit (import ../../nix/eks-renderer.nix { inherit lib; }) renderer;
   demo = import ../../modules/hydra/demo.nix;
   profiles =
     evaluationArgs:
@@ -54,7 +54,6 @@ let
     inherit writer;
     inherit (cache) region;
     profile = "managed-ec2";
-    execution = null;
     cache_bucket = cache.bucket;
     static_fleet = lib.genAttrs [ "control" "evaluator" "worker" ] (_: {
       count = 2;
@@ -81,7 +80,12 @@ let
       inherit (boot) authorities;
       grouped = inventory (deployment // { shared_evaluation = shared; });
       plan = import ../../modules/nixos/static-plan.nix {
-        inherit lib writer cache;
+        inherit
+          lib
+          writer
+          cache
+          ;
+        groupedPostgres = ../../modules/hydra/grouped;
         inherit (grouped.inventory) settings hosts staging;
         inputs = {
           a = "input-a";
@@ -199,6 +203,19 @@ let
       replay = install { inherit saved live; };
       pg = logins (if ec2 then grouped.fleet.postgres "/run/hydra-fleet/ca.pem" else eks);
       refused = {
+        # Check both receipts after the A-only bootstrap gate. A different
+        # endpoint cannot become valid by retaining the old fingerprint.
+        bootstrapPort = invalid { boot.receipt_a.port = 1; };
+        nonIntegerPort = invalid { boot.receipt_b.port = 20060.0; };
+        bootstrapHost = invalid { boot.receipt_b.host = "other.invalid"; };
+        replayHost = rejected (install {
+          inherit live;
+          saved = lib.recursiveUpdate saved { receipt_a.host = "other.invalid"; };
+        });
+        replayPort = rejected (install {
+          inherit live;
+          saved = lib.recursiveUpdate saved { receipt_b.port = 1; };
+        });
         group = receipt { scope = "foreign"; };
         wire = receipt { wireHistory = "foreign"; };
         election = invalid { boot.receipt_b.scalerElection = false; };

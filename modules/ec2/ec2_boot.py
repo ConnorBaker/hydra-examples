@@ -90,7 +90,7 @@ def fresh_disk(root='/var/lib'):
             '; do test ! -e "$path" && test ! -L "$path" || exit 1; done')
 
 
-def install(io, name, ssh_options):
+def install(io, name):
     database = name in io.inventory['databases']
     require(database or name in io.inventory['hosts'], 'unknown host')
     io.operator.require_new()
@@ -112,21 +112,20 @@ def install(io, name, ssh_options):
             env=dict(os.environ, HYDRA_SETTINGS=str(settings), HYDRA_HOST=name, HYDRA_EXPECTED=str(expected))).strip()
     require(re.fullmatch('/nix/store/[a-z0-9]{32}-nixos-system-[a-zA-Z0-9._+-]+', closure), 'unexpected closure')
     require(io.instance(name) == 'running', 'wrong EC2 state')
-    # One SSH stream rather than NIX_SSHOPTS: no shell splitting of the SSM
-    # ProxyCommand and no fallback to the operator's ambient SSH config.
     tx.run(name, fresh_disk())
-    args = ['ssh', '-T', *ssh_options(tx), 'root@' + target]
     paths = subprocess.check_output(['nix-store', '--query', '--requisites', closure], text=True).splitlines()
     require(closure in paths, 'incomplete closure')
+    args = tx.ssh.command(target, 'nix-store --import >/dev/null', transfer=True)
     with subprocess.Popen(['nix-store', '--export', *paths], stdout=subprocess.PIPE) as source:
-        subprocess.run([*args, 'nix-store --import >/dev/null'], cwd=tx.state, stdin=source.stdout, check=True, timeout=3600)
+        subprocess.run(args, cwd=tx.state, stdin=source.stdout, check=True, timeout=3600)
     require(source.returncode == 0, 'export failed')
     tx.run(name, f'nix-store --check-validity {closure}')
     require(io.instance(name) == 'running', 'EC2 host changed during transfer')
     tx.run(name, fresh_disk())
     if database:
-        subprocess.run([*args, 'umask 077; mkdir /var/lib/hydra-secrets && '
-                         'tar --no-same-owner -xf - -C /var/lib/hydra-secrets'], cwd=tx.state,
+        command = ('umask 077; mkdir /var/lib/hydra-secrets && '
+                   'tar --no-same-owner -xf - -C /var/lib/hydra-secrets')
+        subprocess.run(tx.ssh.command(target, command, transfer=True), cwd=tx.state,
                        input=database_bundle(io.state), check=True, timeout=90)
     tx.run(name, f'nix-env -p /nix/var/nix/profiles/system --set {closure} && '
                  f'{closure}/bin/switch-to-configuration switch')

@@ -4,6 +4,7 @@
 # a new systemd invocation needs a new positive route challenge and gate.
 {
   lib,
+  pkgs,
   packages,
   endpoints,
   lanes,
@@ -12,6 +13,8 @@
 }:
 let
   unit = command: {
+    # A spare's supervisor needs the child command, not its own merged ExecStart.
+    _module.args.hydraCommand = command;
     after = [ "network-online.target" ];
     wants = [ "network-online.target" ];
     environment.LEAN_NUM_THREADS = "2";
@@ -34,10 +37,44 @@ let
         BindReadOnlyPaths = [ "${configDir}/private/pg.conf:${configDir}/pg.conf" ];
       };
     };
+  # A role's PostgreSQL client reads serviceFile from JSON. Validate every
+  # lane against the read-only mount, without copying runtime data to Nix.
+  controller =
+    file: command:
+    lib.recursiveUpdate (service command) {
+      environment = {
+        HOME = "/tmp";
+        TMPDIR = "/tmp";
+      };
+      preStart = ''
+        ${lib.getExe pkgs.jq} -se --arg expected ${lib.escapeShellArg "${configDir}/pg.conf"} '
+          length == 1 and ([.. | objects | select(has("serviceFile")) | .serviceFile]
+            | length > 0 and all(. == $expected))
+        ' ${lib.escapeShellArg "${configDir}/${file}"} >/dev/null 2>&1 || {
+          echo 'Expected all serviceFile paths to match the PostgreSQL mount' >&2
+          exit 1
+        }
+      '';
+      serviceConfig = {
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+        RestrictSUIDSGID = true;
+        LockPersonality = true;
+        UMask = "0077";
+      };
+    };
   # A poller stops after its in-flight pass. Initial cgroup-wide
   # SIGTERM also kills psql mid-query. Retain the normal systemd
   # deadline and final SIGKILL for the entire group.
-  poller = command: lib.recursiveUpdate (service command) { serviceConfig.KillMode = "mixed"; };
+  poller =
+    file: command:
+    lib.recursiveUpdate (controller file "${command} ${configDir}/${file}") {
+      serviceConfig.KillMode = "mixed";
+    };
   account = {
     users.groups.hydra-fleet = { };
     users.users.hydra-fleet = {
@@ -80,10 +117,10 @@ in
     systemd.services = {
       hydra-planner = unit "${planner} 127.0.0.1:${toString endpoints.planner.port}";
       hydra-gateway = service "${gateway} ${configDir}/gateway.json 8080";
-      hydra-scheduler = poller "${scheduler} schedule-managed-warm-shared-group ${configDir}/shared-schedule.json";
+      hydra-scheduler = poller "shared-schedule.json" "${scheduler} schedule-managed-warm-shared-group";
       hydra-host-group =
         lib.recursiveUpdate
-          (service "${scheduler} reconcile-managed-host-group ${configDir}/host-group.json --once")
+          (controller "host-group.json" "${scheduler} reconcile-managed-host-group ${configDir}/host-group.json --once")
           {
             serviceConfig = {
               Type = "oneshot";
@@ -96,7 +133,7 @@ in
       map (
         lane:
         lib.nameValuePair "hydra-reconcile-${lane}" (
-          poller "${reconciler} --poll-roster ${configDir}/reconcile-${lane}.json"
+          poller "reconcile-${lane}.json" "${reconciler} --poll-roster"
         )
       ) lanes
     );

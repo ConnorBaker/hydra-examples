@@ -2,17 +2,19 @@
 
 import math
 import re
+from pathlib import Path
 
 # Minimum available memory (GiB) before scheduling a guest.
-PUBLIC_GUESTS: dict[str, int] = {
-    "builder-cache": 28,
+INVENTORY_GUESTS: dict[str, int] = {
     "grouped-patroni": 28,
     "systemd-fleet": 44,
     "systemd-fleet-peer-loss": 52,
     "systemd-fleet-patroni": 52,
+    "systemd-fleet-patroni-shared": 52,
     "systemd-fleet-patroni-boundaries": 52,
     "systemd-fleet-capacity": 54,
     "eks-fleet-k3s": 50,
+    "eks-fleet-k3s-shared": 50,
     "eks-fleet-k3s-controls": 58,
     "eks-fleet-k3s-load": 76,
 }
@@ -23,6 +25,8 @@ PRIVATE_GUESTS: dict[str, int] = {
     "loss-writer": 52,
     "loss-supervisor": 54,
     "surge": 28,
+    "ha-roster": 68,
+    "eks-roster": 60,
 }
 
 
@@ -41,11 +45,13 @@ _CAPACITY = (
     "Six exact registrations, winning assignments and cold signed confirmations on three fresh receiver disks",
     _subtest("Both powered-off workers left two independently recoverable signed outputs"),
 )
+# The paired and shared bursts lose the same worker before their paths diverge.
+_K3S_BURST = (
+    _subtest("Terminate the exact fenced Pod while its original build is still running"),
+    _subtest("Recover the original request only after the late Pod demonstrably terminates"),
+    _subtest("Verify Garage S3 access controls and cold recover-cache with read-only receiver credentials"),
+)
 _MARKERS = {
-    "builder-cache": (
-        _subtest("The wrapper withholds success when the local publisher is unavailable"),
-        _subtest("The existing closure can be published again after recovery"),
-    ),
     "grouped-patroni": (
         _subtest("Crash the writer, preserve the commit and accept a new write through the same proxies"),
         _subtest("Former writer rejoins in recovery and replays the later commit"),
@@ -76,6 +82,7 @@ _MARKERS = {
         *_CAPACITY,
     ),
     "eks-fleet-k3s": (
+        *_K3S_BURST,
         _subtest(
             "Verify killed eval-a -> eval-b automatic assignment-1 rescue, cold worker realization, and S3 recover-cache"
         ),
@@ -108,6 +115,31 @@ for _fault in ("controller", "producer", "worker", "writer"):
         _subtest(f"New request and independent recovery while {_fault} remains absent"),
     )
 
+_WRITER_LOSS = _MARKERS["loss-writer"]
+_MARKERS["loss-writer"] = (*_WRITER_LOSS, "Paired Patroni: registration survived promotion; replay and cold signed recovery")
+_SHARED_WRITER = "writer promoted during build; both lanes on journal_a, exact replay and cold signed recovery"
+_MARKERS["systemd-fleet-patroni-shared"] = (
+    *_WRITER_LOSS,
+    "Shared Patroni: " + _SHARED_WRITER,
+)
+_MARKERS["eks-fleet-k3s-shared"] = (
+    *_K3S_BURST,
+    "Shared K3s: claimed worker lost and replaced; both lanes on journal_a, exact replay and cold signed recovery",
+)
+
+_MARKERS["ha-roster"] = (
+    _subtest("Route both journal pools through all three controllers before writer loss"),
+    *_WRITER_LOSS,
+    _subtest("Verify nine application roles and both journal pools on the promoted writer"),
+    "Shared Patroni (full roster): " + _SHARED_WRITER,
+)
+_MARKERS["eks-roster"] = (
+    _subtest("Four pinned cold slots and a claimed demo A build"),
+    _subtest("Evacuate kube2 and replace both coordinators on kube1 before B"),
+    _subtest("Run fresh demo B on the other builder pool while kube2 stays cordoned"),
+    _subtest("Drain all four slots, recover both signed outputs and replay on kube1"),
+)
+
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # Live builds have a Nix derivation prefix; retained logs do not.
 _PREFIX = re.compile(r"^(?:\S+>\s+)?(?:\[[0-9.]+s\]\s+)?")
@@ -124,6 +156,8 @@ def guest_seconds(name: str, log: str) -> float:
     """Require exactly one complete run of this guest; return the driver's elapsed seconds."""
     if name not in _MARKERS:
         raise ValueError(f"unknown guest: {name}")
+    if 'BLOCKER' in log:
+        raise ValueError(f"{name}: BLOCKER in guest log")
     expected = iter((_START, *_MARKERS[name], _FINISH, _DURATION, _CLEANUP))
     wanted = next(expected)
     seconds = 0.0
@@ -132,7 +166,7 @@ def guest_seconds(name: str, log: str) -> float:
         if line.startswith("(finished: "):
             timed = _TIMED.fullmatch(line)
             if not timed:
-                if line.startswith((_FINISH, _CLEANUP)):
+                if line.startswith((_FINISH, _CLEANUP, "(finished: subtest:")):
                     raise ValueError(f"{name}: malformed completion marker: {line!r}")
                 continue
             line = timed[1]
@@ -146,6 +180,10 @@ def guest_seconds(name: str, log: str) -> float:
             line = _DURATION
         elif line.startswith("HAProxy 2 -> 3:"):
             line = re.sub(r"; surge run [0-9]+$", "", line)
+        # The paired writer and shared drills emit some of the same events.
+        # A corrupt routing summary must not turn a shared run into a paired pass.
+        if line.startswith(("Shared Patroni", "Shared K3s", "Paired Patroni")) and line not in _EVENTS:
+            raise ValueError(f"{name}: unexpected guest summary: {line!r}")
         # Compare all known events, not a subsequence: reject mixed cases and partial retries.
         if line in _EVENTS:
             if line != wanted:
@@ -156,22 +194,24 @@ def guest_seconds(name: str, log: str) -> float:
     return seconds
 
 
-ROOTS = {"examples/nixos-ha": 9, "examples/managed-ec2": 10,
-         "examples/eks-fleet": 19, "modules/terraform/nixos-ec2": 13}
+ROOTS = ("examples/nixos-ha", "examples/managed-ec2", "examples/eks-fleet",
+         "examples/eks-fleet/dns", "modules/terraform/nixos-ec2")
 
 
-def check_plans(log: str) -> None:
-    """Each success belongs to exactly one named root, not just a total."""
+def check_plans(log: str, work: Path) -> None:
+    """Match each success to the test declarations in that root of the Git archive."""
     clean = _ANSI.sub("", log)
     _, *parts = re.split(r"^=== (.+) ===$", clean, flags=re.MULTILINE)
     if parts[::2] != [*ROOTS, "tflint"]:
         raise ValueError("missing, repeated or reordered plan root or lint phase")
-    for name, count in ROOTS.items():
-        section = parts[parts.index(name) + 1]
-        summaries = re.findall(r"Success! [0-9]+ passed, [0-9]+ failed\.", section)
-        if summaries != [f"Success! {count} passed, 0 failed."] or section.count("The configuration is valid.") != 1:
+    for name, section in zip(ROOTS, parts[1:-1:2], strict=True):
+        count = sum(len(re.findall(r'^[ \t]*run\s+"[^"\n]+"\s*\{', p.read_text(), re.MULTILINE))
+                    for p in (work / name).glob("*.tftest.hcl"))
+        summaries = re.findall(r"^(?:Success|Failure)! [0-9]+ passed,.*$", section, re.MULTILINE)
+        if (not count or summaries != [f"Success! {count} passed, 0 failed."]
+                or section.count("The configuration is valid.") != 1):
             raise ValueError(f"expected validation and {count} mock passes on {name}")
         if name in ("examples/nixos-ha", "examples/managed-ec2"):
-            guard = f"{name.split('/')[1]}: both grouped inventories, negative binding checks and fixed installer guard passed"
-            if section.count(guard) != 1:
+            guard = f"{Path(name).name}: grouped inventory, trust guards and layout refusals passed"
+            if section.splitlines().count(guard) != 1:
                 raise ValueError(f"missing or duplicate installer checks on {name}")

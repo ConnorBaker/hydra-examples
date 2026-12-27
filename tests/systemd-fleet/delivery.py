@@ -2,11 +2,11 @@
 
 import json
 import os
+import re
 import sys
 from sys import monitoring
 
 import grouped
-import trigger
 
 
 def observed_batch(handler, records, deliver):
@@ -46,16 +46,30 @@ def observed_batch(handler, records, deliver):
 
 
 def deliver(path, records):
-    os.environ['TRIGGER_URL'] = 'http://localhost:8080' + path
+    # The direct gateway drills pass unqualified fixture IDs. Keep this
+    # adapter out of the Lambda archive; production only takes v2 envelopes.
+    route = re.fullmatch(r'/api/v1/jobsets/demo/([ab])/trigger', path)
+
+    def dispatch(record):
+        msg = grouped.decode(record['body'])
+        token = msg.get('triggerId') if isinstance(msg, dict) else None
+        if not route or not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', token):
+            raise ValueError('Invalid fixture trigger')
+        return grouped.submit('http://localhost:8080/api/v1/jobsets/demo', route[1], msg)
+
     if not isinstance(records, list):
-        return trigger.deliver(records, os.environ['TRIGGER_URL'])
-    response, outcomes = observed_batch(trigger.handler, records, trigger.deliver)
+        return dispatch(records)
+
+    def guest_handler(event, _context):
+        return grouped.batch(event['Records'], dispatch)
+
+    response, outcomes = observed_batch(guest_handler, records, dispatch)
     return {'response': response, 'outcomes': outcomes}
 
 
 def grouped_delivery(wire, records):
     os.environ.update(JOBSETS='http://peer:8082/api/v1/jobsets/demo', FLEET_HISTORY=wire)
-    response, outcomes = observed_batch(grouped.handler, records, trigger.deliver)
+    response, outcomes = observed_batch(grouped.handler, records, grouped.deliver)
     receipts = {mid: value for mid, kind, value in outcomes if kind == 'receipt'}
     return {'batch': response, 'receipts': receipts}
 

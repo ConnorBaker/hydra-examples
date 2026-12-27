@@ -1,4 +1,7 @@
-{ pkgs, source }:
+{
+  pkgs,
+  source,
+}:
 let
   inherit (pkgs) lib;
   # EC2 queries embed a quoted Nix string inside a shell argument.
@@ -8,7 +11,7 @@ let
     fleetSource = source;
   };
   staticOperator = import ../modules/ec2/static-operator.nix { inherit pkgs; };
-  renderer = import ./eks-renderer.nix { inherit (pkgs) lib; };
+  inherit (import ./eks-renderer.nix { inherit lib; }) renderer;
   # Only include the operator client, not diagnostic SQL and test injectors.
   smoke = pkgs.runCommand "hydra-eks-smoke" { } ''
     mkdir "$out"
@@ -21,6 +24,7 @@ let
     root = ../examples/eks-fleet;
     fileset = lib.fileset.unions [
       ../examples/eks-fleet/bootstrap-login.sh
+      ../examples/eks-fleet/dns/observe.sh
       ../examples/eks-fleet/control-capacity.json
       ../examples/eks-fleet/control-install.py
       ../examples/eks-fleet/control-scaling.nix
@@ -39,7 +43,6 @@ let
       awscli2
       coreutils
       curl
-      diffutils
       gawk
       jq
       kubectl
@@ -47,7 +50,6 @@ let
       nix
       openssl
       opentofu
-      skopeo
       python3
     ];
     passthru = { inherit eksFiles; };
@@ -71,20 +73,14 @@ let
   deployEc2 = pkgs.writeShellApplication {
     name = "hydra-deploy-ec2";
     runtimeInputs = with pkgs; [
-      awscli2
+      python3
       coreutils
-      curl
-      gnutar
       jq
       nix
-      openssh
-      openssl
-      opentofu
-      postgresql
-      ssm-session-manager-plugin
     ];
     text = ''
       readonly NIX_FLAKE=${flakeLiteral}
+      readonly EC2_CLI=${lib.escapeShellArg "${../modules/ec2/cli.py}"}
       readonly FLEET_OPERATOR=${lib.escapeShellArg (lib.getExe fleetOperator)}
       readonly STATIC_OPERATOR=${lib.escapeShellArg (lib.getExe staticOperator)}
     ''
@@ -95,15 +91,18 @@ let
     name = "hydra-test-terraform";
     runtimeInputs = with pkgs; [
       coreutils
+      gnugrep
       haproxy
       jq
       nix
       opentofu
+      python3
       tflint
     ];
     text = ''
       readonly NIX_FLAKE=${flakeLiteral}
-      readonly EC2_PLAN=${lib.escapeShellArg "${source}/tests/ec2/plan.nix"}
+      readonly EC2_TESTS=${lib.escapeShellArg "${source}/tests/ec2"}
+      readonly EC2_PYTHON=${lib.escapeShellArg "${source}/modules/ec2:${source}/modules/hydra:${source}/examples/ec2-receiver"}
       readonly DEPLOY_EC2=${lib.escapeShellArg (lib.getExe deployEc2)}
     ''
     + builtins.readFile ../scripts/test-terraform.sh;

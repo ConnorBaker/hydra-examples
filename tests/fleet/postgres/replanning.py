@@ -6,6 +6,7 @@ from urllib.request import Request, urlopen
 
 from settlement import _BUILDS
 
+from .entry import inspect_assignment
 from .fleet import Fleet
 from .placement import held
 from .runtime import free_port, run, wait_for
@@ -15,15 +16,13 @@ def unused_fallback(fleet: Fleet, burst: dict, before):
     lab = fleet.lab
     # 5. Spot no-show -> retire unused & replan onto On-Demand at assignment 1!
     def assignment(lane):
-        inspect = run(['bash', lab.paths["inspect"], lane, burst[lane].trigger_id],
-                      env=os.environ | {'PGSERVICEFILE': lab.service_file})
-        record = json.loads(inspect)
+        record = json.loads(inspect_assignment(fleet, lab.paths["inspect"], lab.paths["replan"], lane, burst[lane].trigger_id))
         assert record['invocation'] == str(burst[lane].run_id) and record['state'] == 'pending'
         return record
 
     def preflight(snapshot, fallback, denial=None):
         grant = next(g for g in snapshot['assignments'] if g['held'])
-        command = [sys.executable, lab.paths["replan"], 'inspect', 'unused', snapshot['lane'], snapshot['trigger'],
+        command = [sys.executable, lab.paths["replan"], 'inspect', 'unused', snapshot['jobset'], snapshot['trigger'],
                    grant['claimant'], grant['operation'], "", fallback]
         result = subprocess.run(command, input=json.dumps(snapshot), capture_output=True, text=True, timeout=10)
         if denial:
@@ -126,12 +125,8 @@ def claimed_fallback(fleet: Fleet, spot_cfg, spot_tid):
     assert claimed_grant() == live_claim
     assert run([fleet.scheduler, 'replan-unused-managed-warm-group', str(spot_cfg), spot_tid, '19']).strip() == 'claimed'
     after_unused = claimed_grant()
-    if lab.options.old_stream:
-        assert after_unused == [*live_claim[:8], 'retired-claimed', *live_claim[9:]], after_unused[:11]
-        print('H11 legacy control: same unflagged command fenced the earlier claim', flush=True)
-    else:
-        assert after_unused == live_claim, after_unused[:11]
-        print('H11: replan-unused returned claimed, kept exact launch, charge and identity, no quiet evidence.', flush=True)
+    assert after_unused == live_claim, after_unused[:11]
+    print('H11: replan-unused returned claimed, kept exact launch, charge and identity, no quiet evidence.', flush=True)
     assert run([fleet.scheduler, "replan-lost-managed-warm-group", str(spot_cfg), spot_tid, "19", "pod-uid-lost-19"]).strip() == "retired-claimed"
 
 

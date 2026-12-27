@@ -1,6 +1,5 @@
 """Run one offline acceptance phase from a clean checkout; stop at the first non-pass."""
 import argparse
-import importlib.util
 import json
 import os
 import subprocess
@@ -10,19 +9,16 @@ from functools import partial
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PROBES_DIR = HERE.parent / 'upstream-recovery'
-sys.path[:0] = [str(HERE), str(HERE.parent / 'baseline'), str(PROBES_DIR)]
+sys.path[:0] = [str(HERE), str(HERE.parent / 'baseline')]
 import compare
-import diagnose
 import matrix
-from cases import PROBES, check_admission, check_probe, check_strict
-from evidence import PRIVATE_GUESTS, PUBLIC_GUESTS, guest_seconds
+from cases import PROBES
+from evidence import INVENTORY_GUESTS, PRIVATE_GUESTS
 from local import Deferred, build, capacity, evaluate, output, revision, scheduled, step
 
-del sys.path[:3]
+del sys.path[:2]
 
-CANDIDATES = {key: rev for rev in (diagnose.ACTIVATION, diagnose.STAGED) for key in (rev, rev[:9])}
-GUESTS = PUBLIC_GUESTS | PRIVATE_GUESTS
+GUESTS = INVENTORY_GUESTS | PRIVATE_GUESTS
 
 
 def select(available, names):
@@ -31,37 +27,13 @@ def select(available, names):
     return names or list(available)
 
 
-def fixture(repo, upstream, name):
+def fixture(name, pin, known):
     capacity(GUESTS.get(name, 0))
-    return evaluate('--file', str(HERE / 'fixture.nix'), PROBE_NAME=name,
-                    PROBE_OPTIONS=json.dumps(PROBES.get(name)), HYDRA_REV=upstream,
-                    HYDRA_REF=f'git+{repo.as_uri()}?rev={upstream}')
-
-
-def packaged(directory, name, target):
-    result = build(directory, target, GUESTS.get(name, 0), log=name in GUESTS or name in PROBES)
-    if name in GUESTS:
-        result['guest_seconds'] = guest_seconds(name, (directory / 'test.log').read_text(errors='replace'))
-    elif name in PROBES:
-        check_probe(name, (directory / 'test.log').read_text())
-    return result
-
-
-def standalone(directory, name, repo, upstream, tools):
-    args = [sys.executable, '-IB', PROBES_DIR / (('diagnose' if name == 'strict' else name) + '.py'), repo]
-    if name == 'strict':
-        args.extend(['all', '--strict'])
-    if name != 'replan':
-        args.extend(['--revision', upstream])
-    log = directory / 'test.log'
-    with log.open('w') as stream:
-        subprocess.run(args, stdout=stream, stderr=subprocess.STDOUT, check=True)
-    text = log.read_text()
-    if name == 'strict':
-        check_strict(upstream, str(tools), text)
-    else:
-        check_admission(name, upstream, tools, text)
-    return {'status': 'executed'}
+    target = evaluate('--file', str(HERE / 'fixture.nix'), PROBE_NAME=name,
+                      PROBE_OPTIONS=json.dumps(PROBES.get(name)), HYDRA_PIN=json.dumps(pin))
+    if name in PRIVATE_GUESTS:
+        matrix.distinct_targets([*known, target])
+    return target
 
 
 def cli_contract(directory, programs):
@@ -75,67 +47,53 @@ def run(args):
     head = revision()
     compare.check_plan()
     os.environ['EXAMPLES_REF'] = f'git+{Path.cwd().as_uri()}?rev={head}'
-    upstream = CANDIDATES[args.candidate]
+    pin = compare.locked_pin()
     root = args.state / head
     group = args.phase
-    identity = {'examples': head, 'phase': group}
+    identity = {'examples': head, 'hydra': pin, 'phase': group}
     destination = root / group
-    inventory = {}
-    if group in ('inventory', 'public', 'guests'):
-        step(root / 'inventory', {'examples': head, 'phase': 'inventory'}, matrix.capture)
-        if group == 'inventory':
-            return
-        current = json.loads((root / 'inventory/current.json').read_text())
-        inventory = current['checks'] | current['packages']
-    if group in ('candidate', 'admission'):
-        destination /= upstream
-        identity['hydra'] = upstream
-        if output('git', '-C', args.hydra, 'rev-parse', upstream + '^{commit}') != upstream:
-            raise ValueError('missing exact published Hydra object')
+    step(root / 'inventory', dict(identity, phase='inventory'), partial(matrix.capture, pin=pin))
+    current = json.loads((root / 'inventory/current.json').read_text())
+    inventory = matrix.inventory(current, matrix.read_scenarios(), pin)
+    if group == 'inventory':
+        return
     names = {
-        'candidate': ['strict', *PROBES],
-        'admission': ['takeover', 'activation_setup', 'fenced'] + (['replan'] if upstream == diagnose.STAGED else []),
         'cli': sorted(matrix.APPS - {'test-terraform'}), 'plans': ['test-terraform'],
-        'guests': list(GUESTS), 'public': sorted(inventory.keys() - PUBLIC_GUESTS.keys()),
+        'guests': list(GUESTS), 'builds': sorted(inventory.keys() - INVENTORY_GUESTS.keys()),
+        'probes': list(PROBES),
     }[group]
     programs = {}
-    selected = select(names, args.names)
-    if group == 'admission' and {'fenced', 'replan'}.intersection(selected) and not importlib.util.find_spec('psycopg2'):
-        raise ValueError('select a Python interpreter with psycopg2 for fenced and replan')
-    for name in selected:
+    known = list(inventory.values())
+    for name in select(names, args.names):
         job = dict(identity, name=name)
-        if name == 'surge':
-            job['hydra'] = diagnose.GROUP_BUDGET
+        gib = GUESTS.get(name, 0)
         if group in ('cli', 'plans'):
             capacity()
-            program, target = matrix.app_target(name)
+            program, target = matrix.app_target(name, current['apps'][matrix.HOST][name])
             programs[name] = program
             job.update(program=program, target=target)
             if group == 'plans':
                 job.update(mirror=str(args.mirror), providers=matrix.providers(args.mirror))
             action = partial(matrix.application, program=program, target=target,
                              mirror=args.mirror, providers=job.get('providers'))
-        elif name == 'strict' or group == 'admission':
-            capacity()
-            tools = diagnose.library(args.hydra, upstream)
-            job['library'] = {'out': str(tools.parent), 'drv': output('nix-store', '-q', '--deriver', tools.parent)}
-            action = partial(standalone, name=name, repo=args.hydra, upstream=upstream, tools=tools)
         else:
-            target = inventory.get(name) or fixture(args.hydra, job.get('hydra', ''), name)
+            if group == 'probes' or name in PRIVATE_GUESTS:
+                target = fixture(name, pin, known)
+                known.append(target)
+            else:
+                target = inventory[name]
             job['target'] = target
-            action = partial(packaged, name=name, target=target)
-        step(destination / name, job, action, GUESTS.get(name, 0))
+            action = partial(build, target=target, gib=gib, log=True)
+        step(destination / name, job, action, gib)
     if group == 'cli':
         step(destination / 'dispatch', dict(identity, programs=programs), partial(cli_contract, programs=programs))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=['inventory', 'public', 'cli', 'plans', 'guests', 'candidate', 'admission'])
+    parser.add_argument('phase', choices=['inventory', 'builds', 'cli', 'plans', 'guests', 'probes'])
     parser.add_argument('names', nargs='*', help='optional exact case names; omit for the entire phase')
     parser.add_argument('--state', type=Path, required=True, help='private evidence directory outside the checkout')
-    parser.add_argument('--hydra', type=Path, default=Path('../hydra'), help='trusted local Hydra clone')
-    parser.add_argument('--candidate', choices=CANDIDATES, default=diagnose.STAGED[:9])
     parser.add_argument('--mirror', type=Path, help='approved offline provider mirror for plans')
     parser.add_argument('--lock', type=Path, help='shared schedule lock; defaults to the Git common directory')
     args = parser.parse_intermixed_args()
@@ -144,9 +102,8 @@ def main():
     if args.names and args.phase in ('inventory', 'cli', 'plans'):
         parser.error('this phase does not take individual case names')
     args.state = args.state.resolve()
-    args.hydra = args.hydra.resolve()
-    if args.state.is_relative_to(Path.cwd()) or args.state.is_relative_to(args.hydra):
-        parser.error('use a private state directory outside both repositories')
+    if args.state.is_relative_to(Path.cwd()):
+        parser.error('use a private state directory outside the checkout')
     if args.phase == 'plans' and (not args.mirror or not args.mirror.is_dir()):
         parser.error('plans requires --mirror DIRECTORY')
     if args.mirror:

@@ -1,83 +1,82 @@
 # shellcheck shell=bash
-# Packaged EC2 command, synthetic inputs only. All external I/O is stubbed.
+# Packaged EC2 command, synthetic inputs only. Do not run real Nix or AWS.
 set -euo pipefail
 export operator=$1
 mkdir 'path with spaces'
 cd 'path with spaces'
-mkdir -p examples/managed-ec2 'operator state'
+mkdir -p examples/{managed-ec2,nixos-ha} 'operator state'
 chmod 700 'operator state'
-touch examples/managed-ec2/main.tf
-state=.aws-local/managed-ec2
-invoke() { "$operator" managed-ec2 "$@"; }
-expect_error() {
-  local code=$1 status=0
-  shift
-  invoke "$@" >out 2>err || status=$?
-  [[ $status == "$code" && ! -s out ]] || { cat out err >&2; exit 1; }
-}
+touch examples/{managed-ec2,nixos-ha}/main.tf
+plan='plan with spaces.json'
+invoke() { "$operator" "$profile" "$1" "$plan" "${@:2}"; }
 
 nix() {
-  case $3 in
-    eval)
-      [[ $0 == "$operator" && $HYDRA_SETTINGS == "$PWD/plan with spaces.json" &&
-         ${!#} == *'.lib.mkStaticEc2 deployment).summary'* ]] || return 60
-      echo inventory >>calls
-      echo '{}' ;; # No hosts: the real operators must reject this via stdin.
-    build) echo /nix/store/fixture ;;
-    copy) echo copy >>calls ;;
-    *) return 61 ;;
-  esac
+  [[ $3 == eval && $0 == "$operator" && $HYDRA_SETTINGS == "$PWD/plan with spaces.json" &&
+     $HYDRA_DEPLOYMENT == "$expected_plan" && ${!#} == *'builtins.getEnv "HYDRA_DEPLOYMENT"'* &&
+     ${!#} != *HYDRA_SETTINGS* && ${!#} == *'.lib.mkStaticEc2 deployment).summary'* ]] || return 60
+  echo inventory >>calls
+  # Capture both installed wrappers from the deployer's readonly bindings.
+  printf '%s\n' "$FLEET_OPERATOR" "$STATIC_OPERATOR" >operators
+  printf '%s' "$mock_summary" # No hosts: the real operators must reject this via stdin.
+  return "${eval_status:-0}"
 }
-tofu() {
-  case $* in
-    '-chdir=examples/managed-ec2 output -json deployment')
-      echo '{"profile":"managed-ec2","writer":"db","region":"local","execution":"ip",
-        "nodes":{"execution":{"role":"execution","ip":"ip","instance_id":"vm"}}}' ;;
-    '-chdir=examples/managed-ec2 output -raw rds_admin_secret_arn') echo fixture ;;
-    *) return 62 ;;
-  esac
-}
-aws() { echo '{"password":"synthetic"}'; }
-psql() {
-  [[ $HYDRA_APP_PASSWORD == app && $(stat -c %a "$PGPASSFILE") == 600 ]] || return 63
-  echo "$PGPASSFILE" >passfile
-  return 71
-}
-ssh() {
-  [[ $3 == vm && $# == 4 ]] || return 64
-  case $4 in
-    *'tar --no-same-owner'*) tar -tf - >files; echo tar >>calls ;;
-    *'cache-key.'*)
-      [[ $(cat) == fixture ]] || return 65
-      echo key >>calls
-      if [[ $interrupt == yes ]]; then return 72; fi ;;
-    *switch-to-configuration*) echo switch >>calls ;;
-    *) return 66 ;;
-  esac
-}
-export -f nix tofu aws psql ssh
-export interrupt=no
+export -f nix
 
-echo '{"profile":"managed-ec2"}' >'plan with spaces.json'
-for branch in fleet static; do
+check_handoff() {
+  local rc=0 change changed expected="Expected a grouped $profile deployment."
   : >calls
-  expect_error 1 "$branch" 'plan with spaces.json' 'operator state' verify
+  invoke "$@" >out 2>err || rc=$?
   [[ $(<calls) == inventory ]]
-  grep -Fq 'operator failed (KeyError)' err
+  if [[ $1 == inventory ]]; then
+    [[ $rc == 0 && $(<out) == "$mock_summary" && ! -s err ]]
+  else
+    [[ $rc == 1 && ! -s out ]]
+    grep -Fq 'operator failed (KeyError)' err
+  fi
+
+  # A failed evaluator that emitted a JSON value is not an inventory.
+  # Do not start even the local operator or report its error instead.
+  : >calls
+  rc=0
+  eval_status=71 invoke "$@" >out 2>err || rc=$?
+  [[ $rc == 71 && ! -s out && ! -s err && $(<calls) == inventory ]]
+
+  if [[ $1 == static ]]; then
+    expected+=$'\nstatic requires exactly two evaluators; use fleet for pooled listeners.'
+  fi
+  # shellcheck disable=SC2016 # $other is a jq argument.
+  for change in 'empty' '., .' 'del(.profile)' '.profile = $other' 'del(.pools.evaluator.count)' \
+                '.receiver_ipv4 = "10.42.0.101"' '.receiver_ipv4 = null' \
+                '.pools.evaluator.count = 6' '.shared_evaluation |= not' '.execution = null'; do
+    changed=$(jq -c --arg other "$other" "$change" <<< "$mock_summary")
+    : >calls
+    rc=0
+    mock_summary=$changed invoke "$@" >out 2>err || rc=$?
+    [[ $rc == 1 && ! -s out && $(<calls) == inventory && $(<err) == "$expected" ]]
+  done
+}
+
+export mock_summary expected_plan
+for profile in managed-ec2 nixos-ha; do
+  if [[ $profile == managed-ec2 ]]; then
+    other=nixos-ha count=4 shared=false
+  else
+    other=managed-ec2 count=2 shared=true
+  fi
+  expected_plan=$(jq -n --arg p "$profile" --argjson n "$count" --argjson shared "$shared" '
+    {profile:$p, shared_evaluation:$shared, static_fleet:{control:{count:2},evaluator:{count:$n},worker:{count:2}}}')
+  printf '%s\n' "$expected_plan" >"$plan"
+  mock_summary=$(jq -c '{profile, pools:.static_fleet} +
+    (if .shared_evaluation then {shared_evaluation} else {} end)' "$plan")
+  check_handoff inventory
+  check_handoff fleet 'operator state' verify
+  if [[ $profile == nixos-ha ]]; then check_handoff static 'operator state' verify; fi
 done
-# A permissive parent umask must not make settings or a passfile public.
-umask 022
-invoke fetch
-[[ $(stat -c %a "$state") == 700 && $(stat -c %a "$state/deployment.json") == 600 ]]
-echo app >"$state/app-password"
-expect_error 71 rds-bootstrap
-[[ -s passfile && ! -e $(<passfile) ]]
-touch "$state/pgpass" "$state/ca.pem"
-echo fixture >"$state/cache-signing-key"
-: >calls
-interrupt=yes expect_error 72 install execution
-[[ $(<calls) == $'tar\nkey' && $(<files) == $'ca.pem\npgpass' ]]
-: >calls
-interrupt=no invoke install execution
-[[ $(<calls) == $'tar\nkey\ncopy\nswitch' ]]
-echo 'Refused incomplete inventories, cleaned failed bootstrap and withheld activation after interrupted stdin'
+while read -r app; do
+  "$app" --help >out 2>err
+  [[ ! -s err ]]
+  grep -Fq 'state' out
+  if grep -Fq '{ec2' out; then exit 1; fi
+done <operators
+[[ ! -e .aws-local && -z $(ls -A 'operator state') ]]
+echo 'Refused incomplete, ambiguous and mismatched inventories and failed evaluations'

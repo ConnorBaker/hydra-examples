@@ -1,12 +1,12 @@
-# Hydra examples
+# Hydra deployment recipes for AWS
 
-Choose how to run [Hydra](https://github.com/ConnorBaker/hydra/tree/vibe-coding/denotational-design) on AWS. The three OpenTofu roots use the same demo jobsets, `demo/a` and `demo/b`. Each evaluates Nix expressions, schedules builds across independent workers and publishes signed outputs to private S3. You can test the software locally without an AWS account.
+To try Hydra without AWS, start with [Hydra’s local example](https://github.com/ConnorBaker/hydra/tree/ce70b077bea732e5d4a6668d5edbeb52f2855bae/examples/local). These three recipes target **fresh** AWS installations. Each runs two jobsets, `demo/a` and `demo/b`, on separate evaluator and builder machines and publishes signed outputs to private S3.
 
-**Local integration evidence, not production certification.** The tests use real Hydra services, PostgreSQL, NixOS VMs and K3s. They do not establish hosted AWS behavior or recovery from the permanent loss of any arbitrary machine. Live provisioning and failure drills require separate approval and incur costs.
+> **Development checkout — do not deploy.** The recipes use one [locked](flake.lock), unmodified public Hydra revision (`ce70b077b`). Local checks are not release approval. Start with [local testing](docs/testing.md#start-locally); for an existing installation, see [support and compatibility](docs/support.md#if-you-already-operate-a-fleet).
 
-[Architecture](docs/architecture.md) · [Local testing](docs/testing.md) · [Plan](PLAN.md) · [Progress](WIP.md) · [Hydra maintainer handoff](docs/upstream.md)
+[Architecture](docs/architecture.md) · [Local testing](docs/testing.md) · [Maintainer map](docs/upstream.md)
 
-## Choose an example
+## Choose a recipe
 
 These are the supplied `example.tfvars` for **new** installations. Follow the linked README for your platform.
 
@@ -38,30 +38,23 @@ Both EC2 examples use an internal HTTPS load balancer and the same [EC2 installa
                               independent reader
 ```
 
-Both jobsets can use the same evaluator machines. Each still has its own registration history and four evaluation units on the deployment pin. Sharing listeners does **not** let one jobset borrow the other's unused units. A peer can serve committed reports but cannot resume an arbitrary interrupted computation. See [architecture and failure behavior](docs/architecture.md).
+Both jobsets can use the same evaluator machines. Each still has its own registration history and four evaluation units in the demo configuration. Sharing listeners does **not** let one jobset borrow the other's unused units. A peer can serve committed reports but cannot resume an arbitrary interrupted computation. See [architecture and failure behavior](docs/architecture.md).
 
-## Before installing or upgrading
+## From a plan to a verified installation
 
-- Use a fresh name, infrastructure state, databases, cache, routes and operator directory. Review costs and every replacement in the plan. Keep credentials, plans and backups private and outside the Nix store.
-- [Flake inputs](flake.nix) and [lock file](flake.lock) select Hydra `57fd6fd54` for new grouped `registration-v2` histories. Choose routing, journals and worker identities **before** setup. Don't resize a live roster or change layout in place.
-- Existing fixed EC2 `demo/hello` uses `d289fb774`, one execution host and `static_fleet = null`. Keep the original variables, endpoints and state. Its commands in the example READMEs are not grouped commands.
-- Retiring a grouped v1 installation? Use the [history upgrade procedure](docs/history-upgrade.md) **before activating the new group**. It does not import `demo/hello`. Ordinary worker stop/start is not an upgrade.
+For a compatible release, use the recipe guide above and its **fresh** `example.tfvars`. The defaults when variables are omitted need not match the example. Use a private backend, independent operator records, Nix with flakes and an x86_64 Linux builder for NixOS systems or EKS images. Review compute, database, storage, network and recovery costs before approving resources. Live provisioning and failure drills require separate authorization.
+
+1. Review the plan and bind the inventory. Keep traffic and queue consumption fenced. Do not reuse infrastructure state or databases from another installation.
+2. Install one locked Hydra version. Preserve the original intent and receipts at each stage. Stop after an uncertain write and reconcile before proceeding.
+3. Submit both jobsets. Verify the exact trigger on replay, selected derivation, delivery and release. Recover the signed outputs independently on a [cold EC2 receiver](examples/ec2-receiver/README.md) or through the [EKS recovery procedure](examples/eks-fleet/README.md#cold-recovery).
+4. Open traffic deliberately. For EKS private ingress, review the [separate DNS plan](examples/eks-fleet/dns/README.md). Before retirement fence new work, drain, audit, back up and review teardown.
 
 ## Local checks
 
-Start from the repository root with Nix flakes enabled. `nix develop` provides the development tools. The first command below uses mocked providers, not an AWS deployment. The full Linux check includes substantial VM tests; read the [test guide](docs/testing.md) for hardware, individual targets and separate load drills.
+From a clean checkout, run `python3 -B -m unittest discover -s tests/acceptance` for the synthetic runner tests. With flakes enabled, `nix develop` supplies the tools and `nix run .#test-terraform` checks mocked infrastructure plans. These checks do not deploy resources or run a Hydra workload.
 
-```sh
-nix run .#test-terraform
-```
+The only [flake packages](nix/packages.nix) are the EKS control and worker images. Use the [test runner](docs/testing.md#reproducible-acceptance) for offline inputs, integration scenarios and the larger Linux/KVM drills. Local results do not certify hosted behavior or recovery from arbitrary permanent loss.
 
-Only on a suitable x86_64 Linux builder with KVM and enough memory for the VM suites:
+## Where to make changes
 
-```sh
-nix flake check --max-jobs 1
-```
-
-## Work on the examples
-
-- [Shared jobset model](modules/hydra/) defines routing, accounting and installation checks. [NixOS roles](modules/nixos/), [EC2 operator](modules/ec2/), [EKS manifests](examples/eks-fleet/manifests.nix) and [OpenTofu modules](modules/terraform/) implement the profiles. [Shell entry points](scripts/) are packaged by [Nix](nix/apps.nix).
-- [Fleet tests](tests/fleet/) check request identity, release and artifact recovery. [Candidate controllers](modules/evaluator-surge/) are isolated from the installed services.
+[Hydra](https://github.com/ConnorBaker/hydra/tree/ce70b077bea732e5d4a6668d5edbeb52f2855bae) supplies the services, including the HiGHS placement planner. This repository supplies the [demo inputs](modules/hydra/demo.nix), [grouped configuration and roster](modules/hydra/grouped/), [systemd roles](modules/nixos/fleet.nix), [EC2 operations](modules/ec2/), [EKS manifests](examples/eks-fleet/manifests.nix) and [OpenTofu modules](modules/terraform/). [Nix](nix/apps.nix) packages the [operator commands](scripts/). See the [fleet tests](tests/fleet/) for replay, release and artifact recovery, and [support](docs/support.md) for prior revisions and the historical execution ledger.

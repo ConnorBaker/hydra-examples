@@ -42,12 +42,16 @@ class Fleet:
     def __init__(self, inputs: Inputs, machines: Machines):
         self.machines = machines
         self.capacity = inputs.flags['capacity']
+        self.full_roster = inputs.flags['full_roster']
         self.boundaries = inputs.flags['boundaries']
         self.lose_peer = inputs.flags['lose_peer']
         patroni = inputs.flags['patroni']
 
         data = inputs.data
         self.failure = data.get('failure')
+        if self.full_roster:
+            assert patroni and inputs.flags['shared_evaluation'] and not self.capacity
+            assert self.failure is None and not self.boundaries and not self.lose_peer
         self.endpoints = data['endpoints']
         self.slots = data['slots']
         self.ssm_ids = data['ssm_ids']
@@ -76,14 +80,20 @@ class Fleet:
         self.db_nodes = {name: nodes[name] for name in ('db1', 'db2', 'db3')} if patroni else {}
 
         self.lanes = ['a', 'b']
-        self.controls = (self.control, self.peer) + ((nodes['spare'],) if self.capacity else ())
+        pooled = self.capacity or self.full_roster
+        self.floor = (self.control, self.peer)
+        self.controls = self.floor + ((nodes['spare'],) if pooled else ())
+        # One provisioning host per journal; every listener serves its own
+        # physical journal even when both jobsets initially select journal_a.
         self.evaluators = {'a': self.evaluator1, 'b': self.evaluator2}
-        replicas = (nodes['evaluator3'], nodes['evaluator4']) if self.capacity else ()
+        self.listeners = list(self.evaluators.items())
+        if pooled:
+            self.listeners.extend([('a', nodes['evaluator3']), ('b', nodes['evaluator4'])])
         self.hosts = {vm.name: vm for vm in (self.worker1, self.worker2)}
         routes = self.endpoints['workers']
         self.worker_ports = {route['host']: route['port'] for route in routes.values()}
         self.workers = [(self.hosts[route['host']], self.slots[name]['claimant']) for name, route in routes.items()]
-        self.applications = (*self.controls, *self.evaluators.values(), *replicas, *self.hosts.values())
+        self.applications = (*self.controls, *(vm for _, vm in self.listeners), *self.hosts.values())
 
         # These roles change during the drill. Bound gateway and DBA calls
         # must follow the current host, even on previously created DemoRuns.

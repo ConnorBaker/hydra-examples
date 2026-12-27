@@ -79,8 +79,8 @@ resource "aws_iam_role_policy" "delivery" {
 data "archive_file" "delivery" {
   type = "zip"
   source {
-    content  = file("${path.module}/lambda/trigger.py")
-    filename = "trigger.py"
+    content  = file("${path.module}/../../modules/hydra/runner.py")
+    filename = "runner.py"
   }
   source {
     content  = file("${path.module}/grouped.py")
@@ -93,18 +93,16 @@ resource "aws_lambda_function" "delivery" {
   function_name    = "${var.name}-trigger"
   role             = aws_iam_role.delivery.arn
   runtime          = "python3.13"
-  handler          = var.static_fleet == null ? "trigger.handler" : "grouped.handler"
+  handler          = "grouped.handler"
   filename         = data.archive_file.delivery.output_path
   source_code_hash = data.archive_file.delivery.output_base64sha256
   timeout          = 30
 
   environment {
-    variables = var.static_fleet == null ? tomap({
-      TRIGGER_URL = "https://${module.https_ingress.hostname}/api/v1/jobsets/demo/hello/trigger"
-      }) : tomap({
+    variables = {
       JOBSETS       = "https://${module.https_ingress.hostname}/api/v1/jobsets/demo"
       FLEET_HISTORY = var.fleet_history == null ? "inactive" : var.fleet_history
-    })
+    }
   }
 
   vpc_config {
@@ -117,7 +115,7 @@ resource "aws_lambda_function" "delivery" {
 
 resource "aws_lambda_event_source_mapping" "triggers" {
   # A new grouped deployment must pass a canary before consuming any queue.
-  enabled                 = var.static_fleet == null || var.fleet_history != null
+  enabled                 = var.fleet_history != null
   event_source_arn        = aws_sqs_queue.triggers.arn
   function_name           = aws_lambda_function.delivery.arn
   batch_size              = local.trigger_queue.batchSize

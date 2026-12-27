@@ -1,0 +1,91 @@
+# Public inputs only. Render on the provisioner after successful fleet canary,
+# never by giving the receiver the installation directory or a worker profile.
+{ lib, mkStaticEc2 }:
+{
+  deployment,
+  completed,
+  keys,
+  instanceId,
+}:
+let
+  group = mkStaticEc2 deployment;
+  inherit (group) fleet;
+  inherit (completed) record;
+  inherit (record.bindings) cache writer;
+  # Paired and shared installations can have identical physical endpoints.
+  # Bind the receiver to the installed journal assignment as well.
+  routingMatches =
+    if deployment.shared_evaluation or false then
+      (record.evaluationRouting or null) == "shared-v1"
+    else
+      !(record ? evaluationRouting);
+  journals = builtins.listToAttrs (
+    lib.zipListsWith lib.nameValuePair fleet.journalSlots record.authorities
+  );
+  executionGroup = receipt: {
+    inherit (receipt.managedWarmQueue) wireHistory scope destination;
+  };
+  fingerprint = fleet.installationFingerprint {
+    receiptA = record.receipt_a;
+    receiptB = record.receipt_b;
+    inherit (record) authorities;
+  };
+  profiles = lib.genAttrs fleet.profiles (
+    lane:
+    let
+      receipt = record."receipt_${lane}";
+      inherit (receipt.managedWarmQueue) rule evaluator destination;
+      # Ask the installed fleet model for the targets the receiver will use.
+      # Only the provisioner's live verification can attest the histories.
+      expected = fleet.setup {
+        inherit lane;
+        authority = journals.${fleet.primaryJournal lane};
+        firstReceipt = if lane == "a" then null else record.receipt_a;
+      };
+    in
+    assert lib.assertMsg (
+      receipt.groupedManaged
+      && receipt.project == "demo"
+      && receipt.jobset == lane
+      && receipt.scalerElection
+      && !(receipt.reserveWhileCold or false)
+      && receipt.host == expected.host
+      && receipt.port == expected.port
+      && rule == expected.rule
+      && evaluator.registry == expected.source
+      && evaluator.ledger == expected.ledger
+      && evaluator.invocationRange == expected.invocationRange
+      && destination.registry == expected.managed
+      && destination.ledger == expected.managed
+    ) "Expected the installed grouped demo receipt for ${lane}";
+    fleet.recoveryConfig {
+      inherit receipt;
+      inherit (cache) region;
+      cacheBucket = cache.bucket;
+      trustedPublicKey = keys.artifact;
+      receiver = "ec2-canary-receiver";
+      directory = "/var/lib/hydra-ec2-receiver/${lane}";
+    }
+  );
+in
+assert lib.assertMsg (
+  builtins.match "i-[0-9a-f]{17}" instanceId != null
+  && lib.all (node: node.instance_id != instanceId) (builtins.attrValues deployment.nodes)
+) "Provide a separate EC2 receiver instance";
+assert lib.assertMsg (
+  record.bindings.keys == keys
+  && writer == deployment.writer
+  && cache == group.summary.cache
+  && record.bindings.endpoints == group.inventory.endpoints
+  && record.bindings.staging == group.inventory.staging
+  && routingMatches
+  && builtins.length record.authorities == builtins.length fleet.journalSlots
+  && lib.unique record.authorities == record.authorities
+  && lib.all (
+    id: builtins.isString id && builtins.match "hydra-journal-v1:[0-9a-f]{64}" id != null
+  ) record.authorities
+  && executionGroup record.receipt_a == executionGroup record.receipt_b
+  && record.safety_fingerprint == fingerprint
+) "Installation, public trust and deployment disagree";
+# Refuse a mismatched pair even if a caller selects just one profile.
+builtins.deepSeq profiles { inherit instanceId writer profiles; }

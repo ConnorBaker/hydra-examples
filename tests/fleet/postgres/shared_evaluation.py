@@ -1,20 +1,15 @@
-import json
-import socket
-import subprocess
 
 from runner import SELECTION, DemoRun
 from settlement import exact_evaluations, read_evidence
 
+from .evaluation import FOREIGN_JOURNAL, reject_foreign_successor
 from .evaluator_retirement import retire_evaluation, stop_evaluator_group
 from .fleet import Fleet, Installation, Services
-from .runtime import run, wait_for
+from .runtime import run, wait_for, wait_listener
 from .transfer_audit import check_transfer_audit
 
 # Fresh shared-v1 only. The two jobsets still own separate invocation ranges
 # and ledgers. Only the physical journal depends on the attempt number.
-_OTHER_JOURNAL = 'hydra-journal-v1:' + 'f' * 64
-
-
 def check_shared_installation(install: Installation):
     lab = install.lab
     from copy import deepcopy
@@ -22,8 +17,8 @@ def check_shared_installation(install: Installation):
     assert install.record['authorities'] == install.authorities
     args = dict(receiptA=install.receipt_a, receiptB=install.receipt_b, authorities=install.authorities)
     assert lab.nix_cfg('installationFingerprint', args) == install.record['safety_fingerprint']
-    assert _OTHER_JOURNAL not in install.authorities
-    changed = args | {'authorities': [install.authorities[0], _OTHER_JOURNAL]}
+    assert FOREIGN_JOURNAL not in install.authorities
+    changed = args | {'authorities': [install.authorities[0], FOREIGN_JOURNAL]}
     assert lab.nix_cfg('installationFingerprint', changed) != install.record['safety_fingerprint']
     assert lab.nix_cfg('installation', dict(install.desired, saved=install.record, live=install.initial_state)) == install.record
     install.refuse('No legacy adoption into shared evaluation', adoptLegacy=True)
@@ -101,19 +96,7 @@ def shared_delivery(fleet: Fleet, services: Services, request):
         [grant] = ledger['ledger']
         assert grant[:7] == [job.run_id, 0, 'pending', 3, 3, 0, True] and not ledger['successors']
 
-    # A valid but different recovery identity cannot resume either installed
-    # roster. Check the cursors too: a failed visit must not skip a trigger.
-    for lane in 'ab':
-        cursor = 'SELECT revision,marker FROM hydra_resource_reserved.trigger_cursor'
-        prior = lab.read_rows('ledger_' + lane, cursor)
-        changed = json.loads(fleet.cfg_files[f'reconcile-{lane}.json'].read_text())
-        changed['managedSuccessor']['authority'] = _OTHER_JOURNAL
-        path = lab.work / f'changed-{lane}.json'
-        path.write_text(json.dumps(changed))
-        reply = subprocess.run([fleet.reconciler, '--visit-roster', str(path)], text=True, capture_output=True, timeout=12)
-        assert reply.returncode == 1 and not reply.stdout and 'missing or malformed cursor' in reply.stderr, reply
-        assert prior and lab.read_rows('ledger_' + lane, cursor) == prior
-    assert read_evidence(lab.read_rows) == before
+    reject_foreign_successor(fleet, before)
 
     # One supervised process group, one termination observation, two grants.
     pid = stop_evaluator_group(fleet, services.eval_a, 'a')
@@ -156,16 +139,7 @@ def shared_delivery(fleet: Fleet, services: Services, request):
     assert read_evidence(lab.read_rows) == settled
 
     returning = lab.spawn(services.eval_a.args, env=lab.evaluator_env)
-
-    def listening():
-        assert returning.poll() is None
-        try:
-            with socket.create_connection(('127.0.0.1', install.eval_ports[0]), timeout=1):
-                return True
-        except ConnectionRefusedError:
-            return False
-
-    wait_for(listening, 'primary did not return')
+    wait_listener(returning, install.eval_ports[0], 'primary did not return')
     together(visit)
     assert read_evidence(lab.read_rows) == settled
     fresh = start('ordinary', 2)

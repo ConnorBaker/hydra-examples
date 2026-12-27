@@ -6,18 +6,13 @@ args@{
   migration ? "installed",
   parallelJournal ? null,
   historicalReads ? false,
-  history ? null,
   outage ? false,
   checkpointBarrier ? null,
   entryProbe ? false,
   fallbackProbe ? false,
-  profile ? null,
   shutdownProbe ? false,
   chargedStop ? false,
   accountingProbe ? false,
-  upgradeTo ? null,
-  oldStream ? false,
-  nextVisit ? null,
   reverse ? null,
   clientProbe ? false,
   smoke ? null,
@@ -25,7 +20,7 @@ args@{
   sharedEvaluation ? false,
   listenerDrain ? false,
   gatewayLookup ? false,
-  # Explicitly isolated from deployments and the fixed-pin checks.
+  # Explicitly isolated from deployments and ordinary recovery checks.
   budgetTrial ? null,
   budgetProbe ? { },
 }:
@@ -40,10 +35,9 @@ assert
     && sharedEvaluation
     && !listenerDrain
     && !gatewayLookup
-    && history == null
   );
-assert !listenerDrain || (sharedEvaluation && history == null);
-assert !gatewayLookup || (sharedEvaluation && history == null && !listenerDrain);
+assert !listenerDrain || sharedEvaluation;
+assert !gatewayLookup || (sharedEvaluation && !listenerDrain);
 # Exercise only a fresh shared installation, never reinterpret a paired fixture.
 assert
   !sharedEvaluation
@@ -56,56 +50,31 @@ assert
       "gatewayLookup"
       "budgetTrial"
       "budgetProbe"
-      "history"
       "tls"
     ] == { };
 let
   inherit (pkgs) lib;
   system = pkgs.stdenv.hostPlatform.system;
-  legacyDisposition = oldStream && parallelJournal != null;
-  syntheticResult = history != null || outage;
-  pgPort = if history != null && !oldStream then 55442 else 55441;
-  build =
-    if history != null && !oldStream then
-      name: _: text:
-      pkgs.writeShellScript name ("set -eo pipefail\n" + text)
-    else
-      pkgs.runCommand;
+  pgPort = 55441;
+  reserveProbe = expansionProbe && migration == "installed";
   packages = hydra.packages.${system};
-  loadPools = (lib.importJSON ../../../examples/eks-fleet/load.tfvars.json).builder_pools;
-  poolSlots =
-    count:
-    lib.mapAttrs (
-      _: p:
-      p
-      // {
-        worker_slots = count;
-        max_nodes = count;
-      }
-    ) loadPools;
-  timing = import ../scheduler-timing.nix { inherit pkgs hydra; };
-  # Keep packaged trials independent of optional source instrumentation.
-  timed = profile != null && (profile.native or 0) == 0;
-
+  inherit (import ../builder-pools.nix { inherit lib; }) loadPools freshPools;
   builderPools =
-    if profile != null && profile.slots == 1 then
-      { inherit (poolSlots 1) steady; }
-    else if profile != null then
-      poolSlots (builtins.div profile.slots 2)
-    else if expansionProbe then
-      poolSlots 2
+    if expansionProbe then
+      freshPools
     else if load then
       loadPools
     else
       null;
   fleet = import ../../../examples/eks-fleet/config.nix {
-    inherit lib builderPools sharedEvaluation;
+    inherit
+      lib
+      builderPools
+      sharedEvaluation
+      ;
   };
   lean = packages.hydra-lean-runtime.interpreterFor [
     "services/managed-warm-worker-postgres/HydraManagedWarmWorkerPostgresMain.lean"
-  ];
-  upgradeLean = upgradeTo.hydra-lean-runtime.interpreterFor [
-    "services/evaluation-reconciler-postgres/HydraEvaluationReconcilerPostgresMain.lean"
   ];
   postgres = pkgs.postgresql;
   timeout = "${pkgs.coreutils}/bin/timeout";
@@ -121,8 +90,8 @@ let
           # under timeout, including these child processes.
           while [ ! -f "$arg.release" ]; do ${pkgs.coreutils}/bin/sleep 0.05; done
           printf '{"attrPath":["ci","job"],"drvPath":"/nix/store/11111111111111111111111111111111-fleet-%s.drv","outputs":{"out":${
-            if !syntheticResult then "null" else ''"/nix/store/11111111111111111111111111111111-fleet-%s"''
-          }}}\n' "$(<"$arg")"${lib.optionalString syntheticResult " \"$(<\"$arg\")\""}
+            if outage then ''"/nix/store/11111111111111111111111111111111-fleet-%s"'' else "null"
+          }}}\n' "$(<"$arg")"${lib.optionalString outage " \"$(<\"$arg\")\""}
           while [ ! -f "$arg.done" ]; do ${pkgs.coreutils}/bin/sleep 0.05; done
           exit 0
           ;;
@@ -147,14 +116,6 @@ let
   '';
 
   specialPassword = "p\\w'test!123";
-  # The fixed EC2 roles still serve the old jobset. Exercise their actual
-  # public service template, including target_session_attrs, and separate
-  # private passfile on the same verified TLS endpoint as the grouped roles.
-  fixedProfile = import (hydra + "/examples/managed-cloud") {
-    writer = "127.0.0.1";
-    executor = "10.42.0.20";
-  };
-  fixedService = pkgs.writeText "fixed-service.conf" fixedProfile.serviceFile;
   samplePgConf = pkgs.writeText "fleet-test-pg-service.conf" (
     fleet.pgServiceConf {
       writer = "127.0.0.1";
@@ -171,88 +132,86 @@ let
     "repeat"
     "headroom"
   ];
-  renderer = import ../../../nix/eks-renderer.nix { inherit lib; };
-  # Isolate pressure from roster length. Change only fresh B's CPU budget,
-  # including the independent installation validator. Never relax a check
-  # on a live four-unit installation, or modify a saved receipt to match.
-  headroom = pkgs.runCommand "hydra-one-extra-evaluation-unit" { } ''
-    cp -R ${builtins.dirOf renderer}/../.. "$out"
-    chmod -R u+w "$out"
-    cd "$out/modules/hydra"
-    mv demo.nix original.nix
-    cat >demo.nix <<'EOF'
-    let original = import ./original.nix;
-    in original // {
-      lanes = original.lanes // {
-        b = original.lanes.b // { evaluationLimits = [ { name = "cpu"; maximum = 5; } ]; };
-      };
-    }
-    EOF
-  '';
-  # Controlled comparison only. The real four-slot renderer adds a new
-  # resource per new claimant. Keep the eight-slot renderer unmodified.
-  zeroLimits = migration == "zero" || migration == "revisit-zero";
-  reserveNames = pkgs.runCommand "hydra-reserve-future-slot-names" { } ''
-    cp -R ${builtins.dirOf renderer}/../.. "$out"
-    chmod -R u+w "$out"
-    cd "$out/modules/hydra"
-    mv topology.nix normal.nix
-    cat >topology.nix <<'EOF'
-    args:
-    let current = import ./normal.nix args;
-    in current // {
-      realizationLimits = builtins.sort (a: b: a.name < b.name) (current.realizationLimits ++ map
-        (name: { inherit name; maximum = ${if zeroLimits then "0" else "1"}; })
-        [ "worker-burst-3" "worker-burst-4" "worker-steady-3" "worker-steady-4" ]);
-    }
-    EOF
-  '';
-  # Only the old-release fixtures can construct an old stream. The
-  # production validator never accepts either version interchangeably.
-  oldRenderer = pkgs.runCommand "hydra-registration-v1-fixture" { } ''
-    cp -R ${builtins.dirOf renderer}/../.. "$out"
-    chmod -R u+w "$out"
-    substituteInPlace "$out/modules/hydra/installation.nix" \
-      --replace-fail 'stream = "registration-v2";' 'stream = "registration-v1";'
-  '';
+  inherit (import ../../../nix/eks-renderer.nix { inherit lib; }) source;
+  # Vary fresh installation inputs, never the renderer, Hydra or a receipt.
   budgetExperiment = budgetTrial != null;
-  budget = import ../../upstream-recovery/budget-options.nix budgetProbe;
-  hostMode = budgetTrial == "hosts";
-  renderWith = render renderer;
-  evalConfig = render (
-    if budgetExperiment then
-      import ../../upstream-recovery/budget-renderer.nix {
-        inherit pkgs renderer hostMode;
-        inherit (budget) pooled;
-      }
-    else if oldStream then
-      "${oldRenderer}/examples/eks-fleet/manifests.nix"
-    else
-      renderer
-  ) builderPools;
+  budget = import ../../probes/budget-options.nix budgetProbe;
+  cpu = maximum: [
+    {
+      name = "cpu";
+      inherit maximum;
+    }
+  ];
+  demo = import ../../../modules/hydra/demo.nix;
+  base =
+    demo
+    // {
+      lanes = lib.mapAttrs (
+        lane: policy:
+        policy
+        // lib.optionalAttrs budgetExperiment { evaluationLimits = cpu 8; }
+        // lib.optionalAttrs (reverse == "headroom" && lane == "b") { evaluationLimits = cpu 5; }
+      ) demo.lanes;
+    }
+    // lib.optionalAttrs (budgetExperiment && budget.pooled) {
+      evaluationGroupBudget = {
+        pool = "evaluators";
+        resourceLimits = cpu 8;
+        maxPerLane = null;
+      };
+    };
+  evalConfig = render builderPools;
   render =
-    base: pools:
+    pools:
     let
-      config =
-        if reverse == "headroom" then
-          "${headroom}/examples/eks-fleet/config.nix"
-        else if expansionProbe && migration != "native" && pools == builderPools then
-          "${reserveNames}/examples/eks-fleet/config.nix"
-        else
-          "${builtins.dirOf base}/config.nix";
+      reserve = expansionProbe && migration != "native" && pools == builderPools;
+      spec =
+        base
+        // lib.optionalAttrs reserve {
+          reservedWorkerLimits =
+            map
+              (name: {
+                inherit name;
+                maximum =
+                  if
+                    builtins.elem migration [
+                      "zero"
+                      "revisit-zero"
+                    ]
+                  then
+                    0
+                  else
+                    1;
+              })
+              [
+                "worker-burst-3"
+                "worker-burst-4"
+                "worker-steady-3"
+                "worker-steady-4"
+              ];
+        };
+      # Serialize the fixed inputs together. Only service and routing addresses
+      # come from a particular PostgreSQL run; never splice them into Nix code.
+      settings = pkgs.writeText "fleet-settings.json" (
+        builtins.toJSON {
+          inherit sharedEvaluation;
+          deploymentSpec = spec;
+          builderPools = pools;
+          electedHosts = budgetTrial == "hosts";
+        }
+      );
     in
     pkgs.writeShellScript "eval-fleet-config" ''
       exec ${pkgs.nix}/bin/nix-instantiate --eval --strict --json \
         --argstr method "$1" --argstr input "$2" --expr '
           { method, input }:
-          let args = builtins.fromJSON (builtins.readFile input);
-              cfg = import ${config} {
+          let read = path: builtins.fromJSON (builtins.readFile path);
+              args = read input;
+              cfg = import ${source}/examples/eks-fleet/config.nix (read ${settings} // {
                 lib = import ${pkgs.path}/lib;
-                sharedEvaluation = ${lib.boolToString sharedEvaluation};
-                builderPools = builtins.fromJSON (builtins.readFile ${pkgs.writeText "pools.json" (builtins.toJSON pools)});
                 serviceFile = args.serviceFile or null;
                 routes = args.routes or { };
-              };
+              });
           in cfg.''${method} (removeAttrs args [ "routes" "serviceFile" ])'
     '';
 
@@ -282,7 +241,6 @@ let
               "fallback"
               "fleet"
               "historical"
-              "history"
               "installation_checks"
               "late_evaluator"
               "migration"
@@ -294,24 +252,20 @@ let
               "replanning"
               "reverse"
               "runtime"
-              "scheduler_profile"
               "settlement_controls"
               "shared_evaluation"
               "synthetic_worker"
               "takeover"
               "transfer_audit"
-              "transition"
-              "upgrade"
-              "v1_disposition"
             ]
         )
       );
     }
-    # Do not pull experimental probes into fixed-pin checks.
-    // lib.optionalAttrs budgetExperiment { "budget.py" = ../../upstream-recovery/budget.py; }
-    // lib.optionalAttrs listenerDrain { "drain.py" = ../../upstream-recovery/drain.py; }
-    // lib.optionalAttrs gatewayLookup { "gateways.py" = ../../upstream-recovery/gateways.py; }
-    // lib.optionalAttrs (history != null || legacyDisposition || expansionProbe) {
+    # Include each optional probe only in its own driver.
+    // lib.optionalAttrs budgetExperiment { "budget.py" = ../../probes/budget.py; }
+    // lib.optionalAttrs listenerDrain { "drain.py" = ../../probes/drain.py; }
+    // lib.optionalAttrs gatewayLookup { "gateways.py" = ../../probes/gateways.py; }
+    // lib.optionalAttrs reserveProbe {
       "static_operator.py" = ../../../modules/ec2/static_operator.py;
       "host_identity.py" = ../../../modules/ec2/host_identity.py;
     }
@@ -329,23 +283,20 @@ let
       inherit load outage;
       expansion = expansionProbe;
       historical_reads = historicalReads;
-      handover = history != null;
       entry = entryProbe;
       fallback = fallbackProbe;
       shutdown = shutdownProbe;
       charged_stop = chargedStop;
       accounting = accountingProbe;
-      upgrading = upgradeTo != null;
-      old_stream = oldStream;
       shared = sharedEvaluation;
       listener_drain = listenerDrain;
       gateway_lookup = gatewayLookup;
     };
     data = {
-      inherit migration reverse profile;
+      inherit migration reverse;
       parallel_journal = parallelJournal;
       checkpoint = checkpointBarrier;
-      budget = if budgetExperiment then budget // { hosts = hostMode; } else null;
+      budget = if budgetExperiment then budget // { hosts = budgetTrial == "hosts"; } else null;
       additions =
         if expansionProbe then lib.subtractLists (claimants builderPools) (claimants loadPools) else [ ];
     };
@@ -378,44 +329,18 @@ let
       replan = ../../../examples/eks-fleet/replan.py;
     }
     // lib.optionalAttrs (smoke != null) { smoke = "${smoke}/smoke.py"; }
-    // lib.optionalAttrs (oldStream && accountingProbe) { render_current = renderWith null; }
-    // lib.optionalAttrs (nextVisit != null) { next_visit = lib.getExe nextVisit; }
-    // lib.optionalAttrs (upgradeTo != null) {
-      upgrade_reconciler = lib.getExe upgradeTo.hydra-evaluation-reconciler-postgres;
-      upgrade_scheduler = lib.getExe upgradeTo.hydra-scheduler-postgres;
-      upgrade_lean = "${upgradeLean}/bin/hydra-lean";
-      install_retirement = ../InstallRetirement.lean;
-    }
-    // lib.optionalAttrs (entryProbe || history != null || legacyDisposition) {
+    // lib.optionalAttrs (outage || reserveProbe || entryProbe) { lean = "${lean}/bin/hydra-lean"; }
+    // lib.optionalAttrs outage { outage_worker = ../History.lean; }
+    // lib.optionalAttrs entryProbe {
       release_sql = ../../../modules/ec2/grant-release-audit.sql;
+      entry_probe = ../Entry.lean;
     }
-    // lib.optionalAttrs (history != null || legacyDisposition) {
-      history_sql = ../../../modules/history/grant-history.sql;
-      history_client =
-        if history != null then
-          lib.getExe history.client
-        else
-          lib.getExe (import ../../../modules/history { inherit pkgs; });
-    }
-    // lib.optionalAttrs (history != null && oldStream) { next_cluster = history.next; }
-    // lib.optionalAttrs (syntheticResult || expansionProbe || entryProbe) {
-      lean = "${lean}/bin/hydra-lean";
-    }
-    // lib.optionalAttrs syntheticResult { history_worker = ../History.lean; }
-    // lib.optionalAttrs entryProbe { entry_probe = ../Entry.lean; }
-    // lib.optionalAttrs expansionProbe {
-      expansion_probe = ../Expansion.lean;
-      render_load = renderWith loadPools;
-    }
-    // lib.optionalAttrs (shutdownProbe || chargedStop) { scheduler_stop = ../scheduler_stop.py; }
-    // lib.optionalAttrs timed {
-      timing_server = timing.server;
-      timing_client = timing.client;
-      timing_claim = timing.claim;
-    };
+    // lib.optionalAttrs reserveProbe { expansion_probe = ../Expansion.lean; }
+    // lib.optionalAttrs expansionProbe { render_load = render loadPools; }
+    // lib.optionalAttrs (shutdownProbe || chargedStop) { scheduler_stop = ../scheduler_stop.py; };
   };
 in
-build
+pkgs.runCommand
   (
     if budgetExperiment then
       "hydra-shared-budget-${budgetTrial}"
@@ -430,12 +355,8 @@ build
       "hydra-gateway-lookup"
     else if sharedEvaluation then
       "hydra-shared-evaluation"
-    else if history != null then
-      "hydra-history-upgrade"
     else if outage then
       "hydra-evaluator-outage"
-    else if profile != null then
-      "hydra-placements-${toString profile.slots}"
     else if reverse == "late" then
       "hydra-late-evaluator"
     else if entryProbe then
@@ -455,12 +376,7 @@ build
   ''
     # Postgres clients may crash during integration; don't retain core files.
     ulimit -c 0
-    ${
-      lib.optionalString (history != null && oldStream) ''
-        export HANDOVER_ROOT="$PWD/cutover"
-        mkdir -m 0700 "$HANDOVER_ROOT"
-      ''
-    }export TMPDIR="$PWD/pg-fleet-tmp"
+    export TMPDIR="$PWD/pg-fleet-tmp"
     mkdir -p "$TMPDIR/pgsock" "$TMPDIR/staging-store" "$TMPDIR/staging-cache" "$TMPDIR/home"
     export HOME="$TMPDIR/home"
 
@@ -530,36 +446,16 @@ build
               ${postgres}/bin/psql "$TMPDIR/pg.conf" > flag
             grep -qx ${if tls then "t" else "f"} flag
           done
-          ${lib.optionalString tls ''
-            # No inherited administrative connection settings and no inline
-            # password. Substitute only the sandbox port and file locations.
-            psql -v ON_ERROR_STOP=1 -Xc "CREATE ROLE hydra LOGIN PASSWORD 'fixed-test';"
-            createdb -O hydra hydra
-            sed -e "s|^port=5432$|port=$PGPORT|" \
-                -e "s|/run/hydra-cloud/pgpass|$TMPDIR/fixed.pgpass|" \
-                -e "s|/etc/hydra-cloud/rds-ca.pem|$PGDATA/server.crt|" \
-                ${fixedService} > fixed.conf
-            chmod 0444 fixed.conf
-            grep -Fxq "passfile=$TMPDIR/fixed.pgpass" fixed.conf
-            grep -Fxq 'sslmode=verify-full' fixed.conf
-            grep -Fxq 'target_session_attrs=read-write' fixed.conf
-            if grep -i '^password=' fixed.conf; then exit 1; fi
-            (umask 077; echo "127.0.0.1:$PGPORT:hydra:hydra:fixed-test" > "$TMPDIR/fixed.pgpass")
-            (
-              unset PGHOST PGPORT PGUSER PGDATABASE
-              fixed_client() {
-                ${timeout} --kill-after=5s 30s ${lean}/bin/hydra-lean --run ${../Client.lean} \
-                  ${postgres}/bin/psql "$PWD/fixed.conf" hydra_writer
-              }
-              fixed_client > flag
-              grep -qx t flag
-              mv "$TMPDIR/fixed.pgpass" "$TMPDIR/removed"
-              if fixed_client > flag 2>missing.log; then exit 1; fi
-              test ! -s flag
-              grep -qi 'connect' missing.log
-              echo 'Fixed hydra_writer: public template and private passfile over TLS; missing passfile refused'
-            )
-          ''}
+          # The grouped client must not fall back to a local administrative
+          # connection when its service lacks the required SCRAM password.
+          sed '/^password=/d' "$TMPDIR/pg.conf" > "$TMPDIR/without-password.conf"
+          chmod 0600 "$TMPDIR/without-password.conf"
+          if ${timeout} --kill-after=5s 30s ${lean}/bin/hydra-lean --run ${../Client.lean} \
+              ${postgres}/bin/psql "$TMPDIR/without-password.conf" > flag 2>missing.log; then
+            exit 1
+          fi
+          test ! -s flag
+          grep -qi 'connect' missing.log
         ''
       else
         ''
@@ -568,10 +464,8 @@ build
           ${lib.optionalString (parallelJournal != null) "export IETS_NIX_FALLBACK=never"}
           PYTHONPATH=${fixture.python}:${driver} \
           ${timeout} --kill-after=5s ${
-            if history != null || budgetExperiment then
+            if budgetExperiment then
               "360s"
-            else if profile != null then
-              "1540s"
             else if load || repeatLoss then
               "300s"
             else
@@ -579,5 +473,5 @@ build
           } ${pkgs.python3}/bin/python3 -BPs -m postgres ${inputs} "$TMPDIR/pg.conf" "$TMPDIR/work"
         ''
     }
-    ${lib.optionalString (oldStream || history == null) ''touch "$out"''}
+    touch "$out"
   ''

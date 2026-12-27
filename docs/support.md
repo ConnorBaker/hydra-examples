@@ -1,0 +1,31 @@
+# Support and compatibility
+
+**Development status:** not a deployment release. The [flake](../flake.nix) and [lock](../flake.lock) pin [public Hydra](https://github.com/ConnorBaker/hydra/tree/ce70b077bea732e5d4a6668d5edbeb52f2855bae) directly. Do not substitute a local override, patch or unpublished build. Before release, verify [acceptance evidence](testing.md) for the exact recipes commit and lock, including the guest drills. Live operations need separate approval.
+
+## What these recipes support
+
+The [three AWS recipes](../README.md#choose-a-recipe) target **new grouped `registration-v2` installations**. The independent EC2 receiver and EKS private DNS root are add-ons, not additional Hydra installations. Use the same locked Hydra services for hosts, images and tests. Never mix binaries from different trials or depend on a neighboring Hydra checkout.
+
+Start with distinct infrastructure and state, empty application databases, new journal identities, new storage and an empty operator directory. Set routing, worker slots, history bindings and access policy before installation. Record the exact release, lock, deployment inputs and external evidence privately. The examples are pre-release; changing the public interface does not grant permission to change persisted data.
+
+- **Restart or restore** preserves the original installation. Match the software, configuration, journal identities, receipts, signing policy, inventory and independent progress witnesses. Recheck pending work and power operations before allowing writes. A connection loss is not proof that a write failed.
+- **Changing routing, roster identity or registration history** is not a restart. Do not rebind a saved receipt to the new configuration or use a fresh setup to repair missing evidence. Stop on a mismatch. There is no automatic adoption, conversion or two-binary upgrade guarantee.
+- **Retirement** needs separate authorization. Stop submissions, retries and redrive, account for outstanding work, verify delivery, settlement and signed recovery, and preserve backups and witnesses before reviewing teardown. Follow the [EC2](ec2.md#retiring-a-grouped-deployment) or [EKS](../examples/eks-fleet/README.md) procedure for that installation. A fresh checkout must not be applied to an old infrastructure state.
+
+## If you already operate a fleet
+
+Use the exact release and operator records that created it. The [last two-input tree](https://github.com/ConnorBaker/hydra-examples/tree/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a) preserves the former procedures; it is not a replacement for your own version or records.
+
+| Existing system | What to preserve |
+| --- | --- |
+| Fixed EC2 `demo/hello` | Its original execution host, variables, tools, credentials and state. See the archived [HA](https://github.com/ConnorBaker/hydra-examples/blob/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a/examples/nixos-ha/README.md) and [managed](https://github.com/ConnorBaker/hydra-examples/blob/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a/examples/managed-ec2/README.md) instructions. An absent or null grouped layout is not a request to create a new fleet. |
+| Grouped `registration-v1` | The old clients, histories and retry routing. See the [archived drain, archive and handover procedure](https://github.com/ConnorBaker/hydra-examples/blob/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a/docs/history-upgrade.md). Do not match by numeric run ID or replay a prior intent into a fresh installation. This procedure never imported fixed EC2. |
+| Existing paired or shared `registration-v2` | Keep the original ordered physical authorities, routes, policy, databases and fleet. The sample's shared listener setting does not migrate paired histories. |
+
+The [plan](../PLAN.md) and [progress ledger](https://github.com/ConnorBaker/hydra-examples/blob/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a/WIP.md) record the earlier scope and evidence, not current invocations or a release sign-off. Use that archived ledger for its links to retired files; the local copy is frozen. This decision retires development-version comparisons, fixed installation targets and scheduler source instrumentation from active recipes. It does not convert deferred or failing historical checks into passes. In particular, a retained strict H14 comparison receipt that checked only the candidate library on reuse is insufficient evidence for **both** binaries. This does not establish that the original run failed.
+
+## Before adding an interface
+
+Hydra owns protocol decisions, service commands and native regression tests. The recipes own the [grouped configuration, roster and systemd roles](architecture.md#what-the-platforms-share), AWS topology, operator steps and independent platform evidence. Check the recipe’s [read-only observations](../modules/hydra/observe.sh) against the exact schema at each pin change. Use existing Hydra commands and ecosystem tools first. For a new controller, renderer, private schema dependency or compatibility path, record the existing alternative, the missing behavior, its owner, a counterexample and when to remove it. See the [maintainer map](upstream.md).
+
+Do not extract private Lean source, edit it in a derivation or add another project revision for comparison. Test the packaged application at the recipe boundary. Keep independent failure tests: a mocked plan does not run Hydra, a successful retry does not establish the outcome of an earlier writer, and a published output does not prove release of charges.

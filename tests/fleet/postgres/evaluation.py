@@ -1,3 +1,4 @@
+import json
 import socket
 import subprocess
 
@@ -5,6 +6,33 @@ from settlement import read_evidence
 
 from .fleet import Fleet
 from .runtime import wait_for
+
+FOREIGN_JOURNAL = 'hydra-journal-v1:' + 'f' * 64
+
+
+def reject_foreign_successor(fleet: Fleet, before):
+    # A valid but different recovery identity cannot reopen either installed
+    # roster. A refused visit must not advance either cursor or change a hold.
+    lab = fleet.lab
+    assert FOREIGN_JOURNAL not in fleet.install.authorities
+
+    def cursors():
+        sql = """SELECT json_build_array(
+            (SELECT row_to_json(t) FROM hydra_resource_reserved.trigger_cursor t),
+            (SELECT row_to_json(h) FROM hydra_resource_reserved.held_cursor h))"""
+        both = [json.loads(lab.read_rows('ledger_' + lane, sql)) for lane in 'ab']
+        assert all(c and 'revision' in c and 'marker' in c for pair in both for c in pair)
+        return both
+
+    prior = cursors()
+    for lane in 'ab':
+        changed = json.loads(fleet.cfg_files[f'reconcile-{lane}.json'].read_text())
+        changed['managedSuccessor']['authority'] = FOREIGN_JOURNAL
+        path = lab.work / f'changed-{lane}.json'
+        path.write_text(json.dumps(changed))
+        reply = subprocess.run([fleet.reconciler, '--visit-roster', str(path)], text=True, capture_output=True, timeout=12)
+        assert reply.returncode == 1 and not reply.stdout and 'missing or malformed cursor' in reply.stderr, reply
+        assert cursors() == prior and read_evidence(lab.read_rows) == before
 
 
 # Use the same PostgreSQL observation after both

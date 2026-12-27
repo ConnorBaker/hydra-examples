@@ -37,6 +37,101 @@ def before_reconciliation(fleet: Fleet, burst: dict):
     assert balances == [dict(unfinished=0, held=0, unpaired=0)] * 3, balances
 
 
+def inspect_command(fleet: Fleet, lane, trigger):
+    return [fleet.scheduler, 'inspect-assignment-managed-warm-group',
+            str(fleet.cfg_files[f'lane-{lane}-schedule.json']), trigger]
+
+
+def inspect_assignment(fleet: Fleet, lookup, replan, lane, trigger):
+    # Exercise the deployed reader and compare its unprojected result with
+    # the independent scheduler on this valid fixture. No fallback on failure.
+    snapshot = run(['bash', lookup, lane, trigger], env=os.environ | {'PGSERVICEFILE': fleet.lab.service_file})
+    native = json.loads(run(inspect_command(fleet, lane, trigger)))
+    assert json.loads(snapshot) == native
+    diagnostic = subprocess.run([sys.executable, replan, 'inspect', 'inspect', lane, trigger, '', '', '', ''],
+                                input=snapshot, text=True, capture_output=True, timeout=10, check=True)
+    assert native.pop('project') == 'demo' and native.pop('jobset') == lane
+    assert json.loads(diagnostic.stdout) == native | {'lane': lane}
+    return snapshot
+
+
+def refuse_inspections(fleet: Fleet, lookup, lane):
+    lab = fleet.lab
+    other = 'b' if lane == 'a' else 'a'
+    trigger = f'burst-{lane}'
+
+    def refused(command, **kwargs):
+        failure = subprocess.run(command, capture_output=True, text=True, timeout=15, **kwargs)
+        assert failure.returncode and not failure.stdout, failure
+        return failure.stderr
+
+    for wrong in ([other, trigger], [lane, "no such ' trigger"]):
+        error = refused(['bash', lookup, *wrong], env=os.environ | {'PGSERVICEFILE': lab.service_file})
+        assert 'Expected one registered trigger' in error, error
+        refused(inspect_command(fleet, *wrong))
+
+    # The single-selection operator must refuse ambiguity even when a
+    # scoped lookup or an already-selected generation still looks valid.
+    reader = ['bash', lookup, lane, trigger]
+    env = os.environ | {'PGSERVICEFILE': lab.service_file}
+    snapshot = run(reader, env=env)
+    row = json.loads(snapshot)
+    request, invocation = int(row['request']), int(row['invocation'])
+
+    def inconsistent(db, change, restore, reason):
+        assert lab.read_rows(db, change + ' RETURNING 1').strip() == '1'
+        try:
+            assert reason in refused(reader, env=env)
+        finally:
+            assert lab.read_rows(db, restore + ' RETURNING 1').strip() == '1'
+        assert run(reader, env=env) == snapshot
+
+    runs = 'hydra_jobset_run_registry.runs'
+    source = 'source_' + lane
+    wrong_scope = "convert_to('[\"demo\",\"other\"]','UTF8')"
+    inconsistent(source, f"UPDATE {runs} SET scope={wrong_scope} WHERE invocation={invocation}",
+                 f"UPDATE {runs} SET scope=convert_to('[\"demo\",\"{lane}\"]','UTF8') WHERE invocation={invocation}",
+                 'Expected one registered trigger')
+    inconsistent(source, f"INSERT INTO {runs} (invocation,scope,trigger_id,submission,binding,allocated) "
+                 f"SELECT invocation+1,{wrong_scope},trigger_id,submission,binding,allocated "
+                 f"FROM {runs} WHERE invocation={invocation}",
+                 f"DELETE FROM {runs} WHERE invocation={invocation + 1}", 'Expected one registered trigger')
+    bindings = 'hydra_realization_registration.bindings'
+    inconsistent('managed', f"INSERT INTO {bindings} (request_id,invocation,attempt,name,selection,ordinal,evidence) "
+                 f"SELECT request_id+2,invocation,attempt+1,name,selection,ordinal,evidence "
+                 f"FROM {bindings} WHERE request_id={request}",
+                 f"DELETE FROM {bindings} WHERE request_id={request + 2}", 'Expected one bound realization')
+    requests = 'hydra_resource_reserved.recoverable_requests'
+    inconsistent('managed', f"INSERT INTO {requests} (request_id,generation,state) VALUES ({request},1,'pending')",
+                 f"DELETE FROM {requests} WHERE request_id={request} AND generation=1", 'Expected one bound realization')
+
+    # The scheduler isolates its connections from PGOPTIONS. Change the
+    # *configured* services instead and verify a positive control first.
+    original = fleet.cfg_files[f'lane-{lane}-schedule.json']
+    profile = lab.work / 'inspect.pg'
+    profile.touch(mode=0o600)
+    cfg = lab.work / 'inspect.json'
+    cfg.write_text(original.read_text().replace(lab.service_file, str(profile)))
+    command = [fleet.scheduler, 'inspect-assignment-managed-warm-group', str(cfg), trigger]
+    services = Path(lab.service_file).read_text()
+    profile.write_text(services)
+    assert run(command) == run(inspect_command(fleet, lane, trigger))
+    for db in (f'source_{lane}', f'ledger_{lane}', 'managed'):
+        header = f'[{db}]\n'
+        assert services.count(header) == 1
+        profile.write_text(services.replace(header, header + 'options=-c default_transaction_read_only=on\n'))
+        assert run([lab.psql, '-XqAtw', '-d', 'service=' + db, '-c', 'SHOW default_transaction_read_only'],
+                   env=os.environ | {'PGSERVICEFILE': str(profile)}).strip() == 'on'
+        # A read-only observer on the primary remains eligible.
+        assert run(command) == run(inspect_command(fleet, lane, trigger))
+    for db, crossed in ((f'source_{lane}', f'source_{other}'), (f'ledger_{lane}', f'ledger_{other}'),
+                        ('managed', f'ledger_{lane}')):
+        profile.write_text(services.replace(f'dbname={db}\n', f'dbname={crossed}\n'))
+        refused(command)
+    profile.unlink()
+    refused(command, env=os.environ | {'PGSERVICEFILE': lab.service_file})
+
+
 def pre_entry(fleet: Fleet, burst: dict, probe, lookup, replan):
     install = fleet.install
     lab = fleet.lab
@@ -91,20 +186,13 @@ def pre_entry(fleet: Fleet, burst: dict, probe, lookup, replan):
     assert before == grants()
     lane = {1: 'a', 1001: 'b'}[children[before[20][0]]]
     def observe_claim():
-        # Run the very same inspection as kubectl exec, but compare the
-        # result to an independently queried, exact PostgreSQL row.
         tid = f'burst-{lane}'
-        env = os.environ | {'PGSERVICEFILE': lab.service_file}
-        snapshot = run(['bash', lookup, lane, tid], env=env)
-        native = json.loads(run([fleet.scheduler, 'inspect-assignment-managed-warm-group',
-                                 str(fleet.cfg_files[f'lane-{lane}-schedule.json']), tid]))
-        assert native.pop('project') == 'demo' and native.pop('jobset') == lane
-        assert native | {'lane': lane} == json.loads(snapshot), native
+        snapshot = inspect_assignment(fleet, lookup, replan, lane, tid)
         g = before[20]
         actor = bytes.fromhex(g[9]).decode() if g[9] else None
         quiet = bytes.fromhex(g[10]).decode() if g[10] else None
         assert json.loads(snapshot) == dict(
-            lane=lane, trigger=tid, invocation=str(children[g[0]]), request=str(g[0]), generation='0',
+            project='demo', jobset=lane, trigger=tid, invocation=str(children[g[0]]), request=str(g[0]), generation='0',
             state='pending', winning=str(g[3]), occupied=['19', '20'] if g[6] else ['19'],
             assignments=[dict(assignment=0, operation=str(g[4]),
                 claimant='20', held=g[6], launch=g[8], actor=actor, quiet=quiet)]), snapshot
@@ -116,10 +204,7 @@ def pre_entry(fleet: Fleet, burst: dict, probe, lookup, replan):
             assert (not proc.returncode and proc.stdout.strip() == '1') if valid else (
                 proc.returncode and not proc.stdout), proc
 
-    for wrong in (['b' if lane == 'a' else 'a', f'burst-{lane}'], [lane, "no such ' trigger"]):
-        missing = subprocess.run(['bash', lookup, *wrong], env=os.environ | {'PGSERVICEFILE': lab.service_file},
-                                 capture_output=True, text=True, timeout=10)
-        assert missing.returncode and not missing.stdout and 'Expected one registered trigger' in missing.stderr, missing
+    refuse_inspections(fleet, lookup, lane)
     observe_claim()
     tagged = lab.work / 'contender.pg'
     tagged.write_text(Path(lab.service_file).read_text().replace('[managed]\n', '[managed]\napplication_name=contender\n'))
@@ -140,6 +225,23 @@ def pre_entry(fleet: Fleet, burst: dict, probe, lookup, replan):
         backend = wait_for(check, 'missing lock wait', seconds=15)
         assert backend.isdecimal()
         return int(backend)
+
+    # The operator connection itself must time out on a blocked read. A
+    # timeout on kubectl or a probe of a different session cannot prove it.
+    gate = start([lab.psql, '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-d', 'managed', '-c',
+                  "BEGIN; SET application_name='block-read'; LOCK TABLE hydra_resource_reserved.launches "
+                  "IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(60); ROLLBACK"])
+    pid = blocked(gate, "SELECT pid FROM pg_stat_activity WHERE application_name='block-read' AND wait_event='PgSleep'")
+    reader = lab.spawn(['bash', lookup, lane, f'burst-{lane}'], env=os.environ | {'PGSERVICEFILE': lab.service_file},
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    blocked(reader, f"""SELECT pid FROM pg_locks WHERE NOT granted AND mode='AccessShareLock'
+        AND relation='hydra_resource_reserved.launches'::regclass AND {pid}=ANY(pg_blocking_pids(pid))""")
+    out, err = reader.communicate(timeout=15)
+    assert reader.returncode and not out, (out, err)
+    assert rows(f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid={pid} AND wait_event='PgSleep'") == 't'
+    assert gate.wait(timeout=5) != 0
+    assert before == grants()
+    print('H11: read-only services checked; ambiguous registrations, generations, crossed registry, missing profile and blocked read refused', flush=True)
 
     # SHARE queues INSERT but not independent readback. No changes to Hydra
     # tables or functions. An overlap at pool reopen is not a simultaneous
@@ -337,11 +439,7 @@ def pre_entry(fleet: Fleet, burst: dict, probe, lookup, replan):
     # operator decision can use that exact retirement, not an invented
     # join, disappearance, a different UID or a second loss assertion.
     def after_loss():
-        snapshot = run(['bash', lookup, other, tid19], env=os.environ | {'PGSERVICEFILE': lab.service_file})
-        native = json.loads(run([fleet.scheduler, 'inspect-assignment-managed-warm-group', cfg19, tid19]))
-        assert native.pop('project') == 'demo' and native.pop('jobset') == other
-        assert native | {'lane': other} == json.loads(snapshot)
-        return snapshot
+        return inspect_assignment(fleet, lookup, replan, other, tid19)
 
     def can_move(snapshot, actor):
         proc = subprocess.run([sys.executable, replan, 'inspect', 'quiesced', other, tid19, '19', '81', actor, '20'],

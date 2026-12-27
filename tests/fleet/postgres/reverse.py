@@ -1,5 +1,4 @@
 import json
-import socket
 import subprocess
 
 from runner import DemoRun
@@ -8,7 +7,7 @@ from settlement import exact_evaluations, read_evidence
 from .evaluation import require_fresh_evaluation
 from .evaluator_retirement import retire_evaluation, terminate_evaluator
 from .fleet import Fleet, Services
-from .runtime import Lab, run, wait_for
+from .runtime import Lab, run, wait_for, wait_listener
 
 
 # B's original delivered grant and replacement both remain charged unless
@@ -145,15 +144,7 @@ def reverse_succession(fleet: Fleet, services: Services, legacy, request):
     returning = lab.spawn([lab.paths['evaluator'], '--serve-postgres', str(install.eval_cfg_paths[1]),
                                   f'127.0.0.1:{install.eval_ports[1]}'], env=lab.evaluator_env)
     (lab.work / 'b.nix').write_text('attached-next')
-    def listening():
-        assert returning.poll() is None
-        try:
-            with socket.create_connection(('127.0.0.1', install.eval_ports[1]), timeout=1):
-                return True
-        except ConnectionRefusedError:
-            return False
-
-    wait_for(listening, 'B did not restart')
+    wait_listener(returning, install.eval_ports[1], 'B did not restart')
     strict = lab.options.reverse in ('strict', 'repair-only')
     interleaved = lab.options.reverse in ('interleaved', 'auto-repair', 'auto-settle')
     finish = None

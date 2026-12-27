@@ -38,21 +38,26 @@ def writer_tunnel(fleet: Fleet, via):
         fleet.admin.wait_for_open_port(5432, timeout=timedelta(seconds=25))
 
 
-def check_proxy(fleet: Fleet, vm, command, leader):
-    query = "SELECT host(inet_server_addr()), pg_is_in_recovery(), ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()"
+def check_proxy(fleet: Fleet, vm, command, leader, *, identity=None):
+    query = 'host(inet_server_addr()), pg_is_in_recovery(), ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()'
     expected = fleet.db_addresses[leader.name] + '|f|t'
-    vm.wait_until_succeeds(f"{command} -c {shlex.quote(query)} | grep -Fx {shlex.quote(expected)}", timeout=timedelta(seconds=60))
+    if identity:
+        query = 'current_database(),current_user,' + query
+        expected = '|'.join((*identity, expected))
+    sql = shlex.quote("SELECT " + query)
+    vm.wait_until_succeeds(f"{command} -c {sql} | grep -Fx {shlex.quote(expected)}", timeout=timedelta(seconds=60))
 
 
 def app_routes(fleet: Fleet, leader):
+    journals = {vm.name: 'journal_' + lane for lane, vm in fleet.listeners}
     for vm in fleet.applications:
-        service = (
-            'journal_' + next(lane for lane in fleet.lanes if fleet.evaluators[lane] == vm)
-            if vm in fleet.evaluators.values()
-            else 'managed'
-        )
+        service = journals.get(vm.name, 'managed')
         cmd = f'PGSERVICEFILE={DIRECTORY}/pg.conf PGCONNECT_TIMEOUT=3 psql -XqAtw -d service={service}'
-        check_proxy(fleet, vm, cmd, leader)
+        if vm.name in journals:
+            login = 'hydra_eval_' + service.removeprefix('journal_')
+        else:
+            login = 'hydra_control' if vm in fleet.controls else 'hydra_worker'
+        check_proxy(fleet, vm, cmd, leader, identity=(service, login))
 
 
 def retained_reports(fleet: Fleet, node):
@@ -704,3 +709,88 @@ def pause_original(fleet: Fleet, vm, run, before):
         print('H8: late conflicting Iets seal after cold recovery; exact child, holds, winning builds and receiver unchanged')
 
     return resume
+
+
+def listener_probe(port):
+    # Hold eight independent cleartext HTTP/2 connections via the local
+    # frontend. Require a SETTINGS frame before inspecting HAProxy's live
+    # outgoing sockets. A single transient TCP health check cannot qualify.
+    script = rf'''
+set -o pipefail
+peers() {{
+    ss -4Hntp state established '( dport = :20060 or dport = :20061 )' |
+        awk '/"haproxy"/ {{print $3, $4}}'
+}}
+before=$(peers)
+for _ in {{1..8}}; do
+    exec {{fd}}<>/dev/tcp/127.0.0.1/{port}
+    printf 'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\000\000\000\004\000\000\000\000\000' >&$fd
+    od -An -v -tu1 -N9 <&$fd | awk 'NF == 9 && $4 == 4 {{ok=1}} END {{exit !ok}}'
+done
+peers | awk -v before="$before" 'BEGIN {{n=split(before,lines,"\n"); for (i=1;i<=n;i++) old[lines[i]]=1}}
+    !($0 in old) {{print $2}}'
+'''
+    return shlex.join(['timeout', '10', 'bash', '-euc', script])
+
+
+def routed(peers, expected):
+    # Only the eight new probe sockets may count. Repeat a noisy sample
+    # rather than using a prior session or a solitary TCP health check.
+    return (len(peers) == 8 and len(expected) == 2 and set(peers) == expected
+            and all(peers.count(p) >= 2 for p in expected))
+
+
+def check_routing(gateway, reconcilers, authorities):
+    primary, successor = authorities
+    assert primary and successor and primary != successor
+    queues = gateway['remote']['managedWarmQueues']
+    assert sorted(q['jobset'] for q in queues) == ['a', 'b']
+    for queue in queues:
+        lane = queue['jobset']
+        entry = queue['remote']
+        config = reconcilers[lane]
+        assert queue['project'] == config['project'] == 'demo' and config['jobset'] == lane
+        for source, route in ((entry, queue), (config, config)):
+            rule = source['managedWarmQueue']['rule']
+            assert (rule['profile'], rule['authority']) == ('lane-' + lane, primary)
+            peer = route['managedSuccessor']
+            assert (peer['host'], peer['port'], peer['authority']) == ('127.0.0.1', 20061, successor)
+        for route in (entry['evaluator'], config):
+            assert (route['host'], route['port']) == ('127.0.0.1', 20060)
+        assert entry['evaluator']['authority'] == primary
+
+
+def roster_routes(fleet: Fleet, authorities):
+    assert len(fleet.controls) == 3 and len(fleet.floor) == 2 and len(fleet.workers) == 2
+    assert len(fleet.listeners) == 4 and len({vm.name for vm in fleet.applications}) == 9
+    ports = {'a': 20060, 'b': 20061}
+    assert fleet.endpoints['evaluators'] == {k: dict(host='127.0.0.1', port=v) for k, v in ports.items()}
+    pools = {lane: set() for lane in ports}
+    for lane, vm in fleet.listeners:
+        vm.succeed('hydra-fleet-ready',
+                   f"systemctl show -p ExecStart --value hydra-evaluator | grep -F ' 0.0.0.0:{ports[lane]}'")
+        ip = vm.succeed("ip -4 -o addr show dev eth1 scope global | awk '{print $4}' | cut -d/ -f1").strip()
+        assert ip and not ip.startswith('127.') and len(ip.splitlines()) == 1
+        pools[lane].add(f'{ip}:{ports[lane]}')
+    for vm, _ in fleet.workers:
+        assert fleet.invocation(vm) == fleet.actors[vm.name]
+    for ctl in fleet.controls:
+        ctl.succeed('hydra-fleet-ready', 'systemctl is-active hydra-service-pool', 'systemctl is-active haproxy',
+                    "curl -fsS http://localhost:8082/api/v1/ready | jq -e .ready", 'test ! -e /etc/hydra-fleet/gate-interlock')
+        for unit in ('hydra-planner', 'hydra-reconcile-a', 'hydra-reconcile-b', 'hydra-scheduler'):
+            expected = 'exec' if ctl in fleet.floor else 'notify'
+            assert ctl.succeed(f'systemctl show --value -p Type {unit}').strip() == expected
+        def installed(name):
+            return json.loads(ctl.succeed(f'cat {DIRECTORY}/{name}.json'))
+
+        check_routing(installed('gateway'), {lane: installed('reconcile-' + lane) for lane in fleet.lanes}, authorities)
+        for lane, port in ports.items():
+            def connected(last):
+                status, output = ctl.execute(listener_probe(port))
+                if not status and routed(output.split(), pools[lane]):
+                    return True
+                if last:
+                    raise AssertionError((ctl.name, lane, status, output, pools[lane]))
+                return False
+
+            fleet.machines.retry(connected, timeout=timedelta(seconds=45))

@@ -4,15 +4,19 @@ import json
 import unittest
 from collections import deque
 from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from artifacts import RecoveryBook
 from fixture import Inputs, Machines
+from rescue import one_rescue_record
+from runner import DemoRun
 
 from .capacity import Capacity
-from .isolated import SingleLoss
-from .promotion import fail_over
+from .isolated import SingleLoss, promote_during_build, replay_controllers, run as run_isolated
+from .promotion import app_routes, check_routing, fail_over, routed, roster_routes
 from .recovery import recover
-from .setup import Fleet
+from .setup import BUSY, Fleet
 
 
 class Process:
@@ -54,7 +58,8 @@ class Guest:
         self.issue('fail ' + command)
 
     def execute(self, command):
-        return self.issue(command), ''
+        result = self.issue(command)
+        return result if isinstance(result, tuple) else (result, '')
 
     def crash(self):
         self.process.exited = self.exit_on_crash
@@ -66,11 +71,14 @@ class Guest:
 
 
 class DriverTests(unittest.TestCase):
-    def fleet(self, *, patroni=False, boundaries=False, capacity=False, lose_peer=False):
+    def fleet(self, *, patroni=False, boundaries=False, capacity=False, lose_peer=False, full_roster=False, failure=None, shared=True):
         flags = dict(patroni=patroni, boundaries=boundaries, capacity=capacity, lose_peer=lose_peer)
+        flags.update(full_roster=full_roster, shared_evaluation=shared)
         names = 'admin receiver infra control peer evaluator1 evaluator2 worker1 worker2'.split()
+        if capacity or full_roster:
+            names += ['spare', 'evaluator3', 'evaluator4']
         if capacity:
-            names += ['spare', 'standby', 'evaluator3', 'evaluator4']
+            names += ['standby']
         db = {f'db{i}': f'192.0.2.{i}' for i in range(1, 4)} if patroni else {}
         nodes = {name: Guest(name) for name in [*names, *db]}
         for guest in nodes.values():
@@ -78,6 +86,7 @@ class DriverTests(unittest.TestCase):
         machines = Machines(nodes=nodes, subtest=nullcontext, retry=self.fail)
         paths = dict(tls_ca='/ca.pem', iets='/iets', parallel_iets='/parallel')
         data = dict(
+            failure=failure,
             endpoints={'workers': {'a': dict(host='worker1', port=1), 'b': dict(host='worker2', port=2)}},
             slots={'a': dict(claimant='19'), 'b': dict(claimant='20')},
             queue=dict(batchSize=3, maxReceiveCount=5),
@@ -148,9 +157,8 @@ class DriverTests(unittest.TestCase):
         trial.binding = {'wireHistory': 'a' * 64}
         standby = trial.standby
         for lane, rid, replay in [('a', 3, False), ('a', 3, True), ('b', 1003, False)]:
-            fleet.control.expect(f'/{lane}/trigger', dict(runId=rid, durable=True, accepted=True, replayed=replay))
-            fleet.control.expect(f'/{lane}/runs', dict(project='demo', name=lane, runs=[dict(id=rid, epoch='9')]))
-        from runner import DemoRun
+            fleet.control.expect(f'/{lane}/trigger', dict(epoch="29", runId=rid, durable=True, accepted=True, replayed=replay))
+            fleet.control.expect(f'/{lane}/trigger/lookup', dict(epoch="29", runId=rid, durable=True, accepted=True, replayed=True))
         trial.before = DemoRun(trial.ingress, 'a', 'original', force=True)
         with self.assertRaises(AssertionError):
             trial.fresh_after_takeover()
@@ -166,11 +174,12 @@ class DriverTests(unittest.TestCase):
             trial.window.check()
 
     def test_topologies(self):
-        for options in ({}, {'lose_peer': True}, {'patroni': True}, {'patroni': True, 'boundaries': True}, {'capacity': True}):
+        for options in ({}, {'lose_peer': True}, {'patroni': True}, {'patroni': True, 'boundaries': True}, {'capacity': True},
+                        {'patroni': True, 'full_roster': True}):
             with self.subTest(options):
                 fleet = self.fleet(**options)
                 expected = ['control', 'peer', 'evaluator1', 'evaluator2']
-                if options.get('capacity'):
+                if options.get('capacity') or options.get('full_roster'):
                     expected = ['control', 'peer', 'spare', 'evaluator1', 'evaluator2', 'evaluator3', 'evaluator4']
                 self.assertEqual([vm.name for vm in fleet.applications], expected + ['worker1', 'worker2'])
                 self.assertEqual(len(fleet.db_nodes), 3 if options.get('patroni') else 0)
@@ -178,17 +187,119 @@ class DriverTests(unittest.TestCase):
                 self.assertIs(fleet.active, fleet.control)
                 self.assertIs(fleet.storage.infra, fleet.infra)
 
+    def test_full_roster_only_for_shared_writer(self):
+        for override in (dict(shared=False), dict(capacity=True), dict(patroni=False), dict(boundaries=True),
+                         dict(lose_peer=True), dict(failure='writer')):
+            with self.subTest(override), self.assertRaises(AssertionError):
+                self.fleet(**(dict(full_roster=True, patroni=True) | override))
+
+    def test_full_roster_journal_provisioners_and_replica_routes(self):
+        fleet = self.fleet(full_roster=True, patroni=True)
+        self.assertNotIn('standby', fleet.machines.nodes)
+        self.assertEqual(fleet.floor, (fleet.control, fleet.peer))
+        self.assertEqual({lane: vm.name for lane, vm in fleet.evaluators.items()},
+                         {'a': 'evaluator1', 'b': 'evaluator2'})
+        for vm in fleet.applications:
+            expected = {'evaluator1': 'journal_a', 'evaluator3': 'journal_a',
+                        'evaluator2': 'journal_b', 'evaluator4': 'journal_b'}.get(vm.name, 'managed')
+            user = {'journal_a': 'eval_a', 'journal_b': 'eval_b'}.get(expected, 'worker' if vm.name in fleet.hosts else 'control')
+            vm.expect(f'{expected}|hydra_{user}|192.0.2.2|f|t')
+        app_routes(fleet, fleet.db_nodes['db2'])
+        original = fleet.db_nodes['db1']
+        cut = SingleLoss(fleet, original)
+        original.crash()
+        original.process = None
+        cut.check()
+        fleet.machines.nodes['evaluator4'].crash()
+        with self.assertRaises(AssertionError):
+            cut.check()
+
+    def test_pool_routing_rejects_missing_or_crossed_replicas_and_health_checks(self):
+        first, second, wrong = '192.0.2.1:20060', '192.0.2.3:20060', '192.0.2.2:20061'
+        expected = {first, second}
+        for bad in ([first] * 8, [first] * 7 + [second], [first, wrong] * 4, [first, second] * 4 + [wrong]):
+            self.assertFalse(routed(bad, expected))
+        self.assertFalse(routed([first] * 8, {first}))
+        self.assertFalse(routed([first] * 8 + [second] * 2, expected))
+        self.assertTrue(routed([first, second] * 4, expected))
+
+    @staticmethod
+    def routes():
+        queues, reconcilers = [], {}
+        for lane in 'ab':
+            primary = dict(host='127.0.0.1', port=20060)
+            route = dict(project='demo', jobset=lane, managedSuccessor=dict(host='127.0.0.1', port=20061, authority='B'))
+            queue = dict(rule=dict(profile='lane-' + lane, authority='A'))
+            queues.append(dict(route, remote=dict(evaluator=dict(primary, authority='A'), managedWarmQueue=queue)))
+            reconcilers[lane] = dict(route, **primary, managedWarmQueue=queue)
+        return dict(remote=dict(managedWarmQueues=queues)), reconcilers
+
+    def test_gateway_and_reconcilers_require_both_installed_authorities(self):
+        gateway, reconcilers = self.routes()
+        # Decouple the two projections so each mutation affects just one.
+        reconcilers = json.loads(json.dumps(reconcilers))
+        for entry in gateway['remote']['managedWarmQueues']:
+            config = reconcilers[entry['jobset']]
+            for source in (config['managedSuccessor'], entry['managedSuccessor'], entry['remote']['evaluator'],
+                           config['managedWarmQueue']['rule'], entry['remote']['managedWarmQueue']['rule']):
+                with patch.dict(source, authority='B' if source['authority'] == 'A' else 'A'), self.assertRaises(AssertionError):
+                    check_routing(gateway, reconcilers, ['A', 'B'])
+        with self.assertRaises(AssertionError):
+            check_routing(gateway, reconcilers, ['A', 'A'])
+
+    def test_full_roster_replays_through_all_three_controllers(self):
+        fleet = self.fleet(full_roster=True, patroni=True)
+        fleet.jobs = {'probe-a': 'a', 'probe-b': 'b'}
+        fleet.outputs = {'a': '/out-a', 'b': '/out-b'}
+        seen = []
+
+        def request(lane):
+            return SimpleNamespace(trigger_id='probe-' + lane, replay=lambda: seen.append((fleet.active.name, lane)),
+                                   wait=lambda timeout: fleet.outputs[lane])
+
+        requests = [request('a'), request('b')]
+        replay_controllers(fleet, requests)
+        self.assertEqual(seen, [(host, lane) for host in ['control', 'peer', 'spare'] for lane in 'ab'])
+        self.assertIs(fleet.active, fleet.control)
+        requests[1].wait = lambda timeout: '/wrong' if fleet.active == fleet.peer else '/out-b'
+        with self.assertRaises(AssertionError):
+            replay_controllers(fleet, requests)
+        self.assertIs(fleet.active, fleet.control)
+
+    def test_full_roster_checks_all_six_proxy_listeners_and_service_roles(self):
+        fleet = self.fleet(full_roster=True, patroni=True)
+        fleet.endpoints['evaluators'] = {k: dict(host='127.0.0.1', port=p) for k, p in [('a', 20060), ('b', 20061)]}
+        fleet.actors = {name: str(i) * 32 for i, name in enumerate(fleet.hosts)}
+        fleet.machines = Machines(nodes=fleet.machines.nodes, subtest=nullcontext,
+                                  retry=lambda fn, timeout: self.assertTrue(fn(True)))
+        for i, (lane, vm) in enumerate(fleet.listeners, 1):
+            port = 20060 if lane == 'a' else 20061
+            vm.expect(f'0.0.0.0:{port}').expect('ip -4', '192.0.2.' + str(i))
+        for vm, _ in fleet.workers:
+            vm.expect('port ').expect('InvocationID', fleet.actors[vm.name])
+        for vm in fleet.controls:
+            vm.expect('hydra-service-pool')
+            for unit in ('planner', 'reconcile-a', 'reconcile-b', 'scheduler'):
+                vm.expect('Type hydra-' + unit, 'notify' if vm.name == 'spare' else 'exec')
+            gateway, reconcilers = self.routes()
+            vm.expect('gateway.json', gateway)
+            for lane in 'ab':
+                vm.expect(f'reconcile-{lane}.json', reconcilers[lane])
+            for port, pair in [(20060, (1, 3)), (20061, (2, 4))]:
+                output = ' '.join(f'192.0.2.{i}:{port}' for i in pair * 4)
+                vm.expect(f'/dev/tcp/127.0.0.1/{port}', (0, output))
+        roster_routes(fleet, ['A', 'B'])
+
     def test_queued_run_follows_gateway_across_loss(self):
         fleet = self.fleet()
-        receipt = dict(runId=1, durable=True, accepted=True, replayed=True)
-        history = dict(project='demo', name='a', runs=[dict(id=1, epoch='8')])
+        receipt = dict(epoch="28", runId=1, durable=True, accepted=True, replayed=True)
         refused = [['invalid', 'ValueError', None], ['conflict', 'HTTPError', 409]]
         response = dict(batchItemFailures=[dict(itemIdentifier=r[0]) for r in refused])
         rejected = dict(response=response, outcomes=refused)
         accepted = ['delivery-1', 'receipt', receipt]
         first = ['delivery-1', 'receipt', receipt | dict(replayed=False)]
         fleet.control.expect('/runs', dict(runs=[])).expect('deliver ', dict(response=response, outcomes=[*refused, first]))
-        fleet.control.expect('/trigger', receipt).expect('/runs', history)
+        fleet.control.expect('/trigger', receipt).expect('/trigger/lookup', receipt)
         run, redrive = fleet.queued_trigger()
         with self.assertRaises(AssertionError):
             redrive()  # still on the sender
@@ -197,7 +308,7 @@ class DriverTests(unittest.TestCase):
         for _ in range(4):
             fleet.peer.expect('deliver ', rejected)
         fleet.peer.expect('corrected', dict(response=dict(batchItemFailures=[]), outcomes=[['corrected', 'receipt', receipt]]))
-        fleet.peer.expect('/trigger', receipt).expect('/runs', history)
+        fleet.peer.expect('/trigger', receipt).expect('/trigger/lookup', receipt)
         redrive()
         # A queued request must not overwrite the worker registration helper.
         actor = 'a' * 32
@@ -219,6 +330,71 @@ class DriverTests(unittest.TestCase):
         fleet.peer.expect('/trigger', receipt | dict(runId=2))
         with self.assertRaisesRegex(AssertionError, 'changed run identity'):
             run.replay()
+
+    def test_rescue_reads_live_writer_and_requires_exactly_one(self):
+        fleet = self.fleet(patroni=True)
+        run = SimpleNamespace(lane='b', run_id=1001)
+        prefix = 'report_cursor WHERE request_id=1001 AND frontier >= 1 AND total IS NULL'
+        fleet.writer_node = fleet.db_nodes['db1'].expect(prefix, '0').expect(prefix, '2')
+        for _ in range(2):
+            self.assertFalse(one_rescue_record(fleet.read_release_rows, run, successor=False))
+        fleet.writer_node = fleet.db_nodes['db2'].expect(prefix, '1')
+        self.assertTrue(one_rescue_record(fleet.read_release_rows, run, successor=False))
+        for count in (2, 1):
+            fleet.writer_node.expect('report_successors WHERE request_id=1001', str(count))
+            self.assertEqual(one_rescue_record(fleet.read_release_rows, run, successor=True), count == 1)
+
+    def test_shared_writer_refuses_paired_installation_before_the_cut(self):
+        fleet = self.fleet(patroni=True)
+        with self.assertRaisesRegex(AssertionError, 'expected shared installation'):
+            run_isolated(fleet, SimpleNamespace(saved={}), None, shared_writer=True)
+
+    def test_shared_promotion_keeps_publication_blocked_if_replay_changes_the_grant(self):
+        for full, changed in ((False, True), (False, False), (True, True), (True, False), (True, 'exited')):
+            with self.subTest(full=full, changed=changed):
+                fleet = self.fleet(patroni=True, full_roster=full)
+                old, candidate, sync = fleet.db_nodes.values()
+                fleet.writer_node = old
+                receipt = dict(epoch='28', runId=1, durable=True, accepted=True, replayed=False)
+                replay = receipt | dict(replayed=True)
+                fleet.control.expect('/trigger', receipt).expect('/trigger/lookup', replay)
+                run = DemoRun(fleet.gateway, 'a', 'probe-a', force=True)
+                actor = 'a' * 32
+                grant = ['101', '0', '0', '19', 't', 'claimed', actor, '']
+                for vm in fleet.applications:
+                    vm.expect('192.0.2.1|f|t')
+                old.expect('source_a', '1|original').expect('journal_a', '1|0|aa').expect('source_b').expect('journal_b')
+                fleet.infra.expect('garage bucket deny')
+                fleet.worker1.expect(BUSY, '77').expect(BUSY, '77').expect(BUSY, '77')
+                fleet.peer.expect('/primary', 'db1').expect('/primary', 'db2')
+                old.expect('hydra-patroni-ready', 'db2')
+                candidate.expect('--standby db2').expect('pg_is_in_recovery').expect('pg_last_wal_replay_lsn')
+                candidate.expect('pg_last_wal_replay_lsn').expect('hydra-patroni-ready', 'db3')
+                sync.expect('--standby db3').expect('pg_is_in_recovery')
+                if changed == 'exited':
+                    fleet.worker1.expect(BUSY, '')
+                    with self.assertRaises(AssertionError):
+                        promote_during_build(fleet, run, fleet.worker1, grant)
+                    self.assertIs(fleet.writer_node, candidate)
+                    continue
+                fleet.worker1.expect(BUSY, '77')
+                for vm in fleet.applications:
+                    vm.expect('192.0.2.2|f|t')
+                candidate.expect('source_a', '1|original').expect('journal_a', '1|0|aa').expect('journal_b')
+                candidate.expect('WHERE s.held', '|'.join(grant))
+                for ctl in fleet.controls:
+                    ctl.expect('hydra-fleet-ready')
+                fleet.control.expect('/trigger', replay).expect('/trigger/lookup', replay)
+                fleet.worker1.expect('port 1').expect('InvocationID', actor)
+                after = ['102', *grant[1:]] if changed else grant
+                candidate.expect('WHERE s.held', '|'.join(after))
+                if changed:
+                    with self.assertRaises(AssertionError):
+                        promote_during_build(fleet, run, fleet.worker1, grant)
+                else:
+                    fleet.infra.expect('garage bucket allow')
+                    promote_during_build(fleet, run, fleet.worker1, grant)
+                    self.assertIs(fleet.writer_node, candidate)
 
     def test_promotion_requires_exit_of_the_original_process(self):
         for exited in (False, True):
@@ -246,7 +422,9 @@ class DriverTests(unittest.TestCase):
 
     def test_cold_import_and_exact_skip(self):
         path = '/nix/store/' + '0' * 32 + '-out'
-        handle = dict(directory='/tmp/recover-test', destination='probe-receiver', identity='a' * 64, key='key')
+        history = 'c' * 64
+        handle = dict(directory='/tmp/recover-test', destination='probe-receiver', identity='a' * 64,
+                      key=f'published-{history}-9223372036854775809-0-1')
         receipt = dict(
             status='confirmed',
             path=path,
@@ -262,7 +440,7 @@ class DriverTests(unittest.TestCase):
                 fleet.jobs = {'test': 'a'}
                 fleet.outputs = {'a': path}
                 fleet.cache_pub = 'fixture'
-                fleet.recoveries = RecoveryBook('history', 'probe-receiver')
+                fleet.recoveries = RecoveryBook(history, 'probe-receiver')
                 fleet.control.expect('args.json').expect('render recoveryConfig', {})
                 fleet.receiver.expect('recover.json').expect('test ! -e ' + path, int(case == 'warm'))
                 if case != 'warm':

@@ -1,5 +1,4 @@
 import json
-import socket
 import subprocess
 
 from runner import DemoRun
@@ -8,7 +7,7 @@ from settlement import exact_citation, exact_evaluations, exact_producer, read_e
 from .evaluation import require_fresh_evaluation
 from .evaluator_retirement import stop_evaluator_group, terminate_evaluator
 from .fleet import Fleet, Services
-from .runtime import run, wait_for
+from .runtime import run, wait_for, wait_listener
 from .synthetic_worker import finish_builds
 
 
@@ -30,16 +29,7 @@ def evaluator_outage(fleet: Fleet, services: Services, gateway, worker):
 
     def restart():
         proc = lab.spawn(services.eval_b.args, env=lab.evaluator_env)
-
-        def listening():
-            assert proc.poll() is None
-            try:
-                with socket.create_connection(('127.0.0.1', install.eval_ports[1]), timeout=1):
-                    return True
-            except ConnectionRefusedError:
-                return False
-
-        wait_for(listening, 'B did not restart')
+        wait_listener(proc, install.eval_ports[1], 'B did not restart')
         return proc
 
     def call(action, config, *args):

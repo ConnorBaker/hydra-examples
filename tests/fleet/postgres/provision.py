@@ -8,12 +8,9 @@ from .runtime import Lab, free_port, run
 
 def prepare_sources(lab: Lab):
     sources: dict[str, dict] = {}
-    label = 'placeholder'
-    if lab.options.handover:
-        label = 'old' if lab.options.old_stream else 'new'
     for lane in ("a", "b"):
         src = lab.work / f"{lane}.nix"
-        src.write_text(f'{label}-{lane}\n')
+        src.write_text(f'placeholder-{lane}\n')
         (lab.work / f"{lane}.nix.release").write_text("go\n")
         sources[lane] = {"source": str(src)}
     if lab.options.parallel_journal is not None:
@@ -123,7 +120,7 @@ def fleet_args(install: Installation, highs_port, receipt_a, receipt_b):
     lab = install.lab
     options = lab.options
     routes = install.desired['routes'] | {'planner': {'host': 'localhost', 'port': highs_port}}
-    if not options.load and not options.expansion and options.profile is None:
+    if not options.load and not options.expansion:
         routes['workers'] = {name: {'host': 'localhost', 'port': free_port()} for name in ('worker-a', 'worker-b')}
     args = dict(receiptA=receipt_a, receiptB=receipt_b, sources=install.sources, routes=routes,
                 serviceFile=lab.service_file, psql=lab.psql, iets=lab.paths['producer'], readinessBudgetMs=500)
@@ -139,13 +136,9 @@ def configure(install: Installation) -> Fleet:
     args = fleet_args(install, highs_port, install.receipt_a, install.receipt_b)
     configs = lab.nix_cfg('fleetConfigs', args)
     reconciler_bin = lab.paths['reconciler']
-    polling_field = 'managedSuccessorPolling' if lab.options.old_stream else 'managedSuccessorPolicy'
     for lane in 'ab':
         full = configs[f'reconcile-{lane}.json']
         assert full['managedSuccessorPolicy'] == dict(repair=True, autoSelect=True, autoSettle=False)
-        if lab.options.old_stream:
-            del full['managedSuccessorPolicy']
-            full['managedSuccessorPolling'] = 'auto-select-group'
     cfg_files = {}
     for name, val in configs.items():
         p = lab.work / name
@@ -158,7 +151,7 @@ def configure(install: Installation) -> Fleet:
     for lane in ("a", "b"):
         full = configs[f"reconcile-{lane}.json"]
         sp = lab.work / f"succ-{lane}.json"
-        sp.write_text(json.dumps({k: v for k, v in full.items() if k != polling_field}))
+        sp.write_text(json.dumps({k: v for k, v in full.items() if k != 'managedSuccessorPolicy'}))
         run([reconciler_bin, "--install-managed-successors", str(sp)])
         lab.observe("unrostered", ok=False)
         lab.observe("roster", ok=False)
@@ -178,20 +171,16 @@ def install_observer(lab: Lab):
     # Use a separate local login over the Unix socket (no application credentials).
     # It must read the same immutable bindings, not change them or read reports.
     run([lab.psql, "-X", "-c", "CREATE ROLE hydra_observer LOGIN", "-f", lab.paths['observer_sql']])
-    if not lab.options.upgrading:
-        run([lab.psql, '-X', '-f', lab.paths['retirement_sql']])
-        if lab.options.settlement_audit:
-            run([lab.psql, '-X', '-f', lab.paths['delivery_sql']])
+    run([lab.psql, '-X', '-f', lab.paths['retirement_sql']])
+    if lab.options.settlement_audit:
+        run([lab.psql, '-X', '-f', lab.paths['delivery_sql']])
     restricted = lab.work / "restricted.conf"
     restricted.write_text("".join(f"[{db}]\ndbname={db}\nuser=hydra_observer\n"
                                   for db in "managed source_a source_b ledger_a ledger_b journal_a journal_b".split()))
     for args in [(), ("roster",)]:
         assert lab.observe(*args, services=str(restricted)) == lab.observe(*args)
-    if lab.options.upgrading:
-        lab.observe('progress', ok=False, services=str(restricted))
-    else:
-        assert lab.observe("progress", services=str(restricted)) == lab.observe("progress") == {
-            db: [] for db in "managed source_a source_b ledger_a ledger_b journal_a journal_b".split()} | {"directory": {}}
+    assert lab.observe("progress", services=str(restricted)) == lab.observe("progress") == {
+        db: [] for db in "managed source_a source_b ledger_a ledger_b journal_a journal_b".split()} | {"directory": {}}
     for sql in ("DELETE FROM hydra_resource_reserved.trigger_cursor WHERE false",
                 "SELECT * FROM hydra_resource_reserved.report_rows LIMIT 0",
                 "SELECT * FROM hydra_resource_reserved.report_successors LIMIT 0"):
@@ -213,6 +202,3 @@ def prepare_audits(lab: Lab):
              "CREATE VIEW fleet_evidence.delivery AS SELECT 0::bigint AS invalid, '[]'::jsonb AS tokens, 2 AS format"])
         for _ in range(2):
             run([lab.psql, "-X", "-f", lab.paths['delivery_sql']])
-    if lab.options.handover or lab.options.legacy_disposition:
-        run([lab.psql, '-X', '-f', lab.paths['release_sql']])
-        run([lab.psql, '-X', '-f', lab.paths['history_sql']])

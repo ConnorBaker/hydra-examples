@@ -19,11 +19,11 @@ def bindings(name, command):
     # Scope diagnostics to a no-configuration process. Resolve lazy imports
     # as well. Don't change search paths, inject libraries or use a service file.
     env = os.environ | {'LC_ALL': 'C', 'LD_DEBUG': 'bindings', 'LD_BIND_NOW': '1'}
-    result = subprocess.run(command, env=env, capture_output=True, timeout=25)
-    if name in ('psql', 'interpreter'):
-        assert result.returncode == 0, (name, result.returncode)
-    else:
-        assert result.returncode >= 0 and b'usage:' in result.stderr.lower() + result.stdout.lower(), (name, result.returncode)
+    result = subprocess.run(command, env=env, capture_output=True, timeout=25, check=True)
+    if name not in ('psql', 'interpreter'):
+        program = re.escape(Path(command[0]).name.encode())
+        if not re.search(rb'^(?i:usage):\s+' + program + rb'(?=\s|$)', result.stdout, re.M):
+            raise ValueError(f'{name}: expected help for {command[0]}')
     resolved = Counter()
     paths = {}
     for line in result.stderr.splitlines():

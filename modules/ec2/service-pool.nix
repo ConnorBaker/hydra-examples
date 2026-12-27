@@ -1,9 +1,5 @@
 # Only grouped controllers with more than two installed control machines.
-{
-  hydra,
-  name,
-  inventory,
-}:
+{ name, inventory }:
 { pkgs, lib, ... }:
 let
   # Don't assume control2 is in another AZ. Prefer a third zone for the
@@ -23,42 +19,31 @@ let
   base = builtins.elem name floor;
   previous = lib.optionals (!base) (floor ++ lib.optional (name != spare) spare);
   lanes = builtins.attrNames inventory.endpoints.evaluators;
-  pollers = [ "hydra-scheduler" ] ++ map (lane: "hydra-reconcile-${lane}") lanes;
-  managed = [ "hydra-planner" ] ++ pollers;
+  # Only these two supervisors exchange standby and readiness files.
+  coordinated = [
+    "hydra-planner"
+    "hydra-scheduler"
+  ];
+  managed = coordinated ++ map (lane: "hydra-reconcile-${lane}") lanes;
   observed = managed ++ [
     "hydra-ingress"
     "hydra-gateway"
   ];
-  # Use the original executables, flags and installed paths. Wrap only the
-  # command, not its dependencies, user, pg.conf binding or restart policy.
-  roles = import ../nixos/fleet.nix {
-    inherit lib lanes;
-    inherit (inventory) endpoints staging;
-    packages = hydra.packages.${pkgs.stdenv.hostPlatform.system};
-  };
   armed = "/var/lib/hydra-fleet-install/armed/host";
   supervisor =
     unit:
-    let
-      inherit (roles.control.systemd.services.${unit}.serviceConfig) ExecStart;
-    in
+    { hydraCommand, ... }:
     {
       unitConfig.ConditionPathExists = armed;
       serviceConfig = {
         Type = lib.mkForce "notify";
         NotifyAccess = "main";
-        ExecStart = lib.mkForce "${pkgs.python3}/bin/python3 -I -u ${./service_pool.py} supervise ${unit} ${ExecStart}";
+        ExecStart = lib.mkForce "${pkgs.python3}/bin/python3 -I -u ${./service_pool.py} supervise ${unit} ${hydraCommand}";
       }
-      //
-        lib.optionalAttrs
-          (builtins.elem unit [
-            "hydra-planner"
-            "hydra-scheduler"
-          ])
-          {
-            RuntimeDirectory = "${unit}-pool";
-            RuntimeDirectoryMode = "0700";
-          }
+      // lib.optionalAttrs (builtins.elem unit coordinated) {
+        RuntimeDirectory = "${unit}-pool";
+        RuntimeDirectoryMode = "0700";
+      }
       // lib.optionalAttrs (unit == "hydra-planner") {
         KillMode = "mixed";
       };

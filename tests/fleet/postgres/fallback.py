@@ -1,11 +1,11 @@
 import json
-import os
 import subprocess
 import sys
 
 from runner import DemoRun
 from settlement import _BUILDS, unique_by
 
+from .entry import inspect_assignment
 from .fleet import Fleet
 from .runtime import run
 
@@ -22,12 +22,9 @@ def fallback_race(fleet: Fleet, lookup, replan):
         return job
 
     def inspect(job):
-        row = json.loads(run(['bash', lookup, job.lane, job.trigger_id], env=os.environ | {'PGSERVICEFILE': lab.service_file}))
+        raw = inspect_assignment(fleet, lookup, replan, job.lane, job.trigger_id)
+        row = json.loads(raw)
         assert (row['invocation'], row['state'], row['generation']) == (str(job.run_id), 'pending', '0')
-        native = json.loads(run([fleet.scheduler, 'inspect-assignment-managed-warm-group',
-            str(fleet.cfg_files[f'lane-{job.lane}-schedule.json']), job.trigger_id]))
-        assert native.pop('project') == 'demo' and native.pop('jobset') == job.lane
-        assert native | {'lane': job.lane} == row, native
         return row
 
     def validate(args, raw, refusal=None):

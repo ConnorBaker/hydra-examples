@@ -7,7 +7,8 @@ import json
 import shlex
 
 from runner import DemoRun
-from settlement import assignments, exact_evaluations, read_evidence
+from rescue import check_shared_evaluations
+from settlement import read_evidence
 
 from k3s_cluster import Cluster, RECEIPTS
 
@@ -74,30 +75,6 @@ def wait_for_replacement(cluster: Cluster, role, before):
         return replacements_ready(before, ready, floor)
 
     cluster.retry(replaced, timeout=timedelta(seconds=570))
-
-
-def check_shared_evaluations(record, requests, evidence):
-    primary, recovery = record['authorities']
-    assert primary and recovery and primary != recovery
-    assert record['evaluationRouting'] == 'shared-v1' and record['successors'] == {'a': 'b', 'b': 'b'}
-    expected = {r.run_id: (r.lane, r.trigger_id) for r in requests}
-    assert len(expected) == 2 and {r.lane for r in requests} == {'a', 'b'}
-    # Compare registrations, journal rows, producer bindings, releases and
-    # child citations using the same evidence contract as the EC2 drill.
-    selected, held = exact_evaluations(evidence, expected, None, shared=True)
-    assert not held
-    profiles = set()
-    for run in requests:
-        lane = run.lane
-        rule = record['receipt_' + lane]['managedWarmQueue']['rule']
-        assert rule['authority'] == primary and rule['profile'] == 'lane-' + lane
-        assert selected[run.run_id].endswith(f'-hydra-fleet-{lane}.drv')
-        grants = assignments(evidence['lanes'][lane]['ledger'], managed=False)
-        grant = grants[run.run_id, 0]
-        descriptor = json.loads(json.loads(grant[-2]['descriptor'])['work'])
-        assert descriptor['authority'] == primary
-        profiles.add(descriptor['profileBinding'])
-    assert len(profiles) == 2 and all(profiles), 'expected two distinct profile bindings'
 
 
 def wait_for_delivery(cluster: Cluster, request):

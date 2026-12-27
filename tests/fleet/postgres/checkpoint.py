@@ -12,11 +12,10 @@ from .runtime import run, wait_for
 
 # PostgreSQL-only control for H10. Two packaged visitors, a real TLS
 # ledger and destination, and a fixture producer. No worker or Pod starts.
-def check_visits(replies, mode, reason, request, unavailable):
+def check_visits(replies, polling, reason, request, unavailable):
     # A clean poller exit on TERM is not proof that the pass transferred.
     # Match the actual delivery key, not the cursor winner or the other lane.
-    polling = mode != 'visit'
-    verified = mode == 'poll' and not unavailable
+    verified = polling and not unavailable
     results = []
     for status, out, err in replies:
         head, *rest = out.splitlines()
@@ -42,8 +41,8 @@ def check_visits(replies, mode, reason, request, unavailable):
 def checkpoint_race(fleet: Fleet, gateway, transfer, case):
     lab = fleet.lab
     mode, gate = case.split('-')
-    assert mode in ('visit', 'poll', 'legacy')
-    polling = mode != 'visit'
+    assert mode in ('visit', 'poll')
+    polling = mode == 'poll'
     unavailable = gate == 'unavailable'
     if unavailable:
         assert polling
@@ -167,18 +166,16 @@ def checkpoint_race(fleet: Fleet, gateway, transfer, case):
                    for _, q, rel, lock in blocked)
         proof = barrier('source_a', 'hydra_jobset_run_registry.runs', 'ACCESS EXCLUSIVE', 'proof-gate')
         release(cursor)
-        if mode == 'poll':
-            # On the old baseline no follow-up is attempted. On new builds
-            # require a real bounded page read over TLS before cancelling it.
-            [lookup] = wait_for(lambda: relation_waiters(proof[0], 'source_a', 1),
-                                'missing verification read', seconds=8)
-            pid, query, relation, lock = lookup
-            assert (relation, lock) == ('hydra_jobset_run_registry.runs', 'AccessShareLock')
-            assert query.startswith("SELECT encode(trigger_id, 'hex')")
-            assert 'invocation > 0 AND invocation <= 1' in query and 'ORDER BY invocation LIMIT 1' in query
-            assert sql(f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid={pid} "
-                       f"AND {proof[0]}=ANY(pg_blocking_pids(pid))") == 't'
-            print('H10: cancelled bounded TLS lookup of invocation 1 after the cursor barrier', flush=True)
+        # Require a real bounded page read over TLS before cancelling it.
+        [lookup] = wait_for(lambda: relation_waiters(proof[0], 'source_a', 1),
+                            'missing verification read', seconds=8)
+        pid, query, relation, lock = lookup
+        assert (relation, lock) == ('hydra_jobset_run_registry.runs', 'AccessShareLock')
+        assert query.startswith("SELECT encode(trigger_id, 'hex')")
+        assert 'invocation > 0 AND invocation <= 1' in query and 'ORDER BY invocation LIMIT 1' in query
+        assert sql(f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid={pid} "
+                   f"AND {proof[0]}=ANY(pg_blocking_pids(pid))") == 't'
+        print('H10: cancelled bounded TLS lookup of invocation 1 after the cursor barrier', flush=True)
     replies = [proc.communicate(timeout=15) for proc in (first, second)]
     if unavailable:
         release(proof)
@@ -198,7 +195,7 @@ def checkpoint_race(fleet: Fleet, gateway, transfer, case):
     reason = ('PostgreSQL query failed (SQLSTATE P0001): stale or unauthorized checkpoint'
               if registration else 'changed pending selection')
     results = check_visits([(p.returncode, *reply) for p, reply in zip((first, second), replies)],
-                           mode, reason, ours[0], unavailable)
+                           polling, reason, ours[0], unavailable)
     print(f'H10 {case}: {results}, cursor {initial} -> {advanced}, exact two children before retry; '
           f'A={ours[0]}:0, {reason}', flush=True)
     run(roster)

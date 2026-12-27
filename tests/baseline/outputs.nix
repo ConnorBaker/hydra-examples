@@ -1,3 +1,5 @@
+# Evaluate the public interface on every advertised system. Full grouped EC2
+# systems require mocked deployment outputs; see tests/ec2/plan.nix instead.
 f:
 let
   module =
@@ -7,64 +9,42 @@ let
     }).options.services.hydra-capacity;
   names = builtins.mapAttrs (_: builtins.attrNames);
   describe = v: if builtins.isFunction v then builtins.functionArgs v else builtins.typeOf v;
-  outputs = builtins.mapAttrs (
-    _: v: {
-      drv = v.drvPath;
-      out = v.outPath;
-    }
-  );
-  paths = builtins.mapAttrs (_: c: c.config.system.build.toplevel.drvPath);
-
-  managed = f.lib.mkEc2Fleet {
-    profile = "managed-ec2";
-    region = "us-east-2";
-    cache_bucket = "hydra-fixture-cache";
-    writer = "rds.example.internal";
-    execution = "10.42.0.20";
-    ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII3HyM8AJ1OFj0dHKk7aE93WlAsKTPOGn5kAhyxnoR8b fixture";
-    nodes = {
-      front1 = {
-        role = "frontend";
-        ip = "10.42.0.21";
-      };
-      front2 = {
-        role = "frontend";
-        ip = "10.42.1.21";
-      };
-      execution = {
-        role = "execution";
-        ip = "10.42.0.20";
-      };
-    };
+  target = _: v: {
+    drv = v.drvPath;
+    out = v.outPath;
   };
-
+  systems = fn: builtins.mapAttrs (_: builtins.mapAttrs fn);
+  app = _: a: {
+    inherit (a) type program;
+    # Preserve the exported program's actual derivation, not a rebuilt copy.
+    inputs = builtins.attrNames (builtins.getContext a.program);
+  };
 in
 {
-  checks = outputs f.checks.x86_64-linux;
-  packages = outputs f.packages.x86_64-linux;
-  fixed = paths f.nixosConfigurations;
-  managed = paths managed;
-
+  hydra = { inherit (f.inputs.hydra) rev narHash; };
+  checks = systems target f.checks;
+  packages = systems target f.packages;
+  optIn = builtins.mapAttrs target (import (f.outPath + "/tests/acceptance/fixtures.nix") f).optIn;
+  devShells = systems target f.devShells;
+  formatter = builtins.mapAttrs target f.formatter;
+  apps = systems app f.apps;
   interface = {
     top = builtins.attrNames f.outputs;
-    targets = builtins.mapAttrs (_: names) { inherit (f) packages checks devShells; };
-    apps = builtins.mapAttrs (
-      _:
-      builtins.mapAttrs (
-        _: a: {
-          inherit (a) type;
-          name = baseNameOf a.program;
-        }
-      )
-    ) f.apps;
+    configurations = builtins.attrNames (f.nixosConfigurations or { });
+    targets = builtins.mapAttrs (_: names) {
+      inherit (f)
+        packages
+        checks
+        devShells
+        apps
+        ;
+    };
     library = builtins.mapAttrs (_: describe) f.lib;
     renderer = builtins.mapAttrs (_: describe) f.lib.eksFleet;
     modules = builtins.attrNames f.nixosModules;
-    formatter = builtins.attrNames f.formatter;
     options = builtins.mapAttrs (name: o: {
       type = o.type.name;
       default = if name == "package" then o.default.name else o.default;
     }) module;
   };
-  programs = builtins.mapAttrs (_: a: a.program) f.apps.x86_64-linux;
 }

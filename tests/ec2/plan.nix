@@ -2,7 +2,11 @@
 # The mock provider repeats a single opaque ID across all for_each instances.
 # Substitute distinct synthetic identities *only here*; the actual inventory
 # renderer must reject aliases, missing fields and malformed provider IDs.
-{ mkStaticEc2, plans }:
+{
+  mkStaticEc2,
+  mkEc2Receiver,
+  plans,
+}:
 let
   remap =
     d:
@@ -165,8 +169,71 @@ let
   journalTarget =
     name:
     (builtins.fromJSON (builtins.unsafeDiscardStringContext (journal name))).postgresJournal.service;
-  rejected = d: !(builtins.tryEval (builtins.deepSeq (mkStaticEc2 d).summary true)).success;
+  fails = value: !(builtins.tryEval (builtins.deepSeq value true)).success;
+  rejected = d: fails (mkStaticEc2 d).summary;
+  endpoint = host: port: { inherit host port; };
+  endpoints = {
+    planner = endpoint "localhost" 50080;
+    evaluators.a = endpoint "127.0.0.1" 20060;
+    evaluators.b = endpoint "127.0.0.1" 20061;
+    workers.worker-a = endpoint "worker1" 20070;
+    workers.worker-b = endpoint "worker2" 20070;
+  };
+
+  # Independent provider runs can choose different opaque resource IDs.
+  # Vary just the client rule on the receiver plan, not the S3 bucket etc.
+  clientPlan = remap plans.static_receiver;
+  withReceiver = mkStaticEc2 clientPlan;
+  withoutReceiver = mkStaticEc2 (builtins.removeAttrs clientPlan [ "receiver_ipv4" ]);
+  receiverHba = "hostssl source_a,source_b,ledger_a,ledger_b,managed hydra_receiver 10.42.1.200/32 scram-sha-256";
+  hba = db: db.config.services.patroni.settings.postgresql.pg_hba;
+  receivers = import ./receiver.nix {
+    inherit
+      mkStaticEc2
+      mkEc2Receiver
+      fails
+      fresh
+      endpoints
+      ;
+  };
 in
+# The grouped deployment has explicit pools, not a nullable single builder.
+assert builtins.all (plan: plan ? static_fleet && !(plan ? execution)) [
+  plans.static_direct
+  small
+  fresh
+  large
+];
+# Only the database HBA and the reviewed deployment summary gain an address.
+assert !(defaultGroup.summary ? receiver_ipv4);
+assert builtins.all (ip: rejected (fresh // { receiver_ipv4 = ip; })) (
+  [
+    null
+    0
+    "203.0.113.9"
+    "10.42.2.02"
+    "10.42.0.3"
+    "10.42.1.255"
+    "10.42.0.99"
+    "10.42.3.100"
+    fresh.nodes.control1.ip
+    fresh.nodes.worker1.ip
+  ]
+  ++ (if patroni then [ fresh.nodes.db1.ip ] else [ "10.42.1.200" ])
+);
+assert
+  !patroni
+  || (
+    withReceiver.summary == withoutReceiver.summary // { receiver_ipv4 = "10.42.1.200"; }
+    && builtins.all (
+      name:
+      let
+        original = hba withoutReceiver.databaseSystems.${name};
+      in
+      builtins.all (rule: builtins.match ".* hydra_receiver .*" rule == null) original
+      && hba withReceiver.databaseSystems.${name} == original ++ [ receiverHba ]
+    ) (builtins.attrNames withoutReceiver.databaseSystems)
+  );
 # Database roles are separate from the application's SSH/receipt inventory.
 assert
   builtins.attrNames databaseSystems == (
@@ -309,7 +376,7 @@ assert a.cache.region == small.region;
 assert builtins.length a.workerPlacements == 2 && builtins.length b.workerPlacements == 12;
 assert builtins.length a.staging.hosts == 2 && builtins.length b.staging.hosts == 3;
 # Only the explicit deployment flag enables shared initial evaluation. The
-# same listener layout remains valid for an existing paired installation.
+# same listener layout remains valid for a fresh paired installation.
 assert
   small.shared_evaluation && a.shared_evaluation && grouped.inventory.settings.sharedEvaluation;
 assert defaultGroup.summary.shared_evaluation;
@@ -364,17 +431,7 @@ assert
       "evaluator4"
     ];
   };
-assert
-  a.endpoints.evaluators == {
-    a = {
-      host = "127.0.0.1";
-      port = 20060;
-    };
-    b = {
-      host = "127.0.0.1";
-      port = 20061;
-    };
-  };
+assert a.endpoints == endpoints;
 assert
   b.endpoints.evaluators == a.endpoints.evaluators
   && b.endpoints.workers.slot-worker10.host == "worker10";
@@ -388,6 +445,7 @@ assert builtins.all rejected [
   (small // { shared_evaluation = 1; })
   (small // { shared_evaluation = "true"; })
   (small // { static_fleet = null; })
+  (builtins.removeAttrs small [ "static_fleet" ])
   (edit "worker1" { inherit (small.nodes.worker2) instance_id; })
   (edit "worker1" { inherit (small.nodes.worker2) root_volume; })
   (edit "worker1" { inherit (small.nodes.worker2) ip; })
@@ -422,6 +480,7 @@ assert builtins.all rejected [
   (small // { execution = "10.42.0.20"; })
 ];
 {
+  inherit receivers;
   systems = systemsFor fresh defaultGroup;
   compact = systemsFor small grouped;
   deployment = large;

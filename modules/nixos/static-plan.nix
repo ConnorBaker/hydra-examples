@@ -3,6 +3,7 @@
 # the role's own login (no application role can read all seven databases).
 {
   lib,
+  groupedPostgres,
   settings,
   hosts,
   writer,
@@ -14,7 +15,7 @@
   iets,
 }:
 let
-  fleet = import ../hydra (settings // { inherit lib; });
+  fleet = (import groupedPostgres).mkFleet (settings // { inherit lib; });
   inherit (settings) endpoints;
   inherit (settings.spec) evaluationArgs;
   sources = lib.genAttrs fleet.profiles (lane: {

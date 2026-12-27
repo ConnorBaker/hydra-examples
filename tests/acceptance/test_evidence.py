@@ -1,8 +1,10 @@
 """Small synthetic controls for the acceptance log readers."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
-from evidence import PRIVATE_GUESTS, PUBLIC_GUESTS, check_plans, guest_seconds
+from evidence import INVENTORY_GUESTS, PRIVATE_GUESTS, check_plans, guest_seconds
 
 
 def subtest(name):
@@ -19,49 +21,59 @@ def guest(*markers):
     ]
 
 
-CACHE = guest(
-    subtest("The wrapper withholds success when the local publisher is unavailable"),
-    subtest("The existing closure can be published again after recovery"),
+PATRONI = guest(
+    subtest("Crash the writer, preserve the commit and accept a new write through the same proxies"),
+    subtest("Former writer rejoins in recovery and replays the later commit"),
+    subtest("A vanished controller cannot strand the next writer client behind its transaction"),
 )
+K3S_FAULTS = [
+    "Terminate the exact fenced Pod while its original build is still running",
+    "Recover the original request only after the late Pod demonstrably terminates",
+    "Verify Garage S3 access controls and cold recover-cache with read-only receiver credentials",
+]
+# These counts belong only to the synthetic archive below.
 PLANS = """=== examples/nixos-ha ===
 Success! The configuration is valid.
-Success! 9 passed, 0 failed.
-nixos-ha: both grouped inventories, negative binding checks and fixed installer guard passed
+Success! 1 passed, 0 failed.
+nixos-ha: grouped inventory, trust guards and layout refusals passed
 === examples/managed-ec2 ===
 Success! The configuration is valid.
-Success! 10 passed, 0 failed.
-managed-ec2: both grouped inventories, negative binding checks and fixed installer guard passed
+Success! 3 passed, 0 failed.
+managed-ec2: grouped inventory, trust guards and layout refusals passed
 === examples/eks-fleet ===
 Success! The configuration is valid.
-Success! 19 passed, 0 failed.
+Success! 4 passed, 0 failed.
+=== examples/eks-fleet/dns ===
+Success! The configuration is valid.
+Success! 2 passed, 0 failed.
 === modules/terraform/nixos-ec2 ===
 Success! The configuration is valid.
-\x1b[32mSuccess!\x1b[0m 13 passed, 0 failed.
+\x1b[32mSuccess!\x1b[0m 5 passed, 0 failed.
 === tflint ==="""
 
 
 class GuestEvidence(unittest.TestCase):
     def test_driver_seconds_with_live_or_retained_prefix(self):
-        for prefix in ("", "nixos-test-run-builder-cache> "):
-            log = "\n".join(f"{prefix}[1.00s] \x1b[32m{line}\x1b[0m" for line in ["noise", *CACHE])
-            self.assertEqual(guest_seconds("builder-cache", log), 12.69)
+        for prefix in ("", "nixos-test-run-grouped-patroni> "):
+            log = "\n".join(f"{prefix}[1.00s] \x1b[32m{line}\x1b[0m" for line in ["noise", *PATRONI])
+            self.assertEqual(guest_seconds("grouped-patroni", log), 12.69)
 
     def test_missing_repeated_or_reordered_events(self):
-        for i, marker in enumerate(CACHE):
+        for i, marker in enumerate(PATRONI):
             for replacement in ([], [marker, marker]):
                 with self.subTest(index=i, count=len(replacement)), self.assertRaises(ValueError):
-                    guest_seconds("builder-cache", "\n".join(CACHE[:i] + replacement + CACHE[i + 1 :]))
-        for bad in (CACHE * 2, [CACHE[0], CACHE[2], CACHE[1], *CACHE[3:]]):
+                    guest_seconds("grouped-patroni", "\n".join(PATRONI[:i] + replacement + PATRONI[i + 1 :]))
+        for bad in (PATRONI * 2, [PATRONI[0], PATRONI[2], PATRONI[1], *PATRONI[3:]]):
             with self.assertRaises(ValueError):
-                guest_seconds("builder-cache", "\n".join(bad))
+                guest_seconds("grouped-patroni", "\n".join(bad))
 
     def test_truncation_and_invalid_duration(self):
-        log = "\n".join(CACHE)
+        log = "\n".join(PATRONI)
         with self.assertRaisesRegex(ValueError, "cleanup"):
-            guest_seconds("builder-cache", log[:-1])
+            guest_seconds("grouped-patroni", log[:-1])
         for value in ("0s", "-1s", "infs", "1.2.3s", "12.69", "9" * 400 + "s"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "duration"):
-                guest_seconds("builder-cache", log.replace("12.69s", value))
+                guest_seconds("grouped-patroni", log.replace("12.69s", value))
 
     def test_wrong_guest_and_mixed_faults(self):
         worker = guest(
@@ -70,13 +82,112 @@ class GuestEvidence(unittest.TestCase):
         )
         log = "\n".join(worker)
         self.assertEqual(guest_seconds("loss-worker", log), 12.69)
-        for other in (PUBLIC_GUESTS.keys() | PRIVATE_GUESTS.keys() | {"unknown"}) - {"loss-worker"}:
+        for other in (INVENTORY_GUESTS.keys() | PRIVATE_GUESTS.keys() | {"unknown"}) - {"loss-worker"}:
             with self.subTest(other=other), self.assertRaises(ValueError):
                 guest_seconds(other, log)
         with self.assertRaises(ValueError):
-            guest_seconds("loss-worker", log.replace(worker[1], CACHE[1] + "\n" + worker[1]))
+            guest_seconds("loss-worker", log.replace(worker[1], PATRONI[1] + "\n" + worker[1]))
 
-    def test_supervisor_does_not_count_as_public_capacity(self):
+    def test_shared_guests_require_their_own_failure_and_recovery(self):
+        for name, marker, events in (
+            ("systemd-fleet-patroni", "Shared Patroni: writer promoted during build; both lanes on journal_a, exact replay and cold signed recovery", [
+                "Lose only writer after accepting the first handle",
+                "New request and independent recovery while writer remains absent",
+            ]),
+            ("eks-fleet-k3s", "Shared K3s: claimed worker lost and replaced; both lanes on journal_a, exact replay and cold signed recovery", K3S_FAULTS),
+        ):
+            observations = [subtest(event) for event in events]
+            partial = guest(*observations)
+            shared = guest(*observations, marker)
+            self.assertEqual(guest_seconds(name + "-shared", "\n".join(shared)), 12.69)
+            with self.assertRaises(ValueError):
+                guest_seconds(name, "\n".join(shared))
+            for bad in (partial, guest(marker, *observations, marker), [*partial, marker],
+                        [marker, *partial], guest(*observations, "BLOCKER", marker)):
+                with self.assertRaises(ValueError):
+                    guest_seconds(name + "-shared", "\n".join(bad))
+            with self.assertRaises(ValueError):
+                guest_seconds(name + "-shared", "\n".join(guest(marker, *observations)))
+            with self.assertRaises(ValueError):
+                guest_seconds(name + "-shared", "\n".join(guest(marker)))
+
+    def test_shared_summary_loss_cannot_prove_paired_writer_loss(self):
+        events = [subtest("Lose only writer after accepting the first handle"),
+                  subtest("New request and independent recovery while writer remains absent")]
+        summary = "Shared Patroni: writer promoted during build; both lanes on journal_a, exact replay and cold signed recovery"
+        for name in ("loss-writer", "systemd-fleet-patroni-shared"):
+            for last in ("", summary[2:]):
+                with self.subTest(name=name, last=last), self.assertRaises(ValueError):
+                    guest_seconds(name, "\n".join(guest(*events, last)))
+
+    def test_conflicting_routing_summary_is_not_noise(self):
+        events = [subtest("Lose only writer after accepting the first handle"),
+                  subtest("New request and independent recovery while writer remains absent")]
+        summary = "Shared Patroni: writer promoted during build; both lanes on journal_a, exact replay and cold signed recovery"
+        for name, markers in (("loss-writer", events), ("systemd-fleet-patroni-shared", [*events, summary])):
+            for extra in (summary.replace("journal_a", "journal_b"), "Shared K3s: wrong route",
+                          "Shared Patroni: 3 controllers, 4 listeners"):
+                with self.subTest(case=name, extra=extra), self.assertRaisesRegex(ValueError, "unexpected guest"):
+                    guest_seconds(name, "\n".join(guest(*markers, "driver> [1.00s] " + extra)))
+
+    def test_both_k3s_modes_require_the_full_fault_sequence(self):
+        faults = [subtest(name) for name in K3S_FAULTS]
+        for mode, tail in (
+            ("eks-fleet-k3s", [
+                subtest("Verify killed eval-a -> eval-b automatic assignment-1 rescue, cold worker realization, and S3 recover-cache"),
+                subtest("Recover a fenced build after whole-action join without claiming worker loss"),
+            ]),
+            ("eks-fleet-k3s-shared", [
+                "Shared K3s: claimed worker lost and replaced; both lanes on journal_a, exact replay and cold signed recovery",
+            ]),
+        ):
+            self.assertEqual(guest_seconds(mode, "\n".join(guest(*faults, *tail))), 12.69)
+            with self.assertRaises(ValueError):
+                guest_seconds(mode, "\n".join(guest(*reversed(faults), *tail)))
+            with self.assertRaisesRegex(ValueError, 'malformed completion'):
+                guest_seconds(mode, "\n".join(guest(faults[0][:-1], *faults, *tail)))
+            for i, fault in enumerate(faults):
+                for replacement in ([], [fault, fault]):
+                    bad = faults[:i] + replacement + faults[i + 1:]
+                    with self.subTest(mode=mode, fault=i, count=len(replacement)), self.assertRaises(ValueError):
+                        guest_seconds(mode, "\n".join(guest(*bad, *tail)))
+
+    def test_full_rosters_require_their_own_topology_loss_and_recovery(self):
+        cases = {
+            "ha-roster": [
+                subtest("Route both journal pools through all three controllers before writer loss"),
+                subtest("Lose only writer after accepting the first handle"),
+                subtest("New request and independent recovery while writer remains absent"),
+                subtest("Verify nine application roles and both journal pools on the promoted writer"),
+                "Shared Patroni (full roster): writer promoted during build; both lanes on journal_a, exact replay and cold signed recovery",
+            ],
+            "eks-roster": [
+                subtest("Four pinned cold slots and a claimed demo A build"),
+                subtest("Evacuate kube2 and replace both coordinators on kube1 before B"),
+                subtest("Run fresh demo B on the other builder pool while kube2 stays cordoned"),
+                subtest("Drain all four slots, recover both signed outputs and replay on kube1"),
+            ],
+        }
+        # Dropping both roster-only subtests must not convert the HA log
+        # to the reduced shared-routing case, even with a matching digest.
+        ha = cases["ha-roster"]
+        with self.assertRaises(ValueError):
+            guest_seconds("systemd-fleet-patroni-shared", "\n".join(guest(ha[1], ha[2], ha[4])))
+        for name, markers in cases.items():
+            log = "\n".join(guest(*markers))
+            self.assertEqual(guest_seconds(name, log), 12.69)
+            for other in (INVENTORY_GUESTS.keys() | PRIVATE_GUESTS.keys()) - {name}:
+                with self.subTest(case=name, other=other), self.assertRaises(ValueError):
+                    guest_seconds(other, log)
+            for i, event in enumerate(markers):
+                for replacement in ([], [event, event], [subtest(K3S_FAULTS[0])]):
+                    bad = markers[:i] + replacement + markers[i + 1:]
+                    with self.subTest(case=name, index=i), self.assertRaises(ValueError):
+                        guest_seconds(name, "\n".join(guest(*bad)))
+            with self.assertRaises(ValueError):
+                guest_seconds(name, "\n".join(guest(*reversed(markers))))
+
+    def test_supervisor_does_not_count_as_fleet_capacity(self):
         log = "\n".join(
             guest(
                 subtest("Lose only the elected supervisor before a fresh trigger"),
@@ -92,14 +203,36 @@ class GuestEvidence(unittest.TestCase):
 
 
 class PlanEvidence(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for root, count in (("examples/nixos-ha", 1), ("examples/managed-ec2", 3), ("examples/eks-fleet", 4),
+                            ("examples/eks-fleet/dns", 2), ("modules/terraform/nixos-ec2", 5)):
+            directory = self.work / root
+            directory.mkdir(parents=True)
+            (directory / 'plan.tftest.hcl').write_text(''.join(f'run "test_{i}" {{}}\n' for i in range(count)))
+
+    def test_installer_confirmation_matches_the_producer(self):
+        command = Path(__file__).resolve().parents[2] / 'scripts/test-terraform.sh'
+        for profile in ('nixos-ha', 'managed-ec2'):
+            line, = (s for s in PLANS.splitlines() if s.startswith(profile + ':'))
+            self.assertIn('echo "' + line + '"', command.read_text().replace('$profile:', profile + ':'))
+
+    def test_subset_cannot_pass_even_with_zero_failures(self):
+        extra = self.work / 'examples/eks-fleet/dns/extra.tftest.hcl'
+        for indent in ('', '  ', '\t'):
+            extra.write_text(indent + 'run "extra" {}')
+            with self.subTest(indent=indent), self.assertRaisesRegex(ValueError, '3 mock passes on examples/eks-fleet/dns'):
+                check_plans(PLANS, self.work)
+            check_plans(PLANS.replace('2 passed', '3 passed'), self.work)
+
     def test_complete(self):
-        self.assertIsNone(check_plans(PLANS))
+        self.assertIsNone(check_plans(PLANS, self.work))
 
     def test_missing_repeated_failed_or_substituted(self):
         for line in PLANS.splitlines():
             for count in (0, 2):
                 with self.subTest(line=line, count=count), self.assertRaises(ValueError):
-                    check_plans(PLANS.replace(line, "\n".join([line] * count), 1))
-        for bad in ("19 passed, 1 failed.", "13 passed, 0 failed."):
+                    check_plans(PLANS.replace(line, "\n".join([line] * count), 1), self.work)
+        for bad in ("4 passed, 1 failed.", "5 passed, 0 failed.", "0 passed, 0 failed."):
             with self.assertRaises(ValueError):
-                check_plans(PLANS.replace("19 passed, 0 failed.", bad))
+                check_plans(PLANS.replace("4 passed, 0 failed.", bad), self.work)

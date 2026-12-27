@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 from datetime import timedelta
 import json
-from pathlib import Path
 import shlex
 
 from artifacts import RecoveryBook
@@ -143,7 +142,7 @@ def deploy(cluster: Cluster, inputs: Inputs, staging_pub, input_options, cache_p
             f" s = builtins.fromJSON (builtins.readFile (builtins.getEnv \"HYDRA_SOURCES\"));"
             f" in f.mkControlPlane {{"
             f" image = \"{cluster.fleet_ref}\";"
-            f" receiptA = b.receipt_a; receiptB = b.receipt_b; sources = s;"
+            f" receiptA = b.receipt_a; receiptB = b.receipt_b; sources = s; authorities = b.authorities;"
             f" deploymentUids = builtins.fromJSON (builtins.readFile \"{PINNED_UIDS}\");"
             f" warmWorkers = [];"
             f"}}' | k3s kubectl apply -f -"
@@ -205,9 +204,5 @@ def deploy(cluster: Cluster, inputs: Inputs, staging_pub, input_options, cache_p
     history = kube1.succeed("jq -er .receipt_a.managedWarmQueue.wireHistory /tmp/boot.json").strip()
     recoveries = RecoveryBook(history, "eks-fleet-receiver")
 
-    # Same read-only SQL and transport as inspect-assignment. In particular,
-    # the scheduler runs non-root and has only the control service file.
-    inspection = Path(inputs.paths["inspection"]).read_text()
-    kube1.succeed("cat >/tmp/inspect-assignment.sh <<'INSPECT'\n" + inspection + "INSPECT")
     return FixedFleet(cluster=cluster, uids=uids, initial_clients=initial_clients,
                       service_limits=tuple(service_limits), recoveries=recoveries, cache_pub=cache_pub)

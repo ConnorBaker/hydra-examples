@@ -1,15 +1,17 @@
 """Platform-independent acceptance checks for the two demo jobsets.
 
-request(path, payload) returns decoded gateway JSON (GET if payload is None).
-An accepted remote trigger has an ID but no epoch. Resolve it exactly once;
-never sample .latest, even when reading an output after successful polling.
+request(path, payload) checks gateway_status and returns decoded JSON (GET
+if payload is None). Confirm the registration against the retained trigger,
+never a run listing or .latest, even after successful polling.
 """
 import json
 import re
 import time
 
-
 SELECTION = {"name": ["ci", "job"], "output": "out"}
+# Fixed by demo.nix, not by a range supplied in a saved profile.
+DEMO_RANGES = {"a": {"authority": "lane-a", "first": 1, "last": 1000},
+               "b": {"authority": "lane-b", "first": 1001, "last": 2000}}
 
 
 def require(condition, message):
@@ -23,53 +25,88 @@ def unique_fields(pairs):
     return obj
 
 
-def store_output(path):
-    return isinstance(path, str) and re.fullmatch(r"/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-[^/\s]+", path)
+def store_name(path):
+    """Return the name of an exact Nix store root, not a selector or subpath."""
+    if not isinstance(path, str):
+        return None
+    root = re.fullmatch(r"/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-([a-zA-Z0-9+._?=-]{1,211})", path)
+    if not root or root[1].partition("-")[0] in (".", ".."):
+        return None
+    return root[1]
+
+
+def gateway_status(path):
+    """Only submission returns Accepted. The exact lookup is a read-only POST."""
+    return 202 if path.endswith("/trigger") else 200
+
+
+def durable_epoch(value):
+    # Hydra's freshEpoch true prefixes the decimal value of 16 random bytes.
+    return (isinstance(value, str) and re.fullmatch(r"2(0|[1-9][0-9]{0,38})", value)
+            and int(value[1:]) < 2**128)
+
+
+def demo_run_id(lane, value):
+    bounds = DEMO_RANGES[lane]
+    return type(value) is int and bounds["first"] <= value <= bounds["last"]
+
+
+def receipt_handle(reply, *, replay):
+    """Both POST routes return a durable handle; only the first canary can be either fresh or replayed."""
+    require(isinstance(reply, dict) and set(reply) == {"accepted", "durable", "replayed", "runId", "epoch"}
+            and reply["accepted"] is True and reply["durable"] is True
+            and type(reply["replayed"]) is bool and (replay is None or reply["replayed"] is replay)
+            and type(reply["runId"]) is int and 0 < reply["runId"] < 2**64
+            and durable_epoch(reply["epoch"]),
+            "unexpected receipt")
+    return reply["epoch"], reply["runId"]
 
 
 class DemoRun:
     def __init__(self, request, lane, trigger_id, force=False, *, expect_replay=False):
+        require(isinstance(lane, str) and lane in DEMO_RANGES and isinstance(trigger_id, str) and trigger_id.strip()
+                and type(force) is bool and type(expect_replay) is bool, "invalid demo trigger")
         self.request = request
         self.lane = lane
         self.trigger_id = trigger_id
-        self.payload = {"triggerId": trigger_id, "force": force}
+        self._force = force
         self.base = f"/api/v1/jobsets/demo/{lane}"
-        self.run_id = self._submit(expect_replay)
-        self.epoch = self._epoch()
+        self.epoch, self.run_id = self._submit(expect_replay)
+        require(demo_run_id(lane, self.run_id), f"{trigger_id}: run outside demo/{lane} allocation")
+        self._check_lookup()
         self.output = None
 
+    @property
+    def payload(self):
+        # Queue envelopes and transport callbacks must not mutate a retry.
+        return {"triggerId": self.trigger_id, "force": self._force}
+
     def _submit(self, replay):
-        reply = self.request(self.base + "/trigger", self.payload.copy())
-        rid = reply.get("runId")
-        require(reply.get("accepted") is True and reply.get("durable") is True
-                and reply.get("replayed") is replay and type(rid) is int and rid > 0,
-                f"{self.trigger_id}: unexpected receipt: {reply}")
-        return rid
+        reply = self.request(self.base + "/trigger", self.payload)
+        return receipt_handle(reply, replay=replay)
+
+    def _check_lookup(self):
+        retained = self.request(self.base + "/trigger/lookup", self.payload)
+        require(receipt_handle(retained, replay=True) == (self.epoch, self.run_id),
+                f"{self.trigger_id}: lookup changed run identity")
 
     def _check_lane(self, body):
-        require(body.get("project") == "demo" and body.get("name") == self.lane,
+        require(isinstance(body, dict) and body.get("project") == "demo" and body.get("name") == self.lane,
                 f"{self.trigger_id}: wrong project or jobset")
 
-    def _epoch(self):
-        history = self.request(self.base + "/runs", None)
-        self._check_lane(history)
-        matches = [r["epoch"] for r in history["runs"]
-                   if type(r["id"]) is int and r["id"] == self.run_id]
-        require(len(matches) == 1 and isinstance(matches[0], str) and re.fullmatch(r"[0-9]+", matches[0]),
-                f"{self.trigger_id}: missing or ambiguous epoch for run {self.run_id}")
-        return matches[0]
-
     def replay(self):
-        require(self._submit(True) == self.run_id and self._epoch() == self.epoch,
+        require(self._submit(True) == (self.epoch, self.run_id),
                 f"{self.trigger_id}: replay changed run identity")
+        self._check_lookup()
 
     def read(self):
         record = self.request(f"{self.base}/runs/{self.epoch}/{self.run_id}", None)
         self._check_lane(record)
-        run = record["run"]
-        require(record["epoch"] == self.epoch and type(run["id"]) is int and run["id"] == self.run_id,
+        run = record.get("run")
+        require(record.get("epoch") == self.epoch and isinstance(run, dict)
+                and type(run.get("id")) is int and run["id"] == self.run_id,
                 f"{self.trigger_id}: response for a different epoch or run")
-        require(record["selections"] == [SELECTION],
+        require(record.get("selections") == [SELECTION],
                 f"{self.trigger_id}: unexpected selection")
         return run
 
@@ -88,8 +125,7 @@ class DemoRun:
             if ready and len(builds) == 1 and builds[0]["status"] == "succeeded":
                 require(builds[0].get("selection") == SELECTION, f"{self.trigger_id}: wrong build selection")
                 path = builds[0].get("reportedPath") or ""
-                require(store_output(path),
-                        f"{self.trigger_id}: invalid output path")
+                require(store_name(path), f"{self.trigger_id}: invalid output path")
                 self.output = path
                 return path
             require(time.monotonic() < deadline, f"{self.trigger_id}: timed out: {run}")
@@ -101,22 +137,52 @@ class DemoRun:
         require(self.output == result, f"{self.trigger_id}: recovered {result} instead of {self.output}")
 
 
-def confirmed_recovery(log):
+# Only strip kubectl attach/cleanup messages. Another issuer result may
+# be plain text (e.g. "skipped"), not necessarily a second JSON object.
+_KUBECTL_NOTICE = re.compile(
+    r"warning: attaching"
+    r"|warning: couldn't attach to pod/[a-z0-9.-]+, falling back to streaming logs: [^{}]+"
+    r"|All commands and output from this session will be recorded in container logs, "
+    r"including credentials and sensitive information passed through the command line\."
+    r"|If you don't see a command prompt, try pressing enter\."
+    r'|pod(?: "[a-z0-9.-]+"|/[a-z0-9.-]+)? deleted(?: from [a-z0-9.-]+ namespace)?')
+
+
+def confirmed_recovery(log, **binding):
     """kubectl can mix attach diagnostics with the issuer's one-line JSON."""
-    objects = [json.loads(line, object_pairs_hook=unique_fields)
-               for line in log.splitlines() if line.lstrip().startswith("{")]
-    require(len(objects) == 1, f"expected exactly one recovery receipt, got {len(objects)}")
-    receipt = objects[0]
-    size = receipt.get("narSize")
-    require(receipt.get("status") == "confirmed" and store_output(receipt.get("path"))
-            and type(size) is int and size > 0 and isinstance(receipt.get("narHash"), str)
-            and re.fullmatch(r"sha256-[A-Za-z0-9+/]{43}=", receipt["narHash"])
-            and isinstance(receipt.get("closureSha256"), str)
-            and re.fullmatch(r"[a-f0-9]{64}", receipt["closureSha256"])
-            and isinstance(receipt.get("reference"), str), "unconfirmed recovery or missing artifact evidence")
-    # The retention handle is itself serialized JSON. Never let a second
-    # key override the first before the caller compares the receiver binding.
-    reference = json.loads(receipt["reference"], object_pairs_hook=unique_fields)
-    require(isinstance(reference, dict) and isinstance(reference.get("identity"), str)
-            and re.fullmatch(r"[a-f0-9]{64}", reference["identity"]), "invalid retention reference")
+    lines = [line for line in map(str.strip, log.splitlines()) if line and not _KUBECTL_NOTICE.fullmatch(line)]
+    require(len(lines) == 1 and lines[0].startswith("{"), "expected exactly one recovery receipt")
+    receipt = json.loads(lines[0], object_pairs_hook=unique_fields)
+    confirmed_reference(receipt, **binding)
     return receipt
+
+
+def confirmed_reference(receipt, *, history=None, directory=None, destination=None):
+    """Validate one decoded confirmation and return its retention handle."""
+    require(isinstance(receipt, dict)
+            and set(receipt) == {"status", "path", "narHash", "narSize", "closureSha256", "reference"},
+            "unexpected issuer result or missing artifact evidence")
+    size = receipt["narSize"]
+    require(store_name(receipt["path"]), "invalid recovered store name")
+    require(receipt["status"] == "confirmed"
+            and type(size) is int and size > 0 and isinstance(receipt["narHash"], str)
+            and re.fullmatch(r"sha256-[A-Za-z0-9+/]{43}=", receipt["narHash"])
+            and isinstance(receipt["closureSha256"], str)
+            and re.fullmatch(r"[a-f0-9]{64}", receipt["closureSha256"])
+            and isinstance(receipt["reference"], str), "unconfirmed recovery or missing artifact evidence")
+    reference = json.loads(receipt["reference"], object_pairs_hook=unique_fields)
+    require(isinstance(reference, dict) and set(reference) == {"identity", "directory", "destination", "key"}
+            and all(isinstance(value, str) and value for value in reference.values())
+            and reference["directory"].startswith("/") and re.fullmatch(r"[a-f0-9]{64}", reference["identity"]),
+            "invalid retention reference")
+    # Grouped realizations use the upper half of UInt64. Generation is
+    # UInt64 too, but assignment is a Nat, bounded here only by key length.
+    key = reference["key"]
+    match = len(key) <= 128 and re.fullmatch(
+        r"published-([a-f0-9]{64})-([1-9][0-9]{0,19})-(0|[1-9][0-9]{0,19})-(0|[1-9][0-9]*)", key)
+    if not match or not 2**63 <= int(match[2]) < 2**64 or int(match[3]) >= 2**64:
+        raise AssertionError("invalid published key")
+    if history is not None or directory is not None or destination is not None:
+        require(match[1] == history and reference["directory"] == directory and reference["destination"] == destination,
+                "wrong recovery registry or history")
+    return reference

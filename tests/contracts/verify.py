@@ -168,7 +168,8 @@ def verify(case, shared):
         candidate = case[platform]
         refusals = ['group', 'history', 'wire', 'election', 'cold', 'wrongProfile', 'wrongLedger',
                     'placementOrder', 'wrongAuthority', 'missingAuthority', 'switchedJournals', 'wrongJournal',
-                    'overlappingRange', 'alteredPolicy', 'changedBindings', 'changedConfigHash']
+                    'overlappingRange', 'alteredPolicy', 'changedBindings', 'changedConfigHash',
+                    'bootstrapPort', 'nonIntegerPort', 'bootstrapHost', 'replayHost', 'replayPort']
         if platform == 'eks':
             check('A-only prefix', candidate['prepared'], True)
             refusals += ['firstHost', 'firstPort', 'firstAuthority', 'firstGroup', 'firstHistory',
@@ -259,6 +260,7 @@ def mutations(original):
     reject('service privileges', lambda c: c['ec2']['pg'].update(worker=c['ec2']['pg']['control']))
     reject('scaler privileges', lambda c: resources(c['eks']['objects'], 'Role')['hydra-scaler']['rules'][0]['verbs'].append('delete'))
     reject('config hash', lambda c: next(iter(resources(c['eks']['objects'], 'ConfigMap').values()))['data'].update(extra='{}'))
+    reject('receipt refusals', lambda c: c['ec2']['refused'].update(replayHost=False))
     reject('receipt refusals', lambda c: c['eks']['refused'].update(missingRecovery=False))
     return count
 

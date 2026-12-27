@@ -106,15 +106,22 @@ def check_installation(install: Installation, expected_cpu: int, old_saved):
     # or admission policy. Each observation must be independently necessary.
     import copy
     assert install.initial_state["managed"]["scalerElection"] is True
-    # Bind both registrations on each lane; even matching saved receipts
-    # cannot turn a different stream into a supported installation.
+    # Reject both a single wrong binding and a consistently foreign pair.
+    # Change only the observation, never the live database or the renderer.
+    foreign = copy.deepcopy(install.initial_state)
     for name in 'ab':
         for side in ('source', 'managed'):
             altered = copy.deepcopy(install.initial_state)
-            policy = altered['lanes'][name]['ledger']['policy'][1]
-            registration = policy[0] if side == 'source' else policy[1][0][0]
-            registration['stream'] = 'registration-v1' if registration['stream'] == 'registration-v2' else 'registration-v2'
+            for observation in (altered, foreign):
+                policy = observation['lanes'][name]['ledger']['policy'][1]
+                registration = policy[0] if side == 'source' else policy[1][0][0]
+                assert registration['stream'] == 'registration-v2'
+                registration['stream'] = 'registration-v1'
             install.refuse('Desired configuration', live=altered)
+    install.refuse('Desired configuration', live=foreign)
+    if not lab.options.shared:
+        install.refuse('Desired configuration', live=foreign, saved=install.legacy, adoptLegacy=True)
+    assert lab.observe() == install.initial_state
     # Neither a receipt nor a live ledger alone may select a different limit.
     other = 4 if expected_cpu != 4 else 1
     altered = copy.deepcopy(install.initial_state)

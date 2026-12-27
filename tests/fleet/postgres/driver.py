@@ -15,7 +15,6 @@ from .expansion import reserve_without_grant
 from .fallback import fallback_race
 from .fleet import Fleet, Services
 from .historical import historical_reads
-from .history import handover_test
 from .late_evaluator import late_evaluator
 from .migration import migrate
 from .outage import evaluator_outage
@@ -35,14 +34,11 @@ from .replanning import (
 )
 from .reverse import reverse_succession
 from .runtime import Lab, wait_for
-from .scheduler_profile import profile_pass
 from .shared_evaluation import shared_delivery
 from .takeover import accounting, takeover, verify_rescued_grant
 
 
 def scenario(inputs: Inputs, cleanup: ExitStack, machines, *, service_file: str, work: Path):
-    if not __debug__:
-        raise RuntimeError('PostgreSQL fixtures require Python assertions')
     assert machines is None
     lab = Lab.open(inputs, cleanup, work, service_file)
     fleet = configure(provision(lab))
@@ -77,9 +73,7 @@ def exercise(fleet: Fleet, services: Services):
         from gateways import gateway_lookup
 
         return gateway_lookup(fleet, services)
-    # A nested v2 history installation may share its evaluator. Do not
-    # replace that half of the handover with the ordinary shared trial.
-    if options.shared and not options.handover:
+    if options.shared:
         if options.listener_drain:
             from drain import drain_listener
 
@@ -87,16 +81,10 @@ def exercise(fleet: Fleet, services: Services):
         return shared_delivery(fleet, services, fleet.gateway)
     if options.checkpoint is not None:
         return checkpoint_race(fleet, fleet.gateway, fleet.wait_transferred, options.checkpoint)
-    if options.handover:
-        return handover_test(fleet, fleet.gateway, paths['history_client'], lab.lean('history_worker'),
-                             paths['next_cluster'] if options.old_stream else '', shared=options.shared)
     if options.outage:
-        return evaluator_outage(fleet, services, fleet.gateway, lab.lean('history_worker'))
+        return evaluator_outage(fleet, services, fleet.gateway, lab.lean('outage_worker'))
     if options.historical_reads:
         return historical_reads(fleet, services, fleet.gateway, fleet.wait_transferred)
-    if options.profile is not None:
-        return profile_pass(fleet, options.profile, fleet.gateway, fleet.wait_transferred,
-                            paths.get('timing_server', ''), paths.get('timing_client', ''), paths.get('timing_claim', ''))
     if options.parallel_journal is not None:
         return parallel_transfer(fleet, services, fleet.gateway, options.parallel_journal)
     if options.reverse == 'late':
@@ -138,4 +126,4 @@ def placement_trial(fleet: Fleet, services: Services):
     retry_id = retry_after_loss(fleet, burst)
     death = takeover(fleet, services, burst_start)
     verify_rescued_grant(fleet, retry_id, recovery)
-    accounting(fleet, burst, death)
+    accounting(fleet, death)

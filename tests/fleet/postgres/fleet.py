@@ -6,7 +6,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+from runner import gateway_status, unique_fields
+
 from .runtime import Lab, run, wait_for
+
+
+def gateway_request(port, path, payload):
+    data = None if payload is None else json.dumps(payload).encode()
+    # Submitting a trigger is 202; looking it up is a read, also via POST.
+    expected = gateway_status(path)
+    req = Request(f'http://127.0.0.1:{port}{path}', data=data,
+                  headers={'Content-Type': 'application/json'})
+    with urlopen(req, timeout=10) as resp:
+        assert resp.status == expected, (path, resp.status)
+        return json.load(resp, object_pairs_hook=unique_fields)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -66,12 +79,7 @@ class Fleet:
             return False
 
     def gateway(self, path, payload):
-        data = None if payload is None else json.dumps(payload).encode()
-        req = Request(f'http://127.0.0.1:{self.gw_port}{path}', data=data,
-                      headers={'Content-Type': 'application/json'})
-        with urlopen(req, timeout=10) as resp:
-            assert resp.status == (202 if data else 200)
-            return json.load(resp)
+        return gateway_request(self.gw_port, path, payload)
 
     def wait_transferred(self, lane, tid):
         def step():

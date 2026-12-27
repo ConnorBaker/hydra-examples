@@ -1,124 +1,137 @@
-# Evaluate only the public driver calls. Substituting a recorder for the
-# three constructors avoids building VMs, image layers or Hydra programs.
+# Evaluate driver selection without booting a guest. Replacing the
+# three constructors also avoids building image layers or Hydra programs.
 {
   lib,
   hydra,
-  fixedHydra,
 }:
 let
   system = "x86_64-linux";
-  # The previous transition fixtures additionally cover a v1-to-v1 upgrade.
-  oldest = "7b3457aecdf2b2835441666c17e0490e704e8219";
-  grouped = {
-    inherit (hydra) rev;
-    packages.${system}.hydra-evaluation-reconciler-postgres = "grouped-visit";
-  };
-  installed = {
-    inherit (fixedHydra) rev;
-    packages.${system} = "fixed-upgrade";
-  };
   record =
     driver: args:
+    assert args.hydra.rev == hydra.rev && args.pkgs == pkgs;
     assert
-      args.hydra.rev == (
-        if !(args.oldStream or false) then
-          grouped.rev
-        else if (args.upgradeTo or null) == null then
-          installed.rev
-        else
-          oldest
+      driver != "k3s"
+      || (
+        args.nixpkgs == "nixpkgs"
+        && args.deployEksFleet == "installer"
+        && args.eksFleetWorkerImage == "worker"
       );
-    assert (args.upgradeTo or null) == null || args.upgradeTo == "fixed-upgrade";
-    assert (args.nextVisit or null) == null || args.nextVisit == "grouped-visit";
+    assert
+      !(args ? oldStream || args ? upgradeTo || args ? nextVisit || args ? history || args ? profile);
     {
       inherit driver;
-      options =
-        removeAttrs args [
-          "hydra"
-          "pkgs"
-          "nixpkgs"
-          "deployEksFleet"
-          "eksFleetImage"
-          "eksFleetWorkerImage"
-          "smoke"
-          "history"
-          "upgradeTo"
-          "nextVisit"
-        ]
-        // lib.optionalAttrs (args ? smoke) { inherit (args) smoke; }
-        // lib.optionalAttrs (args ? history) { history = args.history.next.options or { }; }
-        // lib.optionalAttrs (args ? upgradeTo) {
-          upgrade = args.upgradeTo != null;
-          visit = args.nextVisit != null;
-        };
+      options = removeAttrs args [
+        "hydra"
+        "pkgs"
+        "nixpkgs"
+        "deployEksFleet"
+        "eksFleetImage"
+        "eksFleetWorkerImage"
+      ];
     };
+  pkgs = {
+    fixture = true;
+  };
+  appsPkg = {
+    smoke = true;
+    deployEksFleet = "installer";
+  };
   fixtures = import ../../nix/fixtures.nix {
-    inherit system;
-    hydra = grouped;
-    fixedHydra = installed;
-    pkgs = { };
+    inherit hydra pkgs appsPkg;
+    nixpkgs = "nixpkgs";
+    images = {
+      eks-fleet-image = "normal";
+      eks-fleet-worker-image = "worker";
+    };
+    loadImage = "load";
     postgres = record "postgres";
-    k3s = record "k3s";
+    k3s = args: record "k3s" args // { image = args.eksFleetImage; };
     systemd = record "systemd";
   };
-  common = {
-    inherit
-      system
-      fixtures
-      config
-      ;
-    pkgs = { };
-    nixpkgs = { };
-    hydra = grouped;
-    appsPkg.smoke = true;
-  };
   config = {
-    packages = import ../../nix/packages.nix common;
-    checks = import ../../nix/checks.nix (
-      common
-      // {
-        inherit lib;
-        commands = { };
-        source = null;
-        mkEc2Fleet = null;
-        nixosHaFixture = null;
-        eksFleet = null;
-      }
-    );
+    packages = import ../../nix/packages.nix { inherit pkgs hydra system; };
+    checks = import ../../nix/checks.nix {
+      inherit
+        lib
+        pkgs
+        hydra
+        system
+        appsPkg
+        config
+        fixtures
+        ;
+      commands = { };
+      source = null;
+      eksFleet = null;
+    };
+  };
+  targets = {
+    inherit (config) checks;
+    inherit (fixtures) optIn;
   };
   cases = lib.importJSON ./scenarios.json;
+  expectedNames = target: builtins.attrNames (lib.filterAttrs (_: c: c.target == target) cases);
   compare =
-    name: expected:
+    name:
+    {
+      target,
+      driver,
+      options,
+    }:
     let
-      selected = config.${expected.target}.${name};
+      selected = targets.${target}.${name};
+      # Check by name, independently of the options used to select the image.
+      loadImage = builtins.elem name [
+        "eks-fleet-k3s-load"
+        "eks-fleet-k3s-controls"
+      ];
+      wanted = {
+        inherit driver options;
+      }
+      // lib.optionalAttrs (driver == "k3s") {
+        image = if loadImage then "load" else "normal";
+      };
     in
-    if
-      selected != removeAttrs expected [
-        "target"
-        "alias"
-      ]
-    then
-      throw "wrong fixture selected for ${name}"
-    else if (expected.alias or false) && config.checks.${name} != selected then
-      throw "changed check alias for ${name}"
-    else
-      name;
-  wrongStream = {
-    hydra = grouped;
-    oldStream = true;
-  };
+    if selected == wanted then name else throw "wrong fixture selected for ${name}";
   refused = args: !(builtins.tryEval (record "postgres" args)).success;
 in
-assert refused wrongStream;
-assert refused { hydra = installed; };
 assert refused {
-  hydra = installed;
+  inherit hydra pkgs;
   oldStream = true;
-  nextVisit = "fixed-visit";
 };
 assert refused {
-  hydra.rev = oldest;
-  oldStream = true;
-  upgradeTo = "grouped-upgrade";
+  inherit pkgs;
+  hydra.rev = "other-revision";
 };
+assert
+  fixtures.privateGuests == {
+    ha-roster = {
+      driver = "systemd";
+      options = {
+        fullRoster = true;
+        patroni = true;
+        sharedEvaluation = true;
+      };
+    };
+    eks-roster = {
+      driver = "k3s";
+      image = "normal";
+      options = {
+        pooled = true;
+        sharedEvaluation = true;
+      };
+    };
+  };
+assert
+  builtins.attrNames config.packages == [
+    "eks-fleet-image"
+    "eks-fleet-worker-image"
+  ];
+assert builtins.length (builtins.attrNames fixtures.checks) == 24;
+assert builtins.attrNames fixtures.checks == expectedNames "checks";
+assert builtins.length (builtins.attrNames fixtures.optIn) == 26;
+assert fixtures.optIn ? postgres-linkage;
+assert
+  builtins.attrNames (removeAttrs fixtures.optIn [ "postgres-linkage" ]) == expectedNames "optIn";
+assert builtins.intersectAttrs config.checks (fixtures.optIn // fixtures.privateGuests) == { };
 lib.mapAttrsToList compare cases

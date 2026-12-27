@@ -3,7 +3,7 @@
 let
   archive = pkgs.linkFarm "hydra-queue-drill" {
     "__main__.py" = ./delivery.py;
-    "trigger.py" = ../../examples/managed-ec2/lambda/trigger.py;
+    "runner.py" = ../../modules/hydra/runner.py;
     "grouped.py" = ../../examples/managed-ec2/grouped.py;
   };
   probe =

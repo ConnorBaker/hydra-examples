@@ -51,16 +51,21 @@ variable "nixos_ami_name" {
 }
 
 variable "static_fleet" {
-  description = "For fresh grouped installations choose 2, 4, 6 or 8 evaluator listeners (4 recommended), equally divided between two journals. Explicit null retains the legacy fixed layout. Do not change layouts in place."
-  type        = any
+  description = "Fresh grouped installs only. Choose 2, 4, 6 or 8 evaluator listeners (4 recommended), equally divided between two journals. Use new state; never change layouts in place."
+  # Check the original value before any object conversion can drop extra
+  # fields or silently turn quoted counts into numbers.
+  type = any
   validation {
-    condition = var.static_fleet == null ? true : try(
+    condition = try(
       toset(keys(var.static_fleet)) == toset(["control", "evaluator", "worker"]) &&
       alltrue([for pool in values(var.static_fleet) : (
         toset(keys(pool)) == toset(["count", "disk_gib", "instance_type"]) &&
-        pool.count == tonumber(pool.count) && pool.disk_gib == tonumber(pool.disk_gib)
-    )]), false)
-    error_message = "Set count, disk_gib and instance_type for exactly control, evaluator and worker."
+        pool.count != null && pool.count == tonumber(pool.count) &&
+        pool.disk_gib != null && pool.disk_gib == tonumber(pool.disk_gib)
+      )]),
+      false
+    )
+    error_message = "Null and fixed layouts are unsupported. Set count, disk_gib and instance_type for exactly control, evaluator and worker in a fresh grouped deployment."
   }
 }
 
@@ -91,21 +96,6 @@ variable "warm_workers" {
   }
 }
 
-variable "execution_instance_type" {
-  type    = string
-  default = "m7i.xlarge"
-}
-
-variable "service_instance_type" {
-  type    = string
-  default = "m7i.large"
-}
-
-variable "execution_disk_gib" {
-  type    = number
-  default = 100
-}
-
 variable "db_instance_class" {
   type    = string
   default = "db.m7g.large"
@@ -134,21 +124,18 @@ module "binary_cache" {
 }
 
 module "hosts" {
-  source                  = "../../modules/terraform/nixos-ec2"
-  name                    = var.name
-  vpc_id                  = module.network.vpc_id
-  private_subnet_ids      = module.network.private_subnet_ids
-  ssh_public_key          = var.ssh_public_key
-  nixos_ami_id            = var.nixos_ami_id
-  nixos_ami_name          = var.nixos_ami_name
-  execution_instance_type = var.execution_instance_type
-  service_instance_type   = var.service_instance_type
-  execution_disk_gib      = var.execution_disk_gib
-  cache_writer_policy     = module.binary_cache.writer_policy
-  profile                 = "managed-ec2"
-  zones                   = module.network.zones
-  vpc_cidr                = module.network.vpc_cidr
-  static_fleet            = var.static_fleet
+  source              = "../../modules/terraform/nixos-ec2"
+  name                = var.name
+  vpc_id              = module.network.vpc_id
+  private_subnet_ids  = module.network.private_subnet_ids
+  ssh_public_key      = var.ssh_public_key
+  nixos_ami_id        = var.nixos_ami_id
+  nixos_ami_name      = var.nixos_ami_name
+  cache_writer_policy = module.binary_cache.writer_policy
+  profile             = "managed-ec2"
+  zones               = module.network.zones
+  vpc_cidr            = module.network.vpc_cidr
+  static_fleet        = var.static_fleet
 }
 
 resource "aws_vpc_security_group_egress_rule" "delivery" {
@@ -175,9 +162,9 @@ module "https_ingress" {
   security_group_id  = module.hosts.security_group_ids["alb"]
   hydra_hostname     = var.hydra_hostname
   certificate_arn    = var.certificate_arn
-  targets            = var.static_fleet == null || var.fleet_history != null ? module.hosts.frontend_instance_ids : {}
-  gateway_port       = var.static_fleet == null ? 8080 : 8082
-  health_path        = var.static_fleet == null ? "/api/v1/jobsets" : "/api/v1/ready"
+  targets            = var.fleet_history == null ? {} : module.hosts.control_instance_ids
+  gateway_port       = 8082
+  health_path        = "/api/v1/ready"
 }
 
 output "deployment" {
@@ -187,23 +174,14 @@ output "deployment" {
     region         = var.region
     cache_bucket   = module.binary_cache.bucket
     writer         = module.postgres.writer
-    execution      = var.static_fleet == null ? "10.42.0.20" : null
     ssh_public_key = trimspace(var.ssh_public_key)
     nodes          = module.hosts.nodes
-    }, var.static_fleet == null ? {} : { static_fleet = var.static_fleet },
-    var.shared_evaluation ? { shared_evaluation = true } : {},
-    var.static_fleet == null ? {} : { ami = module.hosts.ami },
-  var.static_fleet == null ? {} : { warm_workers = var.warm_workers })
+    ami            = module.hosts.ami
+    static_fleet   = var.static_fleet
+    warm_workers   = var.warm_workers
+  }, var.shared_evaluation ? { shared_evaluation = true } : {})
   precondition {
-    condition     = !var.shared_evaluation || var.static_fleet != null
-    error_message = "Shared evaluation requires a fresh grouped deployment."
-  }
-  precondition {
-    condition     = var.fleet_history == null || var.static_fleet != null
-    error_message = "A fixed deployment has no grouped history."
-  }
-  precondition {
-    condition     = var.static_fleet == null ? true : try(var.warm_workers <= var.static_fleet.worker.count, true)
+    condition     = var.warm_workers <= var.static_fleet.worker.count
     error_message = "Worker floor exceeds the installed worker count."
   }
 }

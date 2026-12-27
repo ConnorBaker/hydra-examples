@@ -1,34 +1,28 @@
-# Deliberately outside the flake outputs: build only an explicitly selected test.
+# Private opt-ins use exactly the same Hydra and nixpkgs inputs as the public checks.
 let
   env = builtins.getEnv;
   root = builtins.getFlake (env "EXAMPLES_REF");
+  inherit (root.inputs) hydra nixpkgs;
+  pkgs = nixpkgs.legacyPackages.x86_64-linux;
   fixture = path: import (root.outPath + "/tests/${path}");
+  inherit (import (root.outPath + "/tests/acceptance/fixtures.nix") root) privateGuests;
   name = env "PROBE_NAME";
-  upstream = builtins.getFlake (env "HYDRA_REF");
-  hydra =
-    assert upstream.rev == env "HYDRA_REV";
-    upstream;
-  failure = root.inputs.nixpkgs.lib.removePrefix "loss-" name;
-  pkgs = root.inputs.nixpkgs.legacyPackages.x86_64-linux;
+  failure = nixpkgs.lib.removePrefix "loss-" name;
   target =
-    if name == "surge" then
-      fixture "upstream-recovery/scale-in" { inherit hydra; }
-    else if root.inputs.nixpkgs.lib.hasPrefix "loss-" name then
+    if builtins.hasAttr name privateGuests then
+      privateGuests.${name}
+    else if name == "surge" then
+      fixture "probes/scale-in" { inherit hydra; }
+    else if nixpkgs.lib.hasPrefix "loss-" name then
       fixture "systemd-fleet" {
-        inherit pkgs failure;
-        inherit (root.inputs) hydra;
+        inherit pkgs hydra failure;
         patroni = failure == "writer";
         capacity = failure == "supervisor";
       }
     else
-      fixture "fleet/postgres" (
-        builtins.fromJSON (env "PROBE_OPTIONS")
-        // {
-          inherit hydra;
-          pkgs = hydra.inputs.nixpkgs.legacyPackages.x86_64-linux;
-        }
-      );
+      fixture "fleet/postgres" (builtins.fromJSON (env "PROBE_OPTIONS") // { inherit pkgs hydra; });
 in
+assert { inherit (hydra) rev narHash; } == builtins.fromJSON (env "HYDRA_PIN");
 {
   drv = target.drvPath;
   out = target.outPath;

@@ -8,6 +8,9 @@ mock_provider "aws" {
   mock_data "aws_partition" {
     defaults = { partition = "aws" }
   }
+  mock_data "aws_caller_identity" {
+    defaults = { account_id = "123456789012" }
+  }
   mock_data "aws_iam_policy_document" {
     defaults = { json = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}" }
   }
@@ -47,6 +50,13 @@ run "eks_fleet" {
     values = { id = "subnet-00000000000000002" }
   }
 
+  assert {
+    condition = (
+      length(aws_route53_zone.hydra) == 0 && output.eks_fleet.route53_zone_id == null &&
+      output.eks_fleet.hostname == null && output.eks_fleet.certificate_arn == null
+    )
+    error_message = "Omitting both ingress settings must not select a hosted zone."
+  }
   assert {
     condition = (
       !output.eks_fleet.shared_evaluation &&
@@ -96,7 +106,7 @@ run "eks_fleet_https_ingress" {
       length(aws_route53_zone.hydra) == 1 &&
       aws_route53_zone.hydra[0].name == "hydra.example.internal" &&
       output.eks_fleet.hostname == "hydra.example.internal" &&
-      output.eks_fleet.certificate_arn != null
+      output.eks_fleet.certificate_arn == var.certificate_arn && output.eks_fleet.vpc_cidr == "10.42.0.0/16"
     )
     error_message = "Expected private Route 53 hosted zone and ingress outputs when hostname and certificate are set."
   }
@@ -108,7 +118,66 @@ run "eks_fleet_unpaired_ingress_rejected" {
     eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
     hydra_hostname          = "hydra.example.internal"
   }
-  expect_failures = [aws_route53_zone.hydra, check.ingress_inputs]
+  expect_failures = [output.eks_fleet]
+}
+
+run "eks_fleet_certificate_only_rejected" {
+  command = plan
+  variables {
+    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
+    certificate_arn         = "arn:aws:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
+  }
+  expect_failures = [output.eks_fleet]
+}
+
+run "eks_fleet_empty_certificate_rejected" {
+  command = plan
+  variables {
+    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
+    hydra_hostname          = "hydra.example.internal"
+    certificate_arn         = ""
+  }
+  expect_failures = [var.certificate_arn]
+}
+
+run "eks_fleet_malformed_certificate_rejected" {
+  command = plan
+  variables {
+    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
+    hydra_hostname          = "hydra.example.internal"
+    certificate_arn         = "arn:aws:acm:us-east-2:123456789012:certificate/deadbeef"
+  }
+  expect_failures = [var.certificate_arn]
+}
+
+run "eks_fleet_wrong_certificate_region_rejected" {
+  command = plan
+  variables {
+    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
+    hydra_hostname          = "hydra.example.internal"
+    certificate_arn         = "arn:aws:acm:us-west-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
+  }
+  expect_failures = [output.eks_fleet]
+}
+
+run "eks_fleet_wrong_certificate_account_rejected" {
+  command = plan
+  variables {
+    eks_admin_principal_arn = "arn:aws:iam::210987654321:role/operator"
+    hydra_hostname          = "hydra.example.internal"
+    certificate_arn         = "arn:aws:acm:us-east-2:210987654321:certificate/11111111-2222-3333-4444-555555555555"
+  }
+  expect_failures = [output.eks_fleet]
+}
+
+run "eks_fleet_wrong_certificate_partition_rejected" {
+  command = plan
+  variables {
+    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
+    hydra_hostname          = "hydra.example.internal"
+    certificate_arn         = "arn:aws-cn:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
+  }
+  expect_failures = [output.eks_fleet]
 }
 
 run "undersized_service_rejected" {

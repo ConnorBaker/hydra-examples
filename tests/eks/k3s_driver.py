@@ -1,4 +1,4 @@
-"""Common setup and dispatch for the three K3s fleet scenarios."""
+"""Common setup and dispatch for the K3s fleet scenarios."""
 
 from contextlib import ExitStack
 from datetime import timedelta
@@ -15,6 +15,7 @@ import k3s_burst
 from k3s_cluster import Cluster, RECEIPTS
 import k3s_controls
 import k3s_load
+import k3s_pools
 from k3s_services import deploy
 
 
@@ -184,6 +185,8 @@ def bootstrap(cluster: Cluster, inputs: Inputs):
             json.dumps(inputs.data["evaluationArgs"])
         ], input=manifest, text=True, timeout=10))
         orig_a = sources_obj["a"]["source"]
+        # Shared drills use the unmodified demo jobs, not the paired
+        # evaluator rescue fixture or the load test's generated job names.
         if not cluster.shared_evaluation:
             a_test_nix = rescue_source(orig_a)
             for m in (kube1, cluster.kube2):
@@ -269,19 +272,21 @@ def scenario(inputs: Inputs, cleanup: ExitStack, machines: Machines):
         namespace=data["namespace"], fleet_ref=data["fleetRef"], worker_ref=data["workerRef"],
         garage_bucket=data["garageBucket"], garage_region=data["garageRegion"], garage_port=data["garagePort"],
         tls_ca=inputs.paths["tlsCa"], external_staging=inputs.flags["externalStaging"],
-        shared_evaluation=inputs.flags["sharedEvaluation"],
+        elastic=inputs.flags["elastic"], shared_evaluation=inputs.flags["sharedEvaluation"],
     )
     pub_creds, recv_creds = start_storage(cluster, inputs.paths["bootstrapSql"])
     infra_ip = start_k3s(cluster)
     staging_pub, input_options, cache_pub = create_secrets(cluster, infra_ip, pub_creds, recv_creds)
-    if cluster.shared_evaluation:
+    if cluster.elastic:
         input_options = check_metrics(cluster, staging_pub)
     job_dir = bootstrap(cluster, inputs)
-    if cluster.shared_evaluation:
+    if cluster.elastic:
         k3s_controls.run(cluster, staging_pub, input_options)
     else:
         fleet = deploy(cluster, inputs, staging_pub, input_options, cache_pub)
         if cluster.external_staging:
             k3s_load.run(fleet, job_dir, data["slots"])
+        elif inputs.flags["pooled"]:
+            k3s_pools.run(fleet, data["slots"], data["poolFor"])
         else:
             k3s_burst.run(fleet)

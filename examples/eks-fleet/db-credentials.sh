@@ -23,7 +23,7 @@ prepare_db_passwords() {
     case $(wc -c < "$file") in
       64) ;;
       65) if [[ $mode != repair ]] || ! cmp -s "$file" <(printf '%s\n' "$pw"); then
-            echo "Expected exactly 64 bytes in $file; for old installations see rds-bootstrap --repair-legacy-passwords." >&2
+            echo "Expected exactly 64 bytes in $file; stop and consult the original installation revision." >&2
             return 1
           fi ;;
       *) echo "Invalid password length: $file" >&2; return 1 ;;

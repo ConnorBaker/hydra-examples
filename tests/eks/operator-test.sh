@@ -3,6 +3,94 @@
 # namespace already has workloads but the operator lost their receipt file.
 set -euo pipefail
 installer=$1
+
+# The packaged DNS observer is also the operator's read-only recheck. Do not
+# let a late transport error, a changed binding or multiple targets leak an
+# apparently usable tfvars document. No Route 53 writer belongs in install.
+(
+  if grep -Fq 'change-resource-record-sets' "$installer" "${DNS_OBSERVER:?}"; then exit 1; fi
+  export DNS_CASE=ok
+  export DNS_SETTINGS='{"cluster":"fixture","region":"us-east-2","endpoint":"https://fixture.example.invalid",
+    "vpc_id":"vpc-12345678","vpc_cidr":"10.42.0.0/16","alb_role_arn":"arn:aws:iam::123456789012:role/fixture-alb",
+    "hostname":"hydra.example.internal","route53_zone_id":"ZPRIVATE","unrelated":"omit",
+    "certificate_arn":"arn:aws:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"}'
+  # shellcheck disable=SC2329 # Called by the observer subprocess.
+  tofu() {
+    [[ $* == '-chdir=examples/eks-fleet output -json eks_fleet' ]] || return 1
+    jq --arg c "$DNS_CASE" '
+      if $c == "zone" then .route53_zone_id="ZOTHER"
+      elif $c == "changed_cidr" then .vpc_cidr="10.43.0.0/16" else . end' <<< "$DNS_SETTINGS"
+    [[ $DNS_CASE != lost_output ]]
+  }
+  # shellcheck disable=SC2329 # Called by the observer subprocess.
+  kubectl() {
+    [[ $1 == --context && $2 == fixture ]] || return 1
+    shift 2
+    case "$*" in
+      'config view --minify -o jsonpath={.clusters[0].cluster.server}')
+        if [[ $DNS_CASE == context ]]; then echo https://other.example.invalid; else echo https://fixture.example.invalid; fi ;;
+      '-n hydra-fleet wait --timeout=5m --for=jsonpath={.status.loadBalancer.ingress[0].hostname} ingress/gateway')
+        [[ $DNS_CASE != timeout ]] ;;
+      '-n hydra-fleet get ingress gateway -o json')
+        jq -n --argjson f "$DNS_SETTINGS" --arg c "$DNS_CASE" '
+          def alb($key; $value): .metadata.annotations["alb.ingress.kubernetes.io/" + $key]=$value;
+          {apiVersion:"networking.k8s.io/v1",kind:"Ingress",
+           metadata:{namespace:"hydra-fleet",name:"gateway",uid:"uid-1",annotations:{
+             "kubectl.kubernetes.io/last-applied-configuration":"{}",
+             "alb.ingress.kubernetes.io/scheme":"internal",
+             "alb.ingress.kubernetes.io/target-type":"ip",
+             "alb.ingress.kubernetes.io/listen-ports":([{HTTPS:443}]|tojson),
+             "alb.ingress.kubernetes.io/ssl-policy":"ELBSecurityPolicy-TLS13-1-2-2021-06",
+             "alb.ingress.kubernetes.io/certificate-arn":$f.certificate_arn,
+             "alb.ingress.kubernetes.io/healthcheck-path":"/api/v1/ready",
+             "alb.ingress.kubernetes.io/success-codes":"200",
+             "alb.ingress.kubernetes.io/load-balancer-attributes":"routing.http.drop_invalid_header_fields.enabled=true",
+             "alb.ingress.kubernetes.io/inbound-cidrs":$f.vpc_cidr}},
+           spec:{ingressClassName:"alb",rules:[{host:$f.hostname,http:{paths:[{path:"/api/v1/",pathType:"Prefix",
+             backend:{service:{name:"gateway",port:{number:8080}}}}]}}]},
+           status:{loadBalancer:{ingress:[{hostname:"internal-fixture.us-east-2.elb.amazonaws.com"}]}}} |
+          if $c == "deleted" then .metadata.deletionTimestamp="now"
+          elif $c == "kind" then .kind="Service"
+          elif $c == "class" then .spec.ingressClassName="other"
+          elif $c == "legacy_class" then .metadata.annotations["kubernetes.io/ingress.class"]="other"
+          elif $c == "host" then .spec.rules[0].host="other.example.invalid"
+          elif $c == "rules_type" then .spec.rules={only:.spec.rules[0]}
+          elif $c == "route" then .spec.rules[0].http.paths[0].path="/"
+          elif $c == "service" then .spec.rules[0].http.paths[0].backend.service.name="other"
+          elif $c == "cert" then alb("certificate-arn"; "other")
+          elif $c == "group" then alb("group.name"; "shared")
+          elif $c == "public" then alb("scheme"; "internet-facing")
+          elif $c == "target" then alb("target-type"; "instance")
+          elif $c == "http" then alb("listen-ports"; ([{HTTPS:443},{HTTP:80}]|tojson))
+          elif $c == "port_type" then alb("listen-ports"; ([{HTTPS:"443"}]|tojson))
+          elif $c == "tls" then alb("ssl-policy"; "ELBSecurityPolicy-2016-08")
+          elif $c == "health" then alb("healthcheck-path"; "/")
+          elif $c == "codes" then alb("success-codes"; "200-499")
+          elif $c == "attributes" then alb("load-balancer-attributes"; "routing.http.drop_invalid_header_fields.enabled=false")
+          elif $c == "cidr" then alb("inbound-cidrs"; "0.0.0.0/0")
+          elif $c == "no_cidr" then del(.metadata.annotations["alb.ingress.kubernetes.io/inbound-cidrs"])
+          elif $c == "security_groups" then alb("security-groups"; "sg-12345678")
+          elif $c == "empty" then .status.loadBalancer.ingress=[]
+          elif $c == "malformed" then .status.loadBalancer.ingress[0].hostname=" "
+          elif $c == "ambiguous" then .status.loadBalancer.ingress |= . + .
+          elif $c == "extra" then ., . else . end'
+        [[ $DNS_CASE != lost_ingress ]] ;;
+      *) return 1 ;;
+    esac
+  }
+  export -f kubectl tofu
+  observe() { "$BASH" "$DNS_OBSERVER" fixture <<< "$DNS_SETTINGS"; }
+  binding=$(observe)
+  jq -e --argjson f "$DNS_SETTINGS" '. == {fleet:($f | del(.unrelated)),
+    ingress:{uid:"uid-1",dns_name:"internal-fixture.us-east-2.elb.amazonaws.com"}}' <<< "$binding" >/dev/null
+  for DNS_CASE in context timeout deleted kind class legacy_class host rules_type route service cert group public \
+      target http port_type tls health codes attributes cidr no_cidr security_groups \
+      empty malformed ambiguous extra lost_ingress zone changed_cidr lost_output disabled; do
+    if [[ $DNS_CASE == disabled ]]; then DNS_SETTINGS=$(jq '.hostname=null' <<< "$DNS_SETTINGS"); fi
+    if binding=$(observe 2>/dev/null) || [[ -n $binding ]]; then echo "Unexpected DNS inputs: $DNS_CASE" >&2; exit 1; fi
+  done
+)
+
 mkdir -p examples/eks-fleet
 touch examples/eks-fleet/main.tf
 nix --extra-experimental-features nix-command key generate-secret --key-name fixture-1 > signing-key
@@ -25,9 +113,13 @@ JSON
 }
 
 kubectl() {
+  if [[ -n ${CONTEXT_EXIT:-} ]]; then echo "$*" >>context-requests; fi
   [[ $1 == --context && $2 == fixture ]] || return 1
   shift 2
-  if [[ $1 == config ]]; then echo https://example.invalid; return; fi
+  if [[ $1 == config ]]; then
+    echo "${CONTEXT_REPLY:-https://example.invalid}"
+    return "${CONTEXT_EXIT:-0}"
+  fi
   [[ $1 == -n && $2 == hydra-fleet ]] || return 1
   shift 2
   case "$*" in
@@ -103,6 +195,27 @@ kubectl() {
   esac
 }
 export -f tofu kubectl
+
+# Matching stdout cannot authorize a failed context read. Stop before even
+# creating the operator directory, just as for a different endpoint.
+context_status=("$installer" --context fixture --state-dir "$PWD/failed-context" status --url https://example.invalid)
+if CONTEXT_EXIT=71 "${context_status[@]}" >out 2>operator.log; then exit 1; fi
+grep -q 'Cannot read Kubernetes context endpoint' operator.log
+[[ $(<context-requests) == '--context fixture config view --minify -o jsonpath={.clusters[0].cluster.server}' ]]
+[[ ! -s out && ! -e failed-context ]]
+if CONTEXT_REPLY=https://other.invalid "${context_status[@]}" >out 2>operator.log; then exit 1; fi
+grep -q 'Kubernetes context does not match' operator.log
+[[ ! -s out && ! -e failed-context && ! -e unexpected-operation ]]
+
+# An if condition suppresses errexit. An invalid override must still stop
+# before either deleting a prior Pod or trying to run its replacement.
+# shellcheck source=examples/eks-fleet/helper.sh
+source "$HELPER_SCRIPT"
+KCTL=(kubectl --context fixture -n hydra-fleet)
+if PG_PRIVATE=invalid run_helper hydra-cache-recover "$image" hydra-cache-reader root stdin \
+    hydra-postgres-control recover-cache first 2>operator.log; then exit 1; fi
+[[ ! -e unexpected-operation ]]
+
 # Exercise the packaged overlay import, including a good sample followed by
 # a failed command. No bootstrap writes or accidental legacy adoption.
 if CONTROL_CASE=grow "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
@@ -234,10 +347,13 @@ kubectl() {
     '-n hydra-fleet get deployments,pods -o wide'|'-n hydra-fleet get pods -l hydra.io/autoscale=true '*) ;;
     '-n hydra-fleet delete pod hydra-cache-recover --ignore-not-found') ;;
     '-n hydra-fleet run hydra-cache-recover --rm -i --quiet '*)
-      local tid lane
-      tid=$(jq -er 'select(.spec.serviceAccountName == "hydra-cache-reader" and
-        .spec.containers[0].args[0] == "recover-cache") | .spec.containers[0].args[1]' <<< "${10#--overrides=}") || return 1
-      case $tid in first) lane=a ;; second) lane=b ;; *) return 1 ;; esac
+      local tid="${FIRST_TRIGGER:-first}" lane
+      lane=$(jq -er --arg first "$tid" 'select(.spec.serviceAccountName == "hydra-cache-reader") |
+        .spec.containers[0].args |
+        if . == ["recover-cache", $first] then "a"
+        elif . == ["recover-cache", "second"] then "b"
+        else error("Unexpected recovery arguments") end' <<< "${10#--overrides=}") || return 1
+      if [[ $lane == b ]]; then tid=second; fi
       jq -e --arg lane "$lane" '.jobset == $lane and .project == "demo" and .directory == "/tmp/recovery" and
         .managedWarmQueue.wireHistory == ("a" * 64) and .receiver == "eks-fleet-receiver" and
         (.trustedPublicKey == "fixture-public" or (.trustedPublicKey | startswith("fixture-1:")))' >/dev/null || return 1
@@ -249,17 +365,29 @@ kubectl() {
                    status:{conditions:[{type:"Ready",status:"True"}]}}; {items:[gateway,gateway]}'"${GATEWAY_FILTER:-}" ;;
     '-n hydra-fleet get pods -l app.kubernetes.io/name=coordinator -o json')
       echo '{"items":[{"metadata":{"name":"leader"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}' ;;
-    '-n hydra-fleet exec -i leader -c scheduler -- /bin/bash -s -- '*)
-      grep -F 'hydra_resource_reserved.launches' >/dev/null || return 1
+    '-n hydra-fleet exec -i leader -c scheduler -- /bin/timeout --kill-after=2s 30s /bin/bash -s -- '*)
+      [[ $# == 16 && ${15} =~ ^[ab]$ ]] || return 1
+      grep -Fq 'Expected one bound realization' || return 1
+      local lane=${15} tid=${16}
       # Keep these IDs strings: normal invocation numbers exceed 2^53.
-      local row='{"lane":"b","trigger":"first","invocation":"100000000000000001","request":"9223372036854775809",
+      local row='{"project":"demo","invocation":"100000000000000001","request":"9223372036854775809",
                   "state":"pending","generation":"0","winning":"1000301","occupied":["1301"],"assignments":[
                      {"assignment":0,"operation":"1000301","held":true,"claimant":"1301",
                       "launch":null,"actor":null,"quiet":null}]}'
-      if [[ $* == *' second' ]]; then
-        row=$(jq '.trigger="second" | .assignments[0] += {launch:"claimed",actor:"gone"}' <<< "$row")
+      if [[ $tid == second ]]; then
+        row=$(jq '.assignments[0] += {launch:"claimed",actor:"gone"}' <<< "$row")
       fi
-      jq --arg lane "${12}" '.lane=$lane'"${READ_FILTER:-}" <<< "$row"
+      row=$(jq -ce --arg lane "$lane" --arg tid "$tid" '.jobset=$lane | .trigger=$tid'"${READ_FILTER:-}" <<< "$row") || return 1
+      # Corrupt the transport only after encoding: jq would collapse duplicate keys.
+      case ${READ_FRAME:-valid} in
+        valid) printf '%s\n' "$row" ;;
+        duplicate) printf '{"project":"wrong",%s\n' "${row#\{}" ;;
+        nested) printf '%s\n' "${row/\"held\":true/\"held\":false,\"held\":true}" ;;
+        multiple) printf '%s\n' "$row" "$row" ;;
+        oversized) printf '%s%65536s\n' "$row" '' ;;
+        absent) return 127 ;;
+        *) return 1 ;;
+      esac
       return "${READ_EXIT:-0}" ;;
     '-n hydra-fleet exec leader -c scheduler -- '*)
       if [[ $8 == /bin/hydra-replan-*-v2 && ${OLD_IMAGE:-no} == yes ]]; then
@@ -271,12 +399,20 @@ kubectl() {
     *) echo "Unexpected kubectl action: $*" >&2; return 1 ;;
   esac
 }
-curl() { [[ $* == '-fsS https://example.invalid/api/v1/ready' ]] && echo '{"ready":true}'; }
+curl() {
+  [[ $1 == -fsS && $2 == https://example.invalid/api/v1/* ]] || return 1
+  case ${2#*/api/v1/} in
+    ready) echo '{"ready":true}' ;;
+    jobsets/demo/[ab]/ready)
+      if [[ $2 == */"${UNREADY:-none}"/ready ]]; then echo '{"ready":false}'; else echo '{"ready":true}'; fi ;;
+    *) return 1 ;;
+  esac
+}
 python3() {
   if [[ $1 == */replan.py || ( $1 == */smoke.py && $2 != burst ) ]]; then command python3 "$@"; return; fi
   [[ $1 == */smoke.py && $2 == burst && $3 == https://example.invalid ]] || return 1
   printf '%s\n' "$1" >submitted
-  jq -nc 'def run($l;$t): {lane:$l,triggerId:$t,path:("/nix/store/"+("0"*32)+"-"+$l)};
+  jq -nc 'def run($l;$t): {lane:$l,triggerId:$t,epoch:"21",runId:(if $l=="a" then 1 else 1001 end),path:("/nix/store/"+("0"*32)+"-"+$l)};
     [run("a";"first"),run("b";"second")]'
 }
 nix() {
@@ -346,7 +482,12 @@ READ_FILTER=' | .occupied=[] | .assignments[0] += {held:false,launch:"retired-cl
     .state=="pending" and .assignments[0].held==false and .assignments[0].actor=="gone"' >/dev/null
 : >replans
 "${op[@]}" inspect-assignment --lane b --trigger-id first >snapshot
-jq -e '.request == "9223372036854775809" and .assignments[0].launch == null' snapshot >/dev/null
+jq -e '.lane == "b" and .trigger == "first" and (has("project") or has("jobset") | not) and
+  .invocation == "100000000000000001" and .request == "9223372036854775809" and
+  .assignments[0].launch == null' snapshot >/dev/null
+quoted="trigger with ' spaces"
+"${op[@]}" inspect-assignment --lane a --trigger-id "$quoted" | jq -e --arg id "$quoted" '
+  .lane == "a" and .trigger == $id' >/dev/null
 refuse_observation() {
   local filter=$1
   shift
@@ -409,7 +550,8 @@ READ_FILTER=$joined refuse_reply fallback-occupied 'guard refused' "${quiesced[@
 READ_FILTER=$joined refuse_reply retired-claimed 'Unconfirmed replan' "${quiesced[@]}"
 READ_FILTER=$joined REPLAN_EXIT=1 refuse_reply "$replacement" 'Unconfirmed replan' "${quiesced[@]}"
 : >replans
-for bad in '.state="succeeded"' '.trigger="different"' '.lane="a"' '.winning="82"' \
+for bad in '.state="succeeded"' '.trigger="different"' '.project="wrong"' '.jobset="a"' '.winning="82"' \
+           'del(.project)' '.lane="b"' '.lane="b" | del(.project,.jobset)' '.request=42' '.generation="1"' '.occupied=[]' \
            '.assignments[0].claimant="1701"' '.assignments[0].held=false' '.assignments=[]' \
            '.assignments[0] += {launch:"claimed",actor:"late"}' '.assignments += .assignments'; do
   refuse_observation " | $bad" "${retire[@]}"
@@ -419,6 +561,10 @@ refuse_observation ' | .assignments[0].quiet="whole-action-joined"' "${lost[@]}"
 refuse_observation ' | .occupied += ["1702"]' "${retire[@]}" --fallback 1702
 refuse_observation ' | .occupied += ["1702"]' "${lost[@]}" --fallback 1702
 READ_EXIT=1 refuse_observation '' "${lost[@]}"
+READ_EXIT=1 refuse_observation '' "${op[@]}" inspect-assignment --lane b --trigger-id first
+for frame in duplicate nested multiple oversized absent; do
+  READ_FRAME=$frame refuse_observation '' "${retire[@]}"
+done
 invalid=0
 for command in retire lost; do
   : >replans
@@ -493,6 +639,14 @@ witness() {
 witness
 jq '.items | map({key:.metadata.name,value:.metadata.uid}) | from_entries' deployments.json >worker-deployments.json
 smoke=("${op[@]}" smoke --url https://example.invalid --signing-key signing-key)
+for lane in a b; do
+  rm -f submitted
+  if UNREADY=$lane "${smoke[@]}" >smoke.log 2>err; then exit 1; fi
+  grep -Fq "Gateway not ready: /api/v1/jobsets/demo/$lane/ready" err
+  [[ ! -e submitted ]]
+  if UNREADY=$lane "${op[@]}" status --url https://example.invalid/ >out 2>err; then exit 1; fi
+  grep -Fq "Gateway not ready: /api/v1/jobsets/demo/$lane/ready" err
+done
 for gw in ' | .items=[]' ' | del(.items[0].metadata.annotations)' \
           ' | .items[1].metadata.annotations["hydra.io/registration"]="registration-v1"' \
           ' | .items[].status.conditions[0].status="False"'; do
@@ -509,12 +663,14 @@ echo "Refused three old coordinator writes and four unconfirmed gateway rollouts
 # Real client and profile renderer. Stub the helper, including a lost reply
 # after it emitted the complete expected output, and the burst above.
 reader=$(<submitted)
-for option in empty trailing invalid-first duplicate; do
+for option in empty trailing invalid-first duplicate different-repository; do
   reason='must be an immutable digest'
   case $option in
     empty) args=(--image "") ;;
     trailing) args=(--image "$image" --image "") ;;
     invalid-first) args=(--image not-a-digest --image "$image") ;;
+    # Repository punctuation is literal, not a regular expression.
+    different-repository) args=(--image "${image/example.invalid/exampleXinvalid}") ;;
     duplicate) args=(--image "$image" --image "$image"); reason='at most one --image' ;;
   esac
   rm -f submitted
@@ -522,7 +678,7 @@ for option in empty trailing invalid-first duplicate; do
   grep -q -- "$reason" err
   [[ ! -e submitted ]]
 done
-echo 'Rejected four ambiguous or empty smoke images before submission'
+echo 'Rejected ambiguous, foreign or empty smoke images before submission'
 path="/nix/store/$(printf '%032d' 0)-a"
 receipt=$(jq -nc --arg path "$path" '{status:"confirmed",path:$path,closureSha256:("b" * 64),narSize:120,
   narHash:"sha256-knb9U7Sdy/YWj4gjrvFIevLuTiMEt+5kEtunmYK5CoY=",
@@ -543,6 +699,11 @@ printf '%s\n' "$receipt" >issued-a
 [[ $(<recovered) == first ]]
 LOST_REPLY=first refuse_recovery
 [[ $(wc -l < recovered) == 2 ]]
+# Compare the whole argv in the Pod override, including trailing newlines.
+for id in $'first\nsecond' $'-e\t"quoted" \\ id\n'; do
+  FIRST_TRIGGER=$id "${op[@]}" recover-cache --image "$image" --lane a --trigger-id "$id" \
+    --signing-public-key fixture-public | jq -e --argjson r "$receipt" '. == $r' >/dev/null
+done
 for bad in '' "$receipt"$'\n'"$receipt"; do
   printf '%s\n' "$bad" >issued-a
   refuse_recovery

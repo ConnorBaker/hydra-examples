@@ -6,9 +6,12 @@
   # The disposable PostgreSQL fixture binds its own services and routes.
   # manifests.nix always uses the cluster defaults.
   serviceFile ? null,
+  deploymentSpec ? import ../../modules/hydra/demo.nix,
+  electedHosts ? false,
   routes ? { },
 }:
 let
+  model = import ../../modules/hydra/grouped;
   namespace = "hydra-fleet";
   plannerName = "highs";
   gatewayName = "gateway";
@@ -37,7 +40,7 @@ let
   plannerHost = dnsHost plannerName;
   stagingUrl = "http://${dnsHost stagingName}:${toString stagingPort}";
 
-  demo = import ../../modules/hydra/demo.nix;
+  demo = deploymentSpec;
   inventory =
     if builderPools == null then
       {
@@ -53,13 +56,13 @@ let
   spec = demo // {
     inherit (inventory) placementOrder slots;
   };
-  routing = import ../../modules/hydra/evaluation.nix { inherit lib spec sharedEvaluation; };
+  journalSlots = model.journalSlots { inherit lib spec sharedEvaluation; };
   defaultEndpoints = {
     planner = {
       host = plannerHost;
       port = plannerPort;
     };
-    evaluators = lib.genAttrs routing.slots (slot: {
+    evaluators = lib.genAttrs journalSlots (slot: {
       host = dnsHost "eval-${slot}";
       port = evalPort;
     });
@@ -68,11 +71,12 @@ let
       port = workerPort;
     }) spec.slots;
   };
-  fleet = import ../../modules/hydra {
+  fleet = model.mkFleet {
     inherit lib spec sharedEvaluation;
     endpoints = defaultEndpoints // routes;
     serviceFile = pgServiceFile;
-    elastic = true;
+    elastic = !electedHosts;
+    scalerElection = true;
   };
   inherit (fleet)
     profiles
@@ -173,7 +177,7 @@ let
     assert lib.assertMsg (validWarm warmWorkers) "Invalid warm baseline";
     assert lib.assertMsg (
       builtins.isAttrs deploymentUids
-      && fleet.exact workerNames deploymentUids
+      && builtins.attrNames deploymentUids == builtins.sort builtins.lessThan workerNames
       && builtins.length (lib.unique values) == builtins.length workerNames
       && lib.all (uid: builtins.isString uid && builtins.match "[a-zA-Z0-9-]+" uid != null) values
     ) "Invalid worker Deployment UIDs";

@@ -24,9 +24,6 @@ in
 {
   inherit ec2Python ec2Preflight;
   apps = {
-    upgrade-history = mkApp "Archive drained v1 and fence retries from a fresh v2 group" (
-      import ../modules/history { inherit pkgs; }
-    );
     check-ec2-termination = mkApp "Read-only EC2 termination preflight for a grouped systemd fleet" ec2Preflight;
     deploy-eks-fleet = mkApp "Bootstrap, install, smoke-test, and operate examples/eks-fleet" appsPkg.deployEksFleet;
     deploy-ec2 = mkApp "Fetch, install, bootstrap, and verify examples/nixos-ha and examples/managed-ec2" appsPkg.deployEc2;

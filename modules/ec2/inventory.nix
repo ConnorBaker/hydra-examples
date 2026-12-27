@@ -1,6 +1,9 @@
 # Join real OpenTofu deployment output to the grouped Hydra model. This is
 # an inventory, NOT an authenticated worker registration or installation.
-{ lib, deployment }:
+{
+  lib,
+  deployment,
+}:
 let
   inherit (deployment) profile nodes region;
   pools = deployment.static_fleet;
@@ -34,7 +37,8 @@ let
         ) (lib.range 3 pools.worker.count)
       );
   };
-  routing = import ../hydra/evaluation.nix { inherit lib spec sharedEvaluation; };
+  groupedPostgres = ../hydra/grouped;
+  journalSlots = (import groupedPostgres).journalSlots { inherit lib spec sharedEvaluation; };
   # Reconcile requested sizes against actual role membership. Never accept a
   # truncated inventory as a request to provision a smaller worker group.
   roles = lib.mapAttrs (_: pool: pool.count) pools // lib.optionalAttrs patroni { database = 3; };
@@ -51,7 +55,7 @@ let
             // lib.optionalAttrs (role == "evaluator") {
               # Odd and even listeners share A and B respectively. Increasing
               # the listener count must never extend the journal roster.
-              lane = builtins.elemAt routing.slots (lib.mod (i - 1) 2);
+              lane = builtins.elemAt journalSlots (lib.mod (i - 1) 2);
             }
             // lib.optionalAttrs (role == "worker") { slot = slot i; }
           )
@@ -82,10 +86,15 @@ let
   databases = lib.filterAttrs (_: h: h.role == "database") nodes;
   applications = lib.filterAttrs (_: h: h.role != "database") nodes;
   inventory = import ../nixos/fleet-inventory.nix {
-    inherit lib spec sharedEvaluation;
+    inherit
+      lib
+      groupedPostgres
+      spec
+      sharedEvaluation
+      ;
     hosts = applications;
   };
-  fleet = import ../hydra (inventory.settings // { inherit lib; });
+  fleet = (import groupedPostgres).mkFleet (inventory.settings // { inherit lib; });
   # Populate networking.hosts on each client. A private name remains stable
   # across diskless replacement; it is never evidence of process identity.
   hostMap = lib.mapAttrs' (name: h: lib.nameValuePair h.ip [ name ]) nodes;
@@ -95,9 +104,22 @@ assert lib.assertMsg (
     "nixos-ha"
     "managed-ec2"
   ]
-  && deployment.execution == null
+  && !(deployment ? execution)
   && (deployment.static_fleet or null) != null
 ) "Not a grouped EC2 deployment";
+# The optional HA client is a database access rule, never a fleet member.
+assert lib.assertMsg (
+  !(deployment ? receiver_ipv4)
+  || (
+    patroni
+    && builtins.isString deployment.receiver_ipv4
+    &&
+      builtins.match "10[.]42[.][012][.]([4-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])" deployment.receiver_ipv4
+      != null
+    && deployment.receiver_ipv4 != "10.42.0.99"
+    && lib.all (h: h.ip != deployment.receiver_ipv4) hosts
+  )
+) "Expected a dedicated usable receiver address on a private HA subnet";
 assert lib.assertMsg (builtins.isBool sharedEvaluation)
   "Expected a boolean shared_evaluation setting";
 assert lib.assertMsg (
@@ -149,5 +171,6 @@ assert lib.assertMsg (
     inherit (inventory) hosts endpoints staging;
     inherit (fleet) workerPlacements realizationLimits;
   }
+  // lib.optionalAttrs (deployment ? receiver_ipv4) { inherit (deployment) receiver_ipv4; }
   // lib.optionalAttrs sharedEvaluation { shared_evaluation = true; };
 }

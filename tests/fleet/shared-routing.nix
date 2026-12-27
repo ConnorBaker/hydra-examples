@@ -2,6 +2,7 @@
 # compatibility renderer cannot consume a shared record, or vice versa.
 {
   lib,
+  groupedPostgres,
   receiptA,
   receiptB,
 }:
@@ -74,7 +75,7 @@ let
     };
   model =
     lastStart:
-    import ../../modules/hydra {
+    (import groupedPostgres).mkFleet {
       inherit lib;
       elastic = true;
       sharedEvaluation = true;

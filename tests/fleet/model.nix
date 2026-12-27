@@ -13,7 +13,17 @@ let
   objectFile = jsonFile "fleet-objects.json" objects;
   spec = import ../../modules/hydra/demo.nix;
   staticHosts = import ../systemd-fleet/hosts.nix;
-  inventory = hosts: import ../../modules/nixos/fleet-inventory.nix { inherit lib hosts spec; };
+  groupedPostgres = ../../modules/hydra/grouped;
+  inventory =
+    hosts:
+    import ../../modules/nixos/fleet-inventory.nix {
+      inherit
+        lib
+        groupedPostgres
+        hosts
+        spec
+        ;
+    };
   inherit (inventory staticHosts) endpoints;
   swappedHosts = staticHosts // {
     worker1 = staticHosts.worker1 // {
@@ -25,7 +35,7 @@ let
   };
   mk =
     overrides:
-    import ../../modules/hydra (
+    (import groupedPostgres).mkFleet (
       {
         inherit lib spec endpoints;
         serviceFile = "/run/postgres.conf";
@@ -121,8 +131,10 @@ let
       };
     })."shared-schedule.json";
   inherit (schedule (withRoster receiptA) (withRoster receiptB)) routes;
-  renderer = import ../../nix/eks-renderer.nix { inherit lib; };
-  root = builtins.dirOf (builtins.dirOf (builtins.dirOf renderer));
+  inherit (import ../../nix/eks-renderer.nix { inherit lib; }) source renderer;
+  fixture = {
+    inherit lib receiptA receiptB;
+  };
 in
 assert (inventory swappedHosts).endpoints.workers.worker-a.host == "worker2";
 assert lib.all (hosts: rejected (inventory hosts)) [
@@ -163,8 +175,8 @@ assert lib.all (hosts: rejected (inventory hosts)) [
     }
   )
 ];
-assert import ./shared-routing.nix { inherit lib receiptA receiptB; };
-assert import ./pools.nix { inherit lib receiptA receiptB; };
+assert import ./shared-routing.nix (fixture // { inherit groupedPostgres; });
+assert import ./pools.nix fixture;
 # The unversioned record format must remain verifiable for explicit adoption.
 assert
   eksFleet.installationFingerprint { inherit receiptA receiptB; }
@@ -310,8 +322,12 @@ pkgs.runCommand "hydra-fleet-contract"
     ];
   }
   ''
-    test ! -e ${root}/.aws-local
-    test ! -e ${root}/flake.nix
+    test ! -e ${source}/.aws-local
+    test ! -e ${source}/flake.nix
+    test ! -e ${source}/modules/hydra/demo-job.nix
+    test -f ${source}/modules/hydra/demo.nix
+    test -f ${source}/modules/hydra/grouped/roster-plan.json
+    test ! -e ${source}/modules/hydra/runner.py
     test -f ${renderer}
     bash ${./worker-identity.sh} ${../../examples/eks-fleet/installation.sh} ${receiptFile} ${objectFile}
     export PYTHONPATH=${smoke}

@@ -3,7 +3,6 @@
 The inventory is evaluated by Nix. Pin SSH host keys independently; PostgreSQL
 observations are local to the operator, never delegated to a fleet member.
 """
-import argparse
 import fcntl
 import hashlib
 import json
@@ -149,12 +148,12 @@ class Transport:
         self.fixture = fixture
         self.targets = {name: name if fixture else host['instance_id']
                         for name, host in inventory['hosts'].items()}
-        self.proxy = []
+        # The history and observer packages use the record checks without SSH.
+        from ssh_transport import SSH
         if not fixture:
-            region = inventory['region']
-            require(re.fullmatch(r'[a-z]+-[a-z-]+-[0-9]+', region), 'invalid region')
-            self.proxy = ['-o', f'ProxyCommand=aws --region {region} ssm start-session --target %h '
-                          '--document-name AWS-StartSSHSession --parameters portNumber=%p']
+            require(all(re.fullmatch('i-[0-9a-f]{17}', target) for target in self.targets.values()),
+                    'invalid EC2 target')
+        self.ssh = SSH(state, region=inventory.get('region'), fixture=fixture)
         private(state / 'identity')
         # Exactly one independently pinned, distinct key per inventory target.
         pins = self.pins = sorted(line.split() for line in read(state / 'known_hosts').splitlines())
@@ -196,11 +195,7 @@ class Transport:
         self.observe('fresh')
 
     def run(self, name, command, payload=None):
-        args = ['ssh', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
-                '-o', 'IdentityAgent=none', '-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=yes',
-                '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'UpdateHostKeys=no',
-                '-o', 'UserKnownHostsFile=known_hosts', '-i', 'identity', *self.proxy,
-                'root@' + self.targets[name], command]
+        args = self.ssh.command(self.targets[name], command)
         result = subprocess.run(args, cwd=self.state, text=True, input='' if payload is None else json.dumps(payload, allow_nan=False),
                                 stdout=subprocess.PIPE, timeout=240)
         require(result.returncode == 0, f'{name}: {command} failed; check host and operator checkpoints')
@@ -257,7 +252,13 @@ class Operator:
         self.state = state
         self.hosts = transport.inventory['hosts']
         self.controls = sorted(n for n, h in self.hosts.items() if h['role'] == 'control')
-        self.evaluators = {h['lane']: n for n, h in self.hosts.items() if h['role'] == 'evaluator'}
+        # Keep the distributed operator's sorted first host as the sole
+        # journal writer, including for lost-reply recovery. Activation and
+        # service restore must still visit every listener for that journal.
+        self.listeners = sorted(n for n, h in self.hosts.items() if h['role'] == 'evaluator')
+        self.journal_owners = {}
+        for name in self.listeners:
+            self.journal_owners.setdefault(self.hosts[name]['lane'], name)
         self.primary = self.controls[0]
         self.preparing = state / 'preparing.json'
         self.steps = {phase: state / f'{phase}-started.json' for phase in ('journal-a', 'journal-b', 'setup-a', 'setup-b')}
@@ -352,7 +353,7 @@ class Operator:
                 publish(path, intent)
             verb = 'hydra-fleet-install ' + operation + ('-receipt' if retrieving else '')
             if operation == 'journal':
-                authority = self.io.run(self.evaluators[lane], verb)
+                authority = self.io.run(self.journal_owners[lane], verb)
                 require(re.fullmatch('hydra-journal-v1:[a-f0-9]{64}', authority), f'{stage}: invalid authority')
                 boot['authorities'].append(authority)
             else:
@@ -569,7 +570,7 @@ class Operator:
         configured = action in ('activate', 'reinstall', 'restore-controllers', 'restore-services')
         names = self.controls if controllers_only else sorted(self.hosts)
         if action == 'restore-services':
-            names = sorted([*self.controls, *self.evaluators.values()])
+            names = sorted([*self.controls, *self.listeners])
         if not configured:
             require(action in ('configure', 'finalize'), 'unknown installation action')
             require(not (self.completed.exists() or self.completed.is_symlink()),
@@ -622,7 +623,7 @@ class Operator:
             return
         # No startup path bypasses verified(True). Never enable workers.
         if not controllers_only:
-            for name in self.evaluators.values():
+            for name in self.listeners:
                 self.io.ready(name)
         for name in self.controls:
             self.io.ready(name)
@@ -769,14 +770,8 @@ class Operator:
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('transport', choices=['ec2', 'fixture'])
-    parser.add_argument('state', type=Path)
-    parser.add_argument('action', choices=['bootstrap', 'prepare', 'resume-prepare', 'configure', 'finalize', 'activate', 'checkpoint', 'verify', 'verify-released', 'verify-settled', 'admission', 'register-initial', 'preflight', 'reinstall', 'restore-controllers', 'restore-services'])
-    parser.add_argument('--controller', help='pinned controller for read-only checks, checkpoint or first registration, never provisioning')
-    parser.add_argument('--worker', help='EC2 worker for admission or register-initial')
-    parser.add_argument('--invocation', help='independently verified invocation ID for register-initial')
-    args = parser.parse_args()
+    from cli import parse_operator
+    args = parse_operator('static')
     os.umask(0o077)
     private(args.state, directory=True)
     state = args.state.resolve()

@@ -4,12 +4,12 @@ import shlex
 from datetime import timedelta
 from functools import partial
 
-from rescue import compare_reports, initial_reports, rescue_source, settled_fleet
+from rescue import compare_reports, initial_reports, one_rescue_record, rescue_source, settled_fleet
 from runner import DemoRun
 from settlement import ObservedGrant
 
 from .evidence import Admissions, Prepared
-from .promotion import app_routes, fail_over, registrations
+from .promotion import app_routes, fail_over, registrations, roster_routes
 from .recovery import audit_balances, grant_receiver, recover, start_receiver
 from .retirement import evaluator_identity, retire_original
 from .setup import BUSY, OPERATOR_CMD, SOURCES, Fleet, staged
@@ -56,7 +56,8 @@ def lose_writer(fleet: Fleet):
             for unit in ('hydra-reconcile-a', 'hydra-reconcile-b', 'hydra-scheduler'):
                 assert vm.succeed(f'systemctl show -p ActiveState --value {unit}').strip() == 'inactive'
 
-    assert fail_over(fleet, fleet.peer, paused, acknowledged=True) is old
+    victim = fail_over(fleet, fleet.peer, paused, acknowledged=True)
+    assert victim is old
     app_routes(fleet, fleet.writer_node)
     assert registrations(fleet.writer_node, 'a') == registered
     assert not initial_reports(fleet.writer_node, 'a', patroni=True)
@@ -74,23 +75,57 @@ def lose_producer(fleet: Fleet):
     origin.succeed('touch /tmp/slow-eval-a')
     first = DemoRun(fleet.gateway, 'a', 'systemd-eval-loss', force=True)
 
-    def recorded(table, condition=''):
-        sql = f'SELECT count(*) FROM hydra_resource_reserved.{table} WHERE request_id={first.run_id} {condition}'
-        return fleet.read_release_rows('ledger_a', sql).strip() == '1'
-
-    fleet.machines.retry(lambda _: recorded('report_cursor', 'AND frontier >= 1 AND total IS NULL'),
+    fleet.machines.retry(lambda _: one_rescue_record(fleet.read_release_rows, first, successor=False),
                          timeout=timedelta(seconds=60))
     original = evaluator_identity(fleet, origin, first)
     origin.crash()
-    fleet.machines.retry(lambda _: recorded('report_successors'), timeout=timedelta(seconds=90))
+    fleet.machines.retry(lambda _: one_rescue_record(fleet.read_release_rows, first, successor=True),
+                         timeout=timedelta(seconds=90))
     # Do this before fresh B adds another attempt to the same journal.
     fleet.machines.retry(lambda last: compare_reports(fleet.writer_node, before, last), timeout=timedelta(seconds=60))
     return first, original
 
 
-def claimed(fleet: Fleet, run, operations, physical, *, workers, lose_controller=False):
+def promote_during_build(fleet: Fleet, run, worker, grant):
+    # Unlike the paired registration cut, cross promotion with a live Nix
+    # process. Block publication until the promoted writer proves the hold.
+    assert run.lane == 'a'
+    old = fleet.writer_node
+    app_routes(fleet, old)
+    registered = registrations(old, 'a')
+    reports = initial_reports(old, 'a', patroni=True)
+    assert len(registered) == 1 and registered[0].startswith(f'{run.run_id}|') and not registrations(old, 'b')
+    [report] = reports
+    assert report.startswith(f'{run.run_id}|0|')
+    assert not initial_reports(old, 'b', patroni=True)
+    fleet.infra.succeed(f'garage bucket deny {fleet.garage_bucket} --key publisher --write')
+    pid = worker.succeed(BUSY).strip()
+    assert pid.isdecimal()
+
+    def running():
+        assert worker.succeed(BUSY).strip() == pid
+
+    victim = fail_over(fleet, fleet.peer, running)
+    assert victim is old
+    # A denied publication can retain the grant after the process exits.
+    # The very same build must still be alive once the new writer is ready.
+    running()
+    promoted = fleet.writer_node
+    app_routes(fleet, promoted)
+    assert registrations(promoted, 'a') == registered
+    assert initial_reports(promoted, 'a', patroni=True) == reports
+    assert not initial_reports(promoted, 'b', patroni=True)
+    assert fleet.launch_rows('s.held') == [grant]
+    for ctl in fleet.controls:
+        ctl.wait_until_succeeds('hydra-fleet-ready', timeout=timedelta(seconds=80))
+    run.replay()
+    assert fleet.invocation(worker) == grant[6] and fleet.launch_rows('s.held') == [grant]
+    fleet.infra.succeed(f'garage bucket allow {fleet.garage_bucket} --key publisher --write')
+
+
+def claimed(fleet: Fleet, run, operations, physical, *, workers, fault=None):
     # No competing work. Observe a real build, then bind request, actor and
-    # claimant to that machine before cutting the controller (if selected).
+    # claimant to that machine before cutting the controller or writer.
     def busy(_):
         return any(vm.execute(BUSY)[0] == 0 for vm, _ in workers)
 
@@ -102,7 +137,9 @@ def claimed(fleet: Fleet, run, operations, physical, *, workers, lose_controller
     assert row[1:] == ['0', '0', claimant, 't', 'claimed', actor, ''], row
     physical[run.run_id, 0] = ObservedGrant(int(row[0]), operations[claimant], int(claimant), actor)
     worker.succeed(BUSY)
-    if lose_controller:
+    if fault == 'writer':
+        promote_during_build(fleet, run, worker, row)
+    elif fault == 'controller':
         fleet.primary.crash()
         fleet.active = fleet.backup
         run.replay()
@@ -112,8 +149,23 @@ def claimed(fleet: Fleet, run, operations, physical, *, workers, lose_controller
     return worker
 
 
-def run(fleet: Fleet, prepared: Prepared, admissions: Admissions):
-    failure = fleet.failure
+def replay_controllers(fleet: Fleet, requests):
+    original = fleet.active
+    try:
+        for controller in fleet.controls:
+            fleet.active = controller
+            for request in requests:
+                request.replay()
+                assert request.wait(30) == fleet.outputs[fleet.jobs[request.trigger_id]]
+    finally:
+        fleet.active = original
+
+
+def run(fleet: Fleet, prepared: Prepared, admissions: Admissions, *, shared_writer=False):
+    if shared_writer:
+        assert fleet.db_nodes and fleet.failure is None
+        assert prepared.saved.get('evaluationRouting') == 'shared-v1', 'expected shared installation before writer loss'
+    failure = 'writer' if shared_writer else fleet.failure
     assert failure is not None
     victim = {'controller': fleet.primary, 'writer': fleet.writer_node,
               'producer': fleet.evaluator1, 'worker': fleet.worker1}[failure]
@@ -123,10 +175,14 @@ def run(fleet: Fleet, prepared: Prepared, admissions: Admissions):
     workers = fleet.workers
     rescued = reassigned = original = None
     with fleet.machines.subtest(f'Lose only {failure} after accepting the first handle'):
-        if failure == 'writer':
+        if failure == 'writer' and not shared_writer:
             first = lose_writer(fleet)
         for ctl in fleet.controls:
             ctl.succeed('systemctl start hydra-reconcile-a hydra-reconcile-b hydra-scheduler')
+        if fleet.full_roster:
+            assert shared_writer
+            with fleet.machines.subtest('Route both journal pools through all three controllers before writer loss'):
+                roster_routes(fleet, prepared.saved['authorities'])
         if failure == 'worker':
             # Original B on worker1, assignment 1 on worker2. Never reopen
             # or replace the dead worker. The second request uses fresh A.
@@ -136,12 +192,14 @@ def run(fleet: Fleet, prepared: Prepared, admissions: Admissions):
             reassigned = first.run_id
             workers = [(cut.fallback, cut.claimant)]
         else:
+            fault = None
             if failure == 'producer':
                 first, original = lose_producer(fleet)
                 rescued = first.run_id
-            elif failure == 'controller':
+            elif failure == 'controller' or shared_writer:
                 first = DemoRun(fleet.gateway, 'a', 'probe-a', force=True)
-            claimed(fleet, first, operations, physical, workers=workers, lose_controller=failure == 'controller')
+                fault = failure
+            claimed(fleet, first, operations, physical, workers=workers, fault=fault)
         window.check()
         if original:
             retire_original(fleet, fleet.active, first, original, delayed=False)
@@ -167,16 +225,32 @@ def run(fleet: Fleet, prepared: Prepared, admissions: Admissions):
         def snapshot(*, pending=()):
             return settled_fleet(fleet.writer_node, requests, rescued, recoveries=fleet.recoveries,
                                  patroni=bool(fleet.db_nodes), reassigned=reassigned, physical=physical,
-                                 before_recovery=pending)
+                                 before_recovery=pending, shared_record=prepared.saved if shared_writer else None)
 
         settled = snapshot(pending=[item.run_id for item in requests])
         grant_receiver(fleet)
         start_receiver(fleet, prepared.recv_creds)
+        if fleet.full_roster:
+            replay_controllers(fleet, requests)
         for item in requests:
             window.check()
-            item.replay()
-            assert item.wait(30) == fleet.outputs[fleet.jobs[item.trigger_id]]
+            if not fleet.full_roster:
+                item.replay()
+                assert item.wait(30) == fleet.outputs[fleet.jobs[item.trigger_id]]
             item.recover(partial(recover, fleet))
         assert settled == snapshot()
         audit_balances(fleet)
         window.check()
+
+    if fleet.full_roster:
+        with fleet.machines.subtest('Verify nine application roles and both journal pools on the promoted writer'):
+            app_routes(fleet, fleet.writer_node)
+            roster_routes(fleet, prepared.saved['authorities'])
+            window.check()
+    if shared_writer:
+        mode = ' (full roster)' if fleet.full_roster else ''
+        print(f'Shared Patroni{mode}: writer promoted during build; both lanes on journal_a, '
+              'exact replay and cold signed recovery', flush=True)
+    elif failure == 'writer':
+        assert 'evaluationRouting' not in prepared.saved
+        print('Paired Patroni: registration survived promotion; replay and cold signed recovery', flush=True)

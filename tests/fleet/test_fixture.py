@@ -1,6 +1,8 @@
 """Exercise host-side boundaries with no socket, credentials or virtual machine."""
 from contextlib import nullcontext
 import json
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -46,6 +48,16 @@ class Bridge(unittest.TestCase):
         self.assertEqual(events, ['released', 'stopped'])
         with self.assertRaises(ValueError):
             Machines(nodes={'db2': machine}, subtest=nullcontext, retry=Mock())
+
+    def test_optimized_driver_refused_before_input_or_dispatch(self):
+        # NixOS runs its own Python, distinct from the acceptance client.
+        result = subprocess.run(
+            [sys.executable, '-OB', '-c', 'import fixture; fixture.run(None, "does-not-exist")'],
+            cwd=self.file.parent, capture_output=True, text=True, timeout=10,
+            env={'PYTHONPATH': str(Path(sys.modules['fixture'].__file__).parent)},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Fleet fixtures require Python assertions', result.stderr)
 
     def test_malformed(self):
         for change in [{'extra': {}}, {'flags': {'peer': 1}}, {'paths': {'pg': 'relative'}}, {'data': []}]:

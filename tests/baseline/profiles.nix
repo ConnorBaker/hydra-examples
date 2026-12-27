@@ -3,10 +3,11 @@
 { repo, base }:
 let
   inherit (repo.inputs.nixpkgs) lib;
-  pools =
-    (builtins.fromJSON (builtins.readFile (repo.outPath + "/examples/eks-fleet/load.tfvars.json")))
-    .builder_pools;
-  renderer = import (repo.outPath + "/nix/eks-renderer.nix") { inherit lib; };
+  inherit (import (repo.outPath + "/tests/fleet/builder-pools.nix") { inherit lib; })
+    loadPools
+    freshPools
+    ;
+  inherit (import (repo.outPath + "/nix/eks-renderer.nix") { inherit lib; }) renderer;
   run =
     sharedEvaluation: builderPools: external:
     let
@@ -93,15 +94,7 @@ let
   fresh =
     grow:
     let
-      four = lib.mapAttrs (
-        _: pool:
-        pool
-        // {
-          worker_slots = 2;
-          max_nodes = 2;
-        }
-      ) pools;
-      bundles = run true four grow;
+      bundles = run true freshPools grow;
       overlay = import (repo.outPath + "/examples/eks-fleet/control-scaling.nix") {
         inherit lib;
         settings = {
@@ -145,7 +138,9 @@ in
 builtins.listToAttrs (
   map (
     args:
-    lib.nameValuePair (name args) (run args.shared (if args.load then pools else null) args.external)
+    lib.nameValuePair (name args) (
+      run args.shared (if args.load then loadPools else null) args.external
+    )
   ) profiles
 )
 // {

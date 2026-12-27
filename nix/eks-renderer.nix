@@ -3,7 +3,7 @@
 # copy ignored deployment state, including credentials, into the Nix store.
 { lib }:
 let
-  src = lib.fileset.toSource {
+  source = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
       ../examples/eks-fleet/pools.nix
@@ -17,8 +17,18 @@ let
       ../modules/eks/evaluators.nix
       ../modules/eks/foundation.nix
       ../modules/eks/networking.nix
-      (lib.fileset.fileFilter (file: file.hasExt "nix") ../modules/hydra)
+      ../modules/hydra/demo.nix
+      ../modules/hydra/grouped/default.nix
+      ../modules/hydra/grouped/evaluation.nix
+      ../modules/hydra/grouped/fleet.nix
+      ../modules/hydra/grouped/installation.nix
+      ../modules/hydra/grouped/postgres.nix
+      ../modules/hydra/grouped/roster-plan.json
+      ../modules/hydra/grouped/topology.nix
     ];
   };
 in
-"${src}/examples/eks-fleet/manifests.nix"
+{
+  inherit source;
+  renderer = "${source}/examples/eks-fleet/manifests.nix";
+}

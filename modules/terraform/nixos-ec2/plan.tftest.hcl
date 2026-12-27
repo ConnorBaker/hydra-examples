@@ -8,32 +8,59 @@ mock_provider "aws" {
 }
 
 variables {
-  profile                 = "managed-ec2"
-  name                    = "validation"
-  zones                   = { 0 = "us-east-2a", 1 = "us-east-2b" }
-  private_subnet_ids      = { 0 = "subnet-00000000000000001", 1 = "subnet-00000000000000002" }
-  vpc_cidr                = "10.42.0.0/16"
-  vpc_id                  = "vpc-00000000000000001"
-  ssh_public_key          = "fixture"
-  nixos_ami_id            = "ami-00000000000000001"
-  execution_instance_type = "m7i.xlarge"
-  service_instance_type   = "m7i.large"
-  execution_disk_gib      = 100
-  cache_writer_policy     = "{\"Version\":\"2012-10-17\",\"Statement\":[]}"
+  profile               = "managed-ec2"
+  name                  = "validation"
+  zones                 = { 0 = "us-east-2a", 1 = "us-east-2b" }
+  private_subnet_ids    = { 0 = "subnet-00000000000000001", 1 = "subnet-00000000000000002" }
+  vpc_cidr              = "10.42.0.0/16"
+  vpc_id                = "vpc-00000000000000001"
+  ssh_public_key        = "fixture"
+  nixos_ami_id          = "ami-00000000000000001"
+  service_instance_type = "m7i.large"
+  cache_writer_policy   = "{\"Version\":\"2012-10-17\",\"Statement\":[]}"
 }
 
-run "legacy_route" {
+run "reject_null_layout" {
   command = plan
-  assert {
-    condition = (
-      aws_vpc_security_group_ingress_rule.role["frontend_eval"].from_port == 20060 &&
-      alltrue([for rule in aws_vpc_security_group_ingress_rule.role : rule.from_port != 20061]) &&
-      aws_vpc_security_group_ingress_rule.role["alb_http"].from_port == 8080 &&
-      aws_vpc_security_group_egress_rule.alb.from_port == 8080 &&
-      aws_vpc_security_group_egress_rule.alb.to_port == 8080
-    )
-    error_message = "The existing service and load balancer must retain the fixed gateway port."
+  variables {
+    static_fleet = null
   }
+  expect_failures = [var.static_fleet]
+}
+
+run "reject_fixed_roles" {
+  command = plan
+  variables {
+    static_fleet = {
+      frontend  = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
+      execution = { count = 1, instance_type = "m7i.xlarge", disk_gib = 100 }
+    }
+  }
+  expect_failures = [var.static_fleet]
+}
+
+run "reject_coerced_count" {
+  command = plan
+  variables {
+    static_fleet = {
+      control   = { count = 3, instance_type = "m7i.large", disk_gib = 40 }
+      evaluator = { count = 4, instance_type = "r7i.large", disk_gib = 64 }
+      worker    = { count = "2", instance_type = "c7i.2xlarge", disk_gib = 200 }
+    }
+  }
+  expect_failures = [var.static_fleet]
+}
+
+run "reject_extra_field" {
+  command = plan
+  variables {
+    static_fleet = {
+      control   = { count = 3, instance_type = "m7i.large", disk_gib = 40 }
+      evaluator = { count = 4, instance_type = "r7i.large", disk_gib = 64 }
+      worker    = { count = 2, instance_type = "c7i.2xlarge", disk_gib = 200, execution = true }
+    }
+  }
+  expect_failures = [var.static_fleet]
 }
 
 run "direct_listeners" {
@@ -69,6 +96,20 @@ run "three_zone_pairs" {
       evaluator = { count = 6, instance_type = "r7i.large", disk_gib = 64 }
       worker    = { count = 2, instance_type = "m7i.large", disk_gib = 64 }
     }
+  }
+  assert {
+    condition = (
+      toset(keys(output.control_instance_ids)) == toset(["control1", "control2", "control3"]) &&
+      alltrue([for i in range(3) : (
+        output.nodes["db${i + 1}"].ip == "10.42.${i}.30" &&
+        output.nodes["db${i + 1}"].az == var.zones[tostring(i)] &&
+        aws_instance.nixos["db${i + 1}"].instance_type == var.service_instance_type &&
+        aws_instance.nixos["db${i + 1}"].root_block_device[0].encrypted &&
+        !aws_instance.nixos["db${i + 1}"].root_block_device[0].delete_on_termination &&
+        aws_instance.nixos["db${i + 1}"].root_block_device[0].volume_size == 32
+      )])
+    )
+    error_message = "Only controls can receive ALB traffic; Patroni hosts retain separate encrypted disks in three AZs."
   }
   assert {
     condition = alltrue([for i, zone in [0, 1, 1, 2, 2, 0] : (

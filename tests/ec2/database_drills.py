@@ -4,6 +4,7 @@ import time
 from datetime import timedelta
 from functools import partial
 
+from fixture import require_assertions
 from patroni import live_writer as choose_writer, local_db
 
 
@@ -37,6 +38,7 @@ def verify_journal(control1, lane, expected):
 
 
 def run(*, subtest, start_all, control1, control2, worker, db_nodes, db_addresses):
+    require_assertions()
     live_writer = partial(choose_writer, db_nodes=db_nodes, db_addresses=db_addresses)
     with subtest('Elect one strict synchronous writer behind independent TLS proxies'):
         start_all()

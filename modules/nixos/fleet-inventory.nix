@@ -3,12 +3,13 @@
 # provider must resolve them and supply the real failure domain of each VM.
 {
   lib,
+  groupedPostgres,
   hosts,
   sharedEvaluation ? false,
   spec ? import ../hydra/demo.nix,
 }:
 let
-  routing = import ../hydra/evaluation.nix { inherit lib spec sharedEvaluation; };
+  journalSlots = (import groupedPostgres).journalSlots { inherit lib spec sharedEvaluation; };
   validHost =
     name: h:
     builtins.match "[a-z][a-z0-9-]{0,61}[a-z0-9]" name != null
@@ -22,7 +23,7 @@ let
       "worker"
     ]
     && (h ? lane) == (h.role == "evaluator")
-    && (h.role != "evaluator" || builtins.elem h.lane routing.slots)
+    && (h.role != "evaluator" || builtins.elem h.lane journalSlots)
     && (h ? slot) == (h.role == "worker");
   ofRole = role: lib.filterAttrs (_: host: host.role == role) hosts;
   members = role: builtins.attrNames (ofRole role);
@@ -42,7 +43,7 @@ let
   # Host.lane identifies a journal slot, not a jobset. Keep all of its listeners,
   # ordered by name. A new pair adds no journal, grant or successor identity.
   evaluatorPools = builtins.groupBy (name: hosts.${name}.lane) (members "evaluator");
-  replicas = lib.length (evaluatorPools.${builtins.head routing.slots} or [ ]);
+  replicas = lib.length (evaluatorPools.${builtins.head journalSlots} or [ ]);
   replicatedEvaluators = replicas > 1;
   poolPorts = {
     a = 20060;
@@ -56,7 +57,7 @@ let
       # the successor of any particular jobset.
       peer =
         if sharedEvaluation then
-          builtins.head (lib.remove lane routing.slots)
+          builtins.head (lib.remove lane journalSlots)
         else
           spec.lanes.${lane}.successor;
       peers = evaluatorPools.${peer};
@@ -90,13 +91,13 @@ assert lib.assertMsg (lib.all (name: validHost name hosts.${name}) (
   builtins.attrNames hosts
 )) "Invalid application host, role, lane, slot or failure domain";
 assert lib.assertMsg (
-  routing.slots != [ ]
-  && builtins.attrNames evaluatorPools == builtins.sort builtins.lessThan routing.slots
+  journalSlots != [ ]
+  && builtins.attrNames evaluatorPools == builtins.sort builtins.lessThan journalSlots
   && (
     !replicatedEvaluators
     || (builtins.attrNames evaluatorPools == builtins.attrNames poolPorts && replicas <= 4)
   )
-  && lib.all validPool routing.slots
+  && lib.all validPool journalSlots
 ) "Expected balanced evaluator pools, spread per journal and across successor pairs";
 assert lib.assertMsg (
   builtins.sort builtins.lessThan workerSlots == builtins.sort builtins.lessThan spec.placementOrder

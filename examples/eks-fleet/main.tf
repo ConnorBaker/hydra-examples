@@ -215,6 +215,15 @@ variable "hydra_hostname" {
 variable "certificate_arn" {
   type    = string
   default = null
+  validation {
+    condition     = var.certificate_arn == null || can(regex("^arn:[a-z0-9-]+:acm:[a-z0-9-]+:[0-9]{12}:certificate/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$", var.certificate_arn))
+    error_message = "Supply a complete ACM certificate ARN or leave certificate_arn null."
+  }
+}
+
+# The ALB belongs to the provider account, not necessarily the EKS administrator.
+data "aws_caller_identity" "ingress" {
+  count = var.certificate_arn == null ? 0 : 1
 }
 
 data "aws_partition" "current" {}
@@ -715,23 +724,21 @@ resource "aws_route53_zone" "hydra" {
   vpc {
     vpc_id = module.network.vpc_id
   }
-
-  lifecycle {
-    precondition {
-      condition     = (var.hydra_hostname == null) == (var.certificate_arn == null)
-      error_message = "Set both hydra_hostname and certificate_arn together, or leave both null."
-    }
-  }
-}
-
-check "ingress_inputs" {
-  assert {
-    condition     = (var.hydra_hostname == null) == (var.certificate_arn == null)
-    error_message = "Set both hydra_hostname and certificate_arn together, or leave both null."
-  }
 }
 
 output "eks_fleet" {
+  # Block a partial configuration even when the hosted zone has count = 0.
+  precondition {
+    condition     = (var.hydra_hostname == null) == (var.certificate_arn == null)
+    error_message = "Set both hydra_hostname and certificate_arn together, or leave both null."
+  }
+  precondition {
+    condition = var.certificate_arn == null ? true : startswith(
+      var.certificate_arn, "arn:${data.aws_partition.current.partition}:acm:${var.region}:${data.aws_caller_identity.ingress[0].account_id}:certificate/"
+    )
+    error_message = "Use an ACM certificate in the fleet's AWS partition, region and account."
+  }
+
   value = {
     cluster              = aws_eks_cluster.hydra.name
     version              = var.eks_version

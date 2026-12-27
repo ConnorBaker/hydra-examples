@@ -11,7 +11,7 @@ from .driver import scenario
 
 
 def main(filename: str, service_file: str, work: str):
-    # Do not leak test modules into the packaged clients or nested history run.
+    # Do not leak test modules into the packaged clients.
     os.environ.pop('PYTHONPATH', None)
     return fixture.run(partial(scenario, service_file=service_file, work=Path(work)), filename)
 

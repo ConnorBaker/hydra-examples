@@ -1,0 +1,171 @@
+"""Check both EC2 canary outputs with the pinned, read-only Hydra issuer."""
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+from runner import (
+    DEMO_RANGES,
+    confirmed_reference,
+    demo_run_id,
+    durable_epoch,
+    require,
+    store_name,
+    unique_fields,
+)
+
+WORK = Path('/var/lib/hydra-ec2-receiver')
+RUNTIME = Path('/run/hydra-fleet')
+# RFC 8032 §7.1 test 1 public key. Keep the actual signer *name*, not its bytes.
+OTHER_KEY = '11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo='
+
+
+def read(path):
+    return json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+
+
+def same(left, right):
+    # JSON booleans, floats and integer IDs must not compare interchangeably.
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def check_inputs(bundle):
+    plan = read(bundle / 'profiles.json')
+    intent = read(bundle / 'canary.json')
+    complete = read(bundle / 'canary-complete.json')
+    wire, nonce = intent['wireHistory'], intent['nonce']
+    runs, profiles = complete['runs'], plan['profiles']
+    require(re.fullmatch('[0-9a-f]{64}', wire) and re.fullmatch('[0-9a-f]{20}', nonce)
+            and wire == complete['wireHistory'] and set(runs) == set(profiles) == {'a', 'b'},
+            'expected the completed pair from this canary')
+    primary = profiles['a']
+    for lane, run in runs.items():
+        handle = read(bundle / f'canary-{lane}.json')
+        require(set(handle) == {'triggerId', 'epoch', 'runId', 'force'}
+                and handle['triggerId'] == f'v2-{wire}-canary-{lane}-{nonce}' and handle['force'] is True
+                and durable_epoch(handle['epoch']) and demo_run_id(lane, handle['runId'])
+                and same(handle | {'path': run['path']}, run)
+                and store_name(run['path']) == 'hydra-fleet-' + lane,
+                f'{lane}: different trigger, historical handle or demo output')
+        profile = profiles[lane]
+        queue = profile['managedWarmQueue']
+        require(profile['project'] == 'demo' and profile['jobset'] == lane and profile['groupedManaged'] is True
+                and queue['wireHistory'] == wire and re.fullmatch('[0-9a-f]{64}', queue['scope'])
+                and all(queue[k] == primary['managedWarmQueue'][k] for k in ('scope', 'destination'))
+                and profile['directory'] == str(WORK / lane) and profile['receiver'] == 'ec2-canary-receiver'
+                and set(profile['privateS3Cache']) == {'bucket', 'region'}
+                and profile['privateS3Cache'] == primary['privateS3Cache']
+                and profile['trustedPublicKey'] == primary['trustedPublicKey'], f'{lane}: foreign profile')
+        for role, registry, ledger in [('destination', 'managed', 'managed'),
+                                       ('evaluator', 'source_' + lane, 'ledger_' + lane)]:
+            for target, service in [('registry', registry), ('ledger', ledger)]:
+                require(queue[role][target] == {'service': service, 'serviceFile': str(RUNTIME / 'pg.conf')},
+                        f'{lane}: unexpected database target')
+        expected = {'owner': DEMO_RANGES[lane]['authority'], 'ranges': list(DEMO_RANGES.values())}
+        require(same(queue['evaluator'].get('invocationRange'), expected), f'{lane}: unexpected invocation range')
+    return plan, complete
+
+
+def absent(path):
+    # A broken link or an inaccessible store is not evidence of absence.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise ValueError(f'expected a fresh receiver: {path} already exists')
+
+
+def prepare(plan):
+    instance = Path('/sys/class/dmi/id/board_asset_tag').read_text().strip()
+    require(re.fullmatch('i-[0-9a-f]{17}', instance) and instance == plan['instanceId'], 'wrong EC2 instance')
+    absent(Path('/var/lib/hydra-fleet-install'))
+    runtime = RUNTIME.lstat()
+    require(stat.S_ISDIR(runtime.st_mode) and runtime.st_uid == os.geteuid() and not runtime.st_mode & 0o077
+            and {p.name for p in RUNTIME.iterdir()} == {'ca.pem', 'pgpass'}, 'expected only private receiver inputs')
+    for p in RUNTIME.iterdir():
+        st = p.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and not st.st_mode & 0o077,
+                'expected private regular files')
+    writer = plan['writer']
+    require(re.fullmatch('[A-Za-z0-9.-]+', writer), 'invalid writer name')
+    WORK.mkdir(mode=0o700)  # never reuse a registry, even after a partial run
+    with (RUNTIME / 'pg.conf').open('x') as out:
+        for db in ('source_a', 'ledger_a', 'source_b', 'ledger_b', 'managed'):
+            out.write(f'[{db}]\nhost={writer}\nport=5432\ndbname={db}\nuser=hydra_receiver\n'
+                      f'passfile={RUNTIME}/pgpass\nsslmode=verify-full\nsslrootcert={RUNTIME}/ca.pem\n'
+                      'target_session_attrs=primary\noptions=-c default_transaction_read_only=on\n'
+                      'connect_timeout=10\n\n')
+
+
+def issue(profile, run, *, reject=False):
+    config = WORK / 'profile.json'
+    config.write_text(json.dumps(profile))
+    result = subprocess.run(
+        ['hydra-managed-warm-issuer-postgres', '--recover-published-from-cache', str(config), run['triggerId']],
+        env={'HOME': str(WORK), 'PATH': os.environ['PATH'], 'AWS_EC2_METADATA_V1_DISABLED': 'true',
+             'NIX_CONFIG': 'experimental-features = nix-command\nsubstituters =\nrequire-sigs = true'},
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=180)
+    if reject:
+        reason = f"path '{run['path']}' is untrusted"
+        require(result.returncode > 0 and not result.stdout.strip() and reason in result.stderr
+                and '"confirmed"' not in result.stderr and '"skipped"' not in result.stderr,
+                'expected explicit signature rejection of the selected path')
+        return {'exit': result.returncode, 'reason': reason}
+    require(result.returncode == 0, f"issuer failed for {run['triggerId']} (exit {result.returncode})")
+    # Unlike kubectl attach, a direct issuer has exactly one JSON result.
+    return json.loads(result.stdout, object_pairs_hook=unique_fields)
+
+
+def recover_lane(profile, run):
+    lane, path = profile['jobset'], Path(run['path'])
+    (WORK / lane).mkdir(mode=0o700)
+    name, material = profile['trustedPublicKey'].split(':')
+    require(re.fullmatch('[A-Za-z0-9_.-]+', name) and re.fullmatch('[A-Za-z0-9+/]{43}=', material)
+            and material != OTHER_KEY, 'expected a distinct trusted artifact public key')
+    wrong = profile | {'trustedPublicKey': f'{name}:{OTHER_KEY}'}
+
+    def retained():
+        require(not path.is_symlink() and path.is_file() and path.stat().st_size == 2
+                and path.read_bytes() == f'{lane}\n'.encode(),
+                f'{lane}: wrong local demo output')
+
+    absent(path)
+    cold = issue(wrong, run, reject=True)
+    absent(path)
+    first = issue(profile, run)
+    ref = confirmed_reference(first, history=profile['managedWarmQueue']['wireHistory'],
+                              directory=profile['directory'], destination=profile['receiver'])
+    # The demo settles generation zero; a later assignment can still win.
+    request, generation = ref['key'].split('-')[2:4]
+    require(first['path'] == run['path'] and generation == '0', f'{lane}: wrong recovered output or generation')
+    retained()
+    warm = issue(wrong, run, reject=True)
+    retained()
+    again = issue(profile, run)
+    require(same(again, first | {'status': 'skipped'}), f'{lane}: changed retained receipt')
+    retained()
+    return request, {'rejectedKey': wrong['trustedPublicKey'], 'coldRejection': cold, 'receipt': first,
+                     'retainedRejection': warm, 'replay': again}
+
+
+def recover(bundle):
+    plan, complete = check_inputs(bundle)
+    for run in complete['runs'].values():
+        absent(Path(run['path']))
+    prepare(plan)
+    # Both lanes share a realization allocator independent of the parent runs.
+    requests, evidence = {}, {}
+    for lane in 'ab':
+        requests[lane], evidence[lane] = recover_lane(plan['profiles'][lane], complete['runs'][lane])
+    require(requests['a'] != requests['b'], 'duplicate published request ID')
+    return {'instanceId': plan['instanceId'], 'canary': complete, 'recovery': evidence}
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 2 or os.geteuid() != 0:
+        raise SystemExit('usage (as root on the receiver): recover.py BUNDLE_DIRECTORY')
+    os.umask(0o077)
+    print(json.dumps(recover(Path(sys.argv[1]))))

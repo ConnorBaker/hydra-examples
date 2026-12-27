@@ -1,11 +1,11 @@
-"""Two-worker paired scenario: claim race, process loss, rescue and join."""
+"""Two-worker claim race and loss; the paired drill also covers evaluator rescue and join."""
 
 from datetime import timedelta
 import json
 import re
 import shlex
 
-from rescue import compare_reports, initial_reports, settled_fleet
+from rescue import compare_reports, initial_reports, rescue_count_sql, settled_fleet
 from runner import DemoRun
 
 import claim_race
@@ -124,7 +124,16 @@ def run(fleet: FixedFleet):
         for run in burst:
             run.recover(fleet.recover)
 
-        settled_fleet(infra, burst, None, recoveries=recoveries, reassigned=late.run_id, physical=witnessed, prefixes='a')
+        def snapshot():
+            shared_record = None
+            if cluster.shared_evaluation:
+                shared_record = json.loads(kube1.succeed(f"cmp /tmp/boot.json {RECEIPTS} && cat {RECEIPTS}"))
+                assert isinstance(shared_record, dict)
+            return settled_fleet(infra, burst, None, recoveries=recoveries, reassigned=late.run_id,
+                                 physical=witnessed, prefixes=None if cluster.shared_evaluation else 'a',
+                                 shared_record=shared_record)
+
+        settled = snapshot()
 
     with cluster.subtest("Verify scaler scales both workers back down to 0 replicas after idle grace period"):
         kube1.wait_until_succeeds(
@@ -154,6 +163,18 @@ def run(fleet: FixedFleet):
         assert worker_state(cluster) == {"worker-a": (uid_a, 0), "worker-b": (uid_b, 0)}
         kube1.succeed(f"{k} delete secret hydra-postgres-bootstrap")
 
+    if cluster.shared_evaluation:
+        # Neither a warm worker nor a fresh evaluation may explain these results.
+        # The paired drill below deliberately submits B with its peer A absent.
+        for request, expected in zip(burst, (out_a, out_b), strict=True):
+            request.replay()
+            assert request.wait(30) == expected
+        assert settled == snapshot()
+        check_clients(cluster, fleet.initial_clients)
+        print('Shared K3s: claimed worker lost and replaced; both lanes on journal_a, exact replay and cold signed recovery',
+              flush=True)
+        return
+
     with cluster.subtest("Reschedule all Hydra services and roll coordinators on one service node"):
         survivors = fleet.lose_service_node(fleet.initial_clients)
 
@@ -171,22 +192,22 @@ def run(fleet: FixedFleet):
         # A newer run is now present. A latest-only client must fail this check.
         assert burst[0].read()["builds"][0]["reportedPath"] == out_a
 
-        def wait_prefix(last):
-            status, out = infra.execute(
-                f"su - postgres -c \"psql -d ledger_a -tAc 'SELECT count(*) FROM hydra_resource_reserved.report_cursor WHERE request_id = {run_loss} AND frontier >= 1 AND total IS NULL;'\""
-            )
+        def recorded(last, *, successor):
+            sql = rescue_count_sql(run_loss, successor=successor)
+            cmd = f"psql -XqAtw -v ON_ERROR_STOP=1 -d ledger_a -c {shlex.quote(sql)}"
+            status, out = infra.execute('su - postgres -c ' + shlex.quote(cmd))
             ok = status == 0 and out.strip().isdigit() and int(out.strip()) >= 1
             if last and not ok:
+                slot = 'b' if successor else 'a'
                 diag = kube1.execute(
-                    f"{k} logs -l app.kubernetes.io/name=eval-a --tail=40; "
+                    f"{k} logs -l app.kubernetes.io/name=eval-{slot} --tail=40; "
                     f"{k} logs -l app.kubernetes.io/name=coordinator -c reconciler-a --tail=40"
                 )[1]
-                raise AssertionError(
-                    f"report_cursor prefix not ingested for run_loss={run_loss}: status={status} out={out!r}\n{diag}"
-                )
+                stage = 'report_successors did not record rescue' if successor else 'report_cursor prefix not ingested'
+                raise AssertionError(f"{stage} for run_loss={run_loss}: status={status} out={out!r}\n{diag}")
             return ok
 
-        cluster.retry(wait_prefix, timeout=timedelta(seconds=60))
+        cluster.retry(lambda last: recorded(last, successor=False), timeout=timedelta(seconds=60))
 
         # Both evaluators now share a host. Target only the exact running
         # container, then keep its Deployment down until after recovery.
@@ -211,22 +232,7 @@ def run(fleet: FixedFleet):
         )
         assert evaluator_id(cluster, "b") == successor
 
-        def wait_successor(last):
-            status, out = infra.execute(
-                f"su - postgres -c \"psql -d ledger_a -tAc 'SELECT count(*) FROM hydra_resource_reserved.report_successors WHERE request_id = {run_loss};'\""
-            )
-            ok = status == 0 and out.strip().isdigit() and int(out.strip()) >= 1
-            if last and not ok:
-                diag = kube1.execute(
-                    f"{k} logs -l app.kubernetes.io/name=eval-b --tail=40; "
-                    f"{k} logs -l app.kubernetes.io/name=coordinator -c reconciler-a --tail=40"
-                )[1]
-                raise AssertionError(
-                    f"report_successors did not record rescue for run_loss={run_loss}: status={status} out={out!r}\n{diag}"
-                )
-            return ok
-
-        cluster.retry(wait_successor, timeout=timedelta(seconds=60))
+        cluster.retry(lambda last: recorded(last, successor=True), timeout=timedelta(seconds=60))
 
         cluster.retry(lambda last: compare_reports(infra, before, last), timeout=timedelta(seconds=60))
         # Require a terminal evaluation before restoring the primary.

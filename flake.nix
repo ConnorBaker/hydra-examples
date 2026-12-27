@@ -1,24 +1,8 @@
 {
-  description = "Deployable examples for the Hydra denotational-design branch";
+  description = "Fresh grouped Hydra deployment recipes for AWS";
 
   inputs = {
-    hydra.url = "github:ConnorBaker/hydra/57fd6fd54a3a5f9caa45639606a4cc288ccefe61";
-    # No implicit upgrade of the fixed EC2 deployment or its existing histories.
-    hydra-fixed = {
-      url = "github:ConnorBaker/hydra/d289fb7744b1b96fd493f43f8458244e10880e95";
-      # Both published sources have the identical flake.lock.
-      inputs = {
-        crane.follows = "hydra/crane";
-        flake-compat.follows = "hydra/flake-compat";
-        iets.follows = "hydra/iets";
-        nix.follows = "hydra/nix";
-        nix-eval-jobs.follows = "hydra/nix-eval-jobs";
-        nix-grpc-store.follows = "hydra/nix-grpc-store";
-        nixpkgs.follows = "hydra/nixpkgs";
-        treefmt-nix.follows = "hydra/treefmt-nix";
-        tribuchet.follows = "hydra/tribuchet";
-      };
-    };
+    hydra.url = "github:ConnorBaker/hydra/ce70b077bea732e5d4a6668d5edbeb52f2855bae";
     nixpkgs.follows = "hydra/nixpkgs";
     flake-parts.url = "github:hercules-ci/flake-parts";
     flake-parts.inputs.nixpkgs-lib.follows = "nixpkgs";
@@ -32,36 +16,6 @@
         inherit (inputs) hydra nixpkgs;
         inherit (nixpkgs) lib;
         eksFleet = import ./examples/eks-fleet/manifests.nix { inherit lib; };
-        mkEc2Fleet =
-          settings:
-          assert lib.assertMsg (
-            !(settings ? static_fleet) && !(settings ? shared_evaluation)
-          ) "Use mkStaticEc2 for grouped inventory, not the fixed installer";
-          let
-            hydra = inputs.hydra-fixed;
-            args = { inherit hydra settings; };
-            roles = import (hydra + "/examples/managed-cloud/roles.nix") {
-              inherit hydra;
-              inherit (settings) writer;
-              executor = settings.execution;
-            };
-          in
-          builtins.mapAttrs (
-            name: node:
-            nixpkgs.lib.nixosSystem {
-              system = "x86_64-linux";
-              modules = [
-                (import ./modules/nixos/ec2.nix (args // { inherit name node; }))
-                (
-                  if node.role == "database" then
-                    import ./modules/nixos/patroni.nix (args // { inherit name; })
-                  else
-                    roles.${node.role}
-                )
-              ];
-            }
-          ) settings.nodes;
-        nixosHaFixture = import ./nix/fixed-fleet.nix;
       in
       {
         systems = [
@@ -74,7 +28,11 @@
         flake = {
           nixosModules.ec2-capacity = import ./modules/ec2/capacity-service.nix;
           lib = {
-            inherit mkEc2Fleet eksFleet;
+            inherit eksFleet;
+            mkEc2Receiver = import ./examples/ec2-receiver {
+              inherit lib;
+              inherit (inputs.self.lib) mkStaticEc2;
+            };
             mkStaticEc2 =
               deployment:
               let
@@ -89,7 +47,7 @@
                     modules = [
                       { services.amazon-ssm-agent.enable = true; }
                       (import ./modules/nixos/ec2.nix {
-                        inherit hydra name node;
+                        inherit name node;
                         settings = deployment;
                       })
                       (import ./modules/nixos/patroni.nix {
@@ -108,10 +66,7 @@
                     ;
                 };
               };
-            mkStaticInventory = args: import ./modules/nixos/fleet-inventory.nix (args // { inherit lib; });
-            mkHydraFleet = args: import ./modules/hydra (args // { inherit lib; });
           };
-          nixosConfigurations = mkEc2Fleet nixosHaFixture;
         };
 
         perSystem =
@@ -128,8 +83,13 @@
             appsPkg = import ./nix/apps.nix { inherit pkgs source; };
             commands = import ./nix/commands.nix { inherit pkgs appsPkg lib; };
             fixtures = import ./nix/fixtures.nix {
-              inherit pkgs system hydra;
-              fixedHydra = inputs.hydra-fixed;
+              inherit
+                pkgs
+                hydra
+                nixpkgs
+                appsPkg
+                ;
+              images = config.packages;
             };
           in
           {
@@ -144,17 +104,7 @@
 
             inherit (commands) apps;
             packages = lib.optionalAttrs (system == "x86_64-linux") (
-              import ./nix/packages.nix {
-                inherit
-                  pkgs
-                  hydra
-                  system
-                  config
-                  appsPkg
-                  nixpkgs
-                  fixtures
-                  ;
-              }
+              import ./nix/packages.nix { inherit pkgs hydra system; }
             );
             checks = import ./nix/checks.nix {
               inherit
@@ -163,13 +113,10 @@
                 config
                 lib
                 hydra
-                nixpkgs
                 appsPkg
                 commands
                 source
                 fixtures
-                mkEc2Fleet
-                nixosHaFixture
                 eksFleet
                 ;
             };

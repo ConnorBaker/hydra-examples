@@ -3,22 +3,29 @@
 import json
 import unittest
 
-from cases import PROBES, check_probe, check_strict
+from cases import PROBES, check_probe
 
 EMPTY = "H15: backlog expected {'a': 0, 'b': 0} from A/B {'a': 0, 'b': None} {'a': None, 'b': 0}"
 WAIT_B = "H15: backlog expected {'a': 0, 'b': 1} from A/B {'a': 0, 'b': None} {'a': None, 'b': 1}"
 COLD = ['H15: not-submitted: missing scheduled trigger; unchanged evidence and seven dumps',
         'H15: budget-b-1: missing grouped realization; unchanged evidence and seven dumps']
 
+DRAIN = ('server started\nhydra-listener-drain> Listener drain: pending Start and blocked producer both unsafe; '
+         'stable idle receipt, stale target refused, replacement delivered the original child, '
+         'one released grant, exact replay.\nserver stopped\n')
+SHARED = ('Shared evaluation: both profiles on one primary, two authorized recoveries on one peer, '
+          'four delivered children, exact replay and no remaining evaluator holds. No builds run.')
+SATURATION = ('Shared saturation: A held four and queued its fifth while B was idle; B started on the same '
+              'primary. All six delivered and replayed with zero evaluator holds.')
+
 
 class Packaged(unittest.TestCase):
     def test_matrix(self):
-        self.assertEqual(list(PROBES)[:3], ['gateway', 'drain', 'basic'])
+        self.assertEqual(list(PROBES)[:2], ['gateway', 'drain'])
         self.assertEqual(PROBES['gateway'], {'sharedEvaluation': True, 'gatewayLookup': True})
         self.assertEqual(PROBES['drain'], {'sharedEvaluation': True, 'listenerDrain': True})
-        self.assertEqual(PROBES['basic'], {'sharedEvaluation': True})
-        self.assertEqual(len(PROBES), 43)
-        self.assertEqual(len({json.dumps(p, sort_keys=True) for p in PROBES.values()}), 43)
+        self.assertEqual(len(PROBES), 42)
+        self.assertEqual(len({json.dumps(p, sort_keys=True) for p in PROBES.values()}), 42)
         for mode in ('hosts', 'pods'):
             for lane in 'ab':
                 for suffix in ('trial', 'backlog', 'receiver', 'receiver-unpooled', 'roster-2', 'roster-2-unpooled',
@@ -31,14 +38,31 @@ class Packaged(unittest.TestCase):
                                      {'sharedEvaluation': True, 'budgetTrial': mode, 'budgetProbe': probe})
 
     def test_routing(self):
-        log = ('server started\nhydra-listener-drain> Listener drain: pending Start and blocked producer both unsafe; '
-               'stable idle receipt, stale target refused, replacement delivered the original child, '
-               'one released grant, exact replay.\nserver stopped\n')
+        log = DRAIN
         check_probe('drain', log)
         for name, text in [('drain', log + 'BLOCKER'), ('drain', log + log), ('drain', log[:80]),
-                           ('basic', log), ('gateway', log), ('unknown', log)]:
+                           ('shared-evaluation', log), ('gateway', log), ('unknown', log)]:
             with self.assertRaises(ValueError):
                 check_probe(name, text)
+
+    def test_gateway_requires_live_and_outage_observations(self):
+        first = ('H13: six exact ledger fallbacks during primary outage, six live reads after restart; '
+                 'lookup, journal, grants, child bindings and cursors unchanged.')
+        second = ('H13: unread reply and gateway loss, exact peer lookup, intervening work and restart; '
+                  'both gateways read and replayed three handles with unchanged evidence. Force conflicts, '
+                  'malformed and foreign lookups refused. Three deliveries, no evaluator holds or builds run.')
+        log = first + '\n' + second
+        check_probe('gateway', log)
+        for bad in (first, second, second + '\n' + first, log.replace('six live', 'five live')):
+            with self.assertRaises(ValueError):
+                check_probe('gateway', bad)
+
+    def test_shared_evaluation_requires_both_observations(self):
+        first, second = SHARED, SATURATION
+        check_probe('shared-evaluation', first + '\n' + second)
+        for bad in (first, second, second + '\n' + first, first + '\n' + first):
+            with self.assertRaises(ValueError):
+                check_probe('shared-evaluation', bad)
 
     def test_receiver(self):
         log = '\n'.join(['H15: strict receiver lane=b size=None pooled=False hosts=False', *COLD,
@@ -92,77 +116,3 @@ class Packaged(unittest.TestCase):
                     log.replace('nine exact', 'eight exact'), log.replace('seven dumps', 'six dumps', 1)):
             with self.assertRaises(ValueError):
                 check_probe('hosts-b-trial', bad)
-
-
-class Diagnostics(unittest.TestCase):
-    def test_strict(self):
-        rev, tools = '1' * 40, '/example/library/bin'
-        lines = [f'Candidate {rev}, tools {tools}', 'server started']
-        for n, state in enumerate(('pending:true:0', 'succeeded:false:0', 'succeeded:true:0'), 1):
-            lines += [f'Case {n} before: {state}',
-                      (f'Case {n} state:held:children first=true succeeded:false:1 '
-                       'nextTrue=11/11 final=succeeded:false:1')]
-        lines += [f'Multi-page {n}: cursor=129/129, first=succeeded:false:1, after twelve=succeeded:false:1'
-                  for n in (4, 5)]
-        lines += ['Listener fence: pending=1 active=0 unsafe, later Start refused, existing Begin replayed, drained',
-                  'Detached drain: listener removable while original producer remains open; new Start refused',
-                  'Detached drain: replacement replayed without relaunch; seal confirmed against original owner',
-                  'SetupReceiptRecovery: partial DB refusal and exact setup/attach receipt recovery verified']
-        for lane, other in (('a', 'b'), ('b', 'a')):
-            pairs = (f'src_{lane} => sr_src_{other}', f'led_{lane} => sr_led_{other}', f'src_{lane} => sr_part_src',
-                     f'led_{lane} => sr_part_led', f'src_{lane} => sr_led_{lane}', 'man => sr_part_man')
-            lines += [f'{lane} sr_{pair} exit 1 bytes 0 uncaught exception: rejected' for pair in pairs]
-            for db in (f'sr_src_{lane}', f'sr_led_{lane}', 'sr_man'):
-                lines.append(f'H13 OBSERVATION {lane} {db} => {db}_copy committed receipt replayed on a '
-                             'same-history copy with different name and OID')
-        lines += ['Verified 12 service redirects; byte-identical receipt replay and eight unchanged database dumps',
-                  'H13 six same-history redirects replayed exact receipts; five unchanged copies']
-        redirect = 'redirect refused, dumps unchanged; restored route resumed and replayed exactly'
-        replacement = 'replacement refused without writes; original resumed once and replayed exactly'
-        for lane in 'ab':
-            for trial in ('control exact receipt recovered; policy history and trigger present', f'src {redirect}',
-                          f'led {redirect}',
-                          'history completed missing history and trigger; expansion retained the original policy',
-                          ('offline verified inspect/continue refused, dumps unchanged; '
-                           'unverified continuation and replay exact'),
-                          f'man {redirect}', f'recreate_src {replacement}', f'recreate_led {replacement}'):
-                lines.append(f'H13 control {lane}_{trial}')
-            if lane == 'a':
-                lines.append('H13 control a_lease leased intake refused; dumps unchanged')
-        record = 'Control: incident 1 retired=2, identical retry reconciled=2, conflicting proof refused'
-        grant = 'Later grant: before=true:no-launch, after=true:no-launch'
-        lines += [record, 'Idle replay: before=(some "worker-22-boot-2"), after=(some "worker-22-boot-2")',
-                  grant + ', retired=[]', 'Control: a distinct incident retired 303 on the fresh fleet']
-        for db in ('restart_idle', 'restart_busy', 'upgrade_idle', 'upgrade_busy'):
-            migrated = 'true' if db.startswith('upgrade') else 'false'
-            lines += [f'{db} record {record}',
-                      (f'{db} reopen Incident: migrated={migrated}, reconciled=301,302, '
-                       'conflicts refused, exact retry unchanged'),
-                      'Upgrade: replacement gate retained=true']
-            if db.endswith('busy'):
-                lines.append(grant)
-        lines.append("Strict acceptance, observed blockers: {'h12': 0, 'h13': 0, 'h14': 0}")
-        log = '\n'.join(lines)
-        check_strict(rev, tools, log)
-        for old, new in ((rev, rev[:9]), (tools, tools + '-other'), ('129/129', '128/129'), ('Case 3', 'Case 2'),
-                         ('exit 1 bytes 0', 'exit 0 bytes 0'), ('a_recreate_led', 'b_recreate_led'),
-                         ('without writes', 'after writes'), ('original resumed once', 'original resumed twice'),
-                         ('upgrade_idle', 'upgrade_busy'), ('migrated=true', 'migrated=false'), ('retained=true', ''),
-                         ('Strict acceptance', 'Historical reproduction'), ('server started', 'BLOCKER')):
-            with self.subTest(old=old), self.assertRaises(ValueError):
-                check_strict(rev, tools, log.replace(old, new, 1))
-
-
-class Admission(unittest.TestCase):
-    def test_no_summary_only_passes(self):
-        from cases import _admission_events, check_admission
-
-        for case in ('takeover', 'activation_setup', 'replan', 'fenced'):
-            tag = 'H15' if case == 'takeover' else 'H16'
-            lines = [f'{tag} candidate revision, tools /bin', *_admission_events(case)]
-            check_admission(case, 'revision', '/bin', '\n'.join(lines))
-            for i in range(len(lines)):
-                for n in (0, 2):
-                    bad = lines[:i] + [lines[i]] * n + lines[i + 1:]
-                    with self.subTest(case=case, line=i, n=n), self.assertRaises(ValueError):
-                        check_admission(case, 'revision', '/bin', '\n'.join(bad))

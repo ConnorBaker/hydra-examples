@@ -2,7 +2,7 @@
 # Exercises the real manifests.nix, .#eks-fleet-image, .#eks-fleet-worker-image,
 # bootstrap-rds.sql over TLS verify-full + SCRAM-SHA-256, CoreDNS, NetworkPolicies,
 # 2-AZ service nodes + isolated builder nodes (no host Nix daemon), real Iets,
-# signed staging-cache, leader-elected scaler RBAC waking both workers from 0 -> 1
+# signed staging-cache, leader-elected scaler RBAC waking cold workers from 0 -> 1
 # and back to 0, Garage S3 private publication, and read-only recover-cache.
 {
   hydra,
@@ -13,24 +13,35 @@
   deployEksFleet,
   load ? false,
   elastic ? false,
+  sharedEvaluation ? elastic,
+  pooled ? false,
 }:
-# The service-only drill uses the external staging profile and no builder nodes.
-assert !elastic || load;
+# Only the service-only drill combines shared routing and the external
+# staging profile. The shared worker-loss drill uses the two cold builders.
+assert elastic == (load && sharedEvaluation);
+assert !pooled || (sharedEvaluation && !elastic && !load);
 let
   inherit (pkgs) lib;
   system = pkgs.stdenv.hostPlatform.system;
+  inherit (import ../fleet/builder-pools.nix { inherit lib; }) loadPools freshPools;
   builderPools =
-    if load then (lib.importJSON ../../examples/eks-fleet/load.tfvars.json).builder_pools else null;
-  # Only the controls drill opts into shared routing. The load, worker
-  # loss and rescue fixtures retain their original paired histories.
-  sharedEvaluation = elastic;
+    if pooled then
+      freshPools
+    else if load then
+      loadPools
+    else
+      null;
   eksFleet = import ../../examples/eks-fleet/manifests.nix {
-    inherit lib builderPools sharedEvaluation;
+    inherit
+      lib
+      builderPools
+      sharedEvaluation
+      ;
   };
   nodesByPool =
     if elastic then
       [ ]
-    else if load then
+    else if builderPools != null then
       lib.concatMap (n: lib.replicate builderPools.${n}.max_nodes n) (builtins.attrNames builderPools)
     else
       eksFleet.workerNames;
@@ -40,8 +51,10 @@ let
     builder = pool;
   }) nodesByPool;
   renderSettings =
-    lib.optionalString load "builderPools = (lib.importJSON ${../../examples/eks-fleet/load.tfvars.json}).builder_pools;"
-    + lib.optionalString sharedEvaluation " sharedEvaluation = true;";
+    lib.optionalString (
+      builderPools != null
+    ) "builderPools = lib.importJSON ${builtins.toFile "pools.json" (builtins.toJSON builderPools)};"
+    + " sharedEvaluation = ${lib.boolToString sharedEvaluation};";
 
   capacity = import ../../examples/eks-fleet/service-capacity.nix { inherit lib; };
   fleetRef = "docker.io/library/${eksFleetImage.imageName}:${eksFleetImage.imageTag}";
@@ -79,7 +92,7 @@ let
     }
   );
 
-  manifestFile = import ../../nix/eks-renderer.nix { inherit lib; };
+  inherit (import ../../nix/eks-renderer.nix { inherit lib; }) renderer;
 
   # Run the operator's helper Pod, preflight and checkpoint code against
   # actual Kubernetes metadata and the seven TLS/SCRAM databases.
@@ -114,7 +127,7 @@ let
   # output only. Use the local kubeconfig and real kubectl, with a one-shot
   # barrier *after* the read and response validation but before dispatch.
   workerCapacity =
-    if load then
+    if builderPools != null then
       lib.mapAttrs (_: pool: {
         inherit (pool) capacity_type worker_slots warm_workers;
         min_size = pool.min_nodes;
@@ -154,7 +167,7 @@ let
       {"cluster":"k3s","endpoint":"https://127.0.0.1:6443","vpc_id":"fixture",
        "vpc_cidr":"10.0.0.0/16","region":"${garageRegion}","repository":"example.invalid/hydra",
        "cache_bucket":"${garageBucket}","writer":"rds.hydra.internal","rds_admin_secret_arn":"fixture",
-       "builder_pools":${builtins.toJSON builderPools},"worker_capacity":${builtins.toJSON workerCapacity}}
+       "shared_evaluation":${builtins.toJSON sharedEvaluation},"builder_pools":${builtins.toJSON builderPools},"worker_capacity":${builtins.toJSON workerCapacity}}
       JSON
       }
       kubectl() {
@@ -184,7 +197,7 @@ let
       exec nix --extra-experimental-features nix-command eval --impure --json --expr "
         let
           lib = import ${nixpkgs + "/lib"};
-          f = import ${manifestFile} { inherit lib; installer = true; ${renderSettings} };
+          f = import ${renderer} { inherit lib; installer = true; ${renderSettings} };
         in $expr
       "
     '';
@@ -198,7 +211,7 @@ let
       exec nix --extra-experimental-features nix-command eval --impure --raw --expr "
         let
           lib = import ${nixpkgs + "/lib"};
-          f = import ${manifestFile} { inherit lib; ${renderSettings} };
+          f = import ${renderer} { inherit lib; ${renderSettings} };
         in $expr
       "
     '';
@@ -319,7 +332,7 @@ let
           renderRaw
           replanProbe
         ]
-        ++ lib.optional (name == "kube1" && !load) fence
+        ++ lib.optional (name == "kube1" && !load && !pooled) fence
         ++ lib.optional (role == "server" && elastic) controlDriver;
       services.k3s = {
         inherit tokenFile role;
@@ -359,6 +372,7 @@ let
     "k3s_controls.py" = ./k3s_controls.py;
     "k3s_driver.py" = ./k3s_driver.py;
     "k3s_load.py" = ./k3s_load.py;
+    "k3s_pools.py" = ./k3s_pools.py;
     "k3s_services.py" = ./k3s_services.py;
     "retirement.py" = ./retirement.py;
     "service_budget.py" = ./service_budget.py;
@@ -372,11 +386,10 @@ let
     }
     // lib.optionalAttrs (!elastic) {
       foundation = foundationManifest;
-      inspection = ../../examples/eks-fleet/inspect-assignment.sh;
     };
     flags = {
       externalStaging = load;
-      inherit sharedEvaluation;
+      inherit elastic sharedEvaluation pooled;
     };
     data = {
       inherit (eksFleet) namespace;
@@ -394,19 +407,25 @@ let
       inherit (eksFleet) workerNames;
       serviceCapacity = lib.importJSON ../../examples/eks-fleet/service-capacity.json;
     }
-    // lib.optionalAttrs (load && !elastic) {
-      inherit
-        (import ../../examples/eks-fleet/pools.nix {
-          inherit lib;
-          pools = builderPools;
-        })
-        slots
-        ;
+    // lib.optionalAttrs (builderPools != null && !elastic) {
+      inherit (eksFleet) slots;
+    }
+    // lib.optionalAttrs pooled {
+      inherit (eksFleet) poolFor;
     };
   };
 in
 (import (nixpkgs + "/nixos/lib/testing-python.nix") { inherit system; }).simpleTest {
-  name = "hydra-eks-fleet-k3s${if elastic then "-controls" else lib.optionalString load "-load"}";
+  name = "hydra-eks-fleet-k3s${
+    if elastic then
+      "-controls"
+    else if load then
+      "-load"
+    else if pooled then
+      "-pooled"
+    else
+      lib.optionalString sharedEvaluation "-shared"
+  }";
 
   nodes = {
     infra.imports = [

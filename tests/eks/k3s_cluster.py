@@ -29,6 +29,7 @@ class Cluster:
     garage_port: int
     tls_ca: str
     external_staging: bool
+    elastic: bool
     shared_evaluation: bool
 
     @property
@@ -110,8 +111,8 @@ class Cluster:
         # Record the response body when diagnosing a failed observation. Do
         # not retry trigger submissions, invalid JSON, or assertion failures.
         for attempt in range(3):
-            client = "deployment/gateway -c gateway" if self.shared_evaluation else "submitter"
-            host = "127.0.0.1" if self.shared_evaluation else f"gateway.{self.namespace}.svc.cluster.local"
+            client = "deployment/gateway -c gateway" if self.elastic else "submitter"
+            host = "127.0.0.1" if self.elastic else f"gateway.{self.namespace}.svc.cluster.local"
             out = self.kube1.succeed(
                 f"{self.k} exec {client} -- /bin/curl -sS -w '%{{http_code}}' --max-time 15 {data} "
                 f"http://{host}:8080{path}"
@@ -132,9 +133,9 @@ class Cluster:
             time.sleep(1)
 
     def inspect_grants(self, request, key, operation, state='pending'):
+        # Exercise the deployed scheduler and the operator's exact parser.
         reply = json.loads(self.kube1.succeed(
-            f"{self.k} exec -i deployment/coordinator -c scheduler -- /bin/bash -s -- {request.lane} "
-            f"{shlex.quote(request.trigger_id)} < /tmp/inspect-assignment.sh"))
+            f"replan-probe inspect-assignment --lane {request.lane} --trigger-id {shlex.quote(request.trigger_id)}"))
         assert reply['lane'] == request.lane and reply['trigger'] == request.trigger_id, reply
         assert reply['invocation'] == str(request.run_id) and reply['request'] == str(key), reply
         assert reply['state'] == state and reply['generation'] == '0' and reply['winning'] == str(operation), reply

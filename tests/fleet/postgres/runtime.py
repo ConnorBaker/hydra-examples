@@ -22,17 +22,13 @@ class Options:
     migration: str
     parallel_journal: str | None
     historical_reads: bool
-    handover: bool
     outage: bool
     checkpoint: str | None
     entry: bool
     fallback: bool
-    profile: dict | None
     shutdown: bool
     charged_stop: bool
     accounting: bool
-    upgrading: bool
-    old_stream: bool
     reverse: str | None
     shared: bool
     listener_drain: bool
@@ -41,13 +37,8 @@ class Options:
     additions: list
 
     @property
-    def legacy_disposition(self):
-        return self.old_stream and self.parallel_journal is not None
-
-    @property
     def settlement_audit(self):
-        return (self.shared or self.accounting or self.reverse == 'late'
-                or self.handover or self.legacy_disposition)
+        return self.shared or self.accounting or self.reverse == 'late'
 
 
 def free_port():
@@ -71,6 +62,18 @@ def wait_for(pred, msg, seconds=30):
             return val
         time.sleep(0.1)
     raise RuntimeError(msg)
+
+
+def wait_listener(proc, port, message):
+    def listening():
+        assert proc.poll() is None
+        try:
+            with socket.create_connection(('127.0.0.1', port), timeout=1):
+                return True
+        except ConnectionRefusedError:
+            return False
+
+    wait_for(listening, message)
 
 
 @dataclass(kw_only=True)

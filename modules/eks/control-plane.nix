@@ -81,17 +81,29 @@ let
     mountPath = pgDir;
     readOnly = true;
   };
-  stdMounts = [
+  tmpVolume = {
+    name = "tmp";
+    emptyDir = { };
+  };
+  tmpMount = {
+    name = "tmp";
+    mountPath = "/tmp";
+  };
+  configVolumes = cm: [
     {
       name = "config";
-      mountPath = "/run/hydra/config";
+      configMap.name = cm.name;
+    }
+    tmpVolume
+  ];
+  stdMounts = name: [
+    {
+      inherit name;
+      mountPath = "/run/hydra/${name}";
       readOnly = true;
     }
     pgMount
-    {
-      name = "tmp";
-      mountPath = "/tmp";
-    }
+    tmpMount
   ];
   scalerCm = mkCm {
     name = scalerName;
@@ -154,7 +166,7 @@ let
         command
         args
         ;
-      volumeMounts = stdMounts;
+      volumeMounts = stdMounts "config";
       nonRoot = true;
       extra.env = leanEnv;
     };
@@ -196,10 +208,7 @@ k8sList (
               ];
             };
           }
-          {
-            name = "tmp";
-            emptyDir = { };
-          }
+          tmpVolume
         ];
         containers = [
           (mkContainer {
@@ -209,18 +218,7 @@ k8sList (
             args = [ "/run/hydra/scaler/scaler.json" ];
             nonRoot = true;
             extra.env = leanEnv;
-            volumeMounts = [
-              {
-                name = "scaler";
-                mountPath = "/run/hydra/scaler";
-                readOnly = true;
-              }
-              pgMount
-              {
-                name = "tmp";
-                mountPath = "/tmp";
-              }
-            ];
+            volumeMounts = stdMounts "scaler";
           })
         ];
       };
@@ -234,16 +232,7 @@ k8sList (
       rolling = true;
       pod = dbPod pgSecretControl {
         spreadLabel = labels coordinatorName;
-        volumes = [
-          {
-            name = "config";
-            configMap.name = coordCm.name;
-          }
-          {
-            name = "tmp";
-            emptyDir = { };
-          }
-        ];
+        volumes = configVolumes coordCm;
         containers = [
           (coordRole "scheduler"
             [ "/bin/hydra-scheduler-postgres" ]
@@ -274,16 +263,7 @@ k8sList (
       rolling = true;
       pod = dbPod pgSecretControl {
         spreadLabel = labels gatewayName;
-        volumes = [
-          {
-            name = "config";
-            configMap.name = gwCm.name;
-          }
-          {
-            name = "tmp";
-            emptyDir = { };
-          }
-        ];
+        volumes = configVolumes gwCm;
         containers = [
           (mkContainer {
             inherit image;
@@ -293,7 +273,7 @@ k8sList (
               "/run/hydra/config/gateway.json"
               "8089"
             ];
-            volumeMounts = stdMounts;
+            volumeMounts = stdMounts "config";
             cpu = "500m";
             memory = "512Mi";
             nonRoot = true;
@@ -321,12 +301,7 @@ k8sList (
               "TCP4-LISTEN:8080,bind=0.0.0.0,reuseaddr,fork"
               "TCP4:127.0.0.1:8089"
             ];
-            volumeMounts = [
-              {
-                name = "tmp";
-                mountPath = "/tmp";
-              }
-            ];
+            volumeMounts = [ tmpMount ];
             cpu = "100m";
             memory = "128Mi";
             nonRoot = true;

@@ -38,7 +38,11 @@ mock_provider "aws" {
 }
 
 variables {
-  static_fleet    = null
+  static_fleet = {
+    control   = { count = 3, instance_type = "m7i.large", disk_gib = 40 }
+    evaluator = { count = 4, instance_type = "r7i.large", disk_gib = 64 }
+    worker    = { count = 2, instance_type = "c7i.2xlarge", disk_gib = 200 }
+  }
   ssh_public_key  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII3HyM8AJ1OFj0dHKk7aE93WlAsKTPOGn5kAhyxnoR8b fixture"
   nixos_ami_id    = "ami-00000000000000001"
   hydra_hostname  = "hydra.example.invalid"
@@ -47,6 +51,10 @@ variables {
 
 run "managed_ec2" {
   command = plan
+  variables {
+    shared_evaluation = true
+    fleet_history     = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
 
   override_resource {
     target = aws_sqs_queue.dead_letter
@@ -55,19 +63,23 @@ run "managed_ec2" {
 
   assert {
     condition = (
-      output.deployment.execution == "10.42.0.20" &&
-      !can(output.deployment.static_fleet) && !can(output.deployment.shared_evaluation) &&
-      length(output.deployment.nodes) == 3 &&
+      !contains(keys(output.deployment), "execution") &&
+      output.deployment.static_fleet == var.static_fleet && output.deployment.shared_evaluation &&
+      length(output.deployment.nodes) == 9 &&
+      length(module.network.private_route_table_ids) == 2 &&
       module.postgres.multi_az &&
-      module.https_ingress.target_count == 2 &&
+      module.https_ingress.target_count == 3 &&
       module.binary_cache.protection.block_public_policy &&
       aws_lambda_event_source_mapping.triggers.enabled &&
       aws_lambda_event_source_mapping.triggers.batch_size == 3 &&
-      aws_lambda_function.delivery.environment[0].variables["TRIGGER_URL"] == "https://hydra.example.invalid/api/v1/jobsets/demo/hello/trigger" &&
+      aws_lambda_function.delivery.handler == "grouped.handler" &&
+      toset(keys(aws_lambda_function.delivery.environment[0].variables)) == toset(["JOBSETS", "FLEET_HISTORY"]) &&
+      aws_lambda_function.delivery.environment[0].variables["JOBSETS"] == "https://hydra.example.invalid/api/v1/jobsets/demo" &&
+      aws_lambda_function.delivery.environment[0].variables["FLEET_HISTORY"] == var.fleet_history &&
       contains(aws_lambda_event_source_mapping.triggers.function_response_types, "ReportBatchItemFailures") &&
       aws_sqs_queue.triggers.visibility_timeout_seconds >= 6 * aws_lambda_function.delivery.timeout
     )
-    error_message = "Expected Multi-AZ RDS, two ALB frontends, protected S3 cache, and retryable SQS/Lambda delivery."
+    error_message = "Expected Multi-AZ RDS, three control targets, protected S3 cache, and retryable SQS/Lambda delivery."
   }
   assert {
     condition = (
@@ -116,7 +128,7 @@ run "static_small" {
   }
   assert {
     condition = (
-      output.deployment.execution == null && output.deployment.shared_evaluation == true &&
+      !contains(keys(output.deployment), "execution") && output.deployment.shared_evaluation == true &&
       length(output.deployment.nodes) == 8 &&
       module.https_ingress.target_count == 0 &&
       output.deployment.nodes.worker1.slot == "worker-a" &&
@@ -141,15 +153,10 @@ run "static_services" {
   variables {
     name              = "hydra-preview"
     shared_evaluation = true
-    static_fleet = {
-      control   = { count = 3, instance_type = "m7i.large", disk_gib = 40 }
-      evaluator = { count = 4, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = 2, instance_type = "c7i.2xlarge", disk_gib = 200 }
-    }
   }
   assert {
     condition = (
-      output.deployment.execution == null && output.deployment.shared_evaluation == true &&
+      !contains(keys(output.deployment), "execution") && output.deployment.shared_evaluation == true &&
       length(output.deployment.nodes) == 9 &&
       module.https_ingress.target_count == 0 &&
       output.deployment.nodes.control1.az != output.deployment.nodes.control2.az &&
@@ -157,7 +164,8 @@ run "static_services" {
       output.deployment.nodes.evaluator1.az != output.deployment.nodes.evaluator3.az &&
       output.deployment.nodes.evaluator2.az != output.deployment.nodes.evaluator4.az &&
       output.deployment.nodes.worker2.slot == "worker-b" &&
-      output.deployment.warm_workers == 1 && !aws_lambda_event_source_mapping.triggers.enabled
+      output.deployment.warm_workers == 1 && !aws_lambda_event_source_mapping.triggers.enabled &&
+      aws_lambda_function.delivery.environment[0].variables["FLEET_HISTORY"] == "inactive"
     )
     error_message = "Expected an isolated third controller and replicated journal listeners with ingress disabled."
   }
@@ -175,7 +183,7 @@ run "static_large" {
   }
   assert {
     condition = (
-      output.deployment.execution == null && !can(output.deployment.shared_evaluation) &&
+      !contains(keys(output.deployment), "execution") && !can(output.deployment.shared_evaluation) &&
       length(output.deployment.nodes) == 19 &&
       module.https_ingress.target_count == 0 &&
       output.deployment.nodes.worker1.slot == "worker-a" &&
@@ -219,7 +227,7 @@ run "activated_group" {
   }
   assert {
     condition = (
-      output.deployment.execution == null &&
+      !contains(keys(output.deployment), "execution") &&
       length(output.deployment.nodes) == 8 &&
       module.https_ingress.target_count == 2 &&
       output.deployment.nodes.worker1.slot == "worker-a" &&
@@ -238,20 +246,69 @@ run "activated_group" {
   }
 }
 
+run "reject_null_layout" {
+  command = plan
+  variables {
+    static_fleet = null
+  }
+  expect_failures = [var.static_fleet]
+}
+
+run "reject_disabled_layout" {
+  command = plan
+  variables {
+    static_fleet = false
+  }
+  expect_failures = [var.static_fleet]
+}
+
+run "reject_fixed_roles" {
+  command = plan
+  variables {
+    static_fleet = {
+      frontend  = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
+      execution = { count = 1, instance_type = "m7i.xlarge", disk_gib = 100 }
+    }
+  }
+  expect_failures = [var.static_fleet]
+}
+
+run "reject_coerced_count" {
+  command = plan
+  variables {
+    static_fleet = {
+      control   = { count = 3, instance_type = "m7i.large", disk_gib = 40 }
+      evaluator = { count = 4, instance_type = "r7i.large", disk_gib = 64 }
+      worker    = { count = "2", instance_type = "c7i.2xlarge", disk_gib = 200 }
+    }
+  }
+  expect_failures = [var.static_fleet]
+}
+
 run "reject_shared_evaluation_on_fixed" {
   command = plan
   variables {
+    static_fleet      = null
     shared_evaluation = true
   }
-  expect_failures = [output.deployment]
+  expect_failures = [var.static_fleet]
 }
 
 run "reject_history_on_fixed" {
   command = plan
   variables {
+    static_fleet  = null
     fleet_history = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   }
-  expect_failures = [output.deployment]
+  expect_failures = [var.static_fleet]
+}
+
+run "reject_invalid_history" {
+  command = plan
+  variables {
+    fleet_history = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  }
+  expect_failures = [var.fleet_history]
 }
 
 run "reject_floor_above_ceiling" {

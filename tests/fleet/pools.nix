@@ -6,7 +6,7 @@
   receiptB,
 }:
 let
-  renderer = import ../../nix/eks-renderer.nix { inherit lib; };
+  inherit (import ../../nix/eks-renderer.nix { inherit lib; }) renderer;
   load =
     (builtins.fromJSON (builtins.readFile ../../examples/eks-fleet/load.tfvars.json)).builder_pools;
   render = builderPools: import renderer { inherit lib builderPools; };

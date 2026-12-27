@@ -44,7 +44,7 @@ def seed(state, destination, inventory):
 
 
 @contextmanager
-def forward(io, options):
+def forward(io):
     """Independent per-pass forward; the bootstrap tunnel need not survive."""
     require(io.managed, 'capacity forwarding requires managed-ec2')
     route = io.database_env()['PGHOST']
@@ -53,16 +53,7 @@ def forward(io, options):
         port = str(reserve.getsockname()[1])
     with tempfile.TemporaryDirectory() as scratch:
         ready = Path(scratch) / 'ready'
-        # OpenSSH runs LocalCommand after authentication and local forwarding
-        # setup. Never use a listener just because the selected port is open.
-        args = ['ssh', *options, '-N', '-o', 'ExitOnForwardFailure=yes', '-o', 'PermitLocalCommand=yes',
-                '-o', 'LocalCommand=touch ./ready', '-L', f'127.0.0.1:{port}:{route}:5432',
-                'root@' + io.targets[io.control]]
-        # Use absolute key paths. The ready marker belongs to this pass only.
-        for key in ('identity', 'UserKnownHostsFile=known_hosts'):
-            index = args.index(key)
-            args[index] = (str(io.state / key) if key == 'identity' else
-                           'UserKnownHostsFile=' + str(io.state / 'known_hosts'))
+        args = io.ssh.postgres_forward(io.targets[io.control], route, port, signal_ready=True)
         with subprocess.Popen(args, cwd=scratch, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as ssh:
             try:
                 end = time.monotonic() + 35
@@ -169,8 +160,8 @@ class Journal:
 
 
 @contextmanager
-def elected(io, options):
-    with forward(io, options):
+def elected(io):
+    with forward(io):
         db = connect(io)
         try:
             db.autocommit = True

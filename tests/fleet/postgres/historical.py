@@ -1,13 +1,12 @@
 import json
 import socket
 import time
-from urllib.request import Request, urlopen
 
 from runner import SELECTION, DemoRun
 from settlement import exact_evaluations, read_evidence
 
 from .evaluation import require_fresh_evaluation
-from .fleet import Fleet, Services
+from .fleet import Fleet, Services, gateway_request
 from .runtime import free_port, run, wait_for
 
 
@@ -32,12 +31,7 @@ def historical_reads(fleet: Fleet, services: Services, gateway, transfer):
     peer_proc = lab.spawn([lab.paths['gateway'], str(fleet.cfg_files['gateway.json']), str(peer_port)])
 
     def peer(path, payload):
-        data = None if payload is None else json.dumps(payload).encode()
-        req = Request(f'http://127.0.0.1:{peer_port}{path}', data=data,
-                      headers={'Content-Type': 'application/json'})
-        with urlopen(req, timeout=10) as resp:
-            assert resp.status == (202 if data else 200)
-            return json.load(resp)
+        return gateway_request(peer_port, path, payload)
 
     def peer_ready():
         assert peer_proc.poll() is None

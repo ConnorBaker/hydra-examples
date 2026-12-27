@@ -1,5 +1,115 @@
 # shellcheck shell=bash
 # nix/apps.nix supplies the readonly bindings.
+# The docs check can source this file and exercise parse_eks without any
+# provider, working directory, configuration or state. Generate usage from
+# the same option sets the dispatcher checks, not the other way around.
+declare -Ar EKS_REQUIRED=(
+  [rds-bootstrap]='--image'
+  [install]='--image --worker-image --signing-key'
+  [status]=''
+  [smoke]='--signing-key'
+  [inspect-assignment]='--lane --trigger-id'
+  [replan-unused]='--lane --trigger-id --claimant'
+  [replan-quiesced]='--lane --trigger-id --claimant --fallback'
+  [replan-lost]='--lane --trigger-id --claimant --vanished-pod-uid'
+  [recover-cache]='--image --lane --trigger-id --signing-public-key'
+)
+declare -Ar EKS_OPTIONAL=(
+  [install]='--stop-after-roster --staging-cache-url --staging-public-key --staging-netrc --staging-ca'
+  [status]='--port --url'
+  [smoke]='--image --port --url'
+  [replan-unused]='--fallback'
+  [replan-quiesced]='--vanished-pod-uid'
+  [replan-lost]='--fallback'
+)
+
+usage() {
+  local cmd option
+  local -A values=(
+    [--image]=DIGEST [--worker-image]=DIGEST [--signing-key]=PATH [--lane]='{a|b}'
+    [--trigger-id]=ID [--claimant]=C [--fallback]=C [--vanished-pod-uid]=UID
+    [--port]=18080 [--url]=HTTPS_URL [--signing-public-key]=KEY [--staging-cache-url]=URL
+    [--staging-public-key]=KEY [--staging-netrc]=PATH [--staging-ca]=PATH
+  )
+  echo 'Usage: nix run .#deploy-eks-fleet -- --context CTX [--state-dir DIR] COMMAND [ARGS...]'
+  if [[ ${1:-2} != 0 ]]; then exit 2; fi
+  for cmd in "${!EKS_REQUIRED[@]}"; do
+    printf '  %s' "$cmd"
+    for option in ${EKS_REQUIRED[$cmd]}; do printf ' %s %s' "$option" "${values[$option]}"; done
+    for option in ${EKS_OPTIONAL[$cmd]-}; do printf ' [%s%s]' "$option" "${values[$option]:+ ${values[$option]}}"; done
+    echo
+  done
+  echo 'Use --port for local forwarding or --url for an HTTPS origin, not both.'
+  echo 'External staging requires both --staging-cache-url and --staging-public-key.'
+  exit 0
+}
+
+parse_eks() {
+  local option allowed='--context --state-dir' value
+  local -A seen=()
+  CMD=''
+  while (($#)); do
+    option=$1; shift
+    if [[ $option != -* ]]; then
+      [[ -z $CMD && $option =~ ^[a-z-]+$ ]] || usage >&2
+      [[ -n ${EKS_REQUIRED[$option]+set} ]] || usage >&2
+      CMD=$option
+      allowed="${EKS_REQUIRED[$CMD]} ${EKS_OPTIONAL[$CMD]-}"
+      continue
+    fi
+    case "$option" in
+      --adopt-legacy) echo 'Fresh installation required; cannot adopt legacy workloads.' >&2; exit 2 ;;
+      --repair-legacy-passwords) echo 'Legacy password repair is unsupported.' >&2; exit 2 ;;
+    esac
+    [[ $option =~ ^--[a-z-]+$ && " $allowed " == *" $option "* ]] || usage >&2
+    if [[ $option == --stop-after-roster ]]; then
+      value=true
+    else
+      [[ $# -gt 0 && $1 != --* ]] || usage >&2
+      value=$1; shift
+      if [[ $option == --image || $option == --worker-image ]]; then
+        [[ $value =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]] || {
+          echo "$option must be an immutable digest" >&2; exit 1; }
+      fi
+      [[ -n $value ]] || usage >&2
+    fi
+    if [[ -n ${seen[$option]+set} ]]; then
+      echo "Expected at most one $option." >&2
+      if [[ $CMD == smoke && $option == --image ]]; then exit 1; fi
+      exit 2
+    fi
+    seen[$option]=$value
+  done
+  [[ -n $CMD && -n ${seen[--context]-} ]] || usage >&2
+  for option in ${EKS_REQUIRED[$CMD]}; do [[ -n ${seen[$option]-} ]] || usage >&2; done
+  CONTEXT=${seen[--context]} STATE_DIR=${seen[--state-dir]-.aws-local/eks-fleet}
+  IMAGE=${seen[--image]-} WORKER_IMAGE=${seen[--worker-image]-}
+  SIGNING_KEY=${seen[--signing-key]-} PUB=${seen[--signing-public-key]-}
+  STOP_AFTER_ROSTER=${seen[--stop-after-roster]-false}
+  STAGING_URL=${seen[--staging-cache-url]-} STAGING_PUB=${seen[--staging-public-key]-}
+  STAGING_NETRC=${seen[--staging-netrc]-} STAGING_CA=${seen[--staging-ca]-}
+  PORT=${seen[--port]-18080} BASE_URL=${seen[--url]-}
+  LANE=${seen[--lane]-} TID=${seen[--trigger-id]-}
+  CLAIMANT=${seen[--claimant]-} FALLBACK=${seen[--fallback]-} UID_VAL=${seen[--vanished-pod-uid]-}
+  [[ -z $LANE || $LANE == a || $LANE == b ]] || usage >&2
+  [[ $PORT =~ ^[1-9][0-9]{0,4}$ && $PORT -le 65535 ]] || usage >&2
+  if [[ -n $BASE_URL ]]; then
+    # A remote HTTPS origin replaces the local port forward. A base path,
+    # query, or fragment would change the meaning of the routes below.
+    local label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?' host=${BASE_URL#https://}
+    local origin="^$label([.]$label)*(:[1-9][0-9]{0,4})?$"
+    host=${host%/}
+    [[ -z ${seen[--port]-} && $BASE_URL == https://* && $host =~ $origin ]] || usage >&2
+    [[ $host != *:* || ${host##*:} -le 65535 ]] || usage >&2
+    BASE_URL=${BASE_URL%/}
+  fi
+  if [[ -n $STAGING_URL && -z $STAGING_PUB ]]; then
+    echo 'Supply --staging-public-key with --staging-cache-url.' >&2; exit 1
+  fi
+  [[ -n $STAGING_URL || -z $STAGING_PUB$STAGING_NETRC$STAGING_CA ]] || usage >&2
+}
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 set -euo pipefail
 umask 077
 
@@ -10,36 +120,8 @@ ALB_CHART_DIGEST="a221ea52eecf64f9a9006b608c029fc8c263c2a289af035d267a9c57a116aa
 RDS_CA_URL="https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem"
 TF_DIR="examples/eks-fleet"
 NS="hydra-fleet"
-STATE_DIR=".aws-local/eks-fleet"
-CONTEXT=""
-
-usage() {
-  cat >&2 <<'USAGE'
-Usage: nix run .#deploy-eks-fleet -- --context CTX [--state-dir DIR] COMMAND [ARGS...]
-Commands:
-  rds-bootstrap --image DIGEST [--repair-legacy-passwords]
-  install --image DIGEST --worker-image DIGEST --signing-key PATH [--adopt-legacy | --stop-after-roster]
-          [--staging-cache-url URL --staging-public-key KEY [--staging-netrc PATH] [--staging-ca PATH]]
-  status [--port 18080] [--url HTTPS_URL]
-  smoke --signing-key PATH [--image DIGEST] [--port 18080] [--url HTTPS_URL]
-  inspect-assignment --lane {a|b} --trigger-id ID
-  replan-unused --lane {a|b} --trigger-id ID --claimant C [--fallback C]
-  replan-quiesced --lane {a|b} --trigger-id ID --claimant C --fallback C [--vanished-pod-uid UID]
-  replan-lost --lane {a|b} --trigger-id ID --claimant C --vanished-pod-uid UID [--fallback C]
-  recover-cache --image DIGEST --lane {a|b} --trigger-id ID --signing-public-key KEY
-USAGE
-  exit 2
-}
-
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --context) CONTEXT=$2; shift 2 ;;
-    --state-dir) STATE_DIR=$2; shift 2 ;;
-    *) break ;;
-  esac
-done
-[[ -n "$CONTEXT" && $# -gt 0 ]] || usage
-CMD=$1; shift
+if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then usage 0; fi
+parse_eks "$@"
 
 [[ -f "$TF_DIR/main.tf" ]] || { echo "Run from the repository root." >&2; exit 1; }
 SETTINGS=$(tofu -chdir="$TF_DIR" output -json eks_fleet)
@@ -49,23 +131,32 @@ jq -e '.writer and .rds_admin_secret_arn and .vpc_cidr and (.worker_capacity | t
 CLUSTER=$(jq -er .cluster <<< "$SETTINGS")
 REGION=$(jq -er .region <<< "$SETTINGS")
 REPO=$(jq -er .repository <<< "$SETTINGS")
+# Syntax was checked before OpenTofu. Match the repository literally.
+check_digest() {
+  [[ -z $1 || ${1%@*} == "$REPO" ]] || { echo "$2 must be an immutable digest in $REPO" >&2; exit 1; }
+}
+check_digest "$IMAGE" --image
+check_digest "$WORKER_IMAGE" --worker-image
 WRITER=$(jq -er .writer <<< "$SETTINGS")
 BUCKET=$(jq -er .cache_bucket <<< "$SETTINGS")
 ENDPOINT=$(jq -er .endpoint <<< "$SETTINGS")
 VPC_ID=$(jq -er .vpc_id <<< "$SETTINGS")
 VPC_CIDR=$(jq -er .vpc_cidr <<< "$SETTINGS")
 
-STATE_DIR=$(realpath -m "$STATE_DIR")
-mkdir -p "$STATE_DIR"
-KCTL=(kubectl --context "$CONTEXT" -n "$NS")
-[[ "$(kubectl --context "$CONTEXT" config view --minify -o jsonpath='{.clusters[0].cluster.server}')" == "$ENDPOINT" ]] \
-  || { echo "Kubernetes context does not match Terraform cluster endpoint." >&2; exit 1; }
-
 HYDRA_POOLS=$(jq -c .builder_pools <<< "$SETTINGS")
 HYDRA_SHARED_EVALUATION=$(jq -c '
   if has("shared_evaluation") then .shared_evaluation else false end |
   if type == "boolean" then . else error("Invalid shared_evaluation") end' <<< "$SETTINGS")
 export HYDRA_POOLS HYDRA_SHARED_EVALUATION
+
+STATE_DIR=$(realpath -m -- "$STATE_DIR")
+KCTL=(kubectl --context "$CONTEXT" -n "$NS")
+CONTEXT_SERVER=$(kubectl --context "$CONTEXT" config view --minify -o jsonpath='{.clusters[0].cluster.server}') \
+  || { echo "Cannot read Kubernetes context endpoint." >&2; exit 1; }
+[[ "$CONTEXT_SERVER" == "$ENDPOINT" ]] \
+  || { echo "Kubernetes context does not match Terraform cluster endpoint." >&2; exit 1; }
+
+mkdir -p "$STATE_DIR"
 nix_eval() {
   nix --extra-experimental-features 'nix-command' eval --store dummy:// --impure --json \
     --expr "let f = import $EKS_RENDERER { installer = true; lib = import $NIX_LIB; builderPools = builtins.fromJSON (builtins.getEnv \"HYDRA_POOLS\");
@@ -116,8 +207,9 @@ operation_for() {
 
 inspect_assignment() {
   local observed
-  if ! observed=$("${KCTL[@]}" exec -i "$POD" -c scheduler -- /bin/bash -s -- "$LANE" "$TID" \
-        < "$EKS_FILES/inspect-assignment.sh" |
+  # Bound the complete bracketed read as well as each database statement.
+  if ! observed=$("${KCTL[@]}" exec -i "$POD" -c scheduler -- /bin/timeout --kill-after=2s 30s \
+        /bin/bash -s -- "$LANE" "$TID" < "$EKS_FILES/inspect-assignment.sh" |
       python3 "$EKS_FILES/replan.py" inspect "$1" "$LANE" "$TID" "${2:-}" "${3:-}" "${4:-}" "${5:-}"); then
     echo 'Cannot verify grant. No retirement sent.' >&2
     return 1
@@ -140,11 +232,6 @@ run_retirement() {
     exit 1
   fi
   printf '%s\n' "$reply"
-}
-
-check_digest() {
-  local pat="^${REPO}@sha256:[0-9a-f]{64}$"
-  [[ "$1" =~ $pat ]] || { echo "$2 must be an immutable digest in $REPO" >&2; exit 1; }
 }
 
 ensure_ca() {
@@ -188,17 +275,31 @@ coordinator_pod() {
     | jq -r '([.items[] | select((.status.conditions // []) | any(.type == "Ready" and .status == "True")) | .metadata.name][0]) // ""'
 }
 
+gateway_ready() {
+  local route
+  if [[ -z $BASE_URL ]]; then
+    "${KCTL[@]}" port-forward service/gateway "$PORT:8080" >/dev/null 2>&1 &
+    PF_PID=$!
+    trap 'kill "$PF_PID" 2>/dev/null || true' EXIT
+    BASE_URL="http://127.0.0.1:$PORT"
+    for _ in $(seq 1 30); do
+      kill -0 "$PF_PID" 2>/dev/null || { echo 'Gateway port-forward exited.' >&2; return 1; }
+      if curl -fsS "$BASE_URL/api/v1/ready" 2>/dev/null | jq -e '.ready == true' >/dev/null 2>&1; then break; fi
+      sleep 2
+    done
+    kill -0 "$PF_PID" 2>/dev/null || return 1
+  fi
+  # The load balancer probe accepts any ready jobset. A burst needs both.
+  for route in ready jobsets/demo/a/ready jobsets/demo/b/ready; do
+    if [[ $CMD == status ]]; then echo "=== Gateway /api/v1/$route ==="; fi
+    curl -fsS "$BASE_URL/api/v1/$route" | jq -se 'if length == 1 and .[0].ready == true then .[0] else false end' || {
+      echo "Gateway not ready: /api/v1/$route" >&2; return 1; }
+  done
+}
+
 case "$CMD" in
   rds-bootstrap)
-    IMAGE=""; DB_MODE=bootstrap
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --image) IMAGE=$2; shift 2 ;;
-        --repair-legacy-passwords) DB_MODE=repair; shift ;;
-        *) usage ;;
-      esac
-    done
-    check_digest "$IMAGE" "--image"
+    DB_MODE=bootstrap
     ensure_ca; prepare_db_passwords "$DB_MODE"
     SECRET_ARN=$(jq -er .rds_admin_secret_arn <<< "$SETTINGS")
     ADMIN_PW=$(aws --region "$REGION" secretsmanager get-secret-value --secret-id "$SECRET_ARN" --query SecretString --output text | jq -er .password)
@@ -217,11 +318,6 @@ case "$CMD" in
     ov=$(bootstrap_overrides "$EKS_FILES/bootstrap-login.sh")
     "${KCTL[@]}" delete pod hydra-rds-bootstrap --ignore-not-found >/dev/null 2>&1 || true
     "${KCTL[@]}" run hydra-rds-bootstrap --rm -i --quiet --restart=Never "--image=$IMAGE" "--overrides=$ov" < "$BOOTSTRAP_SQL"
-    if [[ $DB_MODE == repair ]]; then
-      finish_db_repair
-      echo "Repaired and verified the four database logins. Run rds-bootstrap normally before install."
-      exit 0
-    fi
     echo "Bootstrapped least-privilege roles (hydra_control, hydra_worker, hydra_eval_a, hydra_eval_b) and all 7 PostgreSQL databases on RDS."
     ;;
 
@@ -230,24 +326,7 @@ case "$CMD" in
     # their physical pool at one node. Keep inspection/recovery usable.
     jq -e '.builder_pools == null or ([.builder_pools[].max_nodes] | add) >= 2' <<< "$SETTINGS" >/dev/null || {
       echo 'Installation requires capacity for at least two builder nodes.' >&2; exit 1; }
-    IMAGE=""; WORKER_IMAGE=""; SIGNING_KEY=""; ADOPT_LEGACY=false; STOP_AFTER_ROSTER=false
-    STAGING_URL=""; STAGING_PUB=""; STAGING_NETRC=""; STAGING_CA=""
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --image) IMAGE=$2; shift 2 ;;
-        --worker-image) WORKER_IMAGE=$2; shift 2 ;;
-        --adopt-legacy) ADOPT_LEGACY=true; shift ;;
-        --stop-after-roster) STOP_AFTER_ROSTER=true; shift ;;
-        --signing-key) SIGNING_KEY=$2; shift 2 ;;
-        --staging-cache-url) STAGING_URL=$2; shift 2 ;;
-        --staging-public-key) STAGING_PUB=$2; shift 2 ;;
-        --staging-netrc) STAGING_NETRC=$2; shift 2 ;;
-        --staging-ca) STAGING_CA=$2; shift 2 ;;
-        *) usage ;;
-      esac
-    done
-    check_digest "$IMAGE" "--image"
-    check_digest "$WORKER_IMAGE" "--worker-image"
+    ADOPT_LEGACY=false
     if jq -e '.listener_cpu_targets != null' <<< "$HYDRA_CONTROL" >/dev/null; then
       if [[ -z "$STAGING_URL" || -z "$STAGING_PUB" ]] || ! jq -e '.control_cpu_targets != null' <<< "$HYDRA_CONTROL" >/dev/null; then
         echo 'Listener growth requires elastic controls and external staging with a pinned key.' >&2
@@ -256,8 +335,6 @@ case "$CMD" in
       HYDRA_STAGING_URL="$STAGING_URL" HYDRA_STAGING_PUB="$STAGING_PUB" control_install check-staging
     fi
     if jq -e '.control_cpu_targets != null' <<< "$HYDRA_CONTROL" >/dev/null; then
-      [[ $ADOPT_LEGACY == false ]] || {
-        echo 'Control autoscaling requires a fresh installation; cannot adopt legacy workloads.' >&2; exit 1; }
       # Check the overlay and metrics API before bootstrap can create a
       # history. A node sample isn't proof that an HPA has Pod metrics;
       # also require ScalingActive from each HPA after rollout.
@@ -268,7 +345,6 @@ case "$CMD" in
           echo 'Expected a working resource metrics API before enabling control autoscaling.' >&2; exit 1; }
     fi
     if [[ $STOP_AFTER_ROSTER == true ]]; then
-      [[ $ADOPT_LEGACY == false ]] || usage
       require_unstarted_fleet
     fi
     [[ -r "$SIGNING_KEY" ]] || { echo "Missing readable --signing-key" >&2; exit 1; }
@@ -311,7 +387,6 @@ case "$CMD" in
     stage_secret hydra-cache-key "--from-file=signing-key=$SIGNING_KEY"
     INPUT_SECRET="null"; INPUT_CA_SECRET="null"
     if [[ -n "$STAGING_URL" ]]; then
-      [[ -n "$STAGING_PUB" ]] || { echo "Supply --staging-public-key with --staging-cache-url." >&2; exit 1; }
       ADV_CACHES='{ builder = builtins.getEnv "HYDRA_STAGING_URL"; }'
       TRUSTED_KEYS='[ (builtins.getEnv "HYDRA_STAGING_PUB") ]'
       if [[ -n "$STAGING_NETRC" ]]; then
@@ -449,46 +524,14 @@ case "$CMD" in
       "${KCTL[@]}" rollout status "deployment/$dep" --timeout=600s
     done
 
-    if [[ -n "$HOSTNAME" && -n "$CERT_ARN" && -n "$ZONE_ID" ]]; then
-      ALB_DNS=""
-      for _ in $(seq 1 60); do
-        ALB_DNS=$("${KCTL[@]}" get ingress gateway -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)
-        [[ -n "$ALB_DNS" ]] && break
-        sleep 5
-      done
-      [[ -n "$ALB_DNS" ]] || { echo "Timed out waiting for ALB Ingress hostname." >&2; exit 1; }
-      ALB_ZONE_ID=$(aws --region "$REGION" elbv2 describe-load-balancers \
-        --query "LoadBalancers[?DNSName=='$ALB_DNS'].CanonicalHostedZoneId | [0]" \
-        --output text)
-      [[ -n "$ALB_ZONE_ID" && "$ALB_ZONE_ID" != "None" ]] \
-        || { echo "Could not resolve ALB canonical hosted zone ID for $ALB_DNS." >&2; exit 1; }
-      CHANGE=$(jq -n --arg name "$HOSTNAME" --arg target "$ALB_DNS" --arg alb_zone "$ALB_ZONE_ID" '{
-        Changes: [{
-          Action: "UPSERT",
-          ResourceRecordSet: {
-            Name: $name, Type: "A",
-            AliasTarget: {
-              HostedZoneId: $alb_zone,
-              DNSName: $target,
-              EvaluateTargetHealth: true
-            }
-          }
-        }]
-      }')
-      aws --region "$REGION" route53 change-resource-record-sets --hosted-zone-id "$ZONE_ID" --change-batch "$CHANGE" >/dev/null
-      echo "Upserted private Route 53 A alias $HOSTNAME -> $ALB_DNS"
+    if [[ -n "$HOSTNAME" || -n "$CERT_ARN" || -n "$ZONE_ID" ]]; then
+      DNS_INPUTS=$("$BASH" "$EKS_FILES/dns/observe.sh" "$CONTEXT" <<< "$SETTINGS")
+      echo 'Private DNS unchanged. Review the separate alias plan per examples/eks-fleet/dns/README.md:'
+      printf '%s\n' "$DNS_INPUTS"
     fi
     ;;
 
   status)
-    PORT=18080; BASE_URL=""
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --port) PORT=$2; shift 2 ;;
-        --url) BASE_URL=$2; shift 2 ;;
-        *) usage ;;
-      esac
-    done
     "${KCTL[@]}" get deployments,pods -o wide
     if jq -e '.control_cpu_targets != null' <<< "$HYDRA_CONTROL" >/dev/null; then
       "${KCTL[@]}" get hpa -o wide
@@ -498,32 +541,10 @@ case "$CMD" in
       claimant:.value.claimant, warm:($f.baseline | index($name) != null)}]' <<< "$INVENTORY"
     echo "=== Worker Pod UIDs (for replan-lost) ==="
     "${KCTL[@]}" get pods -l hydra.io/autoscale=true -o 'custom-columns=NAME:.metadata.name,WORKER:.metadata.labels.hydra\.io/worker,CLAIMANT:.metadata.labels.hydra\.io/claimant,PHASE:.status.phase,NODE:.spec.nodeName,UID:.metadata.uid'
-    PF_PID=""
-    if [[ -z "$BASE_URL" ]]; then
-      "${KCTL[@]}" port-forward service/gateway "$PORT:8080" >/dev/null 2>&1 &
-      PF_PID=$!
-      trap '[[ -n "$PF_PID" ]] && kill "$PF_PID" 2>/dev/null || true' EXIT
-      BASE_URL="http://127.0.0.1:$PORT"
-      sleep 2
-    fi
-    echo "=== Gateway /api/v1/ready ==="
-    curl -fsS "${BASE_URL%/}/api/v1/ready" | jq .
+    gateway_ready
     ;;
 
   smoke)
-    IMAGE=""; SIGNING_KEY=""; PORT=18080; BASE_URL=""
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --signing-key) SIGNING_KEY=$2; shift 2 ;;
-        --image)
-          check_digest "$2" "--image"
-          [[ -z $IMAGE ]] || { echo 'Expected at most one --image.' >&2; exit 1; }
-          IMAGE=$2; shift 2 ;;
-        --port) PORT=$2; shift 2 ;;
-        --url) BASE_URL=$2; shift 2 ;;
-        *) usage ;;
-      esac
-    done
     [[ -r "$SIGNING_KEY" ]] || { echo "Missing readable --signing-key" >&2; exit 1; }
     # Both forms submit real work. Verify the key and original installation
     # before either trigger, even if no cold recovery has been requested.
@@ -554,19 +575,7 @@ case "$CMD" in
       all($cfg.worker_capacity | to_entries[]; .key as $p |
         ([$nodes[] | select(. == $p)] | length) == ([.value.min_size, (.value.warm_workers // 0)] | max))' >/dev/null || {
           echo 'Builder nodes are not at the configured idle baseline.' >&2; exit 1; }
-    PF_PID=""
-    if [[ -z "$BASE_URL" ]]; then
-      "${KCTL[@]}" port-forward service/gateway "$PORT:8080" >/dev/null 2>&1 &
-      PF_PID=$!
-      trap '[[ -n "$PF_PID" ]] && kill "$PF_PID" 2>/dev/null || true' EXIT
-      BASE_URL="http://127.0.0.1:$PORT"
-    fi
-    BASE_URL="${BASE_URL%/}"
-    for _ in $(seq 1 30); do
-      if curl -fsS "$BASE_URL/api/v1/ready" | jq -e '.ready == true' >/dev/null 2>&1; then break; fi
-      sleep 2
-    done
-    curl -fsS "$BASE_URL/api/v1/ready" | jq -e '.ready == true' >/dev/null
+    gateway_ready >/dev/null
 
     # Do not submit fresh work through a mixed or legacy rollout.
     # As with the other preflights the operator owns the endpoint
@@ -601,36 +610,14 @@ case "$CMD" in
     ;;
 
   inspect-assignment)
-    LANE=""; TID=""
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --lane) LANE=$2; shift 2 ;;
-        --trigger-id) TID=$2; shift 2 ;;
-        *) usage ;;
-      esac
-    done
-    [[ "$LANE" == "a" || "$LANE" == "b" ]] && [[ -n "$TID" ]] || usage
     POD=$(coordinator_pod); [[ -n "$POD" ]] || { echo "No Ready coordinator Pod." >&2; exit 1; }
     inspect_assignment inspect
     ;;
 
   replan-unused|replan-quiesced)
-    LANE=""; TID=""; CLAIMANT=""; FALLBACK=""; UID_VAL=""
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --lane) LANE=$2; shift 2 ;;
-        --trigger-id) TID=$2; shift 2 ;;
-        --claimant) CLAIMANT=$2; shift 2 ;;
-        --fallback) [[ -n "$2" && -z "$FALLBACK" ]] || usage; FALLBACK=$2; shift 2 ;;
-        --vanished-pod-uid) [[ "$CMD" == replan-quiesced && -n "$2" && -z "$UID_VAL" ]] || usage; UID_VAL=$2; shift 2 ;;
-        *) usage ;;
-      esac
-    done
-    [[ "$LANE" == "a" || "$LANE" == "b" ]] && [[ -n "$TID" && -n "$CLAIMANT" ]] || usage
     check_claimants
     POD=$(coordinator_pod); [[ -n "$POD" ]] || { echo "No Ready coordinator Pod." >&2; exit 1; }
     if [[ "$CMD" == replan-quiesced ]]; then
-      [[ -n "$FALLBACK" ]] || usage
       args=(/bin/hydra-replan-quiesced-v2 "/run/hydra/config/lane-$LANE-schedule.json" "$TID" "$CLAIMANT" "$FALLBACK")
       # Local comparison with a previously recorded termination only.
       run_retirement quiesced "$UID_VAL"
@@ -648,18 +635,6 @@ case "$CMD" in
     ;;
 
   replan-lost)
-    LANE=""; TID=""; CLAIMANT=""; UID_VAL=""; FALLBACK=""
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --lane) LANE=$2; shift 2 ;;
-        --trigger-id) TID=$2; shift 2 ;;
-        --claimant) CLAIMANT=$2; shift 2 ;;
-        --vanished-pod-uid) [[ -n "$2" && -z "$UID_VAL" ]] || usage; UID_VAL=$2; shift 2 ;;
-        --fallback) [[ -n "$2" && -z "$FALLBACK" ]] || usage; FALLBACK=$2; shift 2 ;;
-        *) usage ;;
-      esac
-    done
-    [[ "$LANE" == "a" || "$LANE" == "b" ]] && [[ -n "$TID" && -n "$CLAIMANT" && -n "$UID_VAL" ]] || usage
     check_claimants
     POD=$(coordinator_pod); [[ -n "$POD" ]] || { echo "No Ready coordinator Pod." >&2; exit 1; }
     args=(/bin/hydra-replan-lost-v2 "/run/hydra/config/lane-$LANE-schedule.json" "$TID" "$CLAIMANT" "$UID_VAL")
@@ -668,21 +643,9 @@ case "$CMD" in
     ;;
 
   recover-cache)
-    IMAGE=""; LANE=""; TID=""; PUB=""
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --image) IMAGE=$2; shift 2 ;;
-        --lane) LANE=$2; shift 2 ;;
-        --trigger-id) TID=$2; shift 2 ;;
-        --signing-public-key) PUB=$2; shift 2 ;;
-        *) usage ;;
-      esac
-    done
-    [[ "$LANE" == "a" || "$LANE" == "b" ]] && [[ -n "$TID" && -n "$PUB" ]] || usage
-    check_digest "$IMAGE" "--image"
     prepare_recovery
     recover_cache "$LANE" "$TID"
     ;;
 
-  *) usage ;;
+  *) usage >&2 ;;
 esac

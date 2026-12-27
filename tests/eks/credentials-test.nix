@@ -1,7 +1,14 @@
-{ pkgs, deployEksFleet }:
+{
+  pkgs,
+  deployEksFleet,
+}:
 pkgs.runCommand "hydra-eks-fleet-credentials" {
   DB_CREDENTIALS = ../../examples/eks-fleet/db-credentials.sh;
-  TEST_EKS_RENDERER = import ../../nix/eks-renderer.nix { inherit (pkgs) lib; };
+  DNS_OBSERVER = "${deployEksFleet.eksFiles}/dns/observe.sh";
+  TEST_EKS_RENDERER =
+    (import ../../nix/eks-renderer.nix {
+      inherit (pkgs) lib;
+    }).renderer;
   NIXPKGS_LIB = "${pkgs.path}/lib";
   BOOTSTRAP_LOGIN = ../../examples/eks-fleet/bootstrap-login.sh;
   CREDENTIAL_POD = ./credential_pod.py;

@@ -1,21 +1,29 @@
 """Operator adapter for the EKS burst, replay and cold recovery checks."""
 import hashlib
 import json
-from pathlib import Path
 import re
 import secrets
 import sys
-from urllib.request import Request, urlopen
+from pathlib import Path
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from runner import DemoRun, confirmed_recovery, require, unique_fields
+from runner import DemoRun, confirmed_recovery, gateway_status, require, unique_fields
+
+
+class RejectRedirects(HTTPRedirectHandler):
+    # A redirect can turn a lookup POST into an unrelated successful GET.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def gateway(base_url):
+    opener = build_opener(RejectRedirects())
+
     def request(path, payload):
         body = json.dumps(payload).encode() if payload is not None else None
         req = Request(base_url + path, data=body, headers={"Content-Type": "application/json"})
-        with urlopen(req, timeout=15) as response:
-            require(response.status == (202 if body else 200), f"unexpected status {response.status}")
+        with opener.open(req, timeout=15) as response:
+            require(response.status == gateway_status(path), f"unexpected status {response.status}")
             return json.load(response, object_pairs_hook=unique_fields)
     return request
 
@@ -127,22 +135,11 @@ def submission_inputs(state, settings, public_key):
 
 
 def recovered(log, history, expected=None):
-    receipt = confirmed_recovery(log)
-    name = receipt["path"].rsplit("/", 1)[1][33:]
-    require(name not in (".", "..") and re.fullmatch(r"[a-zA-Z0-9+._?=-]{1,211}", name),
-            "invalid recovered store name")
+    # The issuer checks the trigger, winning grant and signatures. Check the
+    # response binding without making recovery depend on a live coordinator.
+    receipt = confirmed_recovery(log, history=history, directory="/tmp/recovery", destination="eks-fleet-receiver")
     if expected is not None:
         require(receipt["path"] == expected, "recovered output differs from the selected build")
-    # The issuer checks the trigger, winning grant and signatures. Check the
-    # response envelope without making recovery depend on a live coordinator.
-    handle = json.loads(receipt["reference"])
-    key = handle.get("key")
-    # Grouped realizations occupy the upper half of the UInt64 request
-    # space. Keep the canonical decimal representation through comparison.
-    match = isinstance(key, str) and len(key) <= 128 and re.fullmatch(
-        r"published-" + re.escape(history) + r"-([1-9][0-9]*)-(0|[1-9][0-9]*)-(0|[1-9][0-9]*)", key)
-    require(handle.get("directory") == "/tmp/recovery" and handle.get("destination") == "eks-fleet-receiver"
-            and match and 2**63 <= int(match[1]) < 2**64, "wrong recovery registry or history")
     return receipt
 
 

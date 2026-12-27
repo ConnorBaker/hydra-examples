@@ -2,20 +2,17 @@ import json
 import os
 import subprocess
 import time
-from dataclasses import replace
 from urllib.request import Request, urlopen
 
 from runner import DemoRun
 from settlement import exact_evaluations, read_evidence
 
-from .evaluation import require_fresh_evaluation
+from .evaluation import reject_foreign_successor, require_fresh_evaluation
 from .evaluator_retirement import retire_evaluation, terminate_evaluator
 from .fleet import Fleet, Services
 from .runtime import run, wait_for
 from .settlement_controls import reject_mutations
 from .transfer_audit import check_transfer_audit
-from .transition import compare_registration, require_registration_refusal
-from .upgrade import switch_controller, verify_transition
 
 
 def takeover(fleet: Fleet, services: Services, burst_start):
@@ -133,18 +130,12 @@ def restore_authority(fleet: Fleet):
     return following, expected, snapshot, selected, held_evaluations
 
 
-def accounting(fleet: Fleet, burst: dict, death):
+def accounting(fleet: Fleet, death):
     lab = fleet.lab
     following, expected, snapshot, selected, held_evaluations = restore_authority(fleet)
-    visits = {}
     if lab.options.accounting:
-        if lab.options.old_stream:
-            visits = compare_registration(fleet, snapshot, held_evaluations, lab.paths['render_current'],
-                                          lab.paths.get('next_visit'))
-        if lab.options.upgrading:
-            reconciler, scheduler = switch_controller(fleet, snapshot, held_evaluations,
-                                                      lab.paths['upgrade_reconciler'], lab.paths['upgrade_scheduler'])
-            fleet = replace(fleet, reconciler=reconciler, scheduler=scheduler)
+        assert held_evaluations == [(2, 0, 3), (2, 1, 4)]
+        reject_foreign_successor(fleet, snapshot)
         retire_evaluation(fleet, 'a', 2, 'eval-loss-1', death)
         for _ in range(3):
             run([fleet.reconciler, '--visit-roster', str(fleet.cfg_files['reconcile-a.json'])])
@@ -152,13 +143,9 @@ def accounting(fleet: Fleet, burst: dict, death):
         actual, held_evaluations = exact_evaluations(read_evidence(lab.read_rows), expected, 2, prefixes='ab', prefix='prefix')
         assert actual == selected
         assert not held_evaluations, 'H8: released neither evaluator after selection and authority return'
-        if lab.options.upgrading:
-            verify_transition(fleet, burst)
         check_transfer_audit(fleet, 'a', 2, 'external-termination')
     progress = lab.observe("progress", services=str(fleet.restricted))
     assert progress.pop("directory") == {}
     assert all(rows and len(set(rows)) == len(rows) and all(len(d) == 64 for d in rows)
                for rows in progress.values()), {db: len(rows) for db, rows in progress.items()}
-    if 'next_visit' in lab.paths:
-        require_registration_refusal(visits)
     print('Verified examples/eks-fleet/config.nix outputs end-to-end against Hydra and PostgreSQL 18!')

@@ -1,35 +1,95 @@
 # shellcheck shell=bash
-# Only negative, local dispatch here. No invocation of test-terraform, not
-# even for usage. Run from an empty directory, not an operator checkout.
+# Packaged dispatch, before provider calls or local state. Run in an empty
+# directory; never invoke test-terraform (not even for usage).
 set -euo pipefail
 ec2=$1 eks=$2
+unexpected() { echo "${FUNCNAME[1]}" >>calls; return 91; }
+nix() { unexpected; }
+tofu() { unexpected; }
+kubectl() { unexpected; }
+aws() { unexpected; }
+export -f unexpected nix tofu kubectl aws
 refuse() {
   local expected=$1 message=$2 rc=0
   shift 2
   "$@" >out 2>err || rc=$?
-  if [[ $rc != "$expected" || -s out ]] || ! grep -Fq "$message" err; then
+  if [[ $rc != "$expected" || -s out || -e calls || -e .aws-local || -e state ]] || ! grep -Fq "$message" err; then
     echo "Wrong refusal ($rc): $*" >&2
     cat out err >&2
     exit 1
   fi
 }
-refuse 2 'Usage: nix run .#deploy-eks-fleet' "$eks"
-refuse 2 'Usage: nix run .#deploy-eks-fleet' "$eks" --context fixture
+for app in "$ec2" "$eks"; do
+  "$app" --help >out 2>err
+  [[ -s out && ! -s err && ! -e calls ]]
+done
 refuse 2 'Usage: nix run .#deploy-ec2' "$ec2"
-refuse 2 'Usage: nix run .#deploy-ec2' "$ec2" invalid smoke
+refuse 2 'Usage: nix run .#deploy-ec2' "$ec2" invalid inventory file
 for profile in managed-ec2 nixos-ha; do
-  dir=.aws-local/$profile
-  mkdir -p "examples/$profile" "$dir"
+  mkdir -p "examples/$profile"
   touch "examples/$profile/main.tf"
-  refuse 2 'Usage: nix run .#deploy-ec2' "$ec2" "$profile" fleet file state
-  # A fixed plan reaches dispatch. Either grouped marker, including false,
-  # must block that same path before the fixed operator can write anything.
-  jq -n --arg p "$profile" '{profile:$p,execution:"host",nodes:{execution:{ip:"host",role:"execution"}}}' >fixed
-  cp fixed "$dir/deployment.json"
-  refuse 2 'Usage: nix run .#deploy-ec2' "$ec2" "$profile" unknown
-  for marker in '{shared_evaluation:false}' '{static_fleet:{}}'; do
-    jq ". + $marker" fixed >"$dir/deployment.json"
-    refuse 1 "Expected a fixed $profile deployment" "$ec2" "$profile" unknown
-    [[ ! -e $dir/cache-signing-key ]]
+  for command in unknown fetch ssh tunnel credentials install rds-bootstrap smoke cache-verify; do
+    refuse 2 'Usage: nix run .#deploy-ec2' "$ec2" "$profile" "$command"
+  done
+  # A real repository and a readable plan must not move invalid syntax
+  # past dispatch or allow a fixed or null layout into either operator.
+  layout=$(jq -nc --arg p "$profile" '{profile:$p,
+    static_fleet:{control:{count:2},evaluator:{count:2},worker:{count:2}}}')
+  echo "$layout" >file
+  for args in 'fleet file state' 'fleet file state install' 'fleet file state smoke' \
+              'static file state verify --cont peer' 'static file state verify --controller x --controller y'; do
+    read -ra words <<< "$args"
+    refuse 2 'Usage: nix run .#deploy-ec2' "$ec2" "$profile" "${words[@]}"
+  done
+  if [[ $profile == managed-ec2 ]]; then
+    refuse 2 'static requires nixos-ha' "$ec2" "$profile" static file state bootstrap
+  else
+    for count in 4 6 8 null '"2"'; do
+      jq --argjson n "$count" '.shared_evaluation = true | .static_fleet.evaluator.count = $n' <<< "$layout" >file
+      refuse 1 'static requires exactly two evaluators' "$ec2" "$profile" static file state verify
+    done
+  fi
+  for invalid in '.execution = null' '.execution = "ip"' '.static_fleet = null' '.static_fleet = false' \
+                 '.static_fleet = {}' 'del(.static_fleet) | .shared_evaluation = false' '.shared_evaluation = null'; do
+    jq "$invalid" <<< "$layout" >file
+    refuse 1 'Expected a grouped' "$ec2" "$profile" inventory file
+    refuse 1 'Expected a grouped' "$ec2" "$profile" fleet file state credentials
+    if [[ $profile == nixos-ha ]]; then
+      refuse 1 'Expected a grouped' "$ec2" "$profile" static file state bootstrap
+    else
+      refuse 2 'static requires nixos-ha' "$ec2" "$profile" static file state bootstrap
+    fi
   done
 done
+
+mkdir -p examples/eks-fleet
+touch examples/eks-fleet/main.tf
+usage='Usage: nix run .#deploy-eks-fleet'
+refuse 2 "$usage" "$eks"
+refuse 2 "$usage" "$eks" --context
+refuse 2 "$usage" "$eks" --context fixture
+refuse 2 "$usage" "$eks" --context --state-dir state status
+op=("$eks" --context fixture --state-dir state)
+refuse 2 "$usage" "${op[@]}" unknown
+refuse 2 'at most one --context' "${op[@]}" --context other status
+refuse 2 'at most one --state-dir' "${op[@]}" --state-dir state status
+refuse 2 "$usage" "${op[@]}" status --ur https://example.invalid
+refuse 2 "$usage" "${op[@]}" status --port 65536
+for url in -h file http://host https:// https://host/path https://host:65536 https://host:0 'https://host?x'; do
+  refuse 2 "$usage" "${op[@]}" status --url "$url"
+done
+refuse 2 "$usage" "${op[@]}" status --url https://example.invalid --port 3000
+refuse 2 "$usage" "${op[@]}" smoke --signing-key path --port 3000 --url https://example.invalid
+refuse 2 "$usage" "${op[@]}" smoke --signing-key ''
+refuse 2 "$usage" "${op[@]}" inspect-assignment --lane c --trigger-id id
+refuse 2 "$usage" "${op[@]}" replan-lost --lane a --trigger-id id --claimant 1
+refuse 2 "$usage" "${op[@]}" replan-quiesced --lane b --trigger-id id --claimant 2
+refuse 2 'at most one --lane' "${op[@]}" replan-unused --lane a --lane b --trigger-id id --claimant 2
+image="example.invalid/hydra@sha256:$(printf '%064d' 0)"
+install=("${op[@]}" install --image "$image" --worker-image "$image" --signing-key path)
+refuse 2 'cannot adopt legacy workloads' "${install[@]}" --adopt-legacy
+refuse 2 'Legacy password repair' "${op[@]}" rds-bootstrap --image "$image" --repair-legacy-passwords
+refuse 2 'at most one --stop-after-roster' "${install[@]}" --stop-after-roster --stop-after-roster
+refuse 1 'Supply --staging-public-key' "${install[@]}" --staging-cache-url https://example.invalid
+refuse 2 "$usage" "${install[@]}" --staging-ca path
+refuse 1 'must be an immutable digest' "${op[@]}" smoke --signing-key path --image tag

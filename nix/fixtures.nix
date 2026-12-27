@@ -1,95 +1,123 @@
-# Preserve the installed stream and revision for each protocol fixture.
+# Integration scenarios. Keep the independent public expectations in
+# tests/fleet/scenarios.json out of this file: they test this wiring.
 {
   pkgs,
-  system,
   hydra,
-  fixedHydra,
+  nixpkgs,
+  appsPkg,
+  images,
   postgres ? import ../tests/fleet/postgres,
   systemd ? import ../tests/systemd-fleet,
   k3s ? import ../tests/eks/k3s-test.nix,
+  loadImage ? import ../examples/eks-fleet/image.nix {
+    inherit hydra pkgs;
+    load = true;
+  },
 }:
 let
-  historyHandover =
-    sharedEvaluation:
-    let
-      client = import ../modules/history { inherit pkgs; };
-      next = postgres {
-        inherit hydra pkgs sharedEvaluation;
-        history = { inherit client; };
-      };
-    in
-    postgres {
-      hydra = fixedHydra;
-      inherit pkgs;
-      oldStream = true;
-      history = { inherit client next; };
-    };
-  # Opt-in, independently reproducible scheduler comparisons.
-  # A single profile does not boot VMs or contact a real cluster.
-  previousTransfer =
-    oldest: visit:
-    let
-      fixed = fixedHydra;
-      prior = builtins.getFlake "github:ConnorBaker/hydra/7b3457aecdf2b2835441666c17e0490e704e8219";
-      installed = if oldest then prior else fixed;
-    in
-    assert !oldest || prior.narHash == "sha256-+j24P+y1LrdotuYFCf5/KxjGMg66+Sxbb+CJo41Y+aY=";
-    postgres {
-      hydra = installed;
-      pkgs = installed.inputs.nixpkgs.legacyPackages.${system};
-      accountingProbe = true;
-      oldStream = true;
-      upgradeTo = if oldest then fixed.packages.${system} else null;
-      nextVisit = if visit then hydra.packages.${system}.hydra-evaluation-reconciler-postgres else null;
-    };
-  # The no-ticket disposition is a property of the original v1
-  # client, not something a v2 client may apply to a v1 ledger.
-  legacyTransfer =
-    parallelJournal:
-    postgres {
-      hydra = fixedHydra;
-      pkgs = fixedHydra.inputs.nixpkgs.legacyPackages.${system};
-      inherit parallelJournal;
-      oldStream = true;
-    };
-  checkpoint =
-    checkpointBarrier:
-    postgres {
-      inherit hydra pkgs checkpointBarrier;
-    };
-  # Only these tested releases predate verified poller diagnostics.
-  # Unknown inputs must meet the new contract, not self-select a
-  # weaker expectation from their stderr or implementation text.
-  checkpointPoll =
-    gate:
-    let
-      legacy = builtins.elem (hydra.rev or null) [
-        "e974bed7380fa85550a790012a0f15a3886f0fdc"
-        "1adb9c20d046870a390576959447e7e1c2638afd"
-        "83b0600ba5e606759bdb371a714aa39477f73364"
-      ];
-    in
-    checkpoint (if legacy then "legacy-${gate}" else "poll-${gate}");
-  placement = profile: postgres { inherit hydra pkgs profile; };
+  # Bind one implementation to all three drivers. Only scenario options vary.
+  pinned = { inherit hydra pkgs; };
+  pg = options: postgres (options // pinned);
+  hosts = options: systemd (options // pinned);
+  patroni = options: hosts (options // { patroni = true; });
+  cluster =
+    options:
+    k3s (
+      options
+      // pinned
+      // {
+        inherit nixpkgs;
+        inherit (appsPkg) deployEksFleet;
+        eksFleetImage = if options.load or false then loadImage else images.eks-fleet-image;
+        eksFleetWorkerImage = images.eks-fleet-worker-image;
+      }
+    );
+  succession = reverse: pg { inherit reverse; };
+  checkpoint = checkpointBarrier: pg { inherit checkpointBarrier; };
+  parallel = parallelJournal: pg { inherit parallelJournal; };
   expansion =
     migration:
-    postgres {
-      inherit hydra pkgs migration;
+    pg {
+      inherit migration;
       expansionProbe = true;
     };
 in
 {
-  inherit
-    fixedHydra
-    postgres
-    systemd
-    k3s
-    historyHandover
-    previousTransfer
-    legacyTransfer
-    checkpoint
-    checkpointPoll
-    placement
-    expansion
-    ;
+  # Extra acceptance guests, separate from the registered scenarios.
+  privateGuests = {
+    ha-roster = patroni {
+      sharedEvaluation = true;
+      fullRoster = true;
+    };
+    eks-roster = cluster {
+      sharedEvaluation = true;
+      pooled = true;
+    };
+  };
+
+  checks = {
+    evaluator-prestart = succession "strict";
+    evaluator-repair-only = succession "repair-only";
+    historical-reads = pg {
+      load = true;
+      historicalReads = true;
+    };
+    parallel-unmatched = parallel "unmatched";
+    parallel-conflict = parallel "conflict";
+    roster-held = expansion "held";
+    roster-held-zero = expansion "zero";
+    roster-revisit = expansion "revisit";
+    roster-revisit-zero = expansion "revisit-zero";
+    roster-retry = expansion "retry";
+    roster-cold = expansion "cold";
+    shared-evaluation = pg { sharedEvaluation = true; };
+    postgres-client = pg { clientProbe = true; };
+    eks-fleet-postgres = pg { inherit (appsPkg) smoke; };
+    eks-fleet-postgres-load = pg { load = true; };
+    # Bounded safety, not continuous availability.
+    evaluator-outage-safety = pg { outage = true; };
+    claim-fence = pg { entryProbe = true; };
+    fallback-race = pg { fallbackProbe = true; };
+    roster-expansion = pg { expansionProbe = true; };
+    reverse-succession = succession "current";
+    late-evaluator = succession "late";
+    reverse-capacity-control = succession "legacy";
+    systemd-fleet = hosts { };
+    eks-fleet-k3s = cluster { };
+  };
+
+  optIn = {
+    postgres-linkage = import ../tests/fleet/postgres-linkage.nix pinned;
+    evaluator-accounting = pg { accountingProbe = true; };
+    evaluator-auto-settle = succession "auto-settle";
+    evaluator-auto-repair = succession "auto-repair";
+    evaluator-interleaved = succession "interleaved";
+    evaluator-headroom-control = succession "headroom";
+    evaluator-exhaustion = succession "repeat";
+    checkpoint-registration = checkpoint "visit-registration";
+    checkpoint-report = checkpoint "visit-report";
+    checkpoint-poll-registration = checkpoint "poll-registration";
+    checkpoint-poll-report = checkpoint "poll-report";
+    checkpoint-poll-unavailable = checkpoint "poll-unavailable";
+    parallel-transfer = parallel "match";
+    parallel-mismatch = parallel "mismatch";
+    roster-native-refusal = expansion "native";
+    roster-before-install = expansion "before-install";
+    scheduler-stop = pg { shutdownProbe = true; };
+    charged-stop = pg { chargedStop = true; };
+
+    # Opt-in guests: each variant starts a fresh installation.
+    systemd-fleet-patroni = patroni { };
+    systemd-fleet-patroni-shared = patroni { sharedEvaluation = true; };
+    systemd-fleet-patroni-boundaries = patroni { boundaries = true; };
+    systemd-fleet-peer-loss = hosts { losePeer = true; };
+    systemd-fleet-capacity = hosts { capacity = true; };
+    eks-fleet-k3s-shared = cluster { sharedEvaluation = true; };
+    # Controls use the elastic service image with no builders; load boots eleven VMs.
+    eks-fleet-k3s-controls = cluster {
+      elastic = true;
+      load = true;
+    };
+    eks-fleet-k3s-load = cluster { load = true; };
+  };
 }

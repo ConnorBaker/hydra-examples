@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 run_helper() {
   local name=$1 image=$2 sa=$3 root=$4 mode=$5 pg_sec=$6; shift 6
   local sec='{"runAsNonRoot":true,"runAsUser":1000,"runAsGroup":1000,"fsGroup":1000,"seccompProfile":{"type":"RuntimeDefault"}}'
@@ -9,7 +10,9 @@ run_helper() {
   local with_stdin=true
   if [[ "$mode" == "nostdin" ]]; then with_stdin=false; fi
   local ov
-  ov=$(jq -n --argjson private "$PG_PRIVATE" --arg n "$name" --arg img "$image" --arg sa "$sa" --arg pgsec "$pg_sec" --argjson sec "$sec" --argjson csec "$csec" --argjson si "$with_stdin" --argjson args "$(printf '%s\n' "$@" | jq -R . | jq -s .)" '
+  ov=$(jq -en --argjson private "$PG_PRIVATE" --arg n "$name" --arg img "$image" --arg sa "$sa" \
+    --arg pgsec "$pg_sec" --argjson sec "$sec" --argjson csec "$csec" --argjson si "$with_stdin" --args '
+    $ARGS.positional as $args |
     { spec: ({
         automountServiceAccountToken: false,
         securityContext: $sec,
@@ -29,7 +32,7 @@ run_helper() {
             .spec.volumes += [$private.volume]
             | .spec.initContainers = [$private.init + {image: $img}]
           end
-      end')
+      end' -- "$@") || return 1
   if [[ $mode == once ]]; then
     # Keep the create-only Pod and Kubernetes termination receipt across a
     # lost attachment or operator restart. Never delete a previous writer.
