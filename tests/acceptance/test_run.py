@@ -289,6 +289,8 @@ class Selection(unittest.TestCase):
     def test_private_fixtures_check_capacity_before_evaluation_and_cannot_alias(self):
         public = {'drv': '/nix/store/' + 'a' * 32 + '-small.drv', 'out': '/nix/store/' + 'b' * 32 + '-small'}
         private = {k: v.replace('small', 'full') for k, v in public.items()}
+        self.assertEqual(run.PRIVATE_GUESTS['ha-roster'], 68)
+        self.assertEqual(run.PRIVATE_GUESTS['eks-roster'], 60)
         for name, gib in (run.PRIVATE_GUESTS | dict.fromkeys(run.PROBES, 0)).items():
             with patch.object(run, 'capacity', side_effect=local.Deferred('busy')) as guard, \
                     patch.object(run, 'evaluate') as evaluate, self.assertRaises(local.Deferred):
