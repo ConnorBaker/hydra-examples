@@ -109,14 +109,43 @@ parse_eks() {
   [[ -n $STAGING_URL || -z $STAGING_PUB$STAGING_NETRC$STAGING_CA ]] || usage >&2
 }
 
+install_chart() {
+  local release=$1 url=$2 digest=$3 defaults=$4 overrides=$5
+  local chart="$tmp/$release.tgz"
+  curl -fsSL "$url" -o "$chart" || return 1
+  sha256sum --check --status <<< "$digest  $chart" || {
+    echo "$release chart digest mismatch." >&2; return 1; }
+  # Let Helm merge the file with a JSON document, not --set expressions.
+  helm --kube-context "$CONTEXT" -n kube-system upgrade --install "$release" "$chart" \
+    --values "$EKS_FILES/$defaults" --values - --wait --timeout=5m <<< "$overrides"
+}
+
+install_addons() {
+  local overrides
+  overrides=$(jq -cn --arg cluster "$CLUSTER" --arg region "$REGION" '
+    {awsRegion:$region, autoDiscovery:{clusterName:$cluster, tags:[
+      "k8s.io/cluster-autoscaler/enabled",
+      "k8s.io/cluster-autoscaler/\($cluster)",
+      "HydraBuilderGroup"
+    ]}}') || return 1
+  install_chart hydra-node-autoscaler \
+    "https://github.com/kubernetes/autoscaler/releases/download/cluster-autoscaler-chart-9.61.0/cluster-autoscaler-9.61.0.tgz" \
+    53a7e45c346626b9d0ff026f3aca9835b67f5abf95afbb9ef1318027ed528779 \
+    autoscaler-values.yaml "$overrides" || return 1
+
+  if [[ -n "$HOSTNAME" && -n "$CERT_ARN" ]]; then
+    overrides=$(jq -cn --arg clusterName "$CLUSTER" --arg region "$REGION" --arg vpcId "$VPC_ID" '$ARGS.named') || return 1
+    install_chart aws-load-balancer-controller \
+      "https://aws.github.io/eks-charts/aws-load-balancer-controller-3.8.0.tgz" \
+      a221ea52eecf64f9a9006b608c029fc8c263c2a289af035d267a9c57a116aa79 \
+      alb-values.yaml "$overrides"
+  fi
+}
+
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 set -euo pipefail
 umask 077
 
-CHART="https://github.com/kubernetes/autoscaler/releases/download/cluster-autoscaler-chart-9.61.0/cluster-autoscaler-9.61.0.tgz"
-CHART_DIGEST="53a7e45c346626b9d0ff026f3aca9835b67f5abf95afbb9ef1318027ed528779"
-ALB_CHART="https://aws.github.io/eks-charts/aws-load-balancer-controller-3.8.0.tgz"
-ALB_CHART_DIGEST="a221ea52eecf64f9a9006b608c029fc8c263c2a289af035d267a9c57a116aa79"
 RDS_CA_URL="https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem"
 TF_DIR="examples/eks-fleet"
 NS="hydra-fleet"
@@ -471,27 +500,7 @@ case "$CMD" in
     render_services "f.mkFoundation { image = \"$IMAGE\"; albVpcCidr = $ALB_CIDR; includeBuiltInStaging = $BUILTIN_STAGING; }" \
       | control_install apply
 
-    curl -fsSL "$CHART" -o "$tmp/ca.tgz"
-    [[ "$(sha256sum "$tmp/ca.tgz" | awk '{print $1}')" == "$CHART_DIGEST" ]] || { echo "Cluster Autoscaler digest mismatch." >&2; exit 1; }
-    helm --kube-context "$CONTEXT" -n kube-system upgrade --install hydra-node-autoscaler "$tmp/ca.tgz" \
-      --set-string "autoDiscovery.clusterName=$CLUSTER" \
-      --set-string "awsRegion=$REGION" \
-      --set-string "rbac.serviceAccount.name=hydra-node-autoscaler" \
-      --set-string "cloudProvider=aws" \
-      --set-string "autoDiscovery.tags[0]=k8s.io/cluster-autoscaler/enabled" \
-      --set-string "autoDiscovery.tags[1]=k8s.io/cluster-autoscaler/$CLUSTER" \
-      --set-string "autoDiscovery.tags[2]=HydraBuilderGroup" \
-      --set-string "extraArgs.scale-down-unneeded-time=2m" --wait --timeout=5m
-
-    if [[ -n "$HOSTNAME" && -n "$CERT_ARN" ]]; then
-      curl -fsSL "$ALB_CHART" -o "$tmp/alb.tgz"
-      [[ "$(sha256sum "$tmp/alb.tgz" | awk '{print $1}')" == "$ALB_CHART_DIGEST" ]] || { echo "AWS Load Balancer Controller digest mismatch." >&2; exit 1; }
-      helm --kube-context "$CONTEXT" -n kube-system upgrade --install aws-load-balancer-controller "$tmp/alb.tgz" \
-        --set-string "clusterName=$CLUSTER" \
-        --set-string "region=$REGION" \
-        --set-string "vpcId=$VPC_ID" \
-        --set-string "serviceAccount.name=aws-load-balancer-controller" --wait --timeout=5m
-    fi
+    install_addons
 
     "${KCTL[@]}" rollout status deployment/highs --timeout=600s
     if [[ "$BUILTIN_STAGING" == "true" ]]; then "${KCTL[@]}" rollout status deployment/staging-cache --timeout=600s; fi

@@ -4,6 +4,44 @@
 set -euo pipefail
 installer=$1
 
+# Source the packaged functions without dispatching. Exercise both values
+# layers and make sure a failed download or checksum never reaches Helm.
+(
+  # shellcheck source=scripts/deploy-eks-fleet.sh
+  source "$installer"
+  tmp='mock charts' CONTEXT='fixture context' CLUSTER='demo,x=y' REGION=us-east-2 VPC_ID='vpc-abc'
+  HOSTNAME=example.invalid CERT_ARN=mock
+  curl() { [[ $1 == -fsSL && $2 == https://*.tgz && $3 == -o && $4 == "$tmp/"*.tgz && $fail != curl ]]; }
+  sha256sum() {
+    local check
+    IFS= read -r check || return 1
+    [[ $* == '--check --status' && $check =~ ^[0-9a-f]{64}"  $tmp/".*\.tgz$ && $fail != digest ]]
+  }
+  helm() {
+    local release=$7
+    calls+=" $release"
+    [[ $1 == --kube-context && $2 == "$CONTEXT" && ${*:3:4} == '-n kube-system upgrade --install' &&
+       $8 == "$tmp/$release.tgz" && $9 == --values && ${*:11} == '--values - --wait --timeout=5m' ]] || return 1
+    grep -Fq "name: $release" "${10}" || return 1
+    jq -e --arg release "$release" '
+      if $release == "hydra-node-autoscaler" then
+        . == {awsRegion:"us-east-2", autoDiscovery:{clusterName:"demo,x=y", tags:[
+          "k8s.io/cluster-autoscaler/enabled", "k8s.io/cluster-autoscaler/demo,x=y", "HydraBuilderGroup"]}}
+      else . == {clusterName:"demo,x=y",region:"us-east-2",vpcId:"vpc-abc"} end' >/dev/null
+  }
+  calls=''
+  for fail in curl digest; do
+    if install_addons 2>/dev/null || [[ -n $calls ]]; then exit 1; fi
+  done
+  fail=''
+  install_addons
+  [[ $calls == ' hydra-node-autoscaler aws-load-balancer-controller' ]]
+  calls=''
+  CERT_ARN='' install_addons
+  HOSTNAME='' install_addons
+  [[ $calls == ' hydra-node-autoscaler hydra-node-autoscaler' ]]
+)
+
 # The packaged DNS observer is also the operator's read-only recheck. Do not
 # let a late transport error, a changed binding or multiple targets leak an
 # apparently usable tfvars document. No Route 53 writer belongs in install.
