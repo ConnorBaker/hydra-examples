@@ -17,7 +17,6 @@ private structure Worker where
   deriving FromJson
 
 def main (args : List String) : IO Unit := do
-  if args == ["--check"] then return
   let psql :: file :: request :: operation :: descriptor :: mode :: extra := args
     | throw (IO.userError "expected psql worker.json request operation descriptor mode")
   unless (mode == "fence-fixture" && extra.length == 1) || (mode != "fence-fixture" && extra.isEmpty) do

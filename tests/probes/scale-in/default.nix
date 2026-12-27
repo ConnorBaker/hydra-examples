@@ -14,7 +14,9 @@ let
   setup = (pkgs.formats.json { }).generate "surge-setup.json" (
     model.setupAConfig { authorityA = null; }
   );
-  library = packages.hydra-lean-runtime.productionLibrary;
+  library = packages.hydra-lean-runtime.interpreterFor [
+    "services/lean-evaluator/HydraLeanEvaluatorMain.lean"
+  ];
   inherit (import ../../fleet/infra.nix { inherit pkgs; }) tlsCerts;
   producer = pkgs.writeShellScriptBin "report-producer" ''
     set -eu
@@ -100,7 +102,7 @@ let
       export MODEL=${setup}
       export SETUP=${pkgs.lib.getExe packages.hydra-managed-warm-setup-postgres}
       export RECONCILER=${pkgs.lib.getExe packages.hydra-evaluation-reconciler-postgres}
-      export GATEWAY=${pkgs.lib.getExe packages.hydra-lean-runtime.components.hydra-web-gateway}
+      export GATEWAY=${pkgs.lib.getExe packages.hydra-web-gateway-unwrapped}
       export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
       export PYTHONPATH=${
         pkgs.linkFarm "pool-python" {

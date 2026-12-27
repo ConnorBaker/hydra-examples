@@ -34,6 +34,10 @@ drv=$(jq -er .drvPath selection.json)
 output=$(jq -er .output selection.json)
 leaf=$(jq -er .transitive selection.json)
 nix --store "$src" copy --derivation --to "file://$PWD/staging?secret-key=$PWD/staging.key&compression=none" "$drv"
+# Check the published derivation here, once, alongside the transitive
+# signature and missing-input controls, not in every PostgreSQL scenario.
+nix store verify --store "file://$PWD/staging" --sigs-needed 1 \
+  --option narinfo-cache-positive-ttl 0 --option narinfo-cache-negative-ttl 0 "$drv"
 info=$(basename "$leaf" | cut -d- -f1).narinfo
 grep -q '^Sig: staging:' "staging/$info"
 cp -r staging missing

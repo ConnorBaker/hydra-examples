@@ -308,7 +308,7 @@ let
       scheduler = lib.getExe packages.hydra-scheduler-postgres;
       highs = lib.getExe packages.hydra-scheduler-highs;
       evaluator = lib.getExe packages.hydra-evaluator-worker;
-      gateway = lib.getExe packages.hydra-lean-runtime.components.hydra-web-gateway;
+      gateway = lib.getExe packages.hydra-web-gateway-unwrapped;
       issuer = lib.getExe packages.hydra-managed-warm-issuer-postgres;
       producer =
         if parallelJournal != null then
@@ -380,22 +380,8 @@ pkgs.runCommand
     # Postgres clients may crash during integration; don't retain core files.
     ulimit -c 0
     export TMPDIR="$PWD/pg-fleet-tmp"
-    mkdir -p "$TMPDIR/pgsock" "$TMPDIR/staging-store" "$TMPDIR/staging-cache" "$TMPDIR/home"
+    mkdir -p "$TMPDIR/pgsock" "$TMPDIR/home"
     export HOME="$TMPDIR/home"
-
-    # Regression test: signed .drv staging via nix copy --derivation
-    nix --extra-experimental-features nix-command key generate-secret --key-name test-staging-1 > "$TMPDIR/staging.key"
-    pub=$(nix --extra-experimental-features nix-command key convert-secret-to-public < "$TMPDIR/staging.key")
-    drv=$(nix-instantiate --store "local?root=$TMPDIR/staging-store" --expr \
-      'derivation { name = "staging-smoke"; system = "x86_64-linux"; builder = "/bin/sh"; args = ["-c" "true"]; }')
-    nix --extra-experimental-features nix-command copy --derivation \
-      --from "local?root=$TMPDIR/staging-store" \
-      --to "file://$TMPDIR/staging-cache?secret-key=$TMPDIR/staging.key&compression=none" "$drv"
-    nix --extra-experimental-features nix-command store verify \
-      --store "file://$TMPDIR/staging-cache" \
-      --option require-sigs true --option trusted-public-keys "$pub" \
-      --option narinfo-cache-positive-ttl 0 --option narinfo-cache-negative-ttl 0 \
-      --sigs-needed 1 "$drv"
 
     # Start PostgreSQL 18 with TCP SCRAM-SHA-256 and verify examples/eks-fleet/config.nix pgServiceConf!
     export PGDATA="$TMPDIR/data" PGHOST="$TMPDIR/pgsock" PGPORT=${toString pgPort} PGUSER=hydra_control PGDATABASE=postgres

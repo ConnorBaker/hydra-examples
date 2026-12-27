@@ -27,7 +27,7 @@ let
     packages.hydra-managed-warm-scaler-postgres
     packages.hydra-managed-warm-issuer-postgres
     hydra.inputs.iets.packages.${system}.default
-    packages.hydra-lean-runtime.components.hydra-web-gateway
+    packages.hydra-web-gateway-unwrapped
     pkgs.nix
     pkgs.nginx
     pkgs.postgresql

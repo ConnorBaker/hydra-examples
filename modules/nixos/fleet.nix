@@ -87,7 +87,7 @@ let
   scheduler = lib.getExe packages.hydra-scheduler-postgres;
   reconciler = lib.getExe packages.hydra-evaluation-reconciler-postgres;
   evaluator = lib.getExe packages.hydra-evaluator-worker;
-  gateway = "${packages.hydra-lean-runtime.components.hydra-web-gateway}/bin/hydra-web-gateway";
+  gateway = lib.getExe packages.hydra-web-gateway-unwrapped;
   planner = lib.getExe packages.hydra-scheduler-highs;
 in
 {

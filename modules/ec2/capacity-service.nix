@@ -10,11 +10,6 @@ let
   cfg = config.services.hydra-capacity;
   name = "hydra-capacity";
   state = "/var/lib/${name}";
-  # This program never evaluates an installation or calls fleet install.
-  agent = pkgs.writeShellScript "hydra-capacity-watch" ''
-    set -eu
-    exec ${lib.getExe cfg.package} ${state} watch < ${state}/inventory.json
-  '';
 in
 {
   options.services.hydra-capacity = {
@@ -50,12 +45,15 @@ in
         # OpenSSH launches the pinned proxy and readiness command via SHELL.
         SHELL = pkgs.runtimeShell;
       };
+      script = ''
+        set -eu
+        exec ${lib.getExe cfg.package} ${state} watch < ${state}/inventory.json
+      '';
       serviceConfig = {
         Type = "exec";
         User = name;
         Group = name;
         WorkingDirectory = state;
-        ExecStart = agent;
         # The watchdog starts a new pass, never retries a provider command.
         # A persistent exception trips the start limit and needs attention.
         Restart = "on-failure";
