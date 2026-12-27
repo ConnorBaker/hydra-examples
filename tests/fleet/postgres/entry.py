@@ -7,15 +7,16 @@ from pathlib import Path
 from settlement import _BUILDS, _CHILDREN, _REGISTRATIONS, read_evidence, unique_by
 
 from .fleet import Fleet
-from .runtime import free_port, run, wait_for
+from .provision import worker_config
+from .runtime import free_port, run, schedule_command, wait_for
 
 
 # Disposable two-slot PostgreSQL fixture. No Pod, Nix build or executor starts.
 def observer_row(fleet: Fleet, db, view):
     lab = fleet.lab
     env = os.environ | {'PGSERVICEFILE': str(fleet.restricted), 'PGOPTIONS': '-c default_transaction_read_only=on'}
-    return json.loads(run([lab.psql, '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-d', 'service=' + db, '-c',
-                           f'SELECT row_to_json(b) FROM fleet_evidence.{view} b'], env=env))
+    sql = f'SELECT row_to_json(b) FROM fleet_evidence.{view} b'
+    return json.loads(run(lab.sql_command('service=' + db, sql), env=env))
 
 
 def before_reconciliation(fleet: Fleet, burst: dict):
@@ -42,14 +43,32 @@ def inspect_command(fleet: Fleet, lane, trigger):
             str(fleet.cfg_files[f'lane-{lane}-schedule.json']), trigger]
 
 
-def inspect_assignment(fleet: Fleet, lookup, replan, lane, trigger):
+def build_rows(lab):
+    return [json.loads(line) for line in lab.read_rows('managed', _BUILDS).splitlines()]
+
+
+def replan(lab, raw, *args, check=False):
+    return subprocess.run([sys.executable, lab.paths['replan'], *args], input=raw, text=True,
+                          capture_output=True, timeout=10, check=check)
+
+
+def validate_replan(lab, raw, *args, refusal=None):
+    result = replan(lab, raw, *args)
+    if refusal:
+        assert result.returncode and not result.stdout and refusal in result.stderr, result
+    else:
+        assert not result.returncode, result
+    return result.stdout.strip()
+
+
+def inspect_assignment(fleet: Fleet, lane, trigger):
     # Exercise the deployed reader and compare its unprojected result with
     # the independent scheduler on this valid fixture. No fallback on failure.
-    snapshot = run(['bash', lookup, lane, trigger], env=os.environ | {'PGSERVICEFILE': fleet.lab.service_file})
+    lab = fleet.lab
+    snapshot = run(['bash', lab.paths['inspect'], lane, trigger], env=lab.pg_env)
     native = json.loads(run(inspect_command(fleet, lane, trigger)))
     assert json.loads(snapshot) == native
-    diagnostic = subprocess.run([sys.executable, replan, 'inspect', 'inspect', lane, trigger, '', '', '', ''],
-                                input=snapshot, text=True, capture_output=True, timeout=10, check=True)
+    diagnostic = replan(lab, snapshot, 'inspect', 'inspect', lane, trigger, '', '', '', '', check=True)
     assert native.pop('project') == 'demo' and native.pop('jobset') == lane
     assert json.loads(diagnostic.stdout) == native | {'lane': lane}
     return snapshot
@@ -66,14 +85,14 @@ def refuse_inspections(fleet: Fleet, lookup, lane):
         return failure.stderr
 
     for wrong in ([other, trigger], [lane, "no such ' trigger"]):
-        error = refused(['bash', lookup, *wrong], env=os.environ | {'PGSERVICEFILE': lab.service_file})
+        error = refused(['bash', lookup, *wrong], env=lab.pg_env)
         assert 'Expected one registered trigger' in error, error
         refused(inspect_command(fleet, *wrong))
 
     # The single-selection operator must refuse ambiguity even when a
     # scoped lookup or an already-selected generation still looks valid.
     reader = ['bash', lookup, lane, trigger]
-    env = os.environ | {'PGSERVICEFILE': lab.service_file}
+    env = lab.pg_env
     snapshot = run(reader, env=env)
     row = json.loads(snapshot)
     request, invocation = int(row['request']), int(row['invocation'])
@@ -129,17 +148,19 @@ def refuse_inspections(fleet: Fleet, lookup, lane):
         profile.write_text(services.replace(f'dbname={db}\n', f'dbname={crossed}\n'))
         refused(command)
     profile.unlink()
-    refused(command, env=os.environ | {'PGSERVICEFILE': lab.service_file})
+    refused(command, env=lab.pg_env)
 
 
-def pre_entry(fleet: Fleet, burst: dict, probe, lookup, replan):
+def pre_entry(fleet: Fleet, burst: dict, probe):
     install = fleet.install
     lab = fleet.lab
+    lookup = lab.paths['inspect']
+
     def rows(sql):
         return lab.read_rows('managed', sql).strip()
 
     def grants():
-        held = unique_by([json.loads(line) for line in rows(_BUILDS).splitlines()], lambda row: row[7])
+        held = unique_by(build_rows(lab), lambda row: row[7])
         assert set(held) == {19, 20}
         for g in held.values():
             assert g[1:4] == [0, 'pending', g[4]] and g[5:7] == [0, True] and g[10:12] == [None, None], g[:12]
@@ -166,13 +187,7 @@ def pre_entry(fleet: Fleet, burst: dict, probe, lookup, replan):
     cmds = {}
     for claimant, g in before.items():
         assert g[8:10] == [None, None]
-        cfg = lab.nix_cfg('workerConfig', {
-            'receiptA': install.receipt_a, 'claimant': str(claimant), 'cacheBucket': 'fixture', 'region': 'us-east-2',
-            'signingKeyPath': str(lab.work / 'no-signing'), 'serviceFile': lab.service_file, 'host': '127.0.0.1',
-            'port': free_port(), 'directory': str(lab.work / f'entry-{claimant}'),
-        })
-        spec = lab.work / f'worker-{claimant}.json'
-        spec.write_text(json.dumps(cfg))
+        spec = worker_config(install, f'worker-{claimant}.json', str(claimant), f'entry-{claimant}', free_port())
         descriptor = rows(f"SELECT convert_from(descriptor,'UTF8') FROM hydra_resource_reserved.recoverable_grants "
                           f"WHERE request_id={g[0]} AND generation=0 AND operation={g[4]}")
         cmds[claimant] = [*probe, lab.psql, str(spec), str(g[0]), str(g[4]), descriptor]
@@ -187,7 +202,7 @@ def pre_entry(fleet: Fleet, burst: dict, probe, lookup, replan):
     lane = {1: 'a', 1001: 'b'}[children[before[20][0]]]
     def observe_claim():
         tid = f'burst-{lane}'
-        snapshot = inspect_assignment(fleet, lookup, replan, lane, tid)
+        snapshot = inspect_assignment(fleet, lane, tid)
         g = before[20]
         actor = bytes.fromhex(g[9]).decode() if g[9] else None
         quiet = bytes.fromhex(g[10]).decode() if g[10] else None
@@ -198,9 +213,8 @@ def pre_entry(fleet: Fleet, burst: dict, probe, lookup, replan):
                 claimant='20', held=g[6], launch=g[8], actor=actor, quiet=quiet)]), snapshot
         for action in ('unused', 'lost'):
             valid = g[6] and ((actor is None) == (action == 'unused'))
-            proc = subprocess.run([sys.executable, replan, 'inspect', action, lane, tid, '20', str(g[4]),
-                                   'fixture-20' if action == 'lost' else '', ''], input=snapshot,
-                                  capture_output=True, text=True, timeout=10)
+            proc = replan(lab, snapshot, 'inspect', action, lane, tid, '20', str(g[4]),
+                          'fixture-20' if action == 'lost' else '', '')
             assert (not proc.returncode and proc.stdout.strip() == '1') if valid else (
                 proc.returncode and not proc.stdout), proc
 
@@ -213,56 +227,35 @@ def pre_entry(fleet: Fleet, burst: dict, probe, lookup, replan):
     cfg.write_text(fleet.cfg_files[f'lane-{lane}-schedule.json'].read_text().replace(lab.service_file, str(tagged)))
     retire = [fleet.scheduler, 'replan-unused-managed-warm-group', str(cfg), f'burst-{lane}', '20']
 
-    def start(args):
-        proc = lab.spawn(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        return proc
-
-    def blocked(proc, sql):
-        def check():
-            if proc.poll() is not None:
-                raise AssertionError(('operation ended before lock observation', proc.returncode, proc.communicate()))
-            return rows(sql)
-        backend = wait_for(check, 'missing lock wait', seconds=15)
-        assert backend.isdecimal()
-        return int(backend)
-
     # The operator connection itself must time out on a blocked read. A
     # timeout on kubectl or a probe of a different session cannot prove it.
-    gate = start([lab.psql, '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-d', 'managed', '-c',
-                  "BEGIN; SET application_name='block-read'; LOCK TABLE hydra_resource_reserved.launches "
-                  "IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(60); ROLLBACK"])
-    pid = blocked(gate, "SELECT pid FROM pg_stat_activity WHERE application_name='block-read' AND wait_event='PgSleep'")
-    reader = lab.spawn(['bash', lookup, lane, f'burst-{lane}'], env=os.environ | {'PGSERVICEFILE': lab.service_file},
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    blocked(reader, f"""SELECT pid FROM pg_locks WHERE NOT granted AND mode='AccessShareLock'
+    launches = 'hydra_resource_reserved.launches'
+    pid, gate = lab.barrier('managed', launches, 'ACCESS EXCLUSIVE', 'block-read', seconds=15)
+    reader = lab.capture(['bash', lookup, lane, f'burst-{lane}'], env=lab.pg_env)
+    lab.blocked(reader, 'managed', f"""SELECT pid FROM pg_locks WHERE NOT granted AND mode='AccessShareLock'
         AND relation='hydra_resource_reserved.launches'::regclass AND {pid}=ANY(pg_blocking_pids(pid))""")
     out, err = reader.communicate(timeout=15)
     assert reader.returncode and not out, (out, err)
-    assert rows(f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid={pid} AND wait_event='PgSleep'") == 't'
-    assert gate.wait(timeout=5) != 0
+    lab.release_lock('managed', (pid, gate))
     assert before == grants()
     print('H11: read-only services checked; ambiguous registrations, generations, crossed registry, missing profile and blocked read refused', flush=True)
 
     # SHARE queues INSERT but not independent readback. No changes to Hydra
     # tables or functions. An overlap at pool reopen is not a simultaneous
     # commit or proof the contender reached the journal retirement itself.
-    gate = start([lab.psql, '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-d', 'managed', '-c',
-                  "BEGIN; SET application_name='gate'; LOCK TABLE hydra_resource_reserved.launches IN SHARE MODE; "
-                  "SELECT pg_sleep(60); ROLLBACK"])
-    pid = blocked(gate, "SELECT pid FROM pg_stat_activity WHERE application_name='gate' AND wait_event='PgSleep'")
-    claim = start([*cmds[20], 'claim'])
-    worker = blocked(claim, f"""SELECT pid FROM pg_stat_activity JOIN pg_locks USING(pid)
+    pid, gate = lab.barrier('managed', launches, 'SHARE', 'gate', seconds=15)
+    claim = lab.capture([*cmds[20], 'claim'])
+    worker = lab.blocked(claim, 'managed', f"""SELECT pid FROM pg_stat_activity JOIN pg_locks USING(pid)
         WHERE datname='managed' AND NOT granted AND mode='RowExclusiveLock'
         AND relation='hydra_resource_reserved.launches'::regclass AND {pid}=ANY(pg_blocking_pids(pid))
         AND query LIKE '%INSERT INTO hydra_resource_reserved.launches %'""")
-    competing = start(retire)
-    cli = blocked(competing, f"""WITH RECURSIVE blocked(pid) AS (
+    competing = lab.capture(retire)
+    cli = lab.blocked(competing, 'managed', f"""WITH RECURSIVE blocked(pid) AS (
         VALUES ({worker}) UNION SELECT a.pid FROM pg_stat_activity a JOIN blocked b ON b.pid=ANY(pg_blocking_pids(a.pid)))
         SELECT pid FROM pg_stat_activity JOIN blocked USING(pid) WHERE datname='managed'
         AND application_name='contender' AND wait_event_type='Lock'""")
     assert before == grants()
-    assert rows(f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid={pid} AND wait_event='PgSleep'") == 't'
-    assert gate.wait(timeout=5) != 0
+    lab.release_lock('managed', (pid, gate))
     assert claim.wait(timeout=15) == 0, claim.communicate()
     out, err = competing.communicate(timeout=15)
     assert competing.returncode == 0 and out.strip() == 'claimed', (out, err)
@@ -291,7 +284,7 @@ def pre_entry(fleet: Fleet, burst: dict, probe, lookup, replan):
     before[20][10] = b'whole-action-joined'.hex()
 
     def released():
-        assert unique_by([json.loads(line) for line in rows(_BUILDS).splitlines()], lambda r: r[7]) == before
+        assert unique_by(build_rows(lab), lambda r: r[7]) == before
 
     released()
     balance(1)
@@ -304,7 +297,7 @@ def pre_entry(fleet: Fleet, burst: dict, probe, lookup, replan):
         released()
     quiesced = [fleet.scheduler, 'replan-quiesced-managed-warm-group', str(cfg), f'burst-{lane}', '20', '19']
     response = run(quiesced).strip()
-    live = [json.loads(line)[:12] for line in rows(_BUILDS).splitlines()]
+    live = [row[:12] for row in build_rows(lab)]
     print('H11: quiesced with unadvertised fallback:', response, 'grants:', live, flush=True)
     assert response == 'fallback-unavailable', response
     released()
@@ -329,7 +322,7 @@ def pre_entry(fleet: Fleet, burst: dict, probe, lookup, replan):
     released()
     balance(0)
     for _ in range(2):
-        run([fleet.scheduler, 'schedule-managed-warm-shared-group', str(fleet.cfg_files['shared-schedule.json']), '--once'])
+        run(schedule_command(fleet))
         for request in burst.values():
             request.replay()
             status = request.read()
@@ -422,7 +415,7 @@ def pre_entry(fleet: Fleet, burst: dict, probe, lookup, replan):
     moved = json.loads(run(quiesced))
     assert moved == dict(action='replanned', assignment=1, claimant='19', operation='81'), moved
     before[20][3] = 81
-    now = unique_by([json.loads(line) for line in rows(_BUILDS).splitlines()], lambda r: (r[0], r[5]))
+    now = unique_by(build_rows(lab), lambda r: (r[0], r[5]))
     for prev in before.values():
         assert prev == now.pop((prev[0], 0))
     [new] = now.values()
@@ -439,11 +432,10 @@ def pre_entry(fleet: Fleet, burst: dict, probe, lookup, replan):
     # operator decision can use that exact retirement, not an invented
     # join, disappearance, a different UID or a second loss assertion.
     def after_loss():
-        return inspect_assignment(fleet, lookup, replan, other, tid19)
+        return inspect_assignment(fleet, other, tid19)
 
     def can_move(snapshot, actor):
-        proc = subprocess.run([sys.executable, replan, 'inspect', 'quiesced', other, tid19, '19', '81', actor, '20'],
-                              input=snapshot, text=True, capture_output=True, timeout=10)
+        proc = replan(lab, snapshot, 'inspect', 'quiesced', other, tid19, '19', '81', actor, '20')
         if proc.returncode:
             assert proc.returncode == 1 and not proc.stdout, proc
             return False
@@ -462,8 +454,7 @@ def pre_entry(fleet: Fleet, burst: dict, probe, lookup, replan):
     run([*cmds[20], 'cold'])
     assert after_loss() == snapshot
     raw = run(delayed)
-    proc = subprocess.run([sys.executable, replan, 'check', 'quiesced', '20', '82', '1'], input=raw,
-                          text=True, capture_output=True, timeout=10, check=True)
+    proc = replan(lab, raw, 'check', 'quiesced', '20', '82', '1', check=True)
     assert json.loads(proc.stdout) == dict(action='replanned', claimant='20', operation='82', assignment=1)
     final = read_evidence(lab.read_rows)
     assert final['children'] == unchanged['children'] and final['lanes'] == unchanged['lanes']

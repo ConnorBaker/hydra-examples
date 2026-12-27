@@ -66,7 +66,7 @@ def budget_trial(fleet: Fleet, settings: dict):
 
 def exercise(fleet: Fleet, services: Services):
     lab = fleet.lab
-    options, paths = lab.options, lab.paths
+    options = lab.options
     if options.budget is not None:
         return budget_trial(fleet, options.budget)
     if options.gateway_lookup:
@@ -95,7 +95,7 @@ def exercise(fleet: Fleet, services: Services):
             repeat_takeover(fleet, returning, fleet.gateway, options.reverse == 'headroom')
         return
     if options.fallback:
-        return fallback_race(fleet, paths['inspect'], paths['replan'])
+        return fallback_race(fleet)
     return placement_trial(fleet, services)
 
 
@@ -115,7 +115,7 @@ def placement_trial(fleet: Fleet, services: Services):
     if options.expansion:
         return migrate(fleet, services, burst, options.additions, paths['render_load'])
     if options.entry:
-        return pre_entry(fleet, burst, lab.lean('entry_probe'), paths['inspect'], paths['replan'])
+        return pre_entry(fleet, burst, lab.lean('entry_probe'))
     before = verify_cold_placements(fleet, samples)
     if options.load:
         return

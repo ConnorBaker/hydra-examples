@@ -26,25 +26,20 @@ def provision_journals(lab: Lab):
     eval_ports = [free_port(), free_port()]
     eval_cfg_paths = []
     authorities = []
-    for svc_name in ("journal_a", "journal_b"):
-        cfg = lab.nix_cfg("evaluatorConfig", {
-            "journalService": svc_name, "sources": sources,
-            "serviceFile": lab.service_file, "psql": lab.psql, "iets": lab.paths['producer'],
-        })
-        cfg_path = lab.work / f"{svc_name}.json"
-        cfg_path.write_text(json.dumps(cfg))
-        auth = run([lab.paths['evaluator'], "--provision-journal", str(cfg_path)], env=lab.evaluator_env).strip()
-        assert auth.startswith("hydra-journal-v1:"), auth
-        cfg = lab.nix_cfg("evaluatorConfig", {
-            "journalService": svc_name, "sources": sources,
-            "serviceFile": lab.service_file, "psql": lab.psql, "iets": lab.paths['producer'], "authority": auth,
-        })
-        cfg_path.write_text(json.dumps(cfg))
+    for lane in 'ab':
+        svc_name = 'journal_' + lane
+        args = dict(journalService=svc_name, sources=sources, serviceFile=lab.service_file,
+                    psql=lab.psql, iets=lab.paths['producer'])
+        name = f'{svc_name}.json'
+        cfg_path = lab.write_json(name, lab.nix_cfg('evaluatorConfig', args))
+        auth = run([lab.paths['evaluator'], '--provision-journal', str(cfg_path)], env=lab.evaluator_env).strip()
+        assert auth.startswith('hydra-journal-v1:'), auth
+        lab.write_json(name, lab.nix_cfg('evaluatorConfig', dict(args, authority=auth)))
         authorities.append(auth)
         eval_cfg_paths.append(cfg_path)
-        early = lab.observe("journal-" + svc_name[-1])
-        assert early["lanes"][svc_name[-1]]["journal"] == {
-            "authority": auth, "epoch": 0, "target": [svc_name, lab.service_file]}
+        early = lab.observe('journal-' + lane)
+        assert early['lanes'][lane]['journal'] == {
+            'authority': auth, 'epoch': 0, 'target': [svc_name, lab.service_file]}
     lab.observe("journal-a", ok=False)
     assert authorities[0] != authorities[1]
     return sources, eval_ports, eval_cfg_paths, authorities
@@ -52,20 +47,15 @@ def provision_journals(lab: Lab):
 
 def setup_group(lab: Lab, authorities, routes, expected_cpu):
     # 2. Provision demo/a and --attach-group demo/b using config.nix's setupAConfig + setupBConfig!
-    setup_a = lab.work / "setup-a.json"
-    setup_a.write_text(json.dumps(lab.nix_cfg("setupAConfig", {
-        "authorityA": authorities[0], "serviceFile": lab.service_file, "routes": routes,
-    })))
+    common = dict(serviceFile=lab.service_file, routes=routes)
+    setup_a = lab.write_json('setup-a.json', lab.nix_cfg('setupAConfig', dict(common, authorityA=authorities[0])))
     receipt_a = json.loads(run([lab.paths['setup'], str(setup_a)]))
-    first_live = lab.observe("setup-a")
-    lab.observe("journal-b", ok=False)
-    receipt_a_path = lab.work / "receipt-a.json"
-    receipt_a_path.write_text(json.dumps(receipt_a | {"trustDirectSuccess": True}))
+    first_live = lab.observe('setup-a')
+    lab.observe('journal-b', ok=False)
+    lab.write_json('receipt-a.json', receipt_a | {'trustDirectSuccess': True})
 
-    setup_b = lab.work / "setup-b.json"
-    setup_b.write_text(json.dumps(lab.nix_cfg("setupBConfig", {
-        "authorityB": authorities[1], "receiptA": receipt_a, "serviceFile": lab.service_file, "routes": routes,
-    })))
+    attach = lab.nix_cfg('setupBConfig', dict(common, authorityB=authorities[1], receiptA=receipt_a))
+    setup_b = lab.write_json('setup-b.json', attach)
     if lab.options.reverse in ('headroom', 'repeat'):
         assert json.loads(setup_b.read_text())['evaluationResourceLimits'] == [{'name': 'cpu', 'maximum': expected_cpu}]
         print('Fresh attached B evaluation limit:', expected_cpu, flush=True)
@@ -74,8 +64,7 @@ def setup_group(lab: Lab, authorities, routes, expected_cpu):
         assert old_attach.pop('evaluationResourceLimits') == [{'name': 'cpu', 'maximum': 4}]
         setup_b.write_text(json.dumps(old_attach))
     receipt_b = json.loads(run([lab.paths['setup'], "--attach-group", str(setup_b)]))
-    receipt_b_path = lab.work / "receipt-b.json"
-    receipt_b_path.write_text(json.dumps(receipt_b | {"trustDirectSuccess": True}))
+    lab.write_json('receipt-b.json', receipt_b | {'trustDirectSuccess': True})
     return receipt_a, receipt_b, first_live
 
 
@@ -116,6 +105,14 @@ def provision(lab: Lab) -> Installation:
     return install
 
 
+def worker_config(install: Installation, name, claimant, directory, port, **overrides):
+    lab = install.lab
+    args = dict(receiptA=install.receipt_a, claimant=claimant, cacheBucket='fixture', region='us-east-2',
+                signingKeyPath=str(lab.work / 'no-signing'), serviceFile=lab.service_file,
+                host='127.0.0.1', port=port, directory=str(lab.work / directory))
+    return lab.write_json(name, lab.nix_cfg('workerConfig', args | overrides))
+
+
 def fleet_args(install: Installation, highs_port, receipt_a, receipt_b):
     lab = install.lab
     options = lab.options
@@ -139,19 +136,14 @@ def configure(install: Installation) -> Fleet:
     for lane in 'ab':
         full = configs[f'reconcile-{lane}.json']
         assert full['managedSuccessorPolicy'] == dict(repair=True, autoSelect=True, autoSettle=False)
-    cfg_files = {}
-    for name, val in configs.items():
-        p = lab.work / name
-        p.write_text(json.dumps(val))
-        cfg_files[name] = p
+    cfg_files = {name: lab.write_json(name, val) for name, val in configs.items()}
 
     # Separate an untouched fleet from both a partial and a complete roster.
     # Missing tables on B do not make it safe to reapply A's non-idempotent DDL.
     assert lab.observe("unrostered") == {"unrostered": True}
     for lane in ("a", "b"):
         full = configs[f"reconcile-{lane}.json"]
-        sp = lab.work / f"succ-{lane}.json"
-        sp.write_text(json.dumps({k: v for k, v in full.items() if k != 'managedSuccessorPolicy'}))
+        sp = lab.write_json(f'succ-{lane}.json', {k: v for k, v in full.items() if k != 'managedSuccessorPolicy'})
         run([reconciler_bin, "--install-managed-successors", str(sp)])
         lab.observe("unrostered", ok=False)
         lab.observe("roster", ok=False)
@@ -174,13 +166,14 @@ def install_observer(lab: Lab):
     run([lab.psql, '-X', '-f', lab.paths['retirement_sql']])
     if lab.options.settlement_audit:
         run([lab.psql, '-X', '-f', lab.paths['delivery_sql']])
+    databases = 'managed source_a source_b ledger_a ledger_b journal_a journal_b'.split()
     restricted = lab.work / "restricted.conf"
     restricted.write_text("".join(f"[{db}]\ndbname={db}\nuser=hydra_observer\n"
-                                  for db in "managed source_a source_b ledger_a ledger_b journal_a journal_b".split()))
+                                  for db in databases))
     for args in [(), ("roster",)]:
         assert lab.observe(*args, services=str(restricted)) == lab.observe(*args)
     assert lab.observe("progress", services=str(restricted)) == lab.observe("progress") == {
-        db: [] for db in "managed source_a source_b ledger_a ledger_b journal_a journal_b".split()} | {"directory": {}}
+        db: [] for db in databases} | {"directory": {}}
     for sql in ("DELETE FROM hydra_resource_reserved.trigger_cursor WHERE false",
                 "SELECT * FROM hydra_resource_reserved.report_rows LIMIT 0",
                 "SELECT * FROM hydra_resource_reserved.report_successors LIMIT 0"):

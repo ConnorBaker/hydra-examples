@@ -7,7 +7,7 @@ from settlement import exact_citation, exact_evaluations, exact_producer, read_e
 from .evaluation import refused_original, require_fresh_evaluation
 from .evaluator_retirement import stop_evaluator_group, terminate_evaluator
 from .fleet import Fleet, Services
-from .runtime import run, wait_for, wait_listener
+from .runtime import run, schedule_command, wait_for, wait_listener
 from .synthetic_worker import finish_builds
 
 
@@ -113,7 +113,7 @@ def evaluator_outage(fleet: Fleet, services: Services, gateway, worker):
         return json.loads(raw)['drvPath']
 
     def finish(selected):
-        run([fleet.scheduler, 'schedule-managed-warm-shared-group', str(fleet.cfg_files['shared-schedule.json']), '--once'])
+        run(schedule_command(fleet))
         finish_builds(fleet, worker, snapshot(), selected)
         assert all(g[2] == 'succeeded' and g[6] is False and g[8] == 'retired-claimed' and g[10]
                    for g in snapshot()['builds'])

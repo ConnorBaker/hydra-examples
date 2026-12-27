@@ -1,54 +1,43 @@
 import json
-import subprocess
-import sys
 
 from runner import DemoRun
-from settlement import _BUILDS, unique_by
+from settlement import unique_by
 
-from .entry import inspect_assignment
+from .entry import build_rows, inspect_assignment, validate_replan
 from .fleet import Fleet
-from .runtime import run
+from .runtime import run, schedule_command
 
 
 # Isolated PostgreSQL demo; the driver supplies gateway, wait_transferred,
 # scheduler configuration, the operator's exact read and response checker.
 # No real worker starts. No edits to grants. Only serial CLI calls.
-def fallback_race(fleet: Fleet, lookup, replan):
+def fallback_race(fleet: Fleet):
     lab = fleet.lab
     def schedule(lane):
         job = DemoRun(fleet.gateway, lane, f'cold-{lane}', force=True)
         fleet.wait_transferred(lane, job.trigger_id)
-        run([fleet.scheduler, 'schedule-managed-warm-shared-group', str(fleet.cfg_files['shared-schedule.json']), '--once'])
+        run(schedule_command(fleet))
         return job
 
     def inspect(job):
-        raw = inspect_assignment(fleet, lookup, replan, job.lane, job.trigger_id)
+        raw = inspect_assignment(fleet, job.lane, job.trigger_id)
         row = json.loads(raw)
         assert (row['invocation'], row['state'], row['generation']) == (str(job.run_id), 'pending', '0')
         return row
-
-    def validate(args, raw, refusal=None):
-        result = subprocess.run([sys.executable, replan, *args], input=raw, text=True, capture_output=True, timeout=10)
-        if refusal:
-            assert result.returncode and not result.stdout and refusal in result.stderr, result
-        else:
-            assert not result.returncode, result
-            return result.stdout.strip()
 
     def preflight(job, claimant, fallback, refusal=None):
         slot = slots[claimant]
         row = inspect(job)
         assert row['winning'] == slot
-        expected = validate(['inspect', 'unused', job.lane, job.trigger_id, claimant, slot, '', fallback],
-                            json.dumps(row), refusal)
+        expected = validate_replan(lab, json.dumps(row), 'inspect', 'unused', job.lane, job.trigger_id,
+                                   claimant, slot, '', fallback, refusal=refusal)
         if not refusal:
             assert expected == '1'
             return [fleet.scheduler, 'replan-unused-managed-warm-group', str(fleet.cfg_files[f'lane-{job.lane}-schedule.json']),
                     job.trigger_id, claimant, fallback]
 
     def grants():
-        return unique_by([json.loads(line) for line in lab.read_rows('managed', _BUILDS).splitlines()],
-                         lambda r: (str(r[0]), r[5]))
+        return unique_by(build_rows(lab), lambda r: (str(r[0]), r[5]))
 
     slots = {'19': '81', '20': '82'}
     first = schedule('a')
@@ -81,7 +70,8 @@ def fallback_race(fleet: Fleet, lookup, replan):
         assert before == grants() and inspect(first)['occupied'] == two['occupied']
     print('H11: stale cold preflight against occupied fallback, two no-write refusals', flush=True)
     raw = run(saved)
-    validate(['check', 'unused', fallback, slots[fallback], '1'], raw, 'retired-unused without replacement')
+    validate_replan(lab, raw, 'check', 'unused', fallback, slots[fallback], '1',
+                    refusal='retired-unused without replacement')
     old = before[one['request'], 0]
     old[6], old[8] = False, 'retired-unused'
     assert before == grants()
@@ -94,7 +84,7 @@ def fallback_race(fleet: Fleet, lookup, replan):
 
     # Reverse the order. The free slot stays free from preflight to write.
     raw = run(preflight(second, fallback, actor) + flags)
-    checked = validate(['check', 'unused', actor, slots[actor], '1'], raw)
+    checked = validate_replan(lab, raw, 'check', 'unused', actor, slots[actor], '1')
     assert json.loads(checked) == dict(action='replanned', assignment=1, operation=slots[actor], claimant=actor)
     prior = before[two['request'], 0]
     prior[6], prior[8] = False, 'retired-unused'

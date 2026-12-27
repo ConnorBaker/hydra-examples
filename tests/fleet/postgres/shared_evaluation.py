@@ -2,7 +2,7 @@
 from runner import SELECTION, DemoRun
 from settlement import exact_evaluations, read_evidence
 
-from .evaluation import FOREIGN_JOURNAL, reject_foreign_successor
+from .evaluation import FOREIGN_JOURNAL, reject_foreign_successor, roster_command
 from .evaluator_retirement import retire_evaluation, stop_evaluator_group
 from .fleet import Fleet, Installation, Services
 from .runtime import run, wait_for, wait_listener
@@ -56,7 +56,7 @@ def shared_delivery(fleet: Fleet, services: Services, request):
             list(pool.map(action, 'ab'))  # propagate both pollers' failures
 
     def visit(lane):
-        return run([fleet.reconciler, '--visit-roster', str(fleet.cfg_files[f'reconcile-{lane}.json'])])
+        return run(roster_command(fleet, lane))
 
     def advance(stage, ready):
         def drive(lane):
@@ -115,15 +115,17 @@ def shared_delivery(fleet: Fleet, services: Services, request):
     wait_for(lambda: lab.read_rows('journal_b', 'SELECT count(*) FROM hydra_evaluation_journal.attempts '
                                'WHERE outcome IS NOT NULL').strip() == '2', 'successors not sealed')
 
-    def derivation(r):
-        return '/nix/store/' + '1' * 32 + f'-fleet-{r.trigger_id}.drv'
+    def derivation(r, burst=()):
+        # The burst shares one stable source per lane, not one derivation per request.
+        source = f'burst-{r.lane}' if r in burst else r.trigger_id
+        return '/nix/store/' + '1' * 32 + f'-fleet-{source}.drv'
 
-    def check(jobs, held):
+    def check(jobs, held, burst=()):
         snapshot = read_evidence(lab.read_rows)
         expected = {r.run_id: (r.lane, r.trigger_id) for r in jobs}
         chosen, charges = exact_evaluations(snapshot, expected, rescued, shared=True, prefixes='ab', prefix='prefix')
         assert charges == held and not snapshot['builds']
-        assert chosen == {r.run_id: derivation(r) for r in jobs}
+        assert chosen == {r.run_id: derivation(r, burst) for r in jobs}
         return snapshot
 
     jobs = list(loss.values())
@@ -220,14 +222,7 @@ def shared_delivery(fleet: Fleet, services: Services, request):
         return ids == set(map(int, settled_ids.splitlines())) and ids <= set(map(int, children.splitlines()))
 
     advance('burst settlement and child delivery', delivered)
-    # Report content comes from a single stable source per profile. Six
-    # registrations, not six unique derivations. Never change source in flight.
-    snapshot = read_evidence(lab.read_rows)
-    chosen, charges = exact_evaluations(snapshot, {r.run_id: (r.lane, r.trigger_id) for r in jobs},
-                                         rescued, shared=True, prefixes='ab', prefix='prefix')
-    assert not charges and not snapshot['builds']
-    assert chosen == {r.run_id: (derivation(r) if r not in burst else
-                                '/nix/store/' + '1' * 32 + f'-fleet-burst-{r.lane}.drv') for r in jobs}
+    snapshot = check(jobs, [], burst)
     for r in burst:
         r.replay()
     assert read_evidence(lab.read_rows) == snapshot

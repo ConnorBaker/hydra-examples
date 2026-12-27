@@ -10,7 +10,7 @@ from settlement import (
     read_evidence,
 )
 
-from .evaluation import refused_original
+from .evaluation import change_polling, refused_original, roster_command, wait_for_prefix
 from .evaluator_retirement import retire_evaluation, terminate_evaluator
 from .fleet import Fleet, Services
 from .runtime import run, wait_for
@@ -49,14 +49,9 @@ def parallel_transfer(fleet: Fleet, services: Services, request, scenario):
     slow.touch()
     loss = DemoRun(request, 'b', 'parallel-loss', force=True)
     assert loss.run_id == 1001
-    roster = [fleet.reconciler, '--visit-roster', str(fleet.cfg_files['reconcile-b.json'])]
+    roster = roster_command(fleet, 'b')
 
-    def started():
-        run(roster)
-        return lab.read_rows('ledger_b', '''SELECT frontier,total FROM hydra_resource_reserved.report_cursor
-          WHERE request_id=1001''').strip() == '1|'
-
-    wait_for(started, 'parallel first report did not commit while second job pending')
+    wait_for_prefix(fleet, loss, 'parallel first report did not commit while second job pending')
     initial = read_evidence(lab.read_rows)
     [first] = initial['lanes']['b']['attempts']
     assert first[3:6] == [1, None, control[:1]] and not initial['children']
@@ -133,12 +128,7 @@ def parallel_transfer(fleet: Fleet, services: Services, request, scenario):
             assert advance() and read_evidence(lab.read_rows) == snapshot
         # Isolate the polling option without a ticket. It must not turn a
         # missing selection into a ticket or infer that the original died.
-        extra = lab.work / 'auto-settle-b.json'
-        cfg = json.loads(fleet.cfg_files['reconcile-b.json'].read_text())
-        policy = cfg['managedSuccessorPolicy']
-        assert policy == dict(repair=True, autoSelect=True, autoSettle=False)
-        policy['autoSettle'] = True
-        extra.write_text(json.dumps(cfg))
+        extra = change_polling(fleet, output='auto-settle-b.json', autoSettle=True)
         for _ in range(2):
             check = subprocess.run([fleet.reconciler, '--visit-roster', str(extra)],
                                    text=True, capture_output=True, timeout=20)

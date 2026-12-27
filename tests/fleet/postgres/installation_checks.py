@@ -1,3 +1,4 @@
+import copy
 import json
 import subprocess
 import sys
@@ -18,7 +19,7 @@ def check_smoke(install: Installation, smoke: str):
     assert preflight_result.returncode == 0, preflight_result.stderr
     assert json.loads(preflight_result.stdout) == {'a': install.receipt_a, 'b': install.receipt_b}
     for key in ('scope', 'wireHistory', 'rule', 'destination', 'evaluator', 'evaluationPlacement'):
-        partial = json.loads(json.dumps(install.record))
+        partial = copy.deepcopy(install.record)
         del partial['receipt_b']['managedWarmQueue'][key]
         preflight_result = preflight(partial)
         assert preflight_result.returncode and not preflight_result.stdout
@@ -74,13 +75,16 @@ def check_paired_installation(install: Installation, old_saved):
     def install_profiles(profiles, **options):
         return lab.nix_cfg("installation", dict(install.desired, live=install.initial_state) | {"sources": profiles} | options)
 
-    bootstrap = {'saved': old_saved | {'sources': prior}, 'adoptLegacy': True} if lab.options.reverse == 'legacy' else {'boot': install.boot}
-    old_record = install_profiles(prior, **bootstrap)
+    def bootstrap(sources):
+        if lab.options.reverse == 'legacy':
+            return install_profiles(sources, saved=old_saved | {'sources': sources}, adoptLegacy=True)
+        return install_profiles(sources, boot=install.boot)
+
+    old_record = bootstrap(prior)
     assert old_record["sources"] == prior
     assert install_profiles(current, saved=old_record) == old_record
     assert install_profiles(current, saved=install.legacy | {"sources": prior}, adoptLegacy=True) == old_record
-    fresh = install_profiles(current, **({'saved': old_saved | {'sources': current}, 'adoptLegacy': True}
-                                         if lab.options.reverse == 'legacy' else {'boot': install.boot}))
+    fresh = bootstrap(current)
     assert fresh["sources"] == current
     install.refuse("Unsupported or changed installation", saved=fresh, sources=prior)
     for changed in [dict(current, b=prior["b"]), dict(current, a=current["b"]), profile(["--max-memory-size", "8"])]:
@@ -104,7 +108,6 @@ def check_installation(install: Installation, expected_cpu: int, old_saved):
     install.refuse("Live fleet", saved=install.record | {"authorities": install.authorities[::-1]})
     # Same saved receipts and matching fingerprint, but another live database
     # or admission policy. Each observation must be independently necessary.
-    import copy
     assert install.initial_state["managed"]["scalerElection"] is True
     # Reject both a single wrong binding and a consistently foreign pair.
     # Change only the observation, never the live database or the renderer.

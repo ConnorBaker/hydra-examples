@@ -4,10 +4,17 @@ import subprocess
 from runner import DemoRun
 from settlement import exact_evaluations, read_evidence
 
-from .evaluation import require_fresh_evaluation
+from .evaluation import (
+    change_polling,
+    require_fresh_evaluation,
+    restart_evaluator,
+    roster_command,
+    wait_for_delivery,
+    wait_for_prefix,
+)
 from .evaluator_retirement import retire_evaluation, terminate_evaluator
 from .fleet import Fleet, Services
-from .runtime import Lab, run, wait_for, wait_listener
+from .runtime import Lab, run, wait_listener
 
 
 # B's original delivered grant and replacement both remain charged unless
@@ -19,16 +26,6 @@ def held_position(lab: Lab):
     revision, token = row.split('|')
     _, request, generation, operation, through = token.split(':')
     return tuple(map(int, (revision, request, generation, operation, through)))
-
-
-def change_polling(fleet: Fleet, **changes):
-    # Change only this poller's policy, not the installed registration.
-    path = fleet.cfg_files['reconcile-b.json']
-    cfg = json.loads(path.read_text())
-    policy = cfg['managedSuccessorPolicy']
-    assert policy == dict(repair=True, autoSelect=True, autoSettle=False)
-    policy.update(changes)
-    path.write_text(json.dumps(cfg))
 
 
 def split_release(fleet: Fleet, transfer, death, roster):
@@ -87,18 +84,14 @@ def reverse_succession(fleet: Fleet, services: Services, legacy, request):
     def ledger(sql):
         return lab.read_rows('ledger_b', 'SET search_path=hydra_resource_reserved; ' + sql).strip()
 
-    roster = [fleet.reconciler, '--visit-roster', str(fleet.cfg_files['reconcile-b.json'])]
+    roster = roster_command(fleet, 'b')
     if lab.options.reverse == 'auto-settle':
         change_polling(fleet, autoSettle=True)
     (lab.work / 'b.nix.release').unlink()
     loss = DemoRun(request, 'b', 'attached-loss', force=True)
     assert loss.run_id == 1001
 
-    def started():
-        run(roster)
-        return ledger('SELECT frontier,total FROM report_cursor WHERE request_id=1001') == '1|'
-
-    wait_for(started, 'did not ingest the attached prefix')
+    wait_for_prefix(fleet, loss, 'did not ingest the attached prefix')
     snapshot = read_evidence(lab.read_rows)
     assert ledger('SELECT operation FROM slot_grants WHERE held') == '3'
     assert snapshot['children'] == []
@@ -116,11 +109,7 @@ def reverse_succession(fleet: Fleet, services: Services, legacy, request):
         print('One-unit attached ledger refused overlap three times; original grant and prefix unchanged.')
         return
 
-    def transferred():
-        run(roster)
-        return ledger('SELECT count(*) FROM successor_delivery') == '1'
-
-    wait_for(transferred, 'attached successor not delivered')
+    wait_for_delivery(fleet, 'b', 'attached successor not delivered')
     loss.replay()
     expected = {1001: ('b', loss.trigger_id)}
     retained = read_evidence(lab.read_rows)
@@ -141,8 +130,7 @@ def reverse_succession(fleet: Fleet, services: Services, legacy, request):
         retained = None
         retire_evaluation(fleet, 'b', 1001, loss.trigger_id, death)
         loss.replay()
-    returning = lab.spawn([lab.paths['evaluator'], '--serve-postgres', str(install.eval_cfg_paths[1]),
-                                  f'127.0.0.1:{install.eval_ports[1]}'], env=lab.evaluator_env)
+    returning = restart_evaluator(fleet, 'b')
     (lab.work / 'b.nix').write_text('attached-next')
     wait_listener(returning, install.eval_ports[1], 'B did not restart')
     strict = lab.options.reverse in ('strict', 'repair-only')

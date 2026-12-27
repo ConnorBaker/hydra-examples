@@ -1,13 +1,12 @@
 import json
-import subprocess
 
 from runner import DemoRun
 from settlement import exact_evaluations, read_evidence
 
 from .activation import wake_workers
-from .evaluation import require_fresh_evaluation
+from .evaluation import require_fresh_evaluation, roster_command, wait_for_roster_row
 from .fleet import Fleet
-from .runtime import run, wait_for
+from .runtime import run, schedule_command, wait_for
 
 
 # PostgreSQL-only control for H10. Two packaged visitors, a real TLS
@@ -51,15 +50,11 @@ def checkpoint_race(fleet: Fleet, gateway, transfer, case):
     assert gate in ('registration', 'report')
     database = 'managed' if registration else 'ledger_a'
     table = 'hydra_realization_registration.bindings' if registration else 'hydra_resource_reserved.report_rows'
-    roster = [fleet.reconciler, '--visit-roster', str(fleet.cfg_files['reconcile-a.json'])]
-    scheduler = [fleet.scheduler, 'schedule-managed-warm-shared-group', str(fleet.cfg_files['shared-schedule.json']), '--once']
+    roster = roster_command(fleet, 'a')
+    scheduler = schedule_command(fleet)
 
     def sql(stmt):
         return lab.read_rows(database, stmt).strip()
-
-    def start(command):
-        proc = lab.spawn(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        return proc
 
     # Both triggers are durable. Only B has selected a build. The worker
     # name need not match the lane: 19 can be held for B before A finishes.
@@ -67,11 +62,8 @@ def checkpoint_race(fleet: Fleet, gateway, transfer, case):
     a, b = (DemoRun(gateway, lane, f'burst-{lane}') for lane in 'ab')
     assert (a.run_id, b.run_id) == (1, 1001)
 
-    def prefix():
-        run(roster)
-        return lab.read_rows('ledger_a', 'SELECT frontier,total FROM hydra_resource_reserved.report_cursor').strip() == '1|'
-
-    wait_for(prefix, 'missing committed prefix')
+    wait_for_roster_row(fleet, 'a', 'SELECT frontier,total FROM hydra_resource_reserved.report_cursor',
+                        '1|', 'missing committed prefix')
     transfer('b', b.trigger_id)
     (lab.work / 'b.nix.done').touch()
     assert not require_fresh_evaluation(fleet, b)
@@ -92,19 +84,6 @@ def checkpoint_race(fleet: Fleet, gateway, transfer, case):
 
     # Hold a write, not the initial verification. The second client waits
     # transitively on the first. Never edit a ticket, grant or cursor.
-    def barrier(db, relation, lock, tag):
-        proc = start([lab.psql, '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-d', db, '-c',
-                      f"BEGIN; SET application_name='{tag}'; LOCK TABLE {relation} IN {lock} MODE; "
-                      "SELECT pg_sleep(60); ROLLBACK"])
-        pid = int(wait_for(lambda: sql(f"SELECT pid FROM pg_stat_activity WHERE application_name='{tag}' "
-                                      "AND wait_event='PgSleep'"), f'missing {tag}', seconds=8))
-        return pid, proc
-
-    def release(pair):
-        pid, proc = pair
-        assert sql(f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid={pid} AND wait_event='PgSleep'") == 't'
-        assert proc.wait(timeout=5) != 0
-
     def relation_waiters(blocker, db, count):
         raw = lab.read_rows(db, f"""SELECT json_build_array(a.pid, left(a.query,900), l.relation::regclass, l.mode)
             FROM pg_stat_activity a JOIN pg_stat_ssl s USING(pid) JOIN pg_locks l USING(pid)
@@ -114,7 +93,7 @@ def checkpoint_race(fleet: Fleet, gateway, transfer, case):
         rows = [json.loads(line) for line in raw.splitlines()]
         return rows if len(rows) == count else None
 
-    owner, holder = barrier(database, table, 'SHARE', 'checkpoint-barrier')
+    owner, holder = lab.barrier(database, table, 'SHARE', 'checkpoint-barrier', seconds=8)
     waiters = f"""WITH RECURSIVE blocked(pid) AS (
         VALUES ({owner}) UNION SELECT a.pid FROM pg_stat_activity a JOIN blocked b ON b.pid=ANY(pg_blocking_pids(a.pid)))
         SELECT a.pid, a.wait_event, array_to_string(pg_blocking_pids(a.pid),','), left(a.query,42)
@@ -129,10 +108,10 @@ def checkpoint_race(fleet: Fleet, gateway, transfer, case):
     revision = 'SELECT revision FROM hydra_resource_reserved.trigger_cursor'
     initial = int(lab.read_rows('ledger_a', revision))
 
-    first = start(race)
+    first = lab.capture(race)
     writer, = wait_for(lambda: contenders(1), 'first visitor not blocked', seconds=10)
     assert writer[1:3] == ['relation', str(owner)]
-    second = start(race)
+    second = lab.capture(race)
     pair = wait_for(lambda: contenders(2), 'second visitor not blocked', seconds=10)
     pair.remove(writer)
     peer, = pair
@@ -156,16 +135,17 @@ def checkpoint_race(fleet: Fleet, gateway, transfer, case):
     if unavailable:
         # Park both scans *after* their last ordinary trigger lookup, but
         # before either can inspect the child to classify a lost race.
-        cursor = barrier('ledger_a', 'hydra_resource_reserved.trigger_cursor', 'SHARE', 'cursor-gate')
-    release((owner, holder))
+        cursor = lab.barrier('ledger_a', 'hydra_resource_reserved.trigger_cursor', 'SHARE', 'cursor-gate', seconds=8)
+    lab.release_lock(database, (owner, holder))
     if unavailable:
         blocked = wait_for(lambda: relation_waiters(cursor[0], 'ledger_a', 2),
                            'missing cursor comparisons', seconds=8)
         assert all(q.startswith('WITH locked AS MATERIALIZED') and
                    (rel, lock) == ('hydra_resource_reserved.trigger_cursor', 'RowExclusiveLock')
                    for _, q, rel, lock in blocked)
-        proof = barrier('source_a', 'hydra_jobset_run_registry.runs', 'ACCESS EXCLUSIVE', 'proof-gate')
-        release(cursor)
+        proof = lab.barrier('source_a', 'hydra_jobset_run_registry.runs', 'ACCESS EXCLUSIVE', 'proof-gate',
+                            seconds=8, observe_db=database)
+        lab.release_lock(database, cursor)
         # Require a real bounded page read over TLS before cancelling it.
         [lookup] = wait_for(lambda: relation_waiters(proof[0], 'source_a', 1),
                             'missing verification read', seconds=8)
@@ -178,7 +158,7 @@ def checkpoint_race(fleet: Fleet, gateway, transfer, case):
         print('H10: cancelled bounded TLS lookup of invocation 1 after the cursor barrier', flush=True)
     replies = [proc.communicate(timeout=15) for proc in (first, second)]
     if unavailable:
-        release(proof)
+        lab.release_lock(database, proof)
 
     # Inspect *before* another visit, trigger replay or scheduling pass can
     # repair anything. Both histories and the citation must already agree.

@@ -3,7 +3,13 @@ import subprocess
 from runner import DemoRun
 from settlement import exact_evaluations, read_evidence
 
-from .evaluation import refused_original, require_fresh_evaluation
+from .evaluation import (
+    refused_original,
+    require_fresh_evaluation,
+    restart_evaluator,
+    roster_command,
+    wait_for_prefix,
+)
 from .evaluator_retirement import retire_evaluation, terminate_evaluator
 from .fleet import Fleet
 from .runtime import run, wait_for
@@ -28,7 +34,6 @@ def added_evidence(previous, current):
 
 
 def repeat_takeover(fleet: Fleet, returning, request, headroom):
-    install = fleet.install
     lab = fleet.lab
     def ledger(sql):
         return lab.read_rows('ledger_b', 'SET search_path=hydra_resource_reserved; ' + sql).strip()
@@ -48,7 +53,7 @@ def repeat_takeover(fleet: Fleet, returning, request, headroom):
         assert after == read_evidence(lab.read_rows)
         return charges
 
-    roster = [fleet.reconciler, '--visit-roster', str(fleet.cfg_files['reconcile-b.json'])]
+    roster = roster_command(fleet, 'b')
     before = read_evidence(lab.read_rows)
     first_pair = ['1001|0', '1001|1']
     assert holds() in ([], first_pair)
@@ -58,11 +63,7 @@ def repeat_takeover(fleet: Fleet, returning, request, headroom):
     second = DemoRun(request, 'b', 'second-loss', force=True)
     assert second.run_id == 1003
 
-    def prefix():
-        run(roster)
-        return ledger('SELECT frontier,total FROM report_cursor WHERE request_id=1003') == '1|'
-
-    wait_for(prefix, 'second prefix not retained')
+    wait_for_prefix(fleet, second, 'second prefix not retained')
     assert holds() == previous_holds + ['1003|0']
     assert returning.poll() is None
     death = terminate_evaluator(fleet, returning, 'b', second.run_id)
@@ -96,8 +97,7 @@ def repeat_takeover(fleet: Fleet, returning, request, headroom):
         retire_evaluation(fleet, 'b', 1003, second.trigger_id, death)
         second_holds = check_added(before, second, 1003)
         assert not second_holds
-    again = lab.spawn([lab.paths['evaluator'], '--serve-postgres', str(install.eval_cfg_paths[1]),
-                              f'127.0.0.1:{install.eval_ports[1]}'], env=lab.evaluator_env)
+    again = restart_evaluator(fleet, 'b')
     for _ in range(3):
         run(roster)
     expected_holds = previous_holds + (['1003|0', '1003|1'] if second_holds else [])

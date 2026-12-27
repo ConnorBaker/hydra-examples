@@ -4,6 +4,7 @@ import subprocess
 from settlement import read_evidence
 
 from .fleet import Fleet
+from .provision import worker_config
 from .runtime import run
 
 
@@ -12,12 +13,8 @@ from .runtime import run
 def probe_fleet(fleet: Fleet, *args):
     install = fleet.install
     lab = fleet.lab
-    path = lab.work / 'bound-worker.json'
-    path.write_text(json.dumps(lab.nix_cfg('workerConfig', {
-        'receiptA': install.receipt_a, 'claimant': install.qa['rule']['placements'][0]['claimant'],
-        'cacheBucket': 'fixture', 'region': 'us-east-2', 'signingKeyPath': str(lab.work / 'no-signing'),
-        'serviceFile': lab.service_file, 'host': '127.0.0.1', 'port': 20070, 'directory': str(lab.work / 'never-started'),
-    })))
+    claimant = install.qa['rule']['placements'][0]['claimant']
+    path = worker_config(install, 'bound-worker.json', claimant, 'never-started', 20070)
     return run([*lab.lean('expansion_probe'), lab.psql, str(path), *args])
 
 
@@ -102,8 +99,7 @@ def expansion_baseline(fleet: Fleet, burst: dict, additions, evaluator):
     assert all(r[6] and r[5] == 0 for r in grants['builds'])
 
     def reject_eight(state):
-        arg = lab.work / 'migrate.json'
-        arg.write_text(json.dumps(dict(install.desired, saved=install.record, live=state)))
+        arg = lab.write_json('migrate.json', dict(install.desired, saved=install.record, live=state))
         result = subprocess.run([evaluator, 'installation', str(arg)], text=True, capture_output=True, timeout=20)
         assert result.returncode and ('Live fleet' in result.stderr or 'Desired configuration' in result.stderr), result.stderr
 

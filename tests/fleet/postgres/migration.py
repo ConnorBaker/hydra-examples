@@ -10,7 +10,7 @@ from .evaluation import require_fresh_evaluation
 from .expansion import expansion_baseline
 from .fleet import Fleet, Services
 from .provision import fleet_args, install_observer
-from .runtime import run, wait_for
+from .runtime import run, schedule_command, wait_for
 
 
 # Disposable --expand-group experiment. NEVER edit installed receipts or
@@ -83,9 +83,7 @@ def migrate(fleet: Fleet, services: Services, burst: dict, additions, evaluator)
                 yield from positions(value, target, path + (index,))
 
     def render(name, payload):
-        config = lab.work / 'expanded.json'
-        config.write_text(json.dumps(payload))
-        return json.loads(run([evaluator, name, str(config)]))
+        return lab.nix_cfg(name, payload, renderer=evaluator)
 
     a = render('setupAConfig', dict(authorityA=install.authorities[0], serviceFile=lab.service_file))
     b = render('setupBConfig', dict(authorityB=install.authorities[1], receiptA=install.receipt_a, serviceFile=lab.service_file))
@@ -153,8 +151,7 @@ def migrate(fleet: Fleet, services: Services, burst: dict, additions, evaluator)
     install.refuse('Live fleet', live=after)
     reject_eight(after)
     updated = dict(receipt_a=ra, receipt_b=rb, authorities=install.authorities)
-    arg = lab.work / 'with-nulls.json'
-    arg.write_text(json.dumps(install.desired | dict(boot=updated, live=after)))
+    arg = lab.write_json('with-nulls.json', install.desired | dict(boot=updated, live=after))
     nulls = subprocess.run([evaluator, 'installation', str(arg)], capture_output=True, text=True, timeout=20)
     assert (nulls.returncode != 0 and not nulls.stdout and
             'Desired configuration, histories or setup receipts disagree' in nulls.stderr), nulls.stderr[-250:]
@@ -170,9 +167,7 @@ def migrate(fleet: Fleet, services: Services, burst: dict, additions, evaluator)
     print('H9: new installation verified against live state; stale records rejected', flush=True)
     configs = render('fleetConfigs', fleet_args(install, fleet.highs_port, ra, rb))
     def save(name):
-        path = lab.work / ('expanded-' + name)
-        path.write_text(json.dumps(configs[name]))
-        return str(path)
+        return str(lab.write_json('expanded-' + name, configs[name]))
     if fresh_roster:
         no_cursor()
         for lane in 'ab':
@@ -258,12 +253,10 @@ def migrate(fleet: Fleet, services: Services, burst: dict, additions, evaluator)
             assert read_evidence(lab.read_rows) == expected
 
             # Allow one real pass, then stop during the long inter-pass delay.
-            config = lab.work / f'expanded-{lane}-slow.json'
-            config.write_text(json.dumps(configs[f'reconcile-{lane}.json'] | dict(interval=60000)))
+            config = lab.write_json(f'expanded-{lane}-slow.json', configs[f'reconcile-{lane}.json'] | dict(interval=60000))
             scope, prior, mark = cursor(lane)
             assert prior == 5
-            proc = lab.spawn([fleet.reconciler, '--poll-roster', str(config)], text=True,
-                                    stderr=subprocess.PIPE, stdout=subprocess.PIPE)
+            proc = lab.capture([fleet.reconciler, '--poll-roster', str(config)])
             try:
                 wait_for(lambda: proc.poll() is not None or cursor(lane)[1] > prior, 'one expanded poll', seconds=12)
             finally:
@@ -278,12 +271,11 @@ def migrate(fleet: Fleet, services: Services, burst: dict, additions, evaluator)
             print('H9 same child:', lane, original['request'], 'transferred, cursor 5 -> 6;',
                   'unchanged assignment, grant, journal and progress', flush=True)
         return
-    stale = subprocess.run([fleet.scheduler, 'schedule-managed-warm-shared-group',
-                            str(fleet.cfg_files['shared-schedule.json']), '--once'], text=True, capture_output=True, timeout=25)
+    stale = subprocess.run(schedule_command(fleet), text=True, capture_output=True, timeout=25)
     assert stale.returncode and not stale.stdout, stale.stderr[-140:]
     assert expected == read_evidence(lab.read_rows)
     print('H9: stale scheduler refused:', stale.stderr[-210:], flush=True)
-    schedule = [fleet.scheduler, 'schedule-managed-warm-shared-group', save('shared-schedule.json'), '--once']
+    schedule = schedule_command(fleet, save('shared-schedule.json'))
     live_pass = subprocess.run(schedule, text=True, capture_output=True, timeout=40)
     assert read_evidence(lab.read_rows) == expected
     print('H9: new scheduler', live_pass.returncode, live_pass.stderr[-360:], flush=True)
@@ -325,7 +317,7 @@ def migrate(fleet: Fleet, services: Services, burst: dict, additions, evaluator)
     services.gateway.terminate()
     services.gateway.wait(timeout=15)
     for lane, entry in zip('ab', (ra, rb), strict=True):
-        (lab.work / f'receipt-{lane}.json').write_text(json.dumps(entry))
+        lab.write_json(f'receipt-{lane}.json', entry)
         name = f'reconcile-{lane}.json'
         fleet.cfg_files[name] = Path(save(name))
     lab.spawn([lab.paths['gateway'], save('gateway.json'), str(fleet.gw_port)])

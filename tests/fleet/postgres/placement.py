@@ -1,4 +1,3 @@
-import os
 import socket
 import subprocess
 import sys
@@ -12,7 +11,7 @@ from .entry import before_reconciliation
 from .evaluation import require_fresh_evaluation
 from .fleet import Fleet, Services
 from .queue_snapshot import save_placements, submitted
-from .runtime import Lab, run, wait_for
+from .runtime import Lab, run, schedule_command, wait_for
 
 
 def scheduler_stop(fleet: Fleet, *, charged=False):
@@ -79,17 +78,48 @@ def schedule_burst(fleet: Fleet):
     for batch in range(4 if load else 1):
         start = time.monotonic()
         print(f"Starting placement pass {batch + 1}", flush=True)
-        result = run([fleet.scheduler, "schedule-managed-warm-shared-group", str(fleet.cfg_files["shared-schedule.json"]), "--once"])
+        result = run(schedule_command(fleet))
         print(f'Placement pass {batch + 1}: {time.monotonic() - start:.1f}s', result, flush=True)
         if load:
             queue_samples.append(submitted(lab))
     return burst, queue_samples
 
 
+def settle_burst(fleet: Fleet, lane, where, message):
+    lab = fleet.lab
+    (lab.work / f'{lane}.nix.done').write_text('done\n')
+
+    def settled():
+        run([fleet.reconciler, str(lab.work / f'receipt-{lane}.json'), f'burst-{lane}'])
+        sql = f'SELECT count(*) FROM hydra_resource_reserved.slot_grants WHERE {where};'
+        return lab.service_rows('ledger_' + lane, sql) == '0'
+
+    wait_for(settled, message, seconds=20)
+
+
+def wait_for_grant(fleet: Fleet, message, *, exclude=None):
+    # For the takeover the retry already owns a grant. Never count it as rescue.
+    condition = '' if exclude is None else f' AND g.request_id <> {exclude}'
+    sql = ("SELECT g.claimant::text || '|' || g.request_id::text || '|' || g.generation::text || '|' || g.assignment::text "
+           "FROM hydra_resource_reserved.recoverable_grants g "
+           "JOIN hydra_resource_reserved.slot_grants s USING (request_id, generation, operation) "
+           f"WHERE s.held{condition};")
+
+    def schedule():
+        result = subprocess.run(schedule_command(fleet), text=True, capture_output=True)
+        if exclude is not None:
+            assert 'unconfirmed grouped evaluator grant' not in result.stderr, result.stderr
+        if result.returncode:
+            raise RuntimeError(f'schedule-managed-warm-shared-group failed ({result.returncode}):'
+                               f'\nstdout={result.stdout}\nstderr={result.stderr}')
+        return fleet.lab.service_rows('managed', sql)
+
+    return wait_for(schedule, message, seconds=20)
+
+
 def held(lab: Lab):
-    return run([lab.psql, "service=managed", "-tAc",
-                "SELECT request_id, generation, operation FROM hydra_resource_reserved.slot_grants WHERE held ORDER BY 1,2,3"],
-               env=os.environ | {"PGSERVICEFILE": lab.service_file}).strip().splitlines()
+    return lab.service_rows('managed', 'SELECT request_id, generation, operation '
+                            'FROM hydra_resource_reserved.slot_grants WHERE held ORDER BY 1,2,3').splitlines()
 
 
 def verify_cold_placements(fleet: Fleet, queue_samples):

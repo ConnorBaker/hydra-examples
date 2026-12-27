@@ -7,9 +7,10 @@ from late_report import exact_late_seal
 from runner import SELECTION, DemoRun
 from settlement import exact_evaluations, read_evidence
 
+from .evaluation import roster_command, wait_for_delivery, wait_for_prefix
 from .evaluator_retirement import retire_evaluation
 from .fleet import Fleet, Services
-from .runtime import run, wait_for
+from .runtime import run, schedule_command, wait_for
 from .transfer_audit import check_transfer_audit
 
 # Included only by the disposable PostgreSQL check. Real packaged services
@@ -19,11 +20,7 @@ def late_evaluator(fleet: Fleet, services: Services, request):
     lab = fleet.lab
     import signal
 
-    def ledger(sql):
-        return lab.read_rows('ledger_b', 'SET search_path=hydra_resource_reserved; ' + sql).strip()
-
-    def visit():
-        return run([fleet.reconciler, '--visit-roster', str(fleet.cfg_files['reconcile-b.json'])]).strip()
+    roster = roster_command(fleet, 'b')
 
     # Both versions emit the exact same unrelated prefix. Keep only the
     # original behind its own barrier until the new selection is delivered.
@@ -37,21 +34,13 @@ def late_evaluator(fleet: Fleet, services: Services, request):
     loss = DemoRun(request, 'b', 'late-return', force=True)
     assert loss.run_id == 1001
 
-    def started():
-        visit()
-        return ledger('SELECT frontier,total FROM report_cursor WHERE request_id=1001') == '1|'
-
-    wait_for(started, 'original B prefix did not commit')
+    wait_for_prefix(fleet, loss, 'original B prefix did not commit')
     marker.unlink()
     initial = read_evidence(lab.read_rows)
     assert initial['children'] == [] and initial['lanes']['a']['attempts'] == []
     for _ in range(2):
-        visit()
+        run(roster)
         assert read_evidence(lab.read_rows) == initial, 'working original was superseded'
-
-    def transferred():
-        visit()
-        return ledger('SELECT count(*) FROM successor_delivery') == '1'
 
     def visible(stage):
         state = loss.read()
@@ -69,7 +58,7 @@ def late_evaluator(fleet: Fleet, services: Services, request):
         pid, status = os.waitpid(services.eval_b.pid, os.WUNTRACED)
         assert pid == services.eval_b.pid and os.WIFSTOPPED(status)
         start = time.monotonic()
-        wait_for(transferred, 'no delivery with original process stopped', seconds=50)
+        wait_for_delivery(fleet, 'b', 'no delivery with original process stopped', seconds=50)
         retained = read_evidence(lab.read_rows)
         selected, charges = exact_evaluations(retained, {1001: ('b', loss.trigger_id)}, 1001,
                                                prefixes='ab', prefix='prefix')
@@ -122,7 +111,7 @@ def late_evaluator(fleet: Fleet, services: Services, request):
     loss.replay()
     visible('conflicting seal')
     for _ in range(2):
-        visit()
+        run(roster)
         assert read_evidence(lab.read_rows) == late, 'revisit changed selection or accounting after late seal'
     # Same standalone successor config used for the two DDL commands.
     # Check real commands: repairing delivery is not releasing capacity.
@@ -136,7 +125,7 @@ def late_evaluator(fleet: Fleet, services: Services, request):
 
     # Does the actual scheduler use the accepted child or re-read the late
     # attempt for assignment 0? Compare both the grant and the public read.
-    schedule = [fleet.scheduler, 'schedule-managed-warm-shared-group', str(fleet.cfg_files['shared-schedule.json']), '--once']
+    schedule = schedule_command(fleet)
     run(schedule)
     current = read_evidence(lab.read_rows)
     assert current['children'] == late['children'] and current['lanes'] == late['lanes']

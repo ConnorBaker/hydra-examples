@@ -5,9 +5,9 @@ import time
 from runner import SELECTION, DemoRun
 from settlement import exact_evaluations, read_evidence
 
-from .evaluation import require_fresh_evaluation
+from .evaluation import require_fresh_evaluation, restart_evaluator
 from .fleet import Fleet, Services, gateway_request
-from .runtime import free_port, run, wait_for
+from .runtime import free_port, run, schedule_command, wait_for
 
 
 # H2: read the original run, never .latest, over the real HTTP boundary
@@ -120,8 +120,7 @@ def historical_reads(fleet: Fleet, services: Services, gateway, transfer):
             listener.wait(timeout=10)
         check('')
         for i, port in enumerate(install.eval_ports):
-            listener = lab.spawn([lab.paths['evaluator'], '--serve-postgres', str(install.eval_cfg_paths[i]), f'127.0.0.1:{port}'],
-                                        env=lab.evaluator_env)
+            listener = restart_evaluator(fleet, 'ab'[i])
 
             def listening():
                 assert listener.poll() is None
@@ -205,7 +204,7 @@ def historical_reads(fleet: Fleet, services: Services, gateway, transfer):
             for r in accepted:
                 sample(r, 'quiescent', True)
                 sample(on_peer(r), 'quiescent', True)
-        schedule = [fleet.scheduler, 'schedule-managed-warm-shared-group', str(fleet.cfg_files['shared-schedule.json']), '--once']
+        schedule = schedule_command(fleet)
         compare(pool, [accepted[::2], accepted[1::2]], 42,
                 lambda: [run(schedule) for _ in range(3)], 'placements', True)
     settled = read_evidence(lab.read_rows)

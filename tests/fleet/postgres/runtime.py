@@ -54,6 +54,12 @@ def run(cmd, *, env=None):
     return res.stdout
 
 
+def schedule_command(fleet, config=None):
+    if config is None:
+        config = fleet.cfg_files['shared-schedule.json']
+    return [fleet.scheduler, 'schedule-managed-warm-shared-group', str(config), '--once']
+
+
 def wait_for(pred, msg, seconds=30):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -114,10 +120,20 @@ class Lab:
     def lean(self, source):
         return [self.paths['lean'], '--run', self.paths[source]]
 
-    def nix_cfg(self, fn_name, args):
-        arg_file = self.work / f'args-{fn_name}.json'
-        arg_file.write_text(json.dumps(args))
-        return json.loads(run([self.paths['render'], fn_name, str(arg_file)]))
+    def write_json(self, name, data):
+        path = self.work / name
+        path.write_text(json.dumps(data))
+        return path
+
+    def nix_cfg(self, fn_name, args, *, renderer=None):
+        command = self.paths['render'] if renderer is None else renderer
+        name = f'args-{fn_name}.json' if renderer is None else 'expanded.json'
+        arg_file = self.write_json(name, args)
+        return json.loads(run([command, fn_name, str(arg_file)]))
+
+    @property
+    def pg_env(self):
+        return os.environ | {'PGSERVICEFILE': self.service_file}
 
     def observe(self, *args, ok=True, services=None):
         proc = subprocess.run([self.paths['bash'], self.paths['observe'], *args],
@@ -126,8 +142,42 @@ class Lab:
         assert (proc.returncode == 0) == ok, proc.stderr
         return json.loads(proc.stdout) if proc.stdout else None
 
+    def service_rows(self, db, sql):
+        # These checks exercise the configured service route, not the local socket.
+        return run([self.psql, 'service=' + db, '-tAc', sql], env=self.pg_env).strip()
+
+    def sql_command(self, db, sql):
+        return [self.psql, '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-d', db, '-c', sql]
+
     def read_rows(self, db, sql):
-        return run([self.psql, '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-d', db, '-c', sql])
+        return run(self.sql_command(db, sql))
+
+    def capture(self, cmd, **kwargs):
+        return self.spawn(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kwargs)
+
+    def blocked(self, proc, db, sql, *, seconds=15, message='missing lock wait'):
+        def check():
+            if proc.poll() is not None:
+                raise AssertionError(('operation ended before lock observation', proc.returncode, proc.communicate()))
+            return self.read_rows(db, sql).strip()
+
+        backend = wait_for(check, message, seconds=seconds)
+        assert backend.isdecimal()
+        return int(backend)
+
+    def barrier(self, db, relation, lock, tag, *, seconds, observe_db=None):
+        proc = self.capture(self.sql_command(db, f"BEGIN; SET application_name='{tag}'; "
+                            f"LOCK TABLE {relation} IN {lock} MODE; SELECT pg_sleep(60); ROLLBACK"))
+        query = f"SELECT pid FROM pg_stat_activity WHERE application_name='{tag}' AND wait_event='PgSleep'"
+        pid = self.blocked(proc, observe_db or db, query, seconds=seconds, message=f'missing {tag}')
+        return pid, proc
+
+    def release_lock(self, db, pair):
+        pid, proc = pair
+        cancelled = self.read_rows(db, f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity "
+                                   f"WHERE pid={pid} AND wait_event='PgSleep'")
+        assert cancelled.strip() == 't'
+        assert proc.wait(timeout=5) != 0
 
     def interrupt(self, signum, _frame):
         # The outer timeout allows five seconds, less than a reader barrier.

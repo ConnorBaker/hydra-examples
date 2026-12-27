@@ -5,9 +5,53 @@ import subprocess
 from settlement import read_evidence
 
 from .fleet import Fleet
-from .runtime import wait_for
+from .runtime import run, wait_for
 
 FOREIGN_JOURNAL = 'hydra-journal-v1:' + 'f' * 64
+
+
+def restart_evaluator(fleet: Fleet, lane):
+    lab, install = fleet.lab, fleet.install
+    i = 'ab'.index(lane)
+    return lab.spawn([lab.paths['evaluator'], '--serve-postgres', str(install.eval_cfg_paths[i]),
+                      f'127.0.0.1:{install.eval_ports[i]}'], env=lab.evaluator_env)
+
+
+def roster_command(fleet: Fleet, lane):
+    return [fleet.reconciler, '--visit-roster', str(fleet.cfg_files[f'reconcile-{lane}.json'])]
+
+
+def wait_for_roster_row(fleet: Fleet, lane, sql, expected, message, *, seconds=30):
+    roster = roster_command(fleet, lane)
+
+    def committed():
+        run(roster)
+        return fleet.lab.read_rows('ledger_' + lane, sql).strip() == expected
+
+    wait_for(committed, message, seconds=seconds)
+
+
+def wait_for_prefix(fleet: Fleet, job, message):
+    # Exactly the unrelated prefix, still unsealed, on this invocation.
+    sql = f'SELECT frontier,total FROM hydra_resource_reserved.report_cursor WHERE request_id={job.run_id}'
+    wait_for_roster_row(fleet, job.lane, sql, '1|', message)
+
+
+def wait_for_delivery(fleet: Fleet, lane, message, *, seconds=30):
+    sql = 'SELECT count(*) FROM hydra_resource_reserved.successor_delivery'
+    wait_for_roster_row(fleet, lane, sql, '1', message, seconds=seconds)
+
+
+def change_polling(fleet: Fleet, *, output=None, **changes):
+    # Change only this poller's policy, not the installed registration.
+    path = fleet.cfg_files['reconcile-b.json']
+    cfg = json.loads(path.read_text())
+    policy = cfg['managedSuccessorPolicy']
+    assert policy == dict(repair=True, autoSelect=True, autoSettle=False)
+    policy.update(changes)
+    target = path if output is None else fleet.lab.work / output
+    target.write_text(json.dumps(cfg))
+    return target
 
 
 def refused_original(run_id):
@@ -32,8 +76,7 @@ def reject_foreign_successor(fleet: Fleet, before):
     for lane in 'ab':
         changed = json.loads(fleet.cfg_files[f'reconcile-{lane}.json'].read_text())
         changed['managedSuccessor']['authority'] = FOREIGN_JOURNAL
-        path = lab.work / f'changed-{lane}.json'
-        path.write_text(json.dumps(changed))
+        path = lab.write_json(f'changed-{lane}.json', changed)
         reply = subprocess.run([fleet.reconciler, '--visit-roster', str(path)], text=True, capture_output=True, timeout=12)
         assert reply.returncode == 1 and not reply.stdout and 'missing or malformed cursor' in reply.stderr, reply
         assert cursors() == prior and read_evidence(lab.read_rows) == before
@@ -45,7 +88,7 @@ def require_fresh_evaluation(fleet: Fleet, following, *, held_transfer=None, on_
     install = fleet.install
     lab = fleet.lab
     lane, rid = following.lane, following.run_id
-    roster = [fleet.reconciler, '--visit-roster', str(fleet.cfg_files[f'reconcile-{lane}.json'])]
+    roster = roster_command(fleet, lane)
     gap = False
 
     def settled():

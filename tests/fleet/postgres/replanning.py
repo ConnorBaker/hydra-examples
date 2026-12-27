@@ -1,34 +1,30 @@
 import json
 import os
 import subprocess
-import sys
 
 from runner import DemoRun
-from settlement import _BUILDS
 
-from .entry import inspect_assignment
+from .entry import build_rows, inspect_assignment, validate_replan
 from .fleet import Fleet
-from .placement import held
-from .runtime import free_port, run, wait_for
+from .placement import held, settle_burst, wait_for_grant
+from .provision import worker_config
+from .runtime import free_port, run
 
 
 def unused_fallback(fleet: Fleet, burst: dict, before):
     lab = fleet.lab
     # 5. Spot no-show -> retire unused & replan onto On-Demand at assignment 1!
     def assignment(lane):
-        record = json.loads(inspect_assignment(fleet, lab.paths["inspect"], lab.paths["replan"], lane, burst[lane].trigger_id))
+        record = json.loads(inspect_assignment(fleet, lane, burst[lane].trigger_id))
         assert record['invocation'] == str(burst[lane].run_id) and record['state'] == 'pending'
         return record
 
     def preflight(snapshot, fallback, denial=None):
         grant = next(g for g in snapshot['assignments'] if g['held'])
-        command = [sys.executable, lab.paths["replan"], 'inspect', 'unused', snapshot['jobset'], snapshot['trigger'],
-                   grant['claimant'], grant['operation'], "", fallback]
-        result = subprocess.run(command, input=json.dumps(snapshot), capture_output=True, text=True, timeout=10)
-        if denial:
-            assert result.returncode and denial in result.stderr and not result.stdout, result
-        else:
-            assert not result.returncode and int(result.stdout) == grant['assignment'] + 1, result
+        result = validate_replan(lab, json.dumps(snapshot), 'inspect', 'unused', snapshot['jobset'],
+                                 snapshot['trigger'], grant['claimant'], grant['operation'], '', fallback, refusal=denial)
+        if not denial:
+            assert int(result) == grant['assignment'] + 1, result
 
     fresh = {lane: assignment(lane) for lane in burst}
     by_slot = {r['assignments'][0]['claimant']: lane for lane, r in fresh.items()}
@@ -65,19 +61,23 @@ def unused_fallback(fleet: Fleet, burst: dict, before):
     return spot_cfg, spot_tid
 
 
+def missing_receipt(lab, profile, trigger):
+    result = subprocess.run([lab.paths['issuer'], '--recover-published-from-cache', str(profile), trigger],
+                            text=True, capture_output=True)
+    assert result.returncode and 'missing successful grouped realization receipt' in result.stderr, result.stderr
+    return result.stderr
+
+
 def worker_controls(fleet: Fleet):
     lab, install = fleet.lab, fleet.install
     # 6. Validate config.nix's workerConfig (S3 custody + staging cache) & recoveryConfig!
     bad_exec = lab.work / "bad-worker-exec"
     bad_exec.mkdir(exist_ok=True)
-    bad_worker_cfg = lab.work / "worker-bad-pub.json"
-    bad_worker_cfg.write_text(json.dumps(lab.nix_cfg("workerConfig", {
-        "receiptA": install.receipt_a, "claimant": "19", "cacheBucket": "hydra-fleet-cache", "region": "us-east-2",
-        "signingKeyPath": str(lab.work / "missing-signing-key"), "serviceFile": lab.service_file,
-        "host": "127.0.0.1", "port": free_port(), "directory": str(bad_exec),
-        "advertisedDerivationCaches": {"builder": "http://staging-cache.hydra-fleet.svc.cluster.local:8081"},
-        "compression": "none",
-    })))
+    bad_worker_cfg = worker_config(
+        install, 'worker-bad-pub.json', '19', bad_exec.name, free_port(), cacheBucket='hydra-fleet-cache',
+        signingKeyPath=str(lab.work / 'missing-signing-key'), compression='none',
+        advertisedDerivationCaches={'builder': 'http://staging-cache.hydra-fleet.svc.cluster.local:8081'},
+    )
     bad_worker = subprocess.run(
         [lab.paths['worker_pod'], str(bad_worker_cfg)],
         env=os.environ | {"HYDRA_WORKER_INSTANCE": "pod-uid-fail-closed-check"},
@@ -87,14 +87,12 @@ def worker_controls(fleet: Fleet):
 
     rec_dir = lab.work / "recovery-dir"
     rec_dir.mkdir(exist_ok=True)
-    rec_profile = lab.work / "recovery-profile.json"
-    rec_profile.write_text(json.dumps(lab.nix_cfg("recoveryConfig", {
+    rec_profile = lab.write_json("recovery-profile.json", lab.nix_cfg("recoveryConfig", {
         "receipt": install.receipt_a, "cacheBucket": "hydra-fleet-cache", "region": "us-east-2",
         "trustedPublicKey": "hydra-test-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         "directory": str(rec_dir.resolve()),
-    })))
-    rec_check = subprocess.run([lab.paths['issuer'], "--recover-published-from-cache", str(rec_profile), "burst-a"], text=True, capture_output=True)
-    assert rec_check.returncode != 0 and "missing successful grouped realization receipt" in rec_check.stderr, rec_check.stderr
+    }))
+    missing_receipt(lab, rec_profile, 'burst-a')
     return rec_profile
 
 
@@ -109,12 +107,11 @@ def claimed_fallback(fleet: Fleet, spot_cfg, spot_tid):
         "FROM hydra_resource_reserved.recoverable_grants g "
         "JOIN hydra_resource_reserved.slot_grants s USING (request_id, generation, operation) "
         "WHERE g.claimant = 19 AND g.assignment = 1 AND s.held;",
-    ], env=os.environ | {"PGSERVICEFILE": lab.service_file})
+    ], env=lab.pg_env)
     # Synthetic claim on a disposable fixture, not a worker expected to
     # finish normally. The CLI's `claimed` reply is *not* a status read.
     def claimed_grant():
-        rows = [json.loads(line) for line in lab.read_rows('managed', _BUILDS).splitlines()]
-        [held] = [r for r in rows if r[6]]
+        [held] = [r for r in build_rows(lab) if r[6]]
         assert held[2] == 'pending' and held[4:8] == [81, 1, True, 19]
         assert held[9:12] == [b'pod-uid-lost-19'.hex(), None, None]
         return held
@@ -133,15 +130,7 @@ def claimed_fallback(fleet: Fleet, spot_cfg, spot_tid):
 def retry_after_loss(fleet: Fleet, burst: dict):
     lab = fleet.lab
     sched_b = fleet.cfg_files['lane-b-schedule.json']
-    (lab.work / "b.nix.done").write_text("done\n")
-    wait_for(
-        lambda: (
-            run([fleet.reconciler, str((lab.work / 'receipt-b.json')), "burst-b"]),
-            run([lab.psql, "service=ledger_b", "-tAc", "SELECT count(*) FROM hydra_resource_reserved.slot_grants WHERE held;"], env=os.environ | {"PGSERVICEFILE": lab.service_file}).strip() == "0",
-        )[1],
-        "burst-b did not settle before burst-c",
-        seconds=20,
-    )
+    settle_burst(fleet, 'b', 'held', 'burst-b did not settle before burst-c')
     retry = DemoRun(fleet.gateway, 'b', 'burst-c', force=True)
     assert retry.run_id == 1002
     fleet.wait_transferred(retry.lane, retry.trigger_id)
@@ -149,20 +138,7 @@ def retry_after_loss(fleet: Fleet, burst: dict):
     burst["b"].replay()
     assert burst["b"].read()["id"] == 1001
 
-    def schedule_c():
-        run([fleet.scheduler, "schedule-managed-warm-shared-group", str(fleet.cfg_files["shared-schedule.json"]), "--once"])
-        return run(
-            [
-                lab.psql, "service=managed", "-tAc",
-                "SELECT g.claimant::text || '|' || g.request_id::text || '|' || g.generation::text || '|' || g.assignment::text "
-                "FROM hydra_resource_reserved.recoverable_grants g "
-                "JOIN hydra_resource_reserved.slot_grants s USING (request_id, generation, operation) "
-                "WHERE s.held;",
-            ],
-            env=os.environ | {"PGSERVICEFILE": lab.service_file},
-        ).strip()
-
-    held_r = wait_for(schedule_c, "shared scheduler did not admit burst-c", seconds=20)
+    held_r = wait_for_grant(fleet, 'shared scheduler did not admit burst-c')
     claimant_r, req_id_r, gen_r, assign_r = held_r.split("|")
     fallback_r = "20" if claimant_r == "19" else "19"
     expected_op_r = "82" if fallback_r == "20" else "81"
@@ -171,7 +147,7 @@ def retry_after_loss(fleet: Fleet, burst: dict):
         f"INSERT INTO hydra_resource_reserved.launches (request_id, generation, assignment, state, boundary, occurrence, instance) "
         f"VALUES ({req_id_r}, {gen_r}, {assign_r}, 'claimed', convert_to('fleet-boundary', 'UTF8'), "
         f"convert_to('occ-lost-r', 'UTF8'), convert_to('pod-uid-lost-r', 'UTF8'));",
-    ], env=os.environ | {"PGSERVICEFILE": lab.service_file})
+    ], env=lab.pg_env)
     lost_replanned = json.loads(
         run([fleet.scheduler, "replan-lost-managed-warm-group", str(sched_b), "burst-c", claimant_r, "pod-uid-lost-r", fallback_r])
     )
