@@ -220,46 +220,14 @@ let
   # (or the test modules) in one of the services under test.
   driver = pkgs.linkFarm "hydra-postgres-driver" (
     {
-      postgres = pkgs.linkFarm "hydra-postgres-scenarios" (
-        builtins.listToAttrs (
-          map
-            (name: {
-              name = "${name}.py";
-              value = ./. + "/${name}.py";
-            })
-            [
-              "__init__"
-              "__main__"
-              "activation"
-              "checkpoint"
-              "driver"
-              "entry"
-              "evaluation"
-              "evaluator_retirement"
-              "exhaustion"
-              "expansion"
-              "fallback"
-              "fleet"
-              "historical"
-              "installation_checks"
-              "late_evaluator"
-              "migration"
-              "outage"
-              "parallel_journal"
-              "placement"
-              "provision"
-              "queue_snapshot"
-              "replanning"
-              "reverse"
-              "runtime"
-              "settlement_controls"
-              "shared_evaluation"
-              "synthetic_worker"
-              "takeover"
-              "transfer_audit"
-            ]
-        )
-      );
+      # Keep test controls and the separately wrapped kubectl substitute out
+      # of the import path. Only the scenario package belongs on PYTHONPATH.
+      postgres = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.fileFilter (
+          file: file.hasExt "py" && file.name != "fake_kubectl.py" && !(lib.hasPrefix "test_" file.name)
+        ) ./.;
+      };
     }
     # Include each optional probe only in its own driver.
     // lib.optionalAttrs budgetExperiment { "budget.py" = ../../probes/budget.py; }
