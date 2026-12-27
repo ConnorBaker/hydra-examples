@@ -56,8 +56,9 @@ def examples(text, targets):
     if '```' in prose:
         raise ValueError('malformed or unclosed fence')
     for snippet in re.findall(r'`([^`\n]+)`', prose):
-        if snippet.startswith(('nix build ', 'nix run ', 'fleet ', 'history_tool ', 'deploy-eks-fleet ', 'accept ', 'python3 ')):
-            check_commands(snippet, targets)
+        if snippet.startswith(('nix build ', 'nix run ', 'fleet ', 'history_tool ', 'deploy-eks-fleet ', 'accept ', 'python3 ',
+                               'register-initial ', 'admission ')):
+            check_commands(snippet, targets, inline=True)
     return prose
 
 
@@ -174,6 +175,13 @@ def controls(pages, targets):
         ('docs/testing.md', '58 / 76', '58 / 58', 'wrong memory'),
         ('docs/testing.md', '`fleet-contracts`,', '`removed-check`,', 'unknown build'),
         ('README.md', 'one warm by default', 'nine warm by default', 'warm_workers'),
+        ('docs/ec2.md', 'managed-ec2 ]; then fleet track', 'nixos-ha ]; then fleet track', 'invalid deploy-ec2'),
+        ('docs/ec2.md', '"$state" "$@";', '"$state" verify;', 'fleet wrapper'),
+        ('docs/ec2.md', 'admissions >"$proofs"', 'admissions >"$proofs" --absent', 'invalid deploy-ec2'),
+        ('docs/ec2.md', ' --invocation ID`', '`', 'invalid deploy-ec2'),
+        ('docs/ec2.md', '| `resume-prepare` |', '| `verify` |', 'EC2 retry table'),
+        ('docs/testing.md', '`grouped-patroni` | 28', 'grouped-patroni | 20', 'guest memory'),
+        ('docs/testing.md', '| Selection | GiB | Failure', '| Selection | memory | Failure', 'guest memory'),
         ('docs/ec2.md', 'fleet checkpoint\n', 'fleet checkpoint && fleet absent\n', 'invalid deploy-ec2 arguments'),
         ('docs/ec2.md', 'fleet checkpoint\n', 'fleet checkpoint || fleet absent\n', 'invalid deploy-ec2 arguments'),
         (eks, '| `replan-lost`', '| `replan-absent`', 'EKS recovery table'),

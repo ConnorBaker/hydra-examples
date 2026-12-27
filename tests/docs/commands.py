@@ -97,7 +97,7 @@ def acceptance(args, targets):
         raise ValueError(f'invalid acceptance selection: {args}')
 
 
-def check_commands(code, targets):
+def check_commands(code, targets, *, inline=False):
     for line in code.replace('\\\n', ' ').splitlines():
         if line.lstrip().startswith('#'):
             continue
@@ -109,10 +109,26 @@ def check_commands(code, targets):
             if app not in targets['apps']:
                 raise ValueError(f'unknown app: {app}')
             invocation(app, shlex.split(arguments, comments=True))
-        for cmd, tail in re.findall(r'(?:^|[;(&|]|\bthen)\s*(fleet|accept|history_tool|deploy-eks-fleet)\s+([^;&|)]+)', line):
-            args = shlex.split(tail.split('>', 1)[0], comments=True)
+        for cmd, tail in re.findall(r'(?:^|[;(&|]|\bthen)\s*(fleet|accept|history_tool|deploy-eks-fleet|register-initial|admission)\s+([^;&|)]+)', line):
+            args = shlex.split(tail, comments=True)
             if cmd == 'fleet':
-                ec2('managed-ec2', 'fleet', 'file', 'state', *args)
+                # Only strip the actual redirection; trailing flags are still arguments.
+                if args[:2] == ['admissions', '>$proofs']:
+                    del args[1]
+                guard = re.match(r'if \[ "\$profile" = ([\w-]+) \]; then fleet ', line.strip())
+                profiles = ('managed-ec2', 'nixos-ha')
+                if guard:
+                    profiles = (guard[1],)
+                elif inline and args and args[0] in EC2['CAPACITY']:
+                    profiles = ('managed-ec2',)
+                for profile in profiles:
+                    ec2(profile, 'fleet', 'file', 'state', *args)
+            elif cmd in ('register-initial', 'admission'):
+                if '--invocation' in args:
+                    i = args.index('--invocation') + 1
+                    if args[i:i + 1] == ['ID']:
+                        args[i] = 'a' * 32
+                ec2('nixos-ha', 'static', 'file', 'state', cmd, *args)
             elif cmd == 'accept':
                 acceptance(args, targets)
             elif cmd == 'deploy-eks-fleet':
@@ -134,23 +150,33 @@ def check_interfaces(pages, targets):
               for item in re.findall(r'`([^`]+)`', cell)}
     if not labels or not labels <= builds(targets):
         raise ValueError(f'unknown build in testing guide: {labels - builds(targets)}')
-    # Several guests can share a limit, or have individual limits in order.
-    tables = guide.split('| Selection | GiB |')[1:]
-    if not tables:
-        raise ValueError('missing guest memory table')
-    for table in tables:
-        for cell, detail in re.findall(r'^\| (`[^|]+) \| ([^|]+) \|', table.split('\n\n')[0], re.M):
-            items = re.findall(r'`([^`]+)`', cell)
+    # Every published guest plus the two private roster drills has a row.
+    seen = set()
+    for table in guide.split('| Selection | GiB |')[1:]:
+        for row in table.split('\n\n')[0].splitlines()[2:]:
+            fields = row.split('|')
+            if len(fields) < 5 or not re.fullmatch(r'`[^`]+`(?:[, /]+`[^`]+`)*', fields[1].strip()):
+                raise ValueError(f'invalid guest memory row: {row}')
+            items = [i.removeprefix('accept guests ') for i in re.findall(r'`([^`]+)`', fields[1])]
+            detail = fields[2].strip()
             if not re.fullmatch(r'\d+(?: / \d+)*', detail):
-                raise ValueError(f'wrong memory: {cell}')
+                raise ValueError(f'wrong memory: {row}')
             limits = [int(value) for value in detail.split(' / ')]
             if len(limits) == 1:
                 limits *= len(items)
-            if limits != [GUESTS.get(item.removeprefix('accept guests ')) for item in items]:
-                raise ValueError(f'unknown guest or wrong memory: {cell}')
-    table = pages['docs/ec2.md'].partition('| Boundary | Safe next action |\n')[2].split('\n\n')[0]
-    actions = set(re.findall(r'`([^`]+)`', ' '.join(re.findall(r'^\| ([^|]+) \|', table, re.M))))
-    if not actions or not actions <= set(EC2['FLEET']):
+            if limits != [GUESTS.get(name) for name in items] or seen.intersection(items):
+                raise ValueError(f'unknown guest or wrong memory: {row}')
+            seen.update(items)
+    if seen != set(INVENTORY_GUESTS) | {'ha-roster', 'eks-roster'}:
+        raise ValueError('incomplete guest memory tables')
+    ec2_guide = pages['docs/ec2.md']
+    if 'fleet() { nix run .#deploy-ec2 -- "$profile" fleet "$file" "$state" "$@"; }' not in ec2_guide:
+        raise ValueError('invalid fleet wrapper')
+    table = ec2_guide.partition('| Boundary | Safe next action |\n')[2].split('\n\n')[0]
+    expected = {'credentials', 'install', 'bootstrap', 'grants', 'prepare', 'resume-prepare',
+                'configure', 'finalize', 'first-start', 'activate'}
+    actions = [a for row in table.splitlines()[1:] for a in re.findall(r'`([^`]+)`', row.split('|')[1])]
+    if sorted(actions) != sorted(expected) or not expected <= set(EC2['FLEET']):
         raise ValueError('missing or invalid EC2 retry table')
     table = pages['examples/eks-fleet/README.md'].partition('| Latest winning assignment, pending request | Action |\n')[2].split('\n\n')[0]
     replans = set(re.findall(r'^\| [^|]+ \| `([^`]+)`', table, re.M))
