@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 from functools import partial
 from pathlib import Path
 
@@ -39,13 +38,6 @@ def fixture(name, pin, known):
     return target
 
 
-def cli_contract(directory, programs):
-    with tempfile.TemporaryDirectory() as tmp, (directory / 'cli.log').open('w') as stream:
-        subprocess.run(['bash', HERE.parent / 'contracts/cli.sh', programs['deploy-ec2'], programs['deploy-eks-fleet']],
-                       cwd=tmp, stdout=stream, stderr=subprocess.STDOUT, check=True)
-    return {'status': 'executed'}
-
-
 def run(args):
     head = revision()
     compare.check_plan()
@@ -54,33 +46,34 @@ def run(args):
     root = args.state / head
     group = args.phase
     identity = {'examples': head, 'hydra': pin, 'phase': group}
-    destination = root / group
     step(root / 'inventory', dict(identity, phase='inventory'), partial(matrix.capture, pin=pin))
     current = json.loads((root / 'inventory/current.json').read_text())
     inventory = matrix.inventory(current, matrix.read_scenarios(), pin)
     if group == 'inventory':
         return
     if group in ('cli', 'plans'):
-        programs = {}
         names = sorted(matrix.APPS - {'test-terraform'}) if group == 'cli' else ['test-terraform']
         for name in names:
             capacity()
             program, target = matrix.app_target(name, current['apps'][matrix.HOST][name])
-            programs[name] = program
             job = dict(identity, name=name, program=program, target=target)
             if group == 'plans':
                 job.update(mirror=str(args.mirror), providers=matrix.providers(args.mirror))
-            step(destination / name, job, partial(matrix.application, job=job))
-        if group == 'cli':
-            step(destination / 'dispatch', dict(identity, programs=programs), partial(cli_contract, programs=programs))
-        return
+            step(root / group / name, job, partial(matrix.application, job=job))
+        if group == 'plans':
+            return
+        # Dispatch is already exercised by the flake with these exact programs.
+        # Use its ordinary build receipt; never reissue an interrupted check.
+        group, names = 'builds', ['fleet-contracts']
+    else:
+        names = select(workloads(inventory)[group], args.names)
 
-    for name in select(workloads(inventory)[group], args.names):
+    for name in names:
         if group == 'probes' or name in PRIVATE_GUESTS:
             inventory[name] = fixture(name, pin, inventory.values())
         gib = GUESTS.get(name, 0)
-        job = dict(identity, name=name, target=inventory[name])
-        step(destination / name, job, partial(build, target=inventory[name], gib=gib, log=True), gib)
+        job = dict(identity, phase=group, name=name, target=inventory[name])
+        step(root / group / name, job, partial(build, target=inventory[name], gib=gib, log=True), gib)
 
 
 def parse(argv=None):

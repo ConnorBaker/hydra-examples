@@ -134,9 +134,6 @@ def validate(identity, result, files):
         if expected == files.keys() and files['current.json'] != files['repeat.json']:
             raise ValueError('non-deterministic inventory; compare current.json and repeat.json')
         valid = status == 'compared'
-    elif phase == 'cli' and 'programs' in identity:
-        expected = {'cli.log'}
-        valid = status == 'executed'
     elif phase in BUILD_FILES:
         expected = {'build.log'} | BUILD_FILES[phase]
         if status == 'newly registered':

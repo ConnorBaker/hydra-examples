@@ -63,12 +63,14 @@ class Receipts(unittest.TestCase):
         with self.assertRaises(local.Deferred):
             local.step(self.job, self.identity, action)
         self.assertFalse(self.job.exists())
-        identity = dict(self.identity, phase='cli', programs={})
+        app = target('deploy-ec2')
+        identity = dict(self.identity, phase='cli', target=app)
 
-        def dispatch(directory):
-            (directory / 'cli.log').touch()
-            return {'status': 'executed'}
-        local.step(self.job, identity, dispatch)
+        def usage(directory):
+            (directory / 'usage').write_text('Usage: command')
+            (directory / 'build.log').touch()
+            return {'status': 'already registered', 'target': app}
+        local.step(self.job, identity, usage)
 
     def test_prior_result_rechecks_logs_and_registered_output(self):
         target = {'drv': 'case.drv', 'out': 'output'}
@@ -294,7 +296,7 @@ class Selection(unittest.TestCase):
             self.assertEqual(action.keywords, {'target': identity['target'], 'gib': gib, 'log': True})
             jobs.append((identity['name'], identity['target'], gib))
 
-        self.enterContext(patch.object(run, 'step', side_effect=dispatch))
+        step = self.enterContext(patch.object(run, 'step', side_effect=dispatch))
         run.run(args)
         self.assertEqual(len(jobs), 66)
         self.assertEqual(jobs, [(n, selected[n], 0) for n in sorted(selected) if n not in run.GUESTS])
@@ -321,6 +323,16 @@ class Selection(unittest.TestCase):
         jobs.clear()
         run.run(args)
         self.assertEqual(jobs, [('postgres-linkage', data['optIn']['postgres-linkage'], 0)])
+        args.phase, args.names = 'cli', []
+        with patch.object(run.matrix, 'output', side_effect=lambda *args: args[-1].removesuffix('.drv')):
+            step.side_effect = None
+            step.reset_mock()
+            run.run(args)
+        self.assertEqual([c.args[0].relative_to(state / 'head').as_posix() for c in step.call_args_list], [
+            'inventory', 'cli/check-ec2-termination', 'cli/deploy-ec2', 'cli/deploy-eks-fleet', 'builds/fleet-contracts'])
+        self.assertEqual(step.call_args.args[1]['target'], selected['fleet-contracts'])
+        self.assertEqual(step.call_args.args[1]['phase'], 'builds')
+        step.side_effect = dispatch
         repeat = state / 'head/inventory/repeat.json'
         changed = json.loads(repeat.read_text())
         del changed['optIn']['postgres-linkage']

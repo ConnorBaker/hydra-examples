@@ -1,13 +1,4 @@
-{
-  pkgs,
-  # The flake supplies the two real packaged commands. Standalone callers
-  # need no flake source: none of the dispatch controls enter flake eval.
-  appsPkg ? import ../../nix/apps.nix {
-    inherit pkgs;
-    source = "/unused";
-  },
-  ...
-}:
+{ pkgs, apps }:
 let
   inherit (pkgs) lib;
   inherit (import ../../nix/eks-renderer.nix { inherit lib; }) renderer;
@@ -30,9 +21,9 @@ pkgs.runCommand "hydra-fleet-contracts"
     python3 -B ${./.}/verify.py ${fixture} ${../../modules/nixos/install_role.py} ${entry}
     FLEET_OBJECT=${../../examples/eks-fleet/fleet-object.jq} bash ${./.}/staged.sh ${fixture} ${../../examples/eks-fleet/installation.sh} \
       ${renderer} ${pkgs.path}/lib ${entry}
-    bash ${./command.sh} ${lib.getExe appsPkg.deployEc2}
+    bash ${./command.sh} ${apps.deploy-ec2.program}
     mkdir cli
     cd cli
-    bash ${./cli.sh} ${lib.getExe appsPkg.deployEc2} ${lib.getExe appsPkg.deployEksFleet}
+    bash ${./cli.sh} ${apps.deploy-ec2.program} ${apps.deploy-eks-fleet.program}
     touch "$out"
   ''

@@ -146,7 +146,8 @@ in
         touch "$out"
       '';
   fleet-contracts = import ../tests/contracts {
-    inherit pkgs appsPkg;
+    inherit pkgs;
+    inherit (config) apps;
   };
   fixture-bridge = import ../tests/fleet/fixture-test.nix {
     inherit pkgs hydra;
