@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import coordination
 import distributed
@@ -79,6 +79,51 @@ class Policy(unittest.TestCase):
             self.assertNotIn('LocalCommand=touch ./ready', args)
             self.assertIn('ConnectTimeout=20', args)
             self.assertIn('ServerAliveInterval=30', args)
+
+    def test_selected_controllers_each_prove_their_running_policy(self):
+        io = self.fleet()
+        io.controls = ['controller', 'peer']
+        io.inventory = {'hosts': {name: {'role': 'control'} for name in [*io.controls, 'offline']}}
+        io.operator = distributed.Operator(io, self.state)
+        io.describe = MagicMock()
+        io.operator.verified = MagicMock(return_value=({}, {}))
+        policy = '{"allowReopen":false,"allowDrain":true,"members":[{"drainRequested":false}]}'
+        files = '{"host-group.json":' + policy + '}'
+        guard = 'test "$(cat /etc/hydra-fleet/gate-interlock)" = 71564373:inspect-v1'
+        running = 'cat /run/hydra-fleet/host-group.json'
+        for managed in (True, False):
+            io.managed = managed
+            io.describe.reset_mock()
+            replies = [files]
+            calls = [call('controller', 'hydra-fleet-plan files', dict(saved={}, live={}))]
+            for name in io.controls:
+                if managed:
+                    replies.append('')
+                    calls.append(call(name, guard))
+                replies.append(policy)
+                calls.append(call(name, running))
+            io.run = MagicMock(side_effect=replies)
+            self.assertEqual(distributed.Fleet.checked(io), distributed.decode(policy))
+            self.assertEqual(io.describe.call_args_list, [call('controller'), call('peer')])
+            self.assertEqual(io.run.call_args_list, calls)
+            replies[-1] = policy.replace('false', '0')
+            io.run = MagicMock(side_effect=replies)
+            with self.assertRaisesRegex(SystemExit, 'controller policy differs: peer'):
+                distributed.Fleet.checked(io)
+
+    def test_capacity_config_on_stdin_for_selected_controller_only(self):
+        io = self.fleet()
+        io.run = MagicMock(side_effect=TimeoutError())
+        args = 'reconcile-managed-host-group "$cfg" --once'
+        with self.assertRaises(TimeoutError):
+            distributed.one_shot(io, {'test': 'only-stdin'}, args)
+        io.run.assert_called_once()
+        target, command, payload = io.run.call_args.args
+        self.assertEqual((target, payload), ('controller', {'test': 'only-stdin'}))
+        self.assertNotIn('only-stdin', command)
+        self.assertIn('umask 077; cfg=$(mktemp /run/hydra-capacity.XXXXXXXX)', command)
+        self.assertIn('trap', command)
+        self.assertTrue(command.endswith('cat > "$cfg" && hydra-scheduler-postgres ' + args))
 
     def test_election_needs_its_own_authenticated_forward(self):
         io = self.fleet()

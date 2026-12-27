@@ -709,7 +709,7 @@ class OperatorTests(unittest.TestCase):
                 self.assertEqual(name, 'c2')
                 self.assertTrue(cmd.endswith('hydra-scheduler-postgres register-managed-host-group '
                                              f'"$cfg" 19 {self.actor} --no-advertise --once'))
-                self.assertIn('umask 077', cmd)
+                self.assertIn('umask 077; cfg=$(mktemp /run/hydra-register.XXXXXXXX)', cmd)
                 self.assertIn('trap', cmd)
                 self.assertFalse(self.policy['allowReopen'])
                 first, other = self.policy['members']
@@ -884,6 +884,11 @@ class OperatorTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'private'):
             inspect()
         self.account.chmod(0o600)
+        for invalid in ('123456789012\n', '1' * 11, '０' * 12):
+            self.account.write_text(invalid)
+            with self.assertRaisesRegex(SystemExit, 'invalid expected owner'):
+                inspect()
+        self.account.write_text('123456789012')
         self.assertFalse(self.io.calls)
         with patch.dict(self.actual, {'worker.json': {}}):
             with self.assertRaisesRegex(SystemExit, 'projection disagrees'):
@@ -1253,6 +1258,14 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(self.io.calls[-1], ('c1', 'validKeys'))
         self.assertTrue(all(c == 'describe' for _, c in self.io.calls[:-1]))
         self.assertFalse(self.operator.pending.exists())
+
+    def test_directory_lock_excludes_simultaneous_operator_and_releases_after_failure(self):
+        with self.assertRaises(TimeoutError), op.locked(self.state):
+            with self.assertRaises(BlockingIOError), op.locked(self.state):
+                self.fail('concurrent state writer')
+            raise TimeoutError('lost reply')
+        with op.locked(self.state):
+            self.assertFalse(self.operator.pending.exists())
 
     def test_checkpoint_permissions_and_no_overwrite(self):
         path = self.operator.pending

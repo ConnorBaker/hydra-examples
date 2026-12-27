@@ -8,7 +8,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from static_operator import decode, matches, private, public_key, publish, read, require
+from static_operator import EC2_TARGET, decode, matches, private, public_key, publish, read, require
 
 
 DB_FILES = ('admin', 'replication', 'server.crt', 'server.key')
@@ -96,7 +96,7 @@ def install(io, name):
     io.operator.require_new()
     tx = io.db if database else io
     target = tx.targets[name]
-    require(re.fullmatch('i-[0-9a-f]{17}', target), 'invalid installation target')
+    require(EC2_TARGET.fullmatch(target), 'invalid installation target')
     deployment = read(Path(os.environ['HYDRA_SETTINGS']))
     public = decode(deployment)['ssh_public_key'].split()
     key = subprocess.check_output(['ssh-keygen', '-y', '-P', '', '-f', str(tx.state / 'identity')], text=True)

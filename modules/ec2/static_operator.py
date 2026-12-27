@@ -3,6 +3,7 @@
 The inventory is evaluated by Nix. Pin SSH host keys independently; PostgreSQL
 observations are local to the operator, never delegated to a fleet member.
 """
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -17,6 +18,7 @@ import tempfile
 from host_identity import capture, pending_first, unique_object
 
 
+EC2_TARGET = re.compile('i-[0-9a-f]{17}')
 REGISTRATION = 'registration-v2'
 LEDGERS = ('managed', 'ledger_a', 'ledger_b')
 DELIVERY = (*LEDGERS, 'journal_a', 'journal_b', 'source_a', 'source_b')
@@ -53,6 +55,16 @@ def private(path, directory=False):
     expected = stat.S_ISDIR if directory else stat.S_ISREG
     require(expected(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
             f'expected a private operator-owned {"directory" if directory else "file"}: {path.name}')
+
+
+@contextmanager
+def locked(state):
+    fd = os.open(state, os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
 
 
 def read(path):
@@ -141,6 +153,11 @@ def password(path):
     return value
 
 
+def expected_account(account):
+    require(re.fullmatch('[0-9]{12}', account), 'invalid expected owner')
+    return account
+
+
 class Transport:
     def __init__(self, inventory, state, fixture):
         self.state = state
@@ -151,7 +168,7 @@ class Transport:
         # The history and observer packages use the record checks without SSH.
         from ssh_transport import SSH
         if not fixture:
-            require(all(re.fullmatch('i-[0-9a-f]{17}', target) for target in self.targets.values()),
+            require(all(EC2_TARGET.fullmatch(target) for target in self.targets.values()),
                     'invalid EC2 target')
         self.ssh = SSH(state, region=inventory.get('region'), fixture=fixture)
         private(state / 'identity')
@@ -240,6 +257,20 @@ class Transport:
     def ready(self, name):
         self.run(name, 'hydra-fleet-install enable')
         self.run(name, 'hydra-fleet-ready')
+
+
+def check_worker(io, name, model, message):
+    actual = decode(io.run(name, 'cat /run/hydra-fleet/worker.json'))
+    require(matches(actual, model), message)
+
+
+def one_shot(io, cfg, args, *, renderer=None):
+    # Initial registration targets the explicit renderer. Capacity callers
+    # hold both session locks and use the elected pass's selected controller.
+    target, prefix = (io.control, 'capacity') if renderer is None else (renderer, 'register')
+    cmd = (f'umask 077; cfg=$(mktemp /run/hydra-{prefix}.XXXXXXXX) || exit 1; '
+           "trap 'rm -f -- \"$cfg\"' EXIT; cat > \"$cfg\" && hydra-scheduler-postgres " + args)
+    return decode(io.run(target, cmd, cfg))
 
 
 class Operator:
@@ -628,11 +659,21 @@ class Operator:
         for name in self.controls:
             self.io.ready(name)
 
+    def check_controllers(self, renderer, names, expected, *, guard, mismatch):
+        # The renderer was described before verification. Still check its
+        # phase-specific guard and running policy, just like every peer.
+        for name in names:
+            if name != renderer:
+                self.io.describe(name)
+            if guard is not None:
+                self.io.run(name, guard)
+            actual = decode(self.io.run(name, 'cat /run/hydra-fleet/host-group.json'))
+            require(matches(actual, expected), mismatch + ': ' + name)
+
     def worker_context(self, worker, renderer):
         require(not self.io.fixture and worker in self.hosts and self.hosts[worker]['role'] == 'worker',
                 'select an EC2 worker for admission or registration')
-        account = read(self.state / 'expected-account')
-        require(re.fullmatch(r'[0-9]{12}', account), 'invalid expected owner')
+        account = expected_account(read(self.state / 'expected-account'))
         self.io.describe(renderer)
         self.io.describe(worker)
         saved, live = self.verified(True, renderer=renderer)
@@ -666,8 +707,7 @@ class Operator:
         account, model, payload = self.worker_context(worker, renderer)
         claimant = model['claimant']
         require(isinstance(claimant, str) and re.fullmatch('[1-9][0-9]*', claimant), 'invalid claimant')
-        actual = decode(self.io.run(worker, 'cat /run/hydra-fleet/worker.json'))
-        require(matches(actual, model), 'running worker configuration differs from projection')
+        check_worker(self.io, worker, model, 'running worker configuration differs from projection')
         # Serialize all operators and quiesce ingress externally. A sequence
         # of reads cannot fence concurrent fleet or machine administration.
         check = ('for u in hydra-gateway hydra-scheduler hydra-host-group.timer hydra-host-group; do '
@@ -677,12 +717,8 @@ class Operator:
         require(expected['allowReopen'] is False, 'initial registration requires reopening disabled')
         require(all('expectedWorker' not in m for m in expected['members']),
                 'first registration requires unbound worker policies')
-        for ctl in self.controls:
-            if ctl != renderer:
-                self.io.describe(ctl)
-            self.io.run(ctl, check)
-            group = decode(self.io.run(ctl, 'cat /run/hydra-fleet/host-group.json'))
-            require(matches(group, expected), 'controller policy differs from initial installation: ' + ctl)
+        self.check_controllers(renderer, self.controls, expected, guard=check,
+                               mismatch='controller policy differs from initial installation')
         facts = self.io.observe('progress')
         require(facts == ({db: [] for db in DATABASES} | {'directory': {}}), 'not a fresh fleet; cannot register')
 
@@ -729,11 +765,8 @@ class Operator:
             members = [dict(m, expectedWorker=invocation) if m['claimant'] == claimant else m
                        for m in expected['members']]
             once = dict(expected, allowReopen=True, members=members)
-            cmd = ('umask 077; cfg=$(mktemp /run/hydra-register.XXXXXXXX) || exit 1; '
-                   "trap 'rm -f -- \"$cfg\"' EXIT; cat > \"$cfg\" && "
-                   'hydra-scheduler-postgres register-managed-host-group '
-                   f'"$cfg" {claimant} {invocation} --no-advertise --once')
-            result = decode(self.io.run(renderer, cmd, once))
+            args = f'register-managed-host-group "$cfg" {claimant} {invocation} --no-advertise --once'
+            result = one_shot(self.io, once, args, renderer=renderer)
             registration_receipt(result, model, invocation)
             require(not pending(), 'registration not confirmed; keep dispatch disabled and reconcile')
         return dict(account=account, region=self.io.inventory['region'], instanceId=self.hosts[worker]['instance_id'],
@@ -775,15 +808,11 @@ def main():
     os.umask(0o077)
     private(args.state, directory=True)
     state = args.state.resolve()
-    fd = os.open(state, os.O_DIRECTORY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with locked(state):
         transport = Transport(decode(sys.stdin.read()), state, args.transport == 'fixture')
         result = Operator(transport, state).apply(args.action, renderer=args.controller, worker=args.worker, invocation=args.invocation)
         if args.action in ('admission', 'register-initial'):
             print(json.dumps(result, sort_keys=True))
-    finally:
-        os.close(fd)
 
 
 if __name__ == '__main__':

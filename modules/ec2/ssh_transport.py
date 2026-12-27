@@ -22,7 +22,7 @@ class SSH:
             self.proxy = (f'ProxyCommand=aws --region {region} ssm start-session --target %h '
                           '--document-name AWS-StartSSHSession --parameters portNumber=%p')
 
-    def _policy(self, *, extended, absolute):
+    def _argv(self, *, extended, absolute=False):
         # Ordinary invocations run in the private state directory. A per-pass
         # forward has its own cwd, so it needs absolute paths.
         directory = self.state.absolute() if absolute else Path()
@@ -35,14 +35,11 @@ class SSH:
             options.extend(['ConnectTimeout=20', 'ServerAliveInterval=30'])
         else:
             options.append('ConnectTimeout=15')
-        return options
-
-    def _argv(self, *, extended, absolute=False):
-        args = ['ssh', '-F', '/dev/null']
-        for option in self._policy(extended=extended, absolute=absolute):
-            args.extend(['-o', option])
         if self.proxy:
-            args.extend(['-o', self.proxy])
+            options.append(self.proxy)
+        args = ['ssh', '-F', '/dev/null']
+        for option in options:
+            args.extend(['-o', option])
         return args
 
     def command(self, target, command, *, transfer=False):

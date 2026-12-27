@@ -1,6 +1,5 @@
 """Operator for distinct grouped EC2 installations. No implicit admission on boot."""
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import json
 import os
@@ -13,16 +12,15 @@ import time
 
 import coordination
 from host_identity import member, checked_route
-from static_operator import (Operator, Transport, canonical, decode, digest, matches,
-                             password, private, publish, read, require)
+from static_operator import (Operator, Transport, canonical, check_worker, decode, digest, expected_account,
+                             locked, matches, one_shot, password, private, publish, read, require)
 
 
 class Fleet(Transport):
     """Keep SSH identity, PostgreSQL hostname verification and role checks together."""
     def __init__(self, inventory, state):
         super().__init__(inventory, state, False)
-        self.owner = password(state / 'expected-account')
-        require(re.fullmatch('[0-9]{12}', self.owner), 'invalid expected owner')
+        self.owner = expected_account(password(state / 'expected-account'))
         databases = inventory['databases']
         if databases:
             db = Transport(dict(inventory, hosts=databases), state / 'database', False)
@@ -57,7 +55,7 @@ class Fleet(Transport):
     def forward(self, name):
         require(name in self.operator.controls, 'not a controller')
         dest = self.database_env()['PGHOST'] if self.managed else '127.0.0.1'
-        args = self.ssh.postgres_forward(self.targets[name], dest, '15432')
+        args = self.ssh.postgres_forward(self.targets[name], dest, self.port)
         subprocess.run(args, cwd=self.state, check=True)
 
     def provider(self, action, target):
@@ -136,13 +134,9 @@ class Fleet(Transport):
         require(expected['allowReopen'] is False and expected['allowDrain'] is True and
                 all(m['drainRequested'] is False and 'expectedWorker' not in m for m in expected['members']),
                 'unexpected controller policy')
-        for name in self.controls:
-            if name != self.control:
-                self.describe(name)
-            if self.managed:
-                self.run(name, 'test "$(cat /etc/hydra-fleet/gate-interlock)" = 71564373:inspect-v1')
-            actual = decode(self.run(name, 'cat /run/hydra-fleet/host-group.json'))
-            require(matches(actual, expected), 'controller policy differs: ' + name)
+        guard = f'test "$(cat /etc/hydra-fleet/gate-interlock)" = {coordination.GATE}:inspect-v1'
+        self.operator.check_controllers(self.control, self.controls, expected, guard=guard if self.managed else None,
+                                        mismatch='controller policy differs')
         return expected
 
     def boot_id(self, name):
@@ -167,7 +161,7 @@ class Fleet(Transport):
                        "do systemctl is-active --quiet hydra-worker || exit 1; sleep 1; done'")
         actor = self.operator.actor(name)
         require(re.fullmatch('[a-f0-9]{32}', actor) and actor != worker['directoryWorker'], 'stale invocation')
-        require(matches(decode(self.run(name, 'cat /run/hydra-fleet/worker.json')), model), 'wrong running worker')
+        check_worker(self, name, model, 'wrong running worker')
         return actor
 
     def start(self):
@@ -205,14 +199,6 @@ class Fleet(Transport):
             result[name] = proof
         self.operator.apply('checkpoint', renderer=self.control)
         return dict(wireHistory=wire, admissions=result)
-
-
-def one_shot(io, cfg, args):
-    # No timer is disabled. The caller already holds the same session lock
-    # as every managed controller timer, plus the independent owner lock.
-    cmd = ('umask 077; cfg=$(mktemp /run/hydra-capacity.XXXXXXXX) || exit 1; '
-           "trap 'rm -f -- \"$cfg\"' EXIT; cat > \"$cfg\" && hydra-scheduler-postgres " + args)
-    return decode(io.run(io.control, cmd, cfg))
 
 
 class Capacity:
@@ -550,9 +536,7 @@ def main():
     inventory = decode(sys.stdin.read())
     if args.action == 'forward':
         return Fleet(inventory, state).forward(args.controller)
-    fd = os.open(state, os.O_DIRECTORY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with locked(state):
         if args.action == 'credentials':
             from ec2_boot import credentials
             return credentials(inventory, state)
@@ -579,8 +563,6 @@ def main():
             result = io.operator.apply(args.action)
         if result is not None:
             print(json.dumps(result, sort_keys=True))
-    finally:
-        os.close(fd)
 
 
 if __name__ == '__main__':
