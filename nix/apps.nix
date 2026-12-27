@@ -101,8 +101,7 @@ let
     ];
     text = ''
       readonly NIX_FLAKE=${flakeLiteral}
-      readonly EC2_TESTS=${lib.escapeShellArg "${source}/tests/ec2"}
-      readonly EC2_PYTHON=${lib.escapeShellArg "${source}/modules/ec2:${source}/modules/hydra:${source}/examples/ec2-receiver"}
+      readonly RECIPE_SOURCE=${lib.escapeShellArg source}
       readonly DEPLOY_EC2=${lib.escapeShellArg (lib.getExe deployEc2)}
     ''
     + builtins.readFile ../scripts/test-terraform.sh;

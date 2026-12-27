@@ -1,6 +1,8 @@
 # shellcheck shell=bash
 # nix/apps.nix supplies the readonly bindings.
 set -euo pipefail
+readonly EC2_TESTS="$RECIPE_SOURCE/tests/ec2"
+readonly EC2_PYTHON="$RECIPE_SOURCE/modules/ec2:$RECIPE_SOURCE/modules/hydra:$RECIPE_SOURCE/examples/ec2-receiver"
 cache_dir="${TF_PLUGIN_CACHE_DIR:-$PWD/.aws-local/tf-plugin-cache}"
 mkdir -p "$cache_dir"
 export TF_PLUGIN_CACHE_DIR="$cache_dir"

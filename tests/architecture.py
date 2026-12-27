@@ -130,9 +130,12 @@ def private_sql(files, limits):
 
 
 def dependencies(path, text):
-    # Only test-terraform needs the EC2 inventory fixture, not either deployer.
-    if path == 'nix/apps.nix':
-        text = text.replace('readonly EC2_TESTS=${lib.escapeShellArg "${source}/tests/ec2"}', '', 1)
+    # Only the mock-plan app may bind the EC2 test fixtures. Keep the
+    # shared package declarations and both deployers free of those paths.
+    if path == 'scripts/test-terraform.sh':
+        text = text.replace('readonly EC2_TESTS="$RECIPE_SOURCE/tests/ec2"', '', 1)
+    elif 'EC2_TESTS' in text:
+        raise ValueError('runtime depends on tests')
     imports = []
     if path.endswith('.py'):
         for node in ast.walk(ast.parse(text)):
@@ -236,6 +239,10 @@ def negative_controls():
     for stmt in ('import os, tests.fixture', 'from ..tests.fixture import run', 'import_module("tests.fixture")'):
         refuse('runtime depends', dependencies, 'scripts/deploy.py', stmt)
     refuse('runtime depends', dependencies, 'nix/apps.nix', 'cp ${../tests/fleet/client.py} $out')
+    # A fixture binding accidentally placed on a deployment app must fail.
+    refuse('runtime depends', dependencies, 'nix/apps.nix',
+           'readonly EC2_TESTS=${lib.escapeShellArg "${source}/tests/ec2"}')
+    refuse('runtime depends', dependencies, 'scripts/deploy-ec2.sh', 'test -f "$EC2_TESTS/plan.nix"')
     refuse('runtime depends', dependencies, 'modules/ec2/runner.py', 'from tests.runner import run')
     refuse('shared model', dependencies, 'modules/hydra/model.nix', 'import ../../examples/eks-fleet/f.nix')
     for text in ('from fixtures import *', 'exec(source)', 'def f():\n    global machines', 'globals()[name]'):
