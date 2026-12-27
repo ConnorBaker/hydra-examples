@@ -282,6 +282,7 @@ class Selection(unittest.TestCase):
         self.enterContext(patch.object(run.compare, 'check_plan'))
         self.enterContext(patch.object(run.compare, 'locked_pin', return_value=PIN))
         self.enterContext(patch.object(run.compare, 'check_fixture', return_value={}))
+        self.enterContext(patch.object(run, 'capacity'))
         self.enterContext(patch.object(run.matrix, 'capacity'))
         evaluate = self.enterContext(patch.object(run.matrix, 'evaluate', side_effect=[deepcopy(data), deepcopy(data)]))
         fixture = self.enterContext(patch.object(run, 'fixture', side_effect=lambda name, *_: target(name)))
