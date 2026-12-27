@@ -4,7 +4,7 @@ import subprocess
 from runner import DemoRun
 from settlement import exact_citation, exact_evaluations, exact_producer, read_evidence
 
-from .evaluation import require_fresh_evaluation
+from .evaluation import refused_original, require_fresh_evaluation
 from .evaluator_retirement import stop_evaluator_group, terminate_evaluator
 from .fleet import Fleet, Services
 from .runtime import run, wait_for, wait_listener
@@ -41,6 +41,9 @@ def evaluator_outage(fleet: Fleet, services: Services, gateway, worker):
         # Only the first run has settled; the other originals must stay held.
         expected = {f'invocation {rid} advanced': rid for rid in range(fresh.run_id, r.run_id + 1)}
         settled = {fresh.run_id} if r.run_id != fresh.run_id else set()
+        # Both open originals fit in one held page. Never count a connection
+        # error from another invocation, generation or operation as evidence.
+        failures = sorted(refused_original(rid) for rid in expected.values() if rid not in settled)
         visited = set()
         for _ in range(4):
             p = call('visit-roster', polling)
@@ -52,7 +55,7 @@ def evaluator_outage(fleet: Fleet, services: Services, gateway, worker):
                 lines = p.stderr.splitlines()
                 assert (p.returncode == 1 and not rest and len(lines) >= 2 and lines[-1] ==
                         'uncaught exception: visit failed (advanced): the evaluation pass had unavailable observations'
-                        and all('connection refused' in line for line in lines[:-1])), p
+                        and sorted(lines[:-1]) == failures), p
             visited.add(rid)
             if prior is None:
                 prior = snapshot()

@@ -3,7 +3,7 @@ import subprocess
 from runner import DemoRun
 from settlement import exact_evaluations, read_evidence
 
-from .evaluation import require_fresh_evaluation
+from .evaluation import refused_original, require_fresh_evaluation
 from .evaluator_retirement import retire_evaluation, terminate_evaluator
 from .fleet import Fleet
 from .runtime import run, wait_for
@@ -81,7 +81,7 @@ def repeat_takeover(fleet: Fleet, returning, request, headroom):
             assert (attempt.returncode == 1 and entry not in skipped
                     and entry in {'invocation 1001 advanced', 'invocation 1002 advanced'}
                     and attempt.stderr.strip().splitlines() == [
-                        'hydra-scheduler: held evaluation 1003:0:3: no such thing (error code: 111, connection refused)',
+                        refused_original(second.run_id),
                         'uncaught exception: visit failed (advanced): the evaluation pass had unavailable observations'
                     ]), (attempt.returncode, entry, attempt.stderr[-450:])
             print('Earlier roster entry observed the failed evaluator:', entry, flush=True)

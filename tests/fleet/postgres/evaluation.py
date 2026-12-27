@@ -10,6 +10,10 @@ from .runtime import wait_for
 FOREIGN_JOURNAL = 'hydra-journal-v1:' + 'f' * 64
 
 
+def refused_original(run_id):
+    return f'hydra-scheduler: held evaluation {run_id}:0:3: no such thing (error code: 111, connection refused)'
+
+
 def reject_foreign_successor(fleet: Fleet, before):
     # A valid but different recovery identity cannot reopen either installed
     # roster. A refused visit must not advance either cursor or change a hold.
