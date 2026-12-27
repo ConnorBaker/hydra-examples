@@ -4,7 +4,7 @@ from pathlib import Path
 import secrets
 import subprocess
 
-from static_operator import DATABASES, decode, initial_progress, matches, password, publish, read, require
+from static_operator import DATABASES, LEDGERS, decode, initial_progress, matches, password, publish, read, require
 
 
 PSQL = ['psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1']
@@ -36,35 +36,23 @@ def owner(db):
     return 'eval-' + db[-1] if db.startswith('journal_') else 'control'
 
 
-def scripts(managed):
-    # Keep the reviewed DBA projections verbatim. Only the initial multi-DB
-    # GRANT CONNECT needs splitting. Each psql session runs on exactly one
-    # database and gets just its own password. Reuse the shared \gset blocks.
-    result = {db: f'GRANT CONNECT ON DATABASE {db} TO hydra_observer;\n' for db in DATABASES}
-    files = ['observer', 'retirement-audit', 'release-audit', 'settlement-audit']
-    if managed:
-        files.append('capacity')
-    for name in files:
-        source = Path(__file__).with_name(f'grant-{name}.sql').read_text()
-        if name == 'observer':
-            initial, separator, source = source.partition('-- Opaque progress facts only.')
-            grouped = initial.partition('GRANT CONNECT ON DATABASE ')[2].partition(' TO hydra_observer;')[0]
-            require(separator and tuple(db.strip() for db in grouped.split(',')) == DATABASES
-                    and tuple(db for db, _ in sections(initial)) == DATABASES, 'unexpected observer grants')
-            for db, part in sections(initial):
-                result[db] += part
-            source = '-- Opaque progress facts only.' + source
-        common = source.partition('\\connect ')[0]
-        for db, part in sections(source):
-            result[db] += common + part
-    return result
+def grant_files(db, managed):
+    # One psql -1 invocation per database. The same files run standalone for a
+    # DBA; fleet_database selects only the named database without a reconnect.
+    yield 'observer'
+    if db.startswith('ledger_'):
+        yield 'retirement-audit'
+    if db in LEDGERS:
+        yield 'release-audit'
+    yield 'settlement-audit'
+    if managed and db == 'managed':
+        yield 'capacity'
 
 
-def sections(sql):
-    for block in sql.split('\\connect ')[1:]:
-        db, _, part = block.partition('\n')
-        require(db in DATABASES, 'unexpected grant target')
-        yield db, part
+def unprivileged(role):
+    return f"""EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}' AND rolcanlogin
+                    AND NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
+                    AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = pg_roles.oid))"""
 
 
 def install(io):
@@ -81,16 +69,11 @@ def install(io):
             and matches(decode(read(op.progress)), initial_progress(saved)), 'expected a fresh, finalized group')
     for name in op.controls:
         io.run(name, 'test ! -e /var/lib/hydra-fleet-install/armed')
-    commands = scripts(io.managed)
     env = io.database_env() | {'PGOPTIONS': '-c statement_timeout=15000 -c lock_timeout=5000'}
-    checks = """SELECT current_user = :USER_EXPECTED AND NOT pg_is_in_recovery()
-        AND to_regnamespace('fleet_evidence') IS NULL
-        AND EXISTS (SELECT FROM pg_roles WHERE rolname = 'hydra_observer' AND rolcanlogin
-                    AND NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
-                    AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = pg_roles.oid))"""
+    checks = f"""NOT pg_is_in_recovery()
+        AND to_regnamespace('fleet_evidence') IS NULL AND {unprivileged('hydra_observer')}"""
     if io.managed:
-        checks += " AND to_regnamespace('fleet_capacity') IS NULL AND " + checks[checks.index('EXISTS'):].replace(
-            'hydra_observer', 'hydra_capacity')
+        checks += f" AND to_regnamespace('fleet_capacity') IS NULL AND {unprivileged('hydra_capacity')}"
     # Preflight every login, view namespace and observer before the first write.
     sessions = {}
     for db in DATABASES:
@@ -98,13 +81,18 @@ def install(io):
         login = 'hydra_' + role.replace('-', '_')
         args = [*PSQL, '-U', login, '-d', db]
         opts = dict(env=env | {'PGPASSWORD': password(inputs / ('password-' + role))}, text=True, timeout=45)
-        sessions[db] = args, opts
-        result = subprocess.check_output([*args, '-c', checks.replace(':USER_EXPECTED', "'" + login + "'")], **opts)
+        command = [*args, '-1', '-v', f'fleet_database={db}']
+        for name in grant_files(db, io.managed):
+            path = Path(__file__).with_name(f'grant-{name}.sql')
+            require(path.is_file(), f'missing grant file: {path.name}')
+            command.extend(['-f', str(path)])
+        sessions[db] = command, opts
+        query = f"SELECT current_user = '{login}' AND current_database() = '{db}' AND {checks}"
+        result = subprocess.check_output([*args, '-c', query], **opts)
         require(result.strip() == 't', 'not a fresh observer installation: ' + db)
     publish(started, saved)
-    for db, sql in commands.items():
-        args, opts = sessions[db]
-        subprocess.run([*args, '-1', '-f', '-'], input=sql, check=True, **opts)
+    for command, opts in sessions.values():
+        subprocess.run(command, check=True, **opts)
     # Switch the operator to the observer only after all seven transactions.
     os.link(original, final)
     require(not any(io.observe('progress').values()), 'observer did not see a fresh group')

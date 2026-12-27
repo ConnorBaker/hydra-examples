@@ -2,7 +2,11 @@
 -- One statement sees both demand and the entire directory at a single snapshot.
 -- A closed gate still has a directory row; inspection alone cannot prove its route.
 \set ON_ERROR_STOP on
-\connect managed
+\if :{?fleet_database}
+  SELECT true AS capacity_target WHERE current_database() = 'managed' AND :'fleet_database' = 'managed' \gset
+\else
+  \connect managed
+\endif
 CREATE VIEW fleet_evidence.capacity WITH (security_barrier=true) AS
   SELECT (SELECT count(*) FROM hydra_realization_registration.bindings) AS selected,
          (SELECT count(*) FROM hydra_realization_registration.bindings b

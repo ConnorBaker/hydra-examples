@@ -196,19 +196,33 @@ $ddl$ AS evaluations, $ddl$
     ) history
 $ddl$ AS journals \gset
 
-\connect source_a
-:begin_delivery :submissions :end_delivery;
-\connect source_b
-:begin_delivery :submissions :end_delivery;
-\connect ledger_a
-:begin_delivery :evaluations :end_delivery;
-\connect ledger_b
-:begin_delivery :evaluations :end_delivery;
-\connect journal_a
-:begin_delivery :journals :end_delivery;
-\connect journal_b
-:begin_delivery :journals :end_delivery;
-\connect managed
+\if :{?fleet_database}
+  -- The owner transaction starts with grant-observer.sql in this session.
+  \if :fleet_source
+    :begin_delivery :submissions :end_delivery;
+  \elif :fleet_ledger
+    :begin_delivery :evaluations :end_delivery;
+  \elif :fleet_journal
+    :begin_delivery :journals :end_delivery;
+  \endif
+\else
+  \connect source_a
+  :begin_delivery :submissions :end_delivery;
+  \connect source_b
+  :begin_delivery :submissions :end_delivery;
+  \connect ledger_a
+  :begin_delivery :evaluations :end_delivery;
+  \connect ledger_b
+  :begin_delivery :evaluations :end_delivery;
+  \connect journal_a
+  :begin_delivery :journals :end_delivery;
+  \connect journal_b
+  :begin_delivery :journals :end_delivery;
+  \connect managed
+  \set fleet_managed on
+\endif
+
+\if :fleet_managed
 :begin_delivery
   -- Match the exact raw report and the original evaluator assignment in
   -- the citation, even if the build subsequently moved to another worker.
@@ -299,3 +313,4 @@ $ddl$ AS journals \gset
              CASE WHEN r.state = 'succeeded' THEN convert_from(r.success_reference,'UTF8')::jsonb END AS native
     ) winner
 :end_delivery;
+\endif

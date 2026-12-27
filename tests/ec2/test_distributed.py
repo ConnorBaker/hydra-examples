@@ -360,22 +360,56 @@ class Grants(unittest.TestCase):
             file.write_text(name)
             file.chmod(0o600)
 
-    def test_owner_sessions_without_admin_or_reconnect(self):
-        for managed in (True, False):
-            scripts = observer.scripts(managed)
-            self.assertEqual(set(scripts), set(observer.DATABASES))
-            for db, sql in scripts.items():
-                capacity = managed and db == 'managed'
-                self.assertEqual(sql.count('GRANT CONNECT'), 1 + int(capacity))
-                self.assertEqual('GRANT CONNECT ON DATABASE managed TO hydra_capacity;' in sql, capacity)
-                self.assertEqual('REVOKE ALL ON fleet_capacity.current FROM PUBLIC, hydra_managed_owner' in sql, capacity)
-                self.assertIn(f'GRANT CONNECT ON DATABASE {db} TO hydra_observer;', sql)
-                self.assertNotIn('\\connect', sql)
-                self.assertNotIn('hydra_admin', sql)
-                self.assertIn('fleet_evidence.progress', sql)
-                self.assertIn('fleet_evidence.delivery', sql)
-                self.assertEqual('fleet_evidence.capacity' in sql, managed and db == 'managed')
-                self.assertEqual('fleet_evidence.retirements' in sql, db.startswith('ledger_'))
+    def check_owner_sessions(self, managed):
+        self.io.managed = managed
+        self.io.observe.side_effect = [self.io.observe.return_value, {'managed': []}]
+        self.io.demand.return_value = dict(pending=0, charged=0, selected=0, routes=[])
+
+        def transaction(command, *, env, check, text, timeout):
+            self.assertEqual(probes.call_count, 7)
+            self.assertFalse(self.final.exists())
+            self.assertTrue(check)
+            db = observer.DATABASES[write.call_count - 1]
+            login = 'hydra_eval_' + db[-1] if db.startswith('journal_') else 'hydra_control'
+            self.assertEqual(env, self.io.database_env() | {
+                'PGPASSWORD': 'inputs/password-' + login[6:].replace('_', '-'),
+                'PGOPTIONS': '-c statement_timeout=15000 -c lock_timeout=5000'})
+            names = ['observer']
+            if db.startswith('ledger_'):
+                names.extend(['retirement-audit', 'release-audit'])
+            elif db == 'managed':
+                names.append('release-audit')
+            names.append('settlement-audit')
+            if managed and db == 'managed':
+                names.append('capacity')
+            args = [*observer.PSQL, '-U', login, '-d', db, '-1', '-v', f'fleet_database={db}']
+            for name in names:
+                args.extend(['-f', str(Path(observer.__file__).with_name(f'grant-{name}.sql'))])
+            self.assertEqual(command, args)
+
+        with patch.object(observer.subprocess, 'check_output', return_value='t') as probes, \
+                patch.object(observer.subprocess, 'run', side_effect=transaction) as write:
+            observer.install(self.io)
+            self.assertEqual(write.call_count, 7)
+            self.assertTrue(self.final.samefile(self.state / 'observer-password'))
+            self.io.operator.require_released.assert_called_once_with()
+            self.assertEqual(self.io.demand.call_count, int(managed))
+
+    def test_managed_owner_sessions(self):
+        self.check_owner_sessions(True)
+
+    def test_unmanaged_owner_sessions(self):
+        self.check_owner_sessions(False)
+
+    def test_missing_file_stops_before_any_grant(self):
+        with patch.object(observer, '__file__', str(self.state / 'observer.py')), \
+                patch.object(observer.subprocess, 'check_output', return_value='t'), \
+                patch.object(observer.subprocess, 'run') as write:
+            with self.assertRaisesRegex(SystemExit, 'missing grant file: grant-observer.sql'):
+                observer.install(self.io)
+            write.assert_not_called()
+            self.assertFalse((self.state / 'grants-started.json').exists())
+            self.assertFalse(self.final.exists())
 
     def test_refused_login_and_interrupted_install(self):
         with patch.object(observer.subprocess, 'check_output', side_effect=['t'] * 6 + ['f']) as probes, \

@@ -2,6 +2,7 @@
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from shutil import copyfile
+import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -23,6 +24,8 @@ def grant(db):
       CREATE ROLE hydra_observer LOGIN NOINHERIT;
       GRANT hydra_managed_owner TO hydra_control, hydra_worker;
       ALTER DATABASE managed OWNER TO hydra_managed_owner;
+      REVOKE CONNECT ON DATABASE managed FROM PUBLIC;
+      GRANT CONNECT ON DATABASE managed TO hydra_observer;
       SET ROLE hydra_control;
       ALTER DEFAULT PRIVILEGES GRANT ALL ON SCHEMAS TO hydra_managed_owner;
       ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO hydra_managed_owner;
@@ -36,9 +39,18 @@ def grant(db):
       CREATE TABLE hydra_executor_directory.roles
         (claimant int, revision int, worker bytea, host bytea, port int, draining boolean);
     ''')
-    sql = Path(observer.__file__).with_name('grant-capacity.sql').read_text()
-    db.execute(dict(observer.sections(sql))['managed'])
     db.execute('RESET ROLE')
+    command = [*observer.PSQL, '-U', 'hydra_control', '-d', 'managed', '-1', '-v', 'fleet_database=managed',
+               '-f', Path(observer.__file__).with_name('grant-capacity.sql')]
+    # A later failure must roll back the entire file, including CONNECT.
+    failed = subprocess.run([*command, '-c', 'SELECT * FROM fleet_capacity.force_rollback'],
+                            capture_output=True, text=True)
+    assert failed.returncode and 'force_rollback' in failed.stderr, failed
+    db.execute("""SELECT to_regnamespace('fleet_capacity') IS NULL,
+                         to_regclass('fleet_evidence.capacity') IS NULL,
+                         NOT has_database_privilege('hydra_capacity', 'managed', 'CONNECT')""")
+    assert db.fetchone() == (True, True, True)
+    subprocess.run(command, check=True)
 
 
 def fails(error, operation, message=None):

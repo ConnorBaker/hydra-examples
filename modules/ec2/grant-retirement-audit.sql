@@ -8,7 +8,11 @@ SELECT $ddl$
     FROM hydra_resource_reserved.predecessor_retirements;
   GRANT SELECT ON fleet_evidence.retirements TO hydra_observer
 $ddl$ AS retirement_view \gset
-\connect ledger_a
-:retirement_view;
-\connect ledger_b
-:retirement_view;
+\if :{?fleet_database}
+  :retirement_view;
+\else
+  \connect ledger_a
+  :retirement_view;
+  \connect ledger_b
+  :retirement_view;
+\endif

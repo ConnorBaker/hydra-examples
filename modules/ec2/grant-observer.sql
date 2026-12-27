@@ -2,40 +2,37 @@
 -- Provision a dedicated, unprivileged hydra_observer login separately. Only
 -- grant the reads required by modules/hydra/observe.sh, never future tables.
 \set ON_ERROR_STOP on
-GRANT CONNECT ON DATABASE managed, source_a, source_b, ledger_a, ledger_b,
-  journal_a, journal_b TO hydra_observer;
+-- The EC2 installer passes fleet_database only in a single-database owner
+-- transaction. In DBA mode each file instead visits all its targets.
+\if :{?fleet_database}
+  -- Require exactly one known target before granting even CONNECT.
+  SELECT kind = 'source' AS fleet_source, kind = 'ledger' AS fleet_ledger,
+         kind = 'journal' AS fleet_journal, kind = 'managed' AS fleet_managed
+  FROM (VALUES ('source_a','source'), ('source_b','source'),
+               ('ledger_a','ledger'), ('ledger_b','ledger'),
+               ('journal_a','journal'), ('journal_b','journal'),
+               ('managed','managed')) AS targets(db, kind)
+  WHERE db = current_database() AND db = :'fleet_database'
+  \gset
+  GRANT CONNECT ON DATABASE :"fleet_database" TO hydra_observer;
+\else
+  GRANT CONNECT ON DATABASE managed, source_a, source_b, ledger_a, ledger_b,
+    journal_a, journal_b TO hydra_observer;
+  \set fleet_managed on
+\endif
 
-\connect managed
-GRANT USAGE ON SCHEMA hydra_jobset_run_registry, hydra_resource_reserved,
-  hydra_executor_directory TO hydra_observer;
-GRANT SELECT ON hydra_jobset_run_registry.queue_origin, hydra_resource_reserved.pool,
-  hydra_resource_reserved.warm_fleet, hydra_resource_reserved.warm_workers,
-  hydra_executor_directory.pin TO hydra_observer;
-
-\connect source_a
+SELECT $ddl$
 GRANT USAGE ON SCHEMA hydra_jobset_run_registry TO hydra_observer;
 GRANT SELECT ON hydra_jobset_run_registry.queue_origin,
   hydra_jobset_run_registry.allocation TO hydra_observer;
-\connect source_b
-GRANT USAGE ON SCHEMA hydra_jobset_run_registry TO hydra_observer;
-GRANT SELECT ON hydra_jobset_run_registry.queue_origin,
-  hydra_jobset_run_registry.allocation TO hydra_observer;
-
-\connect ledger_a
+$ddl$ AS source_grants, $ddl$
 GRANT USAGE ON SCHEMA hydra_resource_reserved TO hydra_observer;
 GRANT SELECT ON hydra_resource_reserved.pool, hydra_resource_reserved.trigger_cursor,
   hydra_resource_reserved.report_policy TO hydra_observer;
-\connect ledger_b
-GRANT USAGE ON SCHEMA hydra_resource_reserved TO hydra_observer;
-GRANT SELECT ON hydra_resource_reserved.pool, hydra_resource_reserved.trigger_cursor,
-  hydra_resource_reserved.report_policy TO hydra_observer;
-
-\connect journal_a
+$ddl$ AS ledger_grants, $ddl$
 GRANT USAGE ON SCHEMA hydra_evaluation_journal TO hydra_observer;
 GRANT SELECT ON hydra_evaluation_journal.authority TO hydra_observer;
-\connect journal_b
-GRANT USAGE ON SCHEMA hydra_evaluation_journal TO hydra_observer;
-GRANT SELECT ON hydra_evaluation_journal.authority TO hydra_observer;
+$ddl$ AS journal_grants \gset
 
 -- Opaque progress facts only. Never grant access to trigger, descriptor,
 -- report, or result bytes. A fact, once visible, must survive settlement:
@@ -108,19 +105,36 @@ $ddl$ AS ledger_facts, $ddl$
     WHERE state IN ('succeeded','failed','cancelled')
 $ddl$ AS managed_facts \gset
 
-\connect source_a
-:begin_view :source_facts :end_view;
-\connect source_b
-:begin_view :source_facts :end_view;
-\connect ledger_a
-:begin_view :reservation_facts :ledger_facts :end_view;
-\connect ledger_b
-:begin_view :reservation_facts :ledger_facts :end_view;
-\connect journal_a
-:begin_view :journal_facts :end_view;
-\connect journal_b
-:begin_view :journal_facts :end_view;
-\connect managed
+\if :{?fleet_database}
+  \if :fleet_source
+    :source_grants :begin_view :source_facts :end_view;
+  \elif :fleet_ledger
+    :ledger_grants :begin_view :reservation_facts :ledger_facts :end_view;
+  \elif :fleet_journal
+    :journal_grants :begin_view :journal_facts :end_view;
+  \endif
+\else
+  \connect source_a
+  :source_grants :begin_view :source_facts :end_view;
+  \connect source_b
+  :source_grants :begin_view :source_facts :end_view;
+  \connect ledger_a
+  :ledger_grants :begin_view :reservation_facts :ledger_facts :end_view;
+  \connect ledger_b
+  :ledger_grants :begin_view :reservation_facts :ledger_facts :end_view;
+  \connect journal_a
+  :journal_grants :begin_view :journal_facts :end_view;
+  \connect journal_b
+  :journal_grants :begin_view :journal_facts :end_view;
+  \connect managed
+\endif
+
+\if :fleet_managed
+GRANT USAGE ON SCHEMA hydra_jobset_run_registry, hydra_resource_reserved,
+  hydra_executor_directory TO hydra_observer;
+GRANT SELECT ON hydra_jobset_run_registry.queue_origin, hydra_resource_reserved.pool,
+  hydra_resource_reserved.warm_fleet, hydra_resource_reserved.warm_workers,
+  hydra_executor_directory.pin TO hydra_observer;
 :begin_view :reservation_facts :managed_facts :end_view;
 
 -- Route values can change at a *newer* revision. Withdrawing a role
@@ -133,3 +147,4 @@ CREATE VIEW fleet_evidence.directory WITH (security_barrier=true) AS
                                                   port, draining)::text, 'UTF8')), 'hex') AS digest
   FROM hydra_executor_directory.roles;
 GRANT SELECT ON fleet_evidence.directory TO hydra_observer;
+\endif

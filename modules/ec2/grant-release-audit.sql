@@ -11,9 +11,13 @@ SELECT $ddl$
     FULL JOIN hydra_resource_reserved.slot_grants s USING (request_id, generation, operation);
   GRANT SELECT ON fleet_evidence.balances TO hydra_observer
 $ddl$ AS balances \gset
-\connect managed
-:balances;
-\connect ledger_a
-:balances;
-\connect ledger_b
-:balances;
+\if :{?fleet_database}
+  :balances;
+\else
+  \connect managed
+  :balances;
+  \connect ledger_a
+  :balances;
+  \connect ledger_b
+  :balances;
+\endif
