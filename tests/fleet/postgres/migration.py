@@ -1,5 +1,4 @@
 import json
-import os
 import subprocess
 from pathlib import Path
 
@@ -290,25 +289,14 @@ def migrate(fleet: Fleet, services: Services, burst: dict, additions, evaluator)
         print('H9: 4 -> 8 with predeclared limits; two exact replays, held assignments, old scheduler fenced; '
               'not a cursor, inspection or retry test', flush=True)
         return
-    inspected = 0
     for lane, job in burst.items():
         inspect = [fleet.scheduler, 'inspect-assignment-managed-warm-group', save(f'lane-{lane}-schedule.json')]
-        inspect_reply = subprocess.run(inspect + [job.trigger_id], capture_output=True, text=True, timeout=20)
-        print('H9: inspect', lane, inspect_reply.returncode, inspect_reply.stderr[-160:], flush=True)
-        if inspect_reply.returncode:
-            log = (Path(os.environ['TMPDIR']) / 'pg.log').read_text()
-            failures = [r.split(' ', 1)[0] for r in log.splitlines() if ' sqlstate=42P01 ERROR:' in r and
-                        'report_policy_history' in r and 'does not exist' in r]
-            print('H9: independent server missing relation errors by database:', failures, flush=True)
-            assert 'db=source_' + lane in failures, failures
-            continue
-        orig = json.loads(inspect_reply.stdout)
+        orig = json.loads(subprocess.run([*inspect, job.trigger_id], check=True, capture_output=True,
+                                         text=True, timeout=20).stdout)
         [old] = [r for r in grants['builds'] if str(r[0]) == orig['request']]
         assert orig['invocation'] == str(job.run_id) and orig['assignments'][0]['held']
         assert orig['winning'] == str(old[4])
-        inspected += 1
     assert not live_pass.returncode, live_pass.stderr[-260:]
-    assert inspected == len(burst)
     assert read_evidence(lab.read_rows) == expected
     if lab.options.migration != 'cold' and not fresh_roster:
         return
