@@ -156,7 +156,8 @@ def migrate(fleet: Fleet, services: Services, burst: dict, additions, evaluator)
     arg = lab.work / 'with-nulls.json'
     arg.write_text(json.dumps(install.desired | dict(boot=updated, live=after)))
     nulls = subprocess.run([evaluator, 'installation', str(arg)], capture_output=True, text=True, timeout=20)
-    assert nulls.returncode != 0 and not nulls.stdout, nulls.stderr[-250:]
+    assert (nulls.returncode != 0 and not nulls.stdout and
+            'Desired configuration, histories or setup receipts disagree' in nulls.stderr), nulls.stderr[-250:]
     print('H9: four explicit nulls rejected by original install check:', nulls.stderr[-200:], flush=True)
     for entry in (ra, rb):
         q = entry['managedWarmQueue']

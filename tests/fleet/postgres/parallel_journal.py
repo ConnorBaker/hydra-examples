@@ -68,19 +68,31 @@ def parallel_transfer(fleet: Fleet, services: Services, request, scenario):
     assert repeat[1] == control[1] and (repeat[0] == control[0]) == (not changed)
     print('H3:', scenario, 'changed prefix:', changed, 'same second report:', final, flush=True)
 
+    def check_unselected(reply):
+        # The grouped selector scans past unrelated rows. A sealed journal
+        # without the requested job stays unselected; a changed prefix is a
+        # hard refusal even after retirement. Neither may create a ticket.
+        head = f'invocation {loss.run_id} advanced'
+        if changed:
+            assert (reply.returncode, reply.stdout.splitlines(), reply.stderr.splitlines()) == (
+                1, [head], ['uncaught exception: visit failed (advanced): invalid successor prefix']), reply
+        else:
+            assert absent and not reply.returncode and not reply.stderr, reply
+            assert reply.stdout.splitlines() == [head, 'pending'], reply
+
     def advance():
         reply = subprocess.run(roster, text=True, capture_output=True, timeout=20)
         if changed or absent:
-            if not reply.returncode:
+            if changed and not reply.returncode:
+                # The replacement may not have produced its prefix yet.
+                assert reply.stdout.splitlines() == [f'invocation {loss.run_id} advanced', 'pending'], reply
                 return False
-            reason = 'invalid successor prefix' if changed else 'missing selected output'
-            assert reply.returncode == 1 and 'visit failed (advanced): ' + reason in reply.stderr, (
-                reply.returncode, reply.stderr[-350:])
+            check_unselected(reply)
             return lab.read_rows('journal_a', 'SELECT next_ordinal FROM hydra_evaluation_journal.attempts '
                              'WHERE invocation=1001 AND number=1 AND outcome IS NOT NULL').strip() == '2'
         return bool(lab.read_rows('ledger_b', 'SELECT child FROM hydra_resource_reserved.successor_delivery').strip())
 
-    wait_for(advance, 'parallel successor neither delivered nor explicitly rejected', seconds=45)
+    wait_for(advance, 'parallel successor did not deliver or finish the unselected journal', seconds=45)
     loss.replay()
     snapshot = read_evidence(lab.read_rows)
     assert snapshot['lanes']['b']['attempts'] == [first]
@@ -108,7 +120,7 @@ def parallel_transfer(fleet: Fleet, services: Services, request, scenario):
         assert holds == [('pending', 3, True), ('pending', 4, True)], holds
         for _ in range(2):
             assert advance() and read_evidence(lab.read_rows) == snapshot
-        # Isolate the polling option after rejection. It must not turn a
+        # Isolate the polling option without a ticket. It must not turn a
         # missing selection into a ticket or infer that the original died.
         extra = lab.work / 'auto-settle-b.json'
         cfg = json.loads(fleet.cfg_files['reconcile-b.json'].read_text())
@@ -119,12 +131,10 @@ def parallel_transfer(fleet: Fleet, services: Services, request, scenario):
         for _ in range(2):
             check = subprocess.run([fleet.reconciler, '--visit-roster', str(extra)],
                                    text=True, capture_output=True, timeout=20)
-            reason = 'invalid successor prefix' if changed else 'missing selected output'
-            assert check.returncode == 1 and 'visit failed (advanced): ' + reason in check.stderr, (
-                scenario, check.returncode, check.stderr[-350:])
-            assert read_evidence(lab.read_rows) == snapshot, 'opt-in changed a rejected selection'
+            check_unselected(check)
+            assert read_evidence(lab.read_rows) == snapshot, 'opt-in changed an unselected transfer'
             assert not lab.read_rows('ledger_b', 'SELECT 1 FROM hydra_resource_reserved.predecessor_retirements')
-        print('H8:', scenario, 'two opt-in visits refused selection; no ticket or release', flush=True)
+        print('H8:', scenario, 'two opt-in visits; no ticket or release', flush=True)
         if absent:
             # A failed run may release capacity even after refused selection.
             # Never infer prefix equality or delivery from that release.
@@ -144,7 +154,8 @@ def parallel_transfer(fleet: Fleet, services: Services, request, scenario):
                 print('H8 after unmatched retirement:', result.returncode, result.stderr[-190:],
                       after['status'], after['evaluation']['status'], after['builds'], flush=True)
                 assert read_evidence(lab.read_rows) == settled
-                assert not result.returncode and not after['builds']
+                check_unselected(result)
+                assert not after['builds']
                 assert (after['status'], after['evaluation']['status']) == ('failed', 'succeeded')
             return
         response = subprocess.run([fleet.reconciler, '--settle-grouped-successor', str(lab.work / 'succ-b.json'),

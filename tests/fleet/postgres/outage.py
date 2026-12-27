@@ -37,18 +37,29 @@ def evaluator_outage(fleet: Fleet, services: Services, gateway, worker):
                               text=True, capture_output=True, timeout=12)
 
     def offline(r, prior):
+        # A settled selection replays from the ledger even with B offline.
+        # Only the first run has settled; the other originals must stay held.
+        expected = {f'invocation {rid} advanced': rid for rid in range(fresh.run_id, r.run_id + 1)}
+        settled = {fresh.run_id} if r.run_id != fresh.run_id else set()
         visited = set()
         for _ in range(4):
             p = call('visit-roster', polling)
-            lines = p.stderr.splitlines()
-            assert (p.returncode == 1 and len(lines) >= 2 and lines[-1] ==
-                    'uncaught exception: visit failed (advanced): the evaluation pass had unavailable observations'
-                    and all('connection refused' in s for s in lines[:-1])), (p.stdout, p.stderr)
-            visited.add(p.stdout.strip())
+            head, *rest = p.stdout.splitlines()
+            rid = expected[head]
+            if rid in settled:
+                assert p.returncode == 0 and not p.stderr and rest == ['transferred'], p
+            else:
+                lines = p.stderr.splitlines()
+                assert (p.returncode == 1 and not rest and len(lines) >= 2 and lines[-1] ==
+                        'uncaught exception: visit failed (advanced): the evaluation pass had unavailable observations'
+                        and all('connection refused' in line for line in lines[:-1])), p
+            visited.add(rid)
             if prior is None:
                 prior = snapshot()
             assert snapshot() == prior
-        assert f'invocation {r.run_id} advanced' in visited
+        assert visited == set(expected.values()), visited
+        assert [(row[0], row[2], row[6]) for row in prior['lanes']['b']['ledger']] == [
+            (rid, 'succeeded' if rid in settled else 'pending', rid not in settled) for rid in expected.values()]
         r.replay()
         assert r.read()['evaluation']['status'] == 'pending' and prior == snapshot()
         return prior
