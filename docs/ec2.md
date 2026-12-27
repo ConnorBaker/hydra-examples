@@ -121,8 +121,15 @@ fleet admissions >"$proofs" || exit 1
 
 Protect the successful stdout file and a separate off-host copy. A failed read can leave a partial file; don't accept it. Check `wireHistory`, and each `admissions[workerName]` against the independently verified provider, claimant and invocation **before dispatch**. Preserve each `register-CLAIMANT.json`. Registration is not advertisement. Before enabling automatic scaling, review the [evidence gap on readmission](#termination-evidence). `track` is not a substitute.
 
+**Managed EC2 only**, once with all hosts up:
+
 ```sh
-if [ "$profile" = managed-ec2 ]; then fleet track || exit 1; fi  # once, all hosts up
+nix run .#deploy-ec2 -- managed-ec2 fleet "$file" "$state" track || exit 1
+```
+
+**Both profiles:**
+
+```sh
 fleet canary
 ```
 

@@ -127,11 +127,9 @@ in
       {
         nativeBuildInputs = [
           pkgs.nix
+          pkgs.lychee
           pkgs.shfmt
-          (pkgs.python3.withPackages (p: [
-            p.markdown-it-py
-            p.mdit-py-plugins
-          ]))
+          (pkgs.python3.withPackages (p: [ p.markdown-it-py ]))
         ];
         targets = builtins.toJSON (
           builtins.mapAttrs (_: builtins.attrNames) {
@@ -140,7 +138,7 @@ in
         );
       }
       ''
-        export HOME=$TMPDIR NIX_CONFIG='store = dummy://'
+        export HOME=$TMPDIR NIX_CONFIG='store = dummy://' RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=1
         cd ${source}
         python3 -IB tests/guides.py "$targets"
         touch "$out"
