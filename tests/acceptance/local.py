@@ -101,10 +101,9 @@ def build(directory, target, gib=0, *, log=False):
             raise ValueError('unexpected build fan-out; inspect dry-run')
     capacity(gib)
     with (directory / 'build.log').open('w') as stream:
-        rows = json.loads(output(*cmd, '--json', '-L', stderr=stream))
-    if len(rows) != 1 or rows[0]['drvPath'] != drv or rows[0]['outputs']['out'] != path:
+        [row] = json.loads(output(*cmd, '--json', '-L', stderr=stream))
+    if row['drvPath'] != drv or row['outputs']['out'] != path:
         raise ValueError(f'unexpected Nix output for {drv}')
-    registered(target)
     if log:
         # Read only the selected derivation's log, not interleaved dependency output.
         with (directory / 'test.log').open('w') as stream:
@@ -115,6 +114,15 @@ def build(directory, target, gib=0, *, log=False):
 def digest(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+BUILD_FILES = {
+    'builds': {'test.log'},
+    'cli': {'usage'},
+    'plans': {'plans.log'} | {Path(root).name + '.providers' for root in ROOTS},
+    'guests': {'test.log'},
+    'probes': {'test.log'},
+}
 
 
 def validate(identity, result, files):
@@ -129,22 +137,16 @@ def validate(identity, result, files):
     elif phase == 'cli' and 'programs' in identity:
         expected = {'cli.log'}
         valid = status == 'executed'
-    else:
-        expected = {'build.log'}
-        if phase == 'plans':
-            expected.add('plans.log')
-            expected.update(Path(root).name + '.providers' for root in ROOTS)
-        elif phase == 'cli':
-            expected.add('usage')
-        elif phase in ('builds', 'guests', 'probes'):
-            expected.add('test.log')
-        else:
-            raise ValueError(f'unknown phase {phase}')
+    elif phase in BUILD_FILES:
+        expected = {'build.log'} | BUILD_FILES[phase]
         if status == 'newly registered':
             expected.add('dry-run')
         valid = status in ('newly registered', 'already registered') and result.get('target') == identity['target']
         if valid:
+            # Check both registrations on every new or retained pass.
             registered(identity['target'])
+    else:
+        raise ValueError(f'unknown phase {phase}')
     if not valid or expected != files.keys():
         raise ValueError(f'incomplete {phase} evidence: {status}, expected {sorted(expected)}')
 

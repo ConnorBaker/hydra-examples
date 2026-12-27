@@ -203,9 +203,10 @@ class Applications(unittest.TestCase):
             query.return_value = '/store/app'
             self.assertEqual(matrix.app_target('deploy', exported), (program, {'drv': 'app.drv', 'out': '/store/app'}))
             query.assert_called_once_with('nix-store', '-q', '--outputs', 'app.drv')
-            query.return_value = '/store/other'
-            with self.assertRaises(ValueError):
-                matrix.app_target('deploy', exported)
+            for path in ('/store/other', '/store/app/extra', '/store/app\n/store/other'):
+                query.return_value = path
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    matrix.app_target('deploy', exported)
 
     def test_provider_selection_is_bound_to_root_version_and_content(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))

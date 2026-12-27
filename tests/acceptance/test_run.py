@@ -99,6 +99,49 @@ class Receipts(unittest.TestCase):
             local.step(self.job, identity, action)
         action.assert_called_once()
 
+    def test_application_receipts_bind_program_mirror_and_every_installed_provider(self):
+        app = target('test-terraform')
+        job = dict(self.identity, phase='plans', target=app, program=app['out'] + '/bin/hydra-test-terraform',
+                   mirror='/approved', providers={'aws': 'a', 'archive': 'b'})
+        files = ['build.log', 'plans.log', 'nixos-ha.providers', 'managed-ec2.providers',
+                 'eks-fleet.providers', 'dns.providers', 'nixos-ec2.providers']
+
+        def plans(directory):
+            for name in files:
+                (directory / name).touch()
+            return {'status': 'already registered', 'target': app}
+
+        action = Mock(side_effect=plans)
+        local.step(self.job, job, action)
+        local.step(self.job, job, action)
+        for key in ('program', 'mirror', 'providers'):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'stale'):
+                local.step(self.job, job | {key: 'other'}, action)
+        receipt = json.loads((self.job / 'passed.json').read_text())
+        for missing in files:
+            incomplete = {k: v for k, v in receipt['files'].items() if k != missing}
+            with self.subTest(file=missing), self.assertRaisesRegex(ValueError, 'incomplete'):
+                local.validate(job, receipt, incomplete)
+        action.assert_called_once()
+
+    def test_logged_build_checks_store_at_receipt_time_and_again_on_reuse(self):
+        app = {'drv': 'job.drv', 'out': str(self.job.parent / 'absent')}
+        identity = dict(self.identity, target=app)
+        built = json.dumps([{'drvPath': app['drv'], 'outputs': {'out': app['out']}}])
+        action = Mock(side_effect=lambda directory: local.build(directory, app, log=True))
+        with patch.object(local, 'output', side_effect=['offline plan', built]) as output, \
+                patch.object(local, 'registered') as check, patch.object(subprocess, 'run') as log:
+            local.step(self.job, identity, action)
+            check.assert_called_once_with(app)
+            local.step(self.job, identity, action)
+            self.assertEqual(check.call_count, 2)
+            self.assertEqual(output.call_count, 2)
+            for call in output.call_args_list:
+                self.assertIn('--offline', call.args)
+            log.assert_called_once()
+            self.assertEqual(log.call_args.args[0], ['nix', 'log', '--offline', app['drv']])
+        action.assert_called_once()
+
     def test_missing_derivation_does_not_redispatch(self):
         target = {'drv': 'case.drv', 'out': 'output'}
         identity = dict(self.identity, target=target)
@@ -325,6 +368,25 @@ class Selection(unittest.TestCase):
 
 
 class Applications(unittest.TestCase):
+    def test_application_checks_registration_before_dispatch_and_keeps_usage_deadline(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        job = {'phase': 'cli', 'program': '/synthetic/bin/hydra-deploy-ec2', 'target': target('deploy-ec2')}
+        self.enterContext(patch.object(run.matrix, 'build'))
+        check = self.enterContext(patch.object(run.matrix, 'registered', side_effect=ValueError('missing output')))
+        call = self.enterContext(patch.object(subprocess, 'run'))
+        with self.assertRaisesRegex(ValueError, 'missing output'):
+            run.matrix.application(directory, job)
+        call.assert_not_called()
+        check.side_effect = None
+        call.return_value = subprocess.CompletedProcess([], 2, b'', b'Usage: deploy')
+        run.matrix.application(directory, job)
+        self.assertEqual(call.call_args.kwargs['timeout'], 20)
+        self.assertEqual((directory / 'usage').read_bytes(), b'Usage: deploy')
+        for status, out, err in [(0, b'', b'Usage:'), (2, b'output', b'Usage:'), (2, b'', b'error')]:
+            call.return_value = subprocess.CompletedProcess([], status, out, err)
+            with self.assertRaisesRegex(ValueError, 'unexpected no-argument'):
+                run.matrix.application(directory, job)
+
     def test_evaluation_and_receipt_use_the_same_store(self):
         with patch.object(local, 'output', return_value='{}') as call:
             local.evaluate('--expr', '{}')

@@ -14,7 +14,7 @@ import compare
 import matrix
 from cases import PROBES
 from evidence import INVENTORY_GUESTS, PRIVATE_GUESTS
-from local import Deferred, build, capacity, evaluate, output, revision, scheduled, step
+from local import BUILD_FILES, Deferred, build, capacity, evaluate, output, revision, scheduled, step
 
 del sys.path[:2]
 
@@ -56,41 +56,33 @@ def run(args):
     inventory = matrix.inventory(current, matrix.read_scenarios(), pin)
     if group == 'inventory':
         return
-    names = {
-        'cli': sorted(matrix.APPS - {'test-terraform'}), 'plans': ['test-terraform'],
-        'guests': list(GUESTS), 'builds': sorted(inventory.keys() - INVENTORY_GUESTS.keys()),
-        'probes': list(PROBES),
-    }[group]
-    programs = {}
-    known = list(inventory.values())
-    for name in select(names, args.names):
-        job = dict(identity, name=name)
-        gib = GUESTS.get(name, 0)
-        if group in ('cli', 'plans'):
+    if group in ('cli', 'plans'):
+        programs = {}
+        names = sorted(matrix.APPS - {'test-terraform'}) if group == 'cli' else ['test-terraform']
+        for name in names:
             capacity()
             program, target = matrix.app_target(name, current['apps'][matrix.HOST][name])
             programs[name] = program
-            job.update(program=program, target=target)
+            job = dict(identity, name=name, program=program, target=target)
             if group == 'plans':
                 job.update(mirror=str(args.mirror), providers=matrix.providers(args.mirror))
-            action = partial(matrix.application, program=program, target=target,
-                             mirror=args.mirror, providers=job.get('providers'))
-        else:
-            if group == 'probes' or name in PRIVATE_GUESTS:
-                target = fixture(name, pin, known)
-                known.append(target)
-            else:
-                target = inventory[name]
-            job['target'] = target
-            action = partial(build, target=target, gib=gib, log=True)
-        step(destination / name, job, action, gib)
-    if group == 'cli':
-        step(destination / 'dispatch', dict(identity, programs=programs), partial(cli_contract, programs=programs))
+            step(destination / name, job, partial(matrix.application, job=job))
+        if group == 'cli':
+            step(destination / 'dispatch', dict(identity, programs=programs), partial(cli_contract, programs=programs))
+        return
+
+    names = {'guests': GUESTS, 'probes': PROBES, 'builds': sorted(inventory.keys() - INVENTORY_GUESTS.keys())}
+    for name in select(names[group], args.names):
+        if group == 'probes' or name in PRIVATE_GUESTS:
+            inventory[name] = fixture(name, pin, inventory.values())
+        gib = GUESTS.get(name, 0)
+        job = dict(identity, name=name, target=inventory[name])
+        step(destination / name, job, partial(build, target=inventory[name], gib=gib, log=True), gib)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=['inventory', 'builds', 'cli', 'plans', 'guests', 'probes'])
+    parser.add_argument('phase', choices=['inventory', *BUILD_FILES])
     parser.add_argument('names', nargs='*', help='optional exact case names; omit for the entire phase')
     parser.add_argument('--state', type=Path, required=True, help='private evidence directory outside the checkout')
     parser.add_argument('--mirror', type=Path, help='approved offline provider mirror for plans')

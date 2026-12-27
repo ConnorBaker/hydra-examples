@@ -2,15 +2,15 @@
 import json
 import os
 import re
+import shutil
 import subprocess
-import tarfile
 import tempfile
 from pathlib import Path
 
 import compare
 from cases import PROBES, SHARED_EVALUATION
 from evidence import INVENTORY_GUESTS, PRIVATE_GUESTS, ROOTS, check_plans
-from local import build, capacity, digest, evaluate, output
+from local import build, capacity, digest, evaluate, output, registered
 
 APPS = {'deploy-ec2', 'deploy-eks-fleet', 'check-ec2-termination', 'test-terraform'}
 SYSTEMS = {'x86_64-linux', 'aarch64-linux', 'aarch64-darwin'}
@@ -52,12 +52,10 @@ def host_targets(scenarios):
             driver = 'k3s' if name.startswith('eks-') else 'systemd'
         if case['driver'] != driver or not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9._+-]*', name):
             raise ValueError(f'wrong driver or unsafe name for {name}')
-        if case['target'] == 'optIn':
-            opt_in.add(name)
-        elif case['target'] == 'checks':
-            checks.add(name)
-        else:
+        if case['target'] not in ('checks', 'optIn'):
             raise ValueError(f'wrong target for {name}')
+        group = checks if case['target'] == 'checks' else opt_in
+        group.add(name)
     # This case requires ordered replay and saturation evidence by name.
     if (SHARED_EVALUATION not in checks
             or scenarios[SHARED_EVALUATION]['options'].get('sharedEvaluation') is not True):
@@ -91,47 +89,42 @@ def inventory(current, scenarios, pin):
                    for name in ROUTE_BOUND)):
         raise ValueError('unexpected renderer interface')
     for kind, advertised in targets.items():
-        if (set(advertised) != SYSTEMS or set(current[kind]) != SYSTEMS
-                or any(advertised[s] != sorted(current[kind][s]) for s in SYSTEMS)):
+        if set(current[kind]) != SYSTEMS or advertised != {s: sorted(current[kind][s]) for s in SYSTEMS}:
             raise ValueError(f'incomplete {kind} inventory')
     host = host_targets(scenarios)
-    ids = []
+    ids = list(current['formatter'].values())
     for system in sorted(SYSTEMS):
-        apps, shells = current['apps'][system], current['devShells'][system]
-        if set(apps) != APPS or set(shells) != {'default'}:
-            raise ValueError(f'unexpected apps or shells on {system}')
         wanted = host if system == HOST else {'checks': PORTABLE, 'packages': set()}
-        for kind, names in wanted.items():
+        for kind, names in (wanted | {'apps': APPS, 'devShells': {'default'}}).items():
             actual = current[kind] if kind == 'optIn' else current[kind][system]
             if not isinstance(actual, dict):
                 raise ValueError(f'missing or invalid {system} {kind}')
             if names != actual.keys():
                 raise ValueError(f'unclassified or missing {system} {kind}: {sorted(names ^ actual.keys())}')
-            ids.extend(actual.values())
-        ids.extend([shells['default'], current['formatter'][system]])
-        for name, app in apps.items():
-            [drv] = app['inputs']
-            path, sep, command = app['program'].partition('/bin/')
-            expected = name if name == 'check-ec2-termination' else 'hydra-' + name
-            if app['type'] != 'app' or not sep or command != expected:
-                raise ValueError(f'wrong program for {name} on {system}')
-            ids.append({'drv': drv, 'out': path})
+            if kind != 'apps':
+                ids.extend(actual.values())
+                continue
+            for name, app in actual.items():
+                program, target = app_target(name, app, query=False)
+                command = name if name == 'check-ec2-termination' else 'hydra-' + name
+                if app['type'] != 'app' or program != target['out'] + '/bin/' + command:
+                    raise ValueError(f'wrong program for {name} on {system}')
+                ids.append(target)
     distinct_targets(ids)
     return current['checks'][HOST] | current['packages'][HOST] | current['optIn']
 
 
 def distinct_targets(ids):
     """Never let a different drill reuse the same derivation or output."""
-    if any(not isinstance(entry, dict) or entry.keys() != {'drv', 'out'}
-           or not all(isinstance(path, str) for path in entry.values()) for entry in ids):
-        raise ValueError('invalid target fields')
-    for field in ('drv', 'out'):
-        paths = {entry[field] for entry in ids}
-        if len(paths) != len(ids) or not all(
-            re.fullmatch(r'/nix/store/[0-9a-z]{32}-[^/\s]+', path) and path.endswith('.drv') == (field == 'drv')
-            for path in paths
-        ):
-            raise ValueError(f'invalid or duplicate {field}')
+    seen = set()
+    for entry in ids:
+        if not isinstance(entry, dict) or entry.keys() != {'drv', 'out'}:
+            raise ValueError('invalid target fields')
+        for field, path in entry.items():
+            if (not isinstance(path, str) or not re.fullmatch(r'/nix/store/[0-9a-z]{32}-[^/\s]+', path)
+                    or path.endswith('.drv') != (field == 'drv') or path in seen):
+                raise ValueError(f'invalid or duplicate {field}: {path!r}')
+            seen.add(path)
 
 
 def read_scenarios():
@@ -155,22 +148,27 @@ def capture(directory, pin):
     return {'status': 'compared'}
 
 
-def app_target(name, app):
+def app_target(name, app, *, query=True):
+    """Inventory is evaluation-only. Check the selected output again before dispatch."""
     [drv] = app['inputs']
     program = app['program']
-    path = output('nix-store', '-q', '--outputs', drv)
-    if not drv.endswith('.drv') or not program.startswith(path + '/bin/'):
+    path, sep, _ = program.partition('/bin/')
+    if not sep or not isinstance(drv, str) or not drv.endswith('.drv'):
+        raise ValueError(f'invalid application target: {name}')
+    if query and output('nix-store', '-q', '--outputs', drv) != path:
         raise ValueError(f'not an application output: {name}')
     return program, {'drv': drv, 'out': path}
 
 
-def application(directory, program, target, mirror, providers):
-    result = build(directory, target)
+def application(directory, job):
+    result = build(directory, job['target'])
+    registered(job['target'])  # Check before execution as well as at receipt time.
     with tempfile.TemporaryDirectory() as tmp:
-        if providers:
-            run_plans(directory, program, Path(tmp), mirror, providers)
+        if job['phase'] == 'plans':
+            run_plans(directory, Path(tmp), job)
         else:
-            call = subprocess.run([program], check=False, cwd=tmp, capture_output=True, timeout=20)
+            program = job['program']
+            call = subprocess.run([program], cwd=tmp, capture_output=True, timeout=20)
             (directory / 'usage').write_bytes(call.stderr)
             if call.returncode != 2 or call.stdout or not call.stderr.lower().startswith(b'usage:'):
                 raise ValueError(f'unexpected no-argument response from {program}')
@@ -186,35 +184,34 @@ def binaries(mirror):
 
 def providers(mirror):
     packages = binaries(mirror)
-    for name in ('aws', 'archive'):
-        if not any(key.startswith(f'registry.terraform.io/hashicorp/{name}/') for key in packages):
-            raise ValueError(f'missing unpacked {name} provider in {mirror}')
+    missing = {'aws', 'archive'} - {key.split('/')[2] for key in packages}
+    if missing:
+        raise ValueError(f'missing unpacked providers in {mirror}: {sorted(missing)}')
     return packages
 
 
-def run_plans(directory, program, work, mirror, approved):
+def run_plans(directory, work, job):
     # The source tree may contain ignored operator files. Never use or copy them.
     archive = work / 'source.tar'
-    subprocess.run(['git', 'archive', 'HEAD', '-o', archive], check=True)
-    with tarfile.open(archive) as source:
-        source.extractall(work, filter='data')
+    subprocess.run(['git', 'archive', job['examples'], '-o', archive], check=True)
+    shutil.unpack_archive(archive, work, filter='data')
     config = work / 'terraform.rc'
-    config.write_text('provider_installation {\n  filesystem_mirror { path = ' + json.dumps(str(mirror)) + ' }\n}\n')
+    path = json.dumps(job['mirror'])
+    config.write_text('provider_installation {\n  filesystem_mirror { path = ' + path + ' }\n}\n')
     env = os.environ | {'TF_CLI_CONFIG_FILE': str(config), 'TF_PLUGIN_CACHE_DIR': str(work / 'cache'),
                         'CHECKPOINT_DISABLE': '1', 'TF_IN_AUTOMATION': 'true'}
     capacity()
     log = directory / 'plans.log'
     with log.open('w') as stream:
-        subprocess.run([program], cwd=work, env=env, stdout=stream, stderr=subprocess.STDOUT, check=True)
+        subprocess.run([job['program']], cwd=work, env=env, stdout=stream, stderr=subprocess.STDOUT, check=True)
     check_plans(log.read_text(), work)
-    verify_providers(directory, work, approved)
+    verify_providers(directory, work, job['providers'])
 
 
 def verify_providers(directory, work, approved):
     for root in ROOTS:
+        names = ['archive', 'aws'] if root == 'examples/managed-ec2' else ['aws']
         installed = binaries(work / root / '.terraform/providers')
-        names = ['aws', 'archive'] if root == 'examples/managed-ec2' else ['aws']
-        if (sorted(key.split('/')[2] for key in installed) != sorted(names)
-                or any(approved.get(k) != v for k, v in installed.items())):
+        if sorted(key.split('/')[2] for key in installed) != names or not installed.items() <= approved.items():
             raise ValueError(f'unexpected provider selection for {root}')
         (directory / (Path(root).name + '.providers')).write_text(json.dumps(installed, sort_keys=True))

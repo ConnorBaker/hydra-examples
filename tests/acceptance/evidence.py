@@ -2,6 +2,7 @@
 
 import math
 import re
+from itertools import zip_longest
 from pathlib import Path
 
 # Minimum available memory (GiB) before scheduling a guest.
@@ -30,6 +31,14 @@ PRIVATE_GUESTS: dict[str, int] = {
 }
 
 
+def check_events(name, actual, expected):
+    """Match the complete ordered evidence, never just a subsequence or totals."""
+    for line, want in zip_longest(actual, expected):
+        if line == want or (isinstance(want, re.Pattern) and line is not None and want.fullmatch(line)):
+            continue
+        raise ValueError(f'{name}: expected {want!r}, got {line!r}')
+
+
 def _subtest(name: str) -> str:
     return f"(finished: subtest: {name}"
 
@@ -51,6 +60,16 @@ _K3S_BURST = (
     _subtest("Recover the original request only after the late Pod demonstrably terminates"),
     _subtest("Verify Garage S3 access controls and cold recover-cache with read-only receiver credentials"),
 )
+
+
+def _loss(fault):
+    return (
+        _subtest(f"Lose only {fault} after accepting the first handle"),
+        _subtest(f"New request and independent recovery while {fault} remains absent"),
+    )
+
+
+_SHARED_WRITER = "writer promoted during build; both lanes on journal_a, exact replay and cold signed recovery"
 _MARKERS = {
     "grouped-patroni": (
         _subtest("Crash the writer, preserve the commit and accept a new write through the same proxies"),
@@ -96,6 +115,33 @@ _MARKERS = {
         _subtest("Reschedule all ten services and roll coordinators without an in-cluster staging cache"),
         _subtest("Retire an unclaimed grant, let its exact delayed Pod arrive and run only the replacement"),
     ),
+    "loss-controller": _loss("controller"),
+    "loss-producer": _loss("producer"),
+    "loss-worker": _loss("worker"),
+    "loss-writer": (
+        *_loss("writer"),
+        "Paired Patroni: registration survived promotion; replay and cold signed recovery",
+    ),
+    "systemd-fleet-patroni-shared": (
+        *_loss("writer"),
+        "Shared Patroni: " + _SHARED_WRITER,
+    ),
+    "eks-fleet-k3s-shared": (
+        *_K3S_BURST,
+        "Shared K3s: claimed worker lost and replaced; both lanes on journal_a, exact replay and cold signed recovery",
+    ),
+    "ha-roster": (
+        _subtest("Route both journal pools through all three controllers before writer loss"),
+        *_loss("writer"),
+        _subtest("Verify nine application roles and both journal pools on the promoted writer"),
+        "Shared Patroni (full roster): " + _SHARED_WRITER,
+    ),
+    "eks-roster": (
+        _subtest("Four pinned cold slots and a claimed demo A build"),
+        _subtest("Evacuate kube2 and replace both coordinators on kube1 before B"),
+        _subtest("Run fresh demo B on the other builder pool while kube2 stays cordoned"),
+        _subtest("Drain all four slots, recover both signed outputs and replay on kube1"),
+    ),
     "loss-supervisor": (
         _subtest("Lose only the elected supervisor before a fresh trigger"),
         *_CAPACITY,
@@ -109,36 +155,6 @@ _MARKERS = {
         "HAProxy 3 -> 2: withdrawal paused for lost peer, busy capture survived, exit confirmed, replay exact",
     ),
 }
-for _fault in ("controller", "producer", "worker", "writer"):
-    _MARKERS[f"loss-{_fault}"] = (
-        _subtest(f"Lose only {_fault} after accepting the first handle"),
-        _subtest(f"New request and independent recovery while {_fault} remains absent"),
-    )
-
-_WRITER_LOSS = _MARKERS["loss-writer"]
-_MARKERS["loss-writer"] = (*_WRITER_LOSS, "Paired Patroni: registration survived promotion; replay and cold signed recovery")
-_SHARED_WRITER = "writer promoted during build; both lanes on journal_a, exact replay and cold signed recovery"
-_MARKERS["systemd-fleet-patroni-shared"] = (
-    *_WRITER_LOSS,
-    "Shared Patroni: " + _SHARED_WRITER,
-)
-_MARKERS["eks-fleet-k3s-shared"] = (
-    *_K3S_BURST,
-    "Shared K3s: claimed worker lost and replaced; both lanes on journal_a, exact replay and cold signed recovery",
-)
-
-_MARKERS["ha-roster"] = (
-    _subtest("Route both journal pools through all three controllers before writer loss"),
-    *_WRITER_LOSS,
-    _subtest("Verify nine application roles and both journal pools on the promoted writer"),
-    "Shared Patroni (full roster): " + _SHARED_WRITER,
-)
-_MARKERS["eks-roster"] = (
-    _subtest("Four pinned cold slots and a claimed demo A build"),
-    _subtest("Evacuate kube2 and replace both coordinators on kube1 before B"),
-    _subtest("Run fresh demo B on the other builder pool while kube2 stays cordoned"),
-    _subtest("Drain all four slots, recover both signed outputs and replay on kube1"),
-)
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # Live builds have a Nix derivation prefix; retained logs do not.
@@ -158,8 +174,7 @@ def guest_seconds(name: str, log: str) -> float:
         raise ValueError(f"unknown guest: {name}")
     if 'BLOCKER' in log:
         raise ValueError(f"{name}: BLOCKER in guest log")
-    expected = iter((_START, *_MARKERS[name], _FINISH, _DURATION, _CLEANUP))
-    wanted = next(expected)
+    events = []
     seconds = 0.0
     for raw in _ANSI.sub("", log).splitlines():
         line = _PREFIX.sub("", raw.strip())
@@ -184,13 +199,9 @@ def guest_seconds(name: str, log: str) -> float:
         # A corrupt routing summary must not turn a shared run into a paired pass.
         if line.startswith(("Shared Patroni", "Shared K3s", "Paired Patroni")) and line not in _EVENTS:
             raise ValueError(f"{name}: unexpected guest summary: {line!r}")
-        # Compare all known events, not a subsequence: reject mixed cases and partial retries.
         if line in _EVENTS:
-            if line != wanted:
-                raise ValueError(f"{name}: expected {wanted or 'end of run'!r}, got {line!r}")
-            wanted = next(expected, None)
-    if wanted is not None:
-        raise ValueError(f"{name}: missing {wanted!r}")
+            events.append(line)
+    check_events(name, events, (_START, *_MARKERS[name], _FINISH, _DURATION, _CLEANUP))
     return seconds
 
 

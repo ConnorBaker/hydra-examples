@@ -1,7 +1,9 @@
 """Pinned PostgreSQL matrix and evidence checks, independent of the runner."""
 
 import re
-from itertools import product, zip_longest
+from itertools import product
+
+from evidence import check_events
 
 
 def _probes():
@@ -47,19 +49,6 @@ _ROUTING = {
          'primary. All six delivered and replayed with zero evaluator holds.'),
     ],
 }
-
-
-def _verify(name, actual, expected):
-    # Match the ordered evidence, not substrings from a traceback or totals
-    # that could be satisfied by a repeated control in place of a missing one.
-    for line, want in zip_longest(actual, expected):
-        if isinstance(want, re.Pattern):
-            if line is not None and want.fullmatch(line):
-                continue
-            want = want.pattern
-        elif line == want:
-            continue
-        raise ValueError(f'{name}: expected {want!r}, got {line!r}')
 
 
 def _backlog(waiting=None):
@@ -131,7 +120,5 @@ def check_probe(name: str, log: str) -> None:
     lines = (re.sub(r'^hydra-\S+> ', '', line) for line in log.splitlines())
     prefixes = ('H13:', 'H15:', 'Listener drain:', 'Shared evaluation:', 'Shared saturation:')
     events = [line for line in lines if line.startswith(prefixes)]
-    if name in _ROUTING:
-        _verify(name, events, _ROUTING[name])
-    else:
-        _verify(name, events, _budget_events(name, events))
+    expected = _ROUTING[name] if name in _ROUTING else _budget_events(name, events)
+    check_events(name, events, expected)
