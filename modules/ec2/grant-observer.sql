@@ -66,10 +66,11 @@ $ddl$ AS journal_facts, $ddl$
     FROM hydra_resource_reserved.recoverable_requests WHERE state <> 'unknown'
   UNION ALL SELECT jsonb_build_array('enrollment', scope, request_id, generation, operation,
     encode(evidence,'hex')) FROM hydra_resource_reserved.proposal_enrollment
-  UNION ALL SELECT jsonb_build_array('released', request_id, generation, operation)
-    FROM hydra_resource_reserved.slot_grants WHERE NOT held
   UNION ALL
 $ddl$ AS reservation_facts, $ddl$
+  UNION ALL SELECT jsonb_build_array('released', request_id, generation, operation)
+    FROM hydra_resource_reserved.slot_grants WHERE NOT held
+$ddl$ AS releases, $ddl$
   SELECT jsonb_build_array('report', request_id, generation, operation, ordinal,
     encode(name,'hex'), encode(report,'hex')) FROM hydra_resource_reserved.report_rows
   UNION ALL SELECT jsonb_build_array('successor', request_id, generation, predecessor, successor, encode(evidence,'hex'))
@@ -81,6 +82,7 @@ $ddl$ AS reservation_facts, $ddl$
   UNION ALL SELECT jsonb_build_array('evaluation', request_id, generation, operation, assignment,
     claimant, expected, encode(descriptor,'hex'), charges) FROM hydra_resource_reserved.recoverable_grants
     JOIN hydra_resource_reserved.slot_grants USING (request_id,generation,operation)
+$ddl$ AS evaluations, $ddl$
   UNION ALL SELECT jsonb_build_array('result', request_id, generation, winning_operation, state)
     FROM hydra_resource_reserved.recoverable_requests WHERE state IN ('succeeded','failed','cancelled')
   UNION ALL SELECT jsonb_build_array('terminal', request_id, generation, operation, total, encode(outcome,'hex'))
@@ -92,6 +94,7 @@ $ddl$ AS ledger_facts, $ddl$
   UNION ALL SELECT jsonb_build_array('grant', request_id, generation, operation, claimant, expected,
     encode(descriptor,'hex'), assignment, charges) FROM hydra_resource_reserved.recoverable_grants
     JOIN hydra_resource_reserved.slot_grants USING (request_id,generation,operation)
+$ddl$ AS realizations, $ddl$
   UNION ALL SELECT jsonb_build_array('claim', request_id, generation, assignment,
     encode(boundary,'hex'), encode(occurrence,'hex'), encode(instance,'hex'))
     FROM hydra_resource_reserved.launches WHERE boundary IS NOT NULL
@@ -108,7 +111,7 @@ $ddl$ AS managed_facts \gset
   \if :fleet_source
     :source_grants :begin_view :source_facts :end_view;
   \elif :fleet_ledger
-    :ledger_grants :begin_view :reservation_facts :ledger_facts :end_view;
+    :ledger_grants :begin_view :reservation_facts :evaluations :releases :ledger_facts :end_view;
   \elif :fleet_journal
     :journal_grants :begin_view :journal_facts :end_view;
   \endif
@@ -118,9 +121,9 @@ $ddl$ AS managed_facts \gset
   \connect source_b
   :source_grants :begin_view :source_facts :end_view;
   \connect ledger_a
-  :ledger_grants :begin_view :reservation_facts :ledger_facts :end_view;
+  :ledger_grants :begin_view :reservation_facts :evaluations :releases :ledger_facts :end_view;
   \connect ledger_b
-  :ledger_grants :begin_view :reservation_facts :ledger_facts :end_view;
+  :ledger_grants :begin_view :reservation_facts :evaluations :releases :ledger_facts :end_view;
   \connect journal_a
   :journal_grants :begin_view :journal_facts :end_view;
   \connect journal_b
@@ -134,7 +137,7 @@ GRANT USAGE ON SCHEMA hydra_jobset_run_registry, hydra_resource_reserved,
 GRANT SELECT ON hydra_jobset_run_registry.queue_origin, hydra_resource_reserved.pool,
   hydra_resource_reserved.warm_fleet, hydra_resource_reserved.warm_workers,
   hydra_executor_directory.pin TO hydra_observer;
-:begin_view :reservation_facts :managed_facts :end_view;
+:begin_view :reservation_facts :realizations :releases :managed_facts :end_view;
 
 -- Route values can change at a *newer* revision. Withdrawing a role
 -- increments its revision and leaves the row in place; never forget it.
