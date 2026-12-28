@@ -160,6 +160,8 @@ assert lib.assertMsg (
   environment.systemPackages = [ readiness ];
 
   services.patroni.settings = {
+    # Clients need GET /primary for HAProxy, never the write/admin API.
+    restapi.allowlist = lib.attrValues members;
     bootstrap.post_bootstrap = lib.mkForce (toString bootstrap);
     postgresql = {
       parameters = {

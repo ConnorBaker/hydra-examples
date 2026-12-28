@@ -112,6 +112,16 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.deliver.call_args_list, [call({"body": BODY}, JOBSETS, WIRE)] * 3)
         self.assertEqual(len({c.args[0].data for c in self.send.call_args_list}), 1)
 
+    def test_partitioned_namespace(self):
+        endpoint = 'demo.z12.servicebus.azure.net'
+        self.queue.receive_messages.return_value = []
+        cloud_delivery.run(json.dumps(dict(AZURE, endpoint=endpoint)))
+        self.assertEqual(self.bus.ServiceBusClient.call_args.args[0], endpoint)
+        for name in (endpoint + '.wrong', 'demo.servicebus.azure.net', 'demo.zo.servicebus.azure.net'):
+            with self.assertRaises(ValueError):
+                cloud_delivery.run(json.dumps(dict(AZURE, endpoint=name)))
+        self.bus.ServiceBusClient.assert_called_once()
+
     def test_disabled_or_untrusted_binding_before_dns_or_credentials(self):
         invalid = [None, {}, dict(AZURE, key="secret"), dict(AZURE, provider="other"), dict(AZURE, history="A" * 64),
                    dict(AZURE, hostname="evil.invalid#gateway"), dict(AZURE, hostname="127.0.0.1"),

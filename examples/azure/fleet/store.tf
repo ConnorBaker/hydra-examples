@@ -2,7 +2,7 @@ locals {
   store_name = "${local.name}cache"
   store_id   = "${azurerm_resource_group.fleet.id}/providers/Microsoft.Storage/storageAccounts/${azurerm_resource_group_template_deployment.store.name}"
   store_roles = {
-    writer = { identity = azurerm_user_assigned_identity.writer, role = "Storage Blob Data Contributor" }
+    writer = { identity = azurerm_user_assigned_identity.writer, role = azurerm_role_definition.publisher.name }
     reader = { identity = azurerm_user_assigned_identity.reader, role = "Storage Blob Data Reader" }
   }
   cache = {
@@ -93,6 +93,19 @@ resource "azurerm_user_assigned_identity" "reader" {
   name                = "reader"
   location            = azurerm_resource_group.fleet.location
   resource_group_name = azurerm_resource_group.fleet.name
+}
+
+# The built-in Blob Data Contributor can delete the entire container.
+resource "azurerm_role_definition" "publisher" {
+  name  = "${local.name}-cache-publisher"
+  scope = azurerm_resource_group.fleet.id
+  permissions {
+    actions = ["Microsoft.Storage/storageAccounts/blobServices/containers/read"]
+    data_actions = [
+      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read",
+      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write"
+    ]
+  }
 }
 
 resource "azurerm_role_assignment" "store" {

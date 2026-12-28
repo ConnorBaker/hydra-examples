@@ -137,14 +137,11 @@ let
   validNode =
     name: h:
     builtins.isAttrs h
-    &&
-      names (removeAttrs h [ "data_uuid" ])
-      == fields "az disk_gib instance_id ip resource role root_volume"
+    && names h == fields "az disk_gib instance_id ip resource role root_volume"
     && h.role == expected.${name}.role
     && builtins.isInt h.disk_gib
     && h.disk_gib >= 32
     && h.disk_gib <= 1024
-    && (!(h ? data_uuid) || (h.role == "database" && uuid h.data_uuid))
     && assignable h.ip
     && network h.ip == network nodes.control1.ip
     && (
@@ -164,8 +161,7 @@ let
     validNative
     && assignable (deployment.nodes.control1.ip or null)
     && lib.all (name: validNode name deployment.nodes.${name}) (names nodes)
-    && allUnique (map (h: lib.toLower h.resource) hosts)
-    && allUnique (map (h: lib.toLower h.data_uuid) (lib.filter (h: h ? data_uuid) hosts));
+    && allUnique (map (h: lib.toLower h.resource) hosts);
   # EC2 has one private /24 per AZ. Check the correspondence across roles.
   subnet = h: builtins.elemAt (lib.splitString "." h.ip) 2;
   zoneCount = if patroni then 3 else 2;

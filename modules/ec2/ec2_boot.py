@@ -1,4 +1,5 @@
 """Fresh VM host preparation, separate from grouped database provisioning."""
+from concurrent.futures import ThreadPoolExecutor
 import io
 import os
 from pathlib import Path
@@ -85,15 +86,13 @@ SYSTEM = '''
 def fresh_disk(root='/var/lib'):
     # Also reject a dangling link: a missing mount or broken pointer must
     # not be interpreted as an unused execution store or a new cluster.
-    paths = ('hydra-fleet-install', 'hydra-secrets', 'patroni', 'etcd', 'hydra-cloud', 'execution', 'staging')
+    paths = ('hydra-fleet-install', 'hydra-secrets', 'patroni', 'postgresql', 'etcd', 'hydra-cloud', 'execution', 'staging')
     return ('for path in ' + ' '.join(f'{root}/{name}' for name in paths) +
             '; do test ! -e "$path" && test ! -L "$path" || exit 1; done')
 
 
-def install(io, name):
+def stage(io, name):
     database = name in io.inventory['databases']
-    require(database or name in io.inventory['hosts'], 'unknown host')
-    io.operator.require_new()
     tx = io.db if database else io
     target = tx.targets[name]
     if 'provider' in io.inventory:
@@ -131,9 +130,33 @@ def install(io, name):
                    'tar --no-same-owner -xf - -C /var/lib/hydra-secrets')
         subprocess.run(tx.ssh.command(target, command, transfer=True), cwd=tx.state,
                        input=database_bundle(io.state), check=True, timeout=90)
+    return closure
+
+
+def switch(tx, name, closure):
     tx.run(name, f'nix-env -p /nix/var/nix/profiles/system --set {closure} && '
                  f'{closure}/bin/switch-to-configuration switch')
     require(tx.run(name, 'readlink -f /run/current-system') == closure, 'wrong active system')
-    if not database:
-        io.describe(name)
     print(name, closure)
+
+
+def install(io, name):
+    io.operator.require_new()
+    if name != 'databases':
+        require(name in io.inventory['hosts'], 'expected application host or databases (all three together)')
+        switch(io, name, stage(io, name))
+        io.describe(name)
+        return
+
+    # A synchronous first switch can wait forever for the other etcd voters.
+    # Keep one operator lock; finish all transfers and rechecks first. A
+    # partial switch is not retryable: staged secrets fence a fresh install.
+    members = sorted(io.inventory['databases'])
+    require(members == ['db1', 'db2', 'db3'], 'expected a three-member database fleet')
+    closures = {member: stage(io, member) for member in members}
+    for member in members:
+        require(io.instance(member) == 'running', 'database changed before activation')
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        switches = [pool.submit(switch, io.db, member, closure) for member, closure in closures.items()]
+        for job in switches:
+            job.result()

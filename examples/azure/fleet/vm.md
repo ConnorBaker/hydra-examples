@@ -48,9 +48,7 @@ private IP, zone, image, role, generation and an independently obtained SSH
 host key for each private IP. A reused name, resource path, tag or address
 isn't evidence of continuity. Stop on any mismatch or missing evidence.
 The Premium SSD managed OS disk uses read-only host caching, not ephemeral
-storage. Never put state on a temporary disk. Keep independent backups:
-[provider defaults](https://registry.terraform.io/providers/hashicorp/azurerm/4.81.0/docs/resources/linux_virtual_machine)
-can delete OS disks, including database disks, on replacement or destroy.
+storage. Never put state on a temporary disk. The [provider](main.tf) retains OS disks on VM deletion. Protect the resource group itself: deleting it can delete retained disks. Preserve independent backups and disk IDs, budget for retained disks and approve cleanup separately.
 
 ## Open private HTTPS only after admission
 

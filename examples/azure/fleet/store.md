@@ -42,8 +42,9 @@ az storage blob upload --auth-mode login --account-name "$account" --container-n
 rm "$seed"
 ```
 
-[Blob Data Contributor](https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/storage#storage-blob-data-contributor)
-includes object deletion and can delete the container. Budget for retained versions and
+The resource-group custom publisher role grants container read and blob read/write,
+not container deletion, SAS issuance or key listing. Grant the provisioner custom-role
+management in this scope. Check effective rights, including inherited grants. Budget for retained versions and
 30-day soft deletion of blobs and containers; neither protects against account deletion.
 Keep independent backups before any approved retirement. Deleting an ARM deployment
 can also delete the resources it provisioned.

@@ -1,6 +1,6 @@
 # Cloud SQL bootstrap (managed VMs and Kubernetes only)
 
-Before provisioning, enable the Cloud SQL Admin, Service Networking and Cloud DNS APIs. Reserve a free regional `/24` in the existing [private services access](https://docs.cloud.google.com/sql/docs/postgres/configure-private-services-access) allocation. Cloud SQL [implicitly admits RFC1918 sources](https://docs.cloud.google.com/sql/docs/postgres/authorize-networks): use an isolated VPC and enforce egress policy **before** creation. Only the trusted admin `/32` and application clients should reach the database on TCP 5432. No `authorized_networks` list can enforce that restriction for you.
+Before provisioning, enable the Cloud SQL Admin, Service Networking and Cloud DNS APIs. Reserve a free regional `/24` in the existing [private services access](https://docs.cloud.google.com/sql/docs/postgres/configure-private-services-access) allocation. Cloud SQL [implicitly admits RFC1918 sources](https://docs.cloud.google.com/sql/docs/postgres/authorize-networks): use an isolated VPC and enforce egress policy **before** creation. Only the trusted admin `/32`, application clients and, during approved VM recovery only, the independent `receiver_ipv4` `/32` should reach the database on TCP 5432. No `authorized_networks` list can enforce that restriction for you.
 
 ## Verify the writer
 

@@ -149,7 +149,7 @@ class Installer(unittest.TestCase):
         def status():
             return subprocess.run(['sh', '-c', ec2_boot.fresh_disk(root)]).returncode
         self.assertEqual(status(), 0)
-        for name in ('execution', 'staging', 'hydra-fleet-install', 'patroni', 'etcd', 'hydra-secrets', 'hydra-cloud'):
+        for name in ('execution', 'staging', 'hydra-fleet-install', 'patroni', 'postgresql', 'etcd', 'hydra-secrets', 'hydra-cloud'):
             entry = root / name
             entry.mkdir()
             self.assertEqual(status(), 1)
@@ -416,7 +416,7 @@ class ClosureTransfer(unittest.TestCase):
         with patch.object(d.cloud_vm, 'instance', side_effect=['running', SystemExit('VM changed')]) as observe, \
                 patch.object(ec2_boot, 'database_bundle') as bundle, patch.object(fleet.db, 'run') as command, \
                 self.assertRaisesRegex(SystemExit, 'VM changed'):
-            ec2_boot.install(fleet, 'db1')
+            ec2_boot.stage(fleet, 'db1')
         self.assertEqual(observe.call_args_list, [call(inventory, node)] * 2)
         self.assertEqual(command.call_args_list, [call('db1', ec2_boot.fresh_disk()), call('db1', self.validity)])
         bundle.assert_not_called()
@@ -441,20 +441,47 @@ class ClosureTransfer(unittest.TestCase):
             return b'bundle'
 
         with patch.object(ec2_boot, 'database_bundle', bundle):
-            ec2_boot.install(fleet, 'db1')
+            ec2_boot.stage(fleet, 'db1')
         self.assert_stream(fleet.db, 'db1', closure)
         self.assertEqual(self.sp.run.call_count, 2)
         args = self.sp.run.call_args.args[0]
         self.assertEqual(args[0], 'ssh')
         self.assertEqual(args[-2], 'root@' + fleet.db.targets['db1'])
         self.assertEqual(self.sp.run.call_args.kwargs, dict(cwd=fleet.db.state, input=b'bundle', check=True, timeout=90))
-        fleet.db.run.assert_called_with('db1', 'readlink -f /run/current-system')
+        self.assertNotIn('switch-to-configuration', str(fleet.db.run.call_args_list))
+
+    def test_database_cohort(self):
+        import threading
+        fleet, closure = self.database()
+        for target in ['db1', 'databases']:
+            with self.assertRaisesRegex(SystemExit, 'application host|three-member'):
+                ec2_boot.install(fleet, target)
+        members = ['db1', 'db2', 'db3']
+        fleet.inventory['databases'] = dict.fromkeys(members)
+        quorum = threading.Barrier(3, timeout=5)
+        with patch.object(ec2_boot, 'stage', return_value=closure) as stage, patch.object(ec2_boot, 'switch') as switch:
+            def activate(tx, name, value):
+                self.assertIs(tx, fleet.db)
+                self.assertEqual(value, closure)
+                self.assertEqual(stage.call_args_list, [call(fleet, n) for n in members])
+                quorum.wait()  # A serial switch cannot get past the first voter.
+                if name == 'db3':
+                    raise ValueError('lost switch reply')
+            switch.side_effect = activate
+            with self.assertRaisesRegex(ValueError, 'lost switch reply'):
+                ec2_boot.install(fleet, 'databases')
+            self.assertEqual(switch.call_count, 3)
+            switch.reset_mock()
+            fleet.instance.side_effect = ['running', 'stopped']
+            with self.assertRaisesRegex(SystemExit, 'changed before activation'):
+                ec2_boot.install(fleet, 'databases')
+            switch.assert_not_called()
 
     def test_failed_validity_blocks_bundle_and_switch(self):
         fleet, closure = self.database()
         fleet.db.run.side_effect = ['', SystemExit('invalid closure')]
         with patch.object(ec2_boot, 'database_bundle') as bundle, self.assertRaisesRegex(SystemExit, 'invalid closure'):
-            ec2_boot.install(fleet, 'db1')
+            ec2_boot.stage(fleet, 'db1')
         bundle.assert_not_called()
         self.assert_stream(fleet.db, 'db1', closure)
         self.sp.run.assert_called_once()

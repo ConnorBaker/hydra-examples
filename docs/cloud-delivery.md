@@ -17,7 +17,7 @@ tofu output -json delivery > "${record:?}/delivery.json"
 jq -e 'type == "object"' "$record/delivery.json" >/dev/null
 ```
 
-Missing or `null` means **do not start**. Independently compare all six fields with the deployment record: `provider` (`azure` or `gcp`), `hostname` (DNS name only), `history` (64 lowercase hex digits), `endpoint` (`demo.servicebus.windows.net` or project ID), `receiver` (client UUID or service account email) and `source` (queue name or `projects/PROJECT/subscriptions/NAME`). Installing this reviewed, enabled output and starting the service authorizes consumption. The consumer does not read infrastructure state or learn of later changes.
+Missing or `null` means **do not start**. Independently compare all six fields with the deployment record: `provider` (`azure` or `gcp`), `hostname` (DNS name only), `history` (64 lowercase hex digits), `endpoint` (`demo.servicebus.windows.net`, `demo.z1.servicebus.azure.net` or project ID), `receiver` (client UUID or service account email) and `source` (queue name or `projects/PROJECT/subscriptions/NAME`). Installing this reviewed, enabled output and starting the service authorizes consumption. The consumer does not read infrastructure state or learn of later changes.
 
 ## Run once, then schedule
 

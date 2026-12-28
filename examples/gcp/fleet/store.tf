@@ -12,7 +12,7 @@ resource "google_storage_bucket" "cache" {
   force_destroy               = false
 
   # Preserve replaced and deleted generations for 30 days.
-  versioning { enabled = false }
+  versioning { enabled = true }
   soft_delete_policy { retention_duration_seconds = 30 * 24 * 60 * 60 }
 
   ip_filter {
@@ -46,7 +46,7 @@ resource "google_service_account" "reader" {
 
 locals {
   store_grants = {
-    writer = { account = google_service_account.writer, role = "roles/storage.objectUser" }
+    writer = { account = google_service_account.writer, role = google_project_iam_custom_role.publisher.name }
     reader = { account = google_service_account.reader, role = "roles/storage.objectViewer" }
   }
   cache = {
@@ -56,6 +56,14 @@ locals {
     reader  = google_service_account.reader.email
     tenant  = ""
   }
+}
+
+# GCS replacement requires objects.delete; do not grant restore, bucket
+# administration or project-wide access to the publisher.
+resource "google_project_iam_custom_role" "publisher" {
+  role_id     = "${local.name}Publisher"
+  title       = "${local.name} Nix publisher"
+  permissions = ["storage.objects.get", "storage.objects.list", "storage.objects.create", "storage.objects.update", "storage.objects.delete"]
 }
 
 resource "google_storage_bucket_iam_member" "cache" {

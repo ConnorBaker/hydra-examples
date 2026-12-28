@@ -10,7 +10,9 @@ locals {
   sender_pattern = "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$"
 }
 provider "azurerm" {
-  features {}
+  features {
+    virtual_machine { delete_os_disk_on_deletion = false }
+  }
   subscription_id                 = local.owner
   storage_use_azuread             = true
   resource_provider_registrations = "none"

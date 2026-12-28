@@ -1,3 +1,9 @@
+variable "partitioned_bus_zone_id" {
+  description = "Linked privatelink.servicebus.azure.net private DNS zone for a partitioned namespace (in addition to the legacy zone)."
+  type        = string
+  default     = null
+}
+
 locals {
   queue = local.managed ? {
     endpoint = regex("^https://([^:/]+)(?::443)?/?$", azurerm_servicebus_namespace.queue_delivery[0].endpoint)[0]
@@ -40,7 +46,14 @@ resource "azurerm_private_endpoint" "queue_delivery" {
   }
   private_dns_zone_group {
     name                 = "servicebus"
-    private_dns_zone_ids = [var.site.bus_dns_zone_id]
+    private_dns_zone_ids = compact([var.site.bus_dns_zone_id, var.partitioned_bus_zone_id])
+  }
+  lifecycle {
+    precondition {
+      condition = endswith(lower(var.site.bus_dns_zone_id), "/privatelink.servicebus.windows.net") && (
+      !endswith(local.queue.endpoint, ".servicebus.azure.net") || try(endswith(lower(var.partitioned_bus_zone_id), "/privatelink.servicebus.azure.net"), false))
+      error_message = "Always supply the legacy service bus zone. A partitioned hostname also requires partitioned_bus_zone_id."
+    }
   }
 }
 

@@ -4,7 +4,7 @@
 
 ## Before provisioning Flexible Server
 
-- Check General Purpose D2ds_v5 capacity in **both** zones. Supply an empty [delegated subnet](https://learn.microsoft.com/en-us/azure/postgresql/flexible-server/concepts-networking-private) (`Microsoft.DBforPostgreSQL/flexibleServers`, /28 or larger) in the same VNet. Its existing NSG must restrict inbound TCP 5432 to the application subnet, admin `/32` and intra-subnet HA traffic; deny other clients. Preserve service egress including Azure Storage for WAL archival. This root does not manage that NSG.
+- Check General Purpose D2ds_v5 capacity in **both** zones. Supply an empty [delegated subnet](https://learn.microsoft.com/en-us/azure/postgresql/flexible-server/concepts-networking-private) (`Microsoft.DBforPostgreSQL/flexibleServers`, /28 or larger) in the same VNet. Its existing NSG must restrict inbound TCP 5432 to the application subnet, admin `/32`, intra-subnet HA traffic and, during approved VM recovery only, the independent `receiver_ipv4` `/32`; deny other clients. Preserve service egress including Azure Storage for WAL archival. This root does not manage that NSG.
 - Use OpenTofu **1.11+**. Have a secret manager inject `TF_VAR_db_password` for `fleetdba` at **both** plan and apply, including saved-plan apply. Generate 24–128 random visible ASCII characters using at least three of uppercase, lowercase, digits, symbols. Never put passwords in arguments, tfvars, logs or Git. The [ephemeral input and write-only argument](https://opentofu.org/docs/language/ephemerality/write-only-attributes/) keep it out of plan and state.
 - To rotate, supply the replacement and increment the nonsecret top-level `db_password_version` (initially 1); retain that version on future plans.
 

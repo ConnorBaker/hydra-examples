@@ -23,8 +23,8 @@ OpenTofu. The regional bucket uses Google-managed encryption at rest.
   in that VPC. Use Private Google Access, private DNS and HTTPS to Google APIs
   without a public proxy. Check the source address after any translation.
 - Review inherited IAM, default project grants, bucket IAM, impersonation and
-  network exemptions. Only trusted publishers get the writer (bucket Object
-  User: includes read, overwrite, move, delete and restore). Only independent
+  network exemptions. Only trusted publishers get the writer (custom bucket-scoped read/list/create/update and delete for overwrite;
+  the provisioner must be allowed to manage that role). Only independent
   receivers get the reader (bucket Object Viewer). Neither gets project roles here.
   Do not let untrusted code use the metadata server or the publisher mount.
 
@@ -46,6 +46,6 @@ bucket=$(jq -er '.cache.bucket' "$record/deployment.json")
 printf 'StoreDir: /nix/store\n' | gcloud storage cp --if-generation-match=0 - "gs://$bucket/cache/nix-cache-info"
 ```
 
-[Soft delete](https://cloud.google.com/storage/docs/soft-delete) preserves replaced and
+Object versioning is enabled with no automatic expiry of old versions. [Soft delete](https://cloud.google.com/storage/docs/soft-delete) preserves replaced and
 deleted generations for 30 days. Budget for those bytes and operations. Keep independent
 backups. OpenTofu does not force-empty the live bucket on retirement.

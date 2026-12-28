@@ -82,7 +82,7 @@ def run(raw):
         raise ValueError("invalid gateway or history")
     endpoint, receiver, source = config["endpoint"], config["receiver"], config["source"]
     if config["provider"] == "azure":
-        if (not re.fullmatch(rf"{LABEL}\.servicebus\.windows\.net", endpoint)
+        if (not re.fullmatch(rf"{LABEL}\.(?:servicebus\.windows|z[0-9]+\.servicebus\.azure)\.net", endpoint)
                 or str(UUID(receiver)) != receiver or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,259}", source)):
             raise ValueError("invalid Service Bus binding")
         pull = azure

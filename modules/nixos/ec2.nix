@@ -22,21 +22,10 @@ assert settings.profile == "nixos-ha" && node.role == "database";
     8008
   ];
   environment.systemPackages = [ pkgs.curl ];
-  # Default: persistent OS disk, as on EC2. A separate, operator-prepared
-  # ext4 volume must be pinned by filesystem UUID. Never autoformat it or
-  # fall back to an empty database on the OS disk when it goes missing.
-  fileSystems = lib.optionalAttrs (settings ? provider && node ? data_uuid) {
-    "/var/lib/postgresql" = {
-      device = "/dev/disk/by-uuid/${lib.toLower node.data_uuid}";
-      fsType = "ext4";
-    };
-  };
-  systemd.services.patroni = lib.mkIf (settings ? provider) {
+  # These profiles use the persistent OS disk, not an unverified late mount.
+  systemd.services.patroni = {
     wants = [ "network-online.target" ];
     after = [ "network-online.target" ];
-    unitConfig = lib.optionalAttrs (node ? data_uuid) {
-      RequiresMountsFor = "/var/lib/postgresql";
-      AssertPathIsMountPoint = "/var/lib/postgresql";
-    };
+    unitConfig.RequiresMountsFor = "/var/lib/postgresql";
   };
 }

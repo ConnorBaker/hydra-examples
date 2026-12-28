@@ -72,4 +72,4 @@ gcloud pubsub subscriptions remove-iam-policy-binding "$DEAD" --project="$PROJEC
   --member="$REVIEWER" --role=roles/pubsub.subscriber
 ```
 
-To stop, fence publishers and redrive first. Reconcile both backlogs and in-flight work; stop receiver pulls (stop the dedicated VM as above if necessary). Review and apply `delivery=false`, `sender=""` in the same state, removing both application grants. Verify revocation after propagation. Keep the subscriptions, records and history intact; stopping does not pause retention or prove drain.
+To stop, fence publishers and redrive first. Reconcile both backlogs and in-flight work; stop receiver pulls (stop the dedicated VM as above if necessary). Review and apply `delivery=false`, `sender=""`, `history=""` in the same state, removing both application grants. Verify revocation after propagation. Keep the subscriptions, records and history intact; stopping does not pause retention or prove drain.
