@@ -1,19 +1,19 @@
 # How a grouped Hydra fleet works
 
-The [three AWS recipes](../README.md#choose-a-recipe) answer the same question: **if a machine disappears, which work can another machine safely do?** A gateway can look up another gateway's registration. A listener can serve another listener's committed reports. A worker cannot take over another worker's claim just because the old one stopped answering.
+The [grouped recipes on AWS, Azure and Google Cloud](../README.md#choose-a-recipe) answer the same question: **if a machine disappears, which work can another machine safely do?** A gateway can look up another gateway's registration. A listener can serve another listener's committed reports. A worker cannot take over another worker's claim just because the old one stopped answering.
 
-For Azure and Google Cloud see the [two-host topology](portable.md). This page describes fresh grouped deployments only. Check [release status and compatibility](support.md) first. For commands use the [EC2 runbook](ec2.md) or [EKS guide](../examples/eks-fleet/README.md).
+This page describes fresh grouped deployments, not the [two-host greeting](portable.md). Check [release status and compatibility](support.md) first. Use the [EC2](ec2.md), [EKS](../examples/eks-fleet/README.md) or [Azure and Google Cloud](cloud-fleet.md) installation guide for commands.
 
 ## Deployment boundaries
 
 ```mermaid
 flowchart TB
-    subgraph ec2[Grouped EC2]
-        alb[Internal ALB] --> c[Three systemd controllers]
+    subgraph vm[Grouped NixOS VMs]
+        lb[Private load balancer] --> c[Three systemd controllers]
         c --> e[Four listeners on separate hosts]
         c --> w[Worker slots on independent hosts]
     end
-    subgraph eks[Grouped EKS]
+    subgraph k8s[Grouped Kubernetes]
         svc[Gateway Service] --> g[Gateway Pods]
         q[Coordinator Pods] --> j[Listeners behind two Services]
         q --> b[On-Demand and Spot worker Deployments]
@@ -25,12 +25,12 @@ flowchart TB
     q --> db
     j --> db
     b --> db
-    w --> cache[Signed outputs in private S3]
+    w --> cache[Private signed binary cache]
     b --> cache
     cache --> r[Independent cold receiver]
 ```
 
-These are alternatives, **not** two writers for one installation. Each fleet owns its own databases and cache. Arrows show dependencies, not every network hop. NixOS HA uses a Patroni writer and always-on workers. Managed EC2 uses RDS and elects one capacity supervisor to change slot power. EKS uses RDS; its worker scaler changes Pod demand separately from node supply. See [what scales](#what-scales).
+These are alternatives, **not** two writers for one installation. Each fleet owns its databases and cache. NixOS HA operates its own Patroni writer and always-on workers. Managed VMs elect one capacity supervisor to change worker power. On Kubernetes, Hydra changes the number of builder Pods; the cluster autoscaler supplies nodes. See [what scales](#what-scales).
 
 ## Follow one request
 
@@ -41,18 +41,18 @@ Suppose a client asks `demo/b` to build `ci.job` and loses its connection during
 3. **Evaluate.** A reconciler observes the registration, reserves capacity on `ledger_b` and asks a listener in the shared primary pool to start the attempt. The producer evaluates B's Nix source. It commits an ordered sequence of reports to `journal_a`. The letter on the **journal** identifies a pool, not the originating jobset.
 4. **Select.** The reconciler advances its saved position in the report stream. The [demo rule](../modules/hydra/demo.nix) selects `ci.job` and its `out` output. Delivery registers a *child*: a separate request to realize the selected derivation. Delivery can happen before the producer finishes the evaluation.
 5. **Place and execute.** Both jobsets compete for the same build slots. The scheduler asks the HiGHS planner for placement. A plan is a proposal. The PostgreSQL grant, a matching live worker identity and a successful claim authorize execution. A cold worker may still need to start. Its Nix store is independent of every other worker's.
-6. **Publish and verify.** The worker publishes signed content to a private S3 cache. A clean receiver can recover the winning output after all workers stop. Both receivers have read-only cache access. The [EC2 receiver](../examples/ec2-receiver/README.md) also uses a restricted database login. The [EKS recovery helper](../examples/eks-fleet/README.md#cold-recovery) runs as root and mounts the write-capable control login; treat it as privileged. It must identify the correct assignment, not merely find a cached path. The gateway's build status, terminal evaluation and resource balances must also agree.
+6. **Publish and verify.** Workers publish to private S3, [Blob Storage or Cloud Storage](cloud-fleet.md#prepare-the-signed-cache). The publisher's metadata and signer checks don't prove that another machine can fetch every byte. Recover the winning output on a clean reader with read-only storage access. The [VM receiver](../examples/ec2-receiver/README.md) and [AKS/GKE issuer](cloud-reader.md) use a restricted database login. The [EKS helper](../examples/eks-fleet/README.md#cold-recovery) mounts the write-capable control login; treat it as privileged. Check assignment identity, recovered contents, terminal evaluation and resource release separately.
 
 The two demo jobsets can produce the same outputs on many runs. Six receipts may describe six legitimate assignments but only two distinct paths. Conversely, a valid signature on one path says nothing about which request won.
 
 ## What the platforms share
 
-The [EC2 inventory](../modules/ec2/inventory.nix) and [EKS adapter](../examples/eks-fleet/config.nix) use one [recipe-local model](../modules/hydra/grouped/default.nix). `journalSlots` names the physical pools; `mkFleet` binds the [demo](../modules/hydra/demo.nix) to endpoints for setup and reconciliation. The [pinned Hydra packages](../flake.nix) supply the services and observer definitions. The recipes still own installation intent and independent evidence.
+The [VM inventory](../modules/ec2/inventory.nix) and [Kubernetes adapter](../examples/eks-fleet/config.nix) use one [recipe-local model](../modules/hydra/grouped/default.nix). `journalSlots` names the physical pools; `mkFleet` binds the [demo](../modules/hydra/demo.nix) to endpoints for setup and reconciliation. The [pinned Hydra packages](../flake.nix) supply the services and observer definitions. The recipes still own installation intent and independent evidence.
 
-- **EC2:** `lib.mkStaticEc2` returns the inventory and configured fleet. The [systemd units](../modules/nixos/fleet.nix) run the gateway, HiGHS planner, scheduler and A/B reconcilers on controllers, with evaluators and workers on separate hosts. A worker admission is tied to its invocation, not just the host.
-- **EKS:** `lib.eksFleet` defaults to paired routing and two slots. The [installer](../scripts/deploy-eks-fleet.sh) supplies `sharedEvaluation` and `builderPools` to the [renderer](../examples/eks-fleet/manifests.nix). Bind `deploymentUids` by worker name, not position. Use `pgSecretControl` for the control Secret and the configured renderer’s `installationFingerprint` for either routing mode. Shared routing must bind the recovery authority too.
+- **VMs:** `lib.mkStaticEc2` (AWS) or `lib.mkCloudFleet` (Azure and Google) returns the inventory and configured fleet. The [systemd units](../modules/nixos/fleet.nix) run the gateway, HiGHS planner, scheduler and A/B reconcilers on controllers, with evaluators and workers on separate hosts. A worker admission is tied to its invocation, not just the host.
+- **Kubernetes:** `lib.eksFleet` defaults to paired routing and two slots. The [installer](../scripts/deploy-eks-fleet.sh) supplies `sharedEvaluation` and `builderPools` to the [renderer](../examples/eks-fleet/manifests.nix). Bind `deploymentUids` by worker name, not position. Use `pgSecretControl` for the control Secret and the configured renderer’s `installationFingerprint` for either routing mode. Shared routing must bind the recovery authority too.
 
-Both [EC2](../modules/nixos/static-plan.nix) and [EKS](../examples/eks-fleet/installation.sh) set up A before attaching B. The [read-only SQL checks](../modules/hydra/observe.sh) require both journals, no work on A and fresh B source and ledger databases. The [installation validator](../modules/hydra/grouped/installation.nix) checks A’s receipt against live state before the [configuration](../modules/hydra/grouped/fleet.nix) takes seven group bindings from it for B. EKS records intent before each create-only writer Pod. Keep [operator evidence](../examples/eks-fleet/README.md#staged-bootstrap) separately; never replay an uncertain setup.
+Both [VM](../modules/nixos/static-plan.nix) and [Kubernetes](../examples/eks-fleet/installation.sh) installers set up A before attaching B. The [read-only SQL checks](../modules/hydra/observe.sh) require both journals, no work on A and fresh B source and ledger databases. The [installation validator](../modules/hydra/grouped/installation.nix) checks A’s receipt against live state before the [configuration](../modules/hydra/grouped/fleet.nix) takes seven group bindings from it for B. The Kubernetes installer records intent before each create-only writer Pod. Keep [operator evidence](../examples/eks-fleet/README.md#staged-bootstrap) separately; never replay an uncertain setup.
 
 Both installers follow the same [roster plan](../modules/hydra/grouped/roster-plan.json). For A, then B, install successors and selection without `managedSuccessorPolicy`, then the full roster with that policy. The plan is not an operator input or part of the history fingerprint. The [contract test](../tests/contracts/actions.py) checks that neither installer records completion after losing a selection reply.
 
@@ -69,7 +69,7 @@ The seven databases normally share **one** PostgreSQL HA installation. They are 
 | Signed stores | Input derivations from trusted staging; published outputs and closures in the artifact cache | Which eligible worker fetches inputs or which receiver checks a result |
 | Operator backup | Original installation receipts, policy, keys, trusted inventory and independent progress or roster witnesses | Administrative machine; not the identity of the installation |
 
-`hydra_control` operates the registries, evaluation ledgers and shared execution database. `hydra_worker` has access to `managed`, not the journal databases. Each evaluator login is restricted to its own journal. The EC2 observer reads projections, not raw reports. The managed capacity login controls a distinct capacity record; it must not acquire application-role membership.
+`hydra_control` operates the registries, evaluation ledgers and shared execution database. `hydra_worker` has access to `managed`, not the journal databases. Each evaluator login is restricted to its own journal. The VM observer reads projections, not raw reports. The managed capacity login controls a distinct capacity record; it must not acquire application-role membership.
 
 PostgreSQL failover can restore access to committed state. It doesn't move open transactions or tell a client whether its last write committed. A newly connected client must check the intended writer, compare the exact saved evidence and determine which steps remain. A syntactically valid receipt from a different history is not a backup.
 
@@ -104,7 +104,7 @@ If A holds four units while B is idle, a fifth A request waits even though B cou
 
 ## Scheduling and worker identity
 
-The [slot inventory](../modules/hydra/demo.nix) binds each slot to an ordered placement, resource, operation and claimant. A **claimant** identifies the logical worker seat. A Pod UID or systemd invocation identifies a particular actor. Neither a hostname nor an EC2 address is a substitute. A replacement at the same address must not inherit an old launch.
+The [slot inventory](../modules/hydra/demo.nix) binds each slot to an ordered placement, resource, operation and claimant. A **claimant** identifies the logical worker seat. A Pod UID or systemd invocation identifies a particular actor. Neither a hostname nor an IP address is a substitute. A replacement at the same address must not inherit an old launch.
 
 | Observation | What it means | What it does not mean |
 | --- | --- | --- |
@@ -117,19 +117,19 @@ The [slot inventory](../modules/hydra/demo.nix) binds each slot to an ordered pl
 
 Independent schedulers can observe the same work. An optimistic conflict is not evidence of two launches. Verify the winning reservation and claim in PostgreSQL. On a missing reply, inspect before issuing another mutation. A previously unused assignment can become claimed between a read and an attempted retirement. The writer must preserve that claim. A pending request whose last assignment has already been released needs a new placement decision, not a second assertion of death.
 
-On EKS, [use `inspect-assignment`](../examples/eks-fleet/README.md#choose-one-replan) with the original lane and trigger. For this single-selection demo, require the same registration in the lane’s `source_a` or `source_b` before and after one `managed` snapshot, with exactly one matching realization. Before a replan, [check](../examples/eks-fleet/replan.py) the winner, earlier retirements, holds, launch identity and any proposed replacement. If a read or check fails, stop. Never substitute the latest run, a different lane or an unchecked scheduler call. A successful read does not lock the assignment.
+On Kubernetes, [use `inspect-assignment`](../examples/eks-fleet/README.md#choose-one-replan) with the original lane and trigger. For this single-selection demo, require the same registration in the lane’s `source_a` or `source_b` before and after one `managed` snapshot, with exactly one matching realization. Before a replan, [check](../examples/eks-fleet/replan.py) the winner, earlier retirements, holds, launch identity and any proposed replacement. If a read or check fails, stop. Never substitute the latest run, a different lane or an unchecked scheduler call. A successful read does not lock the assignment.
 
-Hosts use elected registration and advertisement; Kubernetes activates a separate worker Deployment per slot. An unavailable worker may still own a live build. Preserve the charge on a partition, timeout, missing Pod or disconnected SSM route. A provider must independently attest termination of the exact actor when the recovery path requires it. See [EC2 proof requirements](ec2.md#termination-evidence) and [EKS replan decisions](../examples/eks-fleet/README.md#choose-one-replan).
+Hosts use elected registration and advertisement; Kubernetes activates a separate worker Deployment per slot. An unavailable worker may still own a live build. Preserve the charge on a partition, timeout, missing Pod or disconnected SSH or SSM route. A provider must independently attest termination of the exact actor when the recovery path requires it. See [EC2 proof requirements](ec2.md#termination-evidence), [Azure and GCE deletion evidence](cloud-identities.md#read-only-loss-preflight) and [Kubernetes replan decisions](../examples/eks-fleet/README.md#choose-one-replan).
 
 ## What scales
 
-| Layer | EC2 with NixOS | EKS |
+| Layer | NixOS VMs | EKS, AKS and GKE |
 | --- | --- | --- |
 | Gateways | Active on every installed controller | Independent CPU autoscaler in the elastic profile |
 | Reconciliation and planning | Two always active; additional processes on preinstalled controllers follow demand and peer health | Coordinator and planner scale independently. Scheduling and both reconcilers share a coordinator Pod. |
 | Evaluator listeners | Fixed per journal, spread across zones | Fixed by default. Optional CPU-driven growth requires external staging. |
-| Builds | Always on with Patroni; elected stop/start of EBS-backed slots on managed EC2 | Hydra elects a scaler for Pods. Cluster Autoscaler adjusts nodes within configured bounds. |
-| Database | Three Patroni/etcd members or Multi-AZ RDS | Multi-AZ RDS |
+| Builds | Always on with Patroni; elected stop/start of persistent slots on managed VMs | Hydra elects a scaler for Pods. Cluster Autoscaler adjusts nodes within configured bounds. |
+| Database | Three Patroni/etcd members or the managed writer at right | Multi-AZ RDS, zone-redundant Flexible Server or regional Cloud SQL |
 
 Distribution means independent machines can do work. Availability means the system can keep making progress after failure. Elasticity means capacity follows demand. None implies the other two. For example, three gateways cannot unblock a missing evaluator producer, and a quorum database should not scale to zero because a queue is empty.
 
@@ -162,8 +162,8 @@ For an incident, establish which state exists before taking action:
 For the verified transfer in case 2, check each result separately.
 
 - `hydra-evaluation-reconciler-postgres --settle-grouped-successor CONFIG TRIGGER` releases the validated successor. Check request, generation, operation and `released`. The original may still be charged.
-- `hydra-evaluation-reconciler-postgres --retire-grouped-predecessor CONFIG TRIGGER --predecessor-quiescent` requires proof from the original quiescent journal. For an unsealed journal, `--host-termination PROVIDER INSTANCE PROOF` is an **alternative**, only with independently trusted proof for that exact producer. The examples do not establish a general EC2 or Kubernetes proof adapter. If uncertain, retain the charge.
-- Preserve the original evidence. An identical replay of a confirmed release must report `released=false` without another mutation. Compare both transfers and assignments, checkpoint independently and verify delivery **and** release. See the [EC2 audits](ec2.md#release-audit).
+- `hydra-evaluation-reconciler-postgres --retire-grouped-predecessor CONFIG TRIGGER --predecessor-quiescent` requires proof from the original quiescent journal. For an unsealed journal, `--host-termination PROVIDER INSTANCE PROOF` is an **alternative**, only with independently trusted proof for that exact producer. The examples do not establish a general VM or Kubernetes producer-termination proof. If uncertain, retain the charge.
+- Preserve the original evidence. An identical replay of a confirmed release must report `released=false` without another mutation. Compare both transfers and assignments, checkpoint independently and verify delivery **and** release. See the [VM](ec2.md#release-audit) and [Kubernetes](../examples/eks-fleet/README.md#verify-settlement) audits.
 
 ## What counts as recovery
 

@@ -4,11 +4,11 @@
 
 ## Revision boundaries
 
-[Public Hydra `bba84fb59`](https://github.com/ConnorBaker/hydra/tree/bba84fb592373b26eb50b32f4ca4da512c039ebe) supplies the unmodified services. The [deployment model, ordered roster and systemd roles](architecture.md#what-the-platforms-share) live here. Check the recipe’s [pre-roster reads](../modules/hydra/observe.sh), [observer projections](ec2.md#observer-provisioning) and [strict scheduler preflight](architecture.md#scheduling-and-worker-identity) at the pin. Neither requires an upstream patch.
+[Public Hydra `bba84fb59`](https://github.com/ConnorBaker/hydra/tree/bba84fb592373b26eb50b32f4ca4da512c039ebe) supplies the unmodified services. The [deployment model, ordered roster and systemd roles](architecture.md#what-the-platforms-share) live here. Check the recipe’s [pre-roster reads](../modules/hydra/observe.sh), [observer projections](ec2.md#observer-provisioning) and [strict scheduler preflight](architecture.md#scheduling-and-worker-identity) at the pin. None requires an upstream patch.
 
 ## Recovery cases
 
-These are test sources, **not pass reports**. The linked native cases run under Hydra’s [postgres-core shard](https://github.com/ConnorBaker/hydra/blob/bba84fb592373b26eb50b32f4ca4da512c039ebe/lean-tests/default.nix#L927-L980) (`checks.x86_64-linux.lean-laws.shards.postgres-core`). Run the [recipe checks](testing.md) separately.
+These are test sources, **not pass reports**. The linked native cases run under Hydra’s [postgres-core shard](https://github.com/ConnorBaker/hydra/blob/bba84fb592373b26eb50b32f4ca4da512c039ebe/lean-tests/default.nix#L927-L980) (`checks.<system>.lean-laws.shards.postgres-core`). Use the [locked native commands](testing.md#locked-hydra-checks); run the [recipe checks](testing.md) separately.
 
 ### H12 Evaluator progress
 

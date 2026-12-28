@@ -12,7 +12,7 @@ pkgs.runCommand "hydra-eks-fleet-credentials" {
   NIXPKGS_LIB = "${pkgs.path}/lib";
   BOOTSTRAP_LOGIN = ../../examples/eks-fleet/bootstrap-login.sh;
   CREDENTIAL_POD = ./credential_pod.py;
-  TEST_BOOTSTRAP_SQL = ../../modules/hydra/bootstrap-rds.sql;
+  BOOTSTRAP_SQL = deployEksFleet.bootstrap;
   TEST_FLEET_OBJECT = ../../examples/eks-fleet/fleet-object.jq;
   CONTROL_TEST = ./control-install-test.py;
   CONTROL_INSTALL = ../../examples/eks-fleet/control-install.py;

@@ -33,7 +33,10 @@ bootstrap_secret() {
   done
   "${KCTL[@]}" create secret generic "$TMP_SECRET" \
     "--from-file=pgpass=$tmp/pgpass" "--from-file=ca.pem=$STATE_DIR/ca.pem" \
-    "${args[@]}" --dry-run=client -o json
+    "--from-file=bootstrap.sql=$BOOTSTRAP_SQL" "${args[@]}" --dry-run=client -o json |
+    jq -ce --arg pod "$db_pod" --arg uid "$pod_uid" '
+      .immutable = true |
+      .metadata.ownerReferences = [{apiVersion:"v1",kind:"Pod",name:$pod,uid:$uid}]'
 }
 
 render_db_services() {
@@ -61,14 +64,15 @@ stage_secret() {
   fi
 }
 
-bootstrap_overrides() {
-  jq -n --arg img "$IMAGE" --arg host "$WRITER" --arg sec "$TMP_SECRET" \
+bootstrap_pod() {
+  jq -n --arg pod "$db_pod" --arg img "$IMAGE" --arg host "$WRITER" --arg sec "$TMP_SECRET" \
     --rawfile login "$1" '
-    { spec: {
+    { apiVersion:"v1", kind:"Pod", metadata:{name:$pod}, spec: {
+        restartPolicy:"Never", activeDeadlineSeconds:300,
         automountServiceAccountToken: false,
         securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000 },
         containers: [{
-          name: "bootstrap", image: $img, stdin: true, stdinOnce: true,
+          name: "bootstrap", image: $img,
           command: ["/bin/sh", "-ec", ("cp /run/pg-secret/pgpass /tmp/pgpass; chmod 0600 /tmp/pgpass; " + $login)],
           env: [
             { name: "PGHOST", value: $host },

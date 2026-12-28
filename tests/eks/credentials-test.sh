@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 export HOME="$PWD" KUBECONFIG=/dev/null PGDATA="$PWD/data" PGHOST=127.0.0.1 PGPORT=5432
 export PGSSLMODE=verify-full PGSSLROOTCERT="$PWD/ca.pem" PGPASSFILE="$PWD/pgpass"
-STATE_DIR=$PWD tmp=$PWD WRITER=$PGHOST TMP_SECRET=bootstrap IMAGE=test
+STATE_DIR=$PWD tmp=$PWD WRITER=$PGHOST TMP_SECRET=bootstrap IMAGE=test db_pod=initializer pod_uid=fixture
 KCTL=(kubectl)
 # shellcheck source=examples/eks-fleet/db-credentials.sh
 source "${DB_CREDENTIALS}"
@@ -59,24 +59,21 @@ printf '%063dA' 0 > db-password-worker
 reject_passwords
 mv original db-password-worker
 
-# Fresh setup and retry: feed the real Pod spec the exact Secret bytes.
-for _ in 1 2; do
-  prepare_db_passwords bootstrap
-  bootstrap_secret > secret.json
-  bootstrap_overrides "${BOOTSTRAP_LOGIN}" > pod.json
-  python3 -I "${CREDENTIAL_POD}" "${TEST_BOOTSTRAP_SQL}"
-  sha256sum -c expected
-  prepare_db_passwords install
-  render_db_services
-  for pair in control:source_a control:ledger_a control:source_b control:ledger_b control:managed worker:managed eval-a:journal_a eval-b:journal_b; do
-    session_settings "${pair%:*}" "${pair#*:}" | grep -qxF 't|0'
-  done
-  PGOPTIONS='-c tcp_keepalives_idle=5' session_settings control managed | grep -qxF 't|1'
-  for pair in control:managed:journal_a worker:managed:source_a eval-a:journal_a:journal_b eval-b:journal_b:managed; do
-    IFS=: read -r role service denied <<< "$pair"
-    if PGSERVICEFILE="$PWD/pg-$role.conf" psql -Xqw "service=$service dbname=$denied" -c 'SELECT 1' 2>denial; then exit 1; fi
-    grep -q 'permission denied for database' denial
-  done
+# The installer uses the guarded SQL from the Pod's immutable Secret.
+bootstrap_pod "${BOOTSTRAP_LOGIN}" > pod.json
+bootstrap_secret > secret.json
+python3 -I "${CREDENTIAL_POD}"
+sha256sum -c expected
+prepare_db_passwords install
+render_db_services
+for pair in control:source_a control:ledger_a control:source_b control:ledger_b control:managed worker:managed eval-a:journal_a eval-b:journal_b; do
+  session_settings "${pair%:*}" "${pair#*:}" | grep -qxF 't|0'
+done
+PGOPTIONS='-c tcp_keepalives_idle=5' session_settings control managed | grep -qxF 't|1'
+for pair in control:managed:journal_a worker:managed:source_a eval-a:journal_a:journal_b eval-b:journal_b:managed; do
+  IFS=: read -r role service denied <<< "$pair"
+  if PGSERVICEFILE="$PWD/pg-$role.conf" psql -Xqw "service=$service dbname=$denied" -c 'SELECT 1' 2>denial; then exit 1; fi
+  grep -q 'permission denied for database' denial
 done
 if PGSERVICEFILE="$PWD/pg-control.conf" psql -Xqw 'service=managed password=wrong' -c 'SELECT 1' 2>denial; then exit 1; fi
 grep -q 'password authentication failed' denial

@@ -42,6 +42,24 @@ nix build --no-link --no-update-lock-file .#checks.x86_64-linux.hydra-commands
 
 Verify [the exact greeting](portable.md#check-the-result-and-stop) in the worker store. Check both VM access rules and both Kubernetes policies independently. Confirm the operator can reach the loopback UI and unauthorized clients cannot. A mock plan cannot verify OS Login, NAT, AKS or GKE API behavior, enforcement, or the resulting topology.
 
+## Locked Hydra checks
+
+When changing the Hydra pin or a deployment adapter, also run the dependency's own checks. The managed worker check exercises strict assignment, later-generation demand, both PostgreSQL transports, seven-service evidence, HiGHS and signed recovery. The two PostgreSQL shards cover [protocol regressions](upstream.md#recovery-cases), not the cloud operators. These are existing Hydra derivations, not a second copy of its tests. No guest or cloud credentials are needed. Start from the clean Git checkout root on Linux; allow for a large first build and run serially on a shared machine.
+
+```bash
+nix build --no-link --no-update-lock-file --max-jobs 1 --cores 1 --builders '' --impure --expr '
+  let
+    recipes = builtins.getFlake ("git+file://" + toString ./.);
+    checks = recipes.inputs.hydra.checks.${builtins.currentSystem};
+  in [
+    checks.managed-warm-worker-service
+    checks.lean-laws.shards.postgres-core
+    checks.lean-laws.shards.postgres-named
+  ]'
+```
+
+Check exit status and the derivation logs, including whether the outputs were reused. A passing fixture is not a proof of database implementation correspondence, deployed failover or actual cloud storage durability.
+
 ## Grouped AWS guest checks
 
 Reserve an idle **x86_64-linux KVM** machine first. Run one at a time with ample free disk and memory, no other guests, no swapping or sustained pressure. As a starting budget allow 28 GiB for Patroni, 44 GiB for systemd and 60 GiB for K3s plus host headroom. One Nix job can start many guests. The `--cores` setting does not cap guest vCPU use. Check exact derivations and whether results were substituted or reused before reporting a fresh run.

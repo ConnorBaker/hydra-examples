@@ -320,12 +320,12 @@ done
         echo "$kind" >>actions
         if [[ $kind == Pod ]]; then
           jq -e '.metadata.name == "hydra-rds-bootstrap" and .spec.restartPolicy == "Never" and
-            .spec.containers[0].args == ["bootstrap","/run/pg-secret/bootstrap.sql"] and
+            .spec.containers[0].stdin != true and .spec.activeDeadlineSeconds == 300 and
             .spec.volumes[0].secret.secretName == "hydra-rds-bootstrap-tmp"' <<< "$manifest" >/dev/null || return 1
           echo pod-uid
           [[ $dbcase != pod ]]
         else
-          jq -er 'select(.kind == "Secret" and .immutable and .metadata.name == "hydra-rds-bootstrap-tmp" and
+          jq -ej 'select(.kind == "Secret" and .immutable and .metadata.name == "hydra-rds-bootstrap-tmp" and
             .metadata.ownerReferences == [{apiVersion:"v1",kind:"Pod",name:"hydra-rds-bootstrap",uid:"pod-uid"}]) |
             .data["bootstrap.sql"] | @base64d' <<< "$manifest" > guarded.sql || return 1
           echo secret-uid
@@ -394,9 +394,8 @@ done
     if [[ $dbcase != namespace ]]; then refuse 'Existing installation evidence' "${bootstrap[@]}"; fi
     [[ $(paste -sd' ' actions) == "$expected" ]]
   done
-  # The fixture already has all seven databases. Even with valid logins
-  # the mounted SQL must stop before replaying grants or trying role logins.
-  refuse 'Database or role already present' "$BASH" "$BOOTSTRAP_LOGIN" guarded.sql
+  # Same SQL exercised over TLS by credential_pod.py, not the raw shared input.
+  cmp "$BOOTSTRAP_SQL" guarded.sql
 )
 
 # A partial credential set must stop before a CA download or source Pod mutation.

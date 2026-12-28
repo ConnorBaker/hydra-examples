@@ -443,19 +443,12 @@ case "$CMD" in
     unset ADMIN_PW
     # The Pod cannot start without the mounted Secret. Make it the owner
     # first, so even a lost Secret-create reply permits garbage collection.
-    created=$(bootstrap_overrides "$EKS_FILES/bootstrap-login.sh" |
-      jq -ce --arg pod "$db_pod" '
-        . + {apiVersion:"v1",kind:"Pod",metadata:{name:$pod}} |
-        .spec += {restartPolicy:"Never",activeDeadlineSeconds:300} |
-        .spec.containers[0] |= (del(.stdin,.stdinOnce) + {args:["bootstrap","/run/pg-secret/bootstrap.sql"]})' |
+    created=$(bootstrap_pod "$EKS_FILES/bootstrap-login.sh" |
       "${KCTL[@]}" create -f - -o jsonpath='{.metadata.uid}') || {
       echo 'Bootstrap Pod creation unconfirmed. Reconcile before proceeding.' >&2; exit 1; }
     [[ $created =~ ^[a-zA-Z0-9-]+$ ]] || { echo 'Missing bootstrap Pod UID.' >&2; exit 1; }
     pod_uid=$created
     created=$(bootstrap_secret |
-      jq -ce --rawfile sql "$BOOTSTRAP_SQL" --arg pod "$db_pod" --arg uid "$pod_uid" '
-        .immutable = true | .data["bootstrap.sql"] = ($sql | @base64) |
-        .metadata.ownerReferences = [{apiVersion:"v1",kind:"Pod",name:$pod,uid:$uid}]' |
       "${KCTL[@]}" create -f - -o jsonpath='{.metadata.uid}' 2>/dev/null) || {
       echo 'Bootstrap Secret creation unconfirmed. Revoke access and reconcile.' >&2; exit 1; }
     [[ $created =~ ^[a-zA-Z0-9-]+$ ]] || { echo 'Missing bootstrap Secret UID.' >&2; exit 1; }

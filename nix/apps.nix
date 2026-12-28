@@ -53,7 +53,10 @@ let
       opentofu
       python3
     ];
-    passthru = { inherit eksFiles; };
+    passthru = {
+      inherit eksFiles;
+      inherit (fleetOperator) bootstrap;
+    };
     extraShellCheckFlags = [
       "--external-sources"
       "--check-sourced"
