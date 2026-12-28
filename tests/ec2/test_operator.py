@@ -700,6 +700,26 @@ class OperatorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.operator.apply('admission', renderer='c2', worker='w1')
 
+    def test_new_provider_uses_original_registration_intents(self):
+        register = self.initial_fixture()
+        self.io.inventory.update(provider='gcp', account='my-project', region='us-east1',
+                                 image='projects/demo-image/global/images/nixos')
+        worker = self.io.inventory['hosts']['w1']
+        worker.update(instance_id='987654321', az='us-east1-b', ip='10.10.1.34', root_volume='disk-1', resource='vm-1')
+        with self.assertRaisesRegex(SystemExit, 'wrong expected VM owner'):
+            register()
+        self.assertFalse(self.registrations)
+        self.account.write_text('my-project')
+        self.io.instance = lambda name: 'running'
+        with patch.object(self.io, 'instance', return_value='stopped'), self.assertRaisesRegex(SystemExit, 'VM unavailable'):
+            register()
+        self.assertFalse(self.registrations)
+        self.assertTrue(register()['issued'])
+        self.assertFalse(register()['issued'])
+        with patch.dict(worker, instance_id='987654322'), self.assertRaisesRegex(SystemExit, 'incompatible registration'):
+            register()
+        self.assertEqual(len(self.registrations), 1)
+
     def test_initial_registration_lost_ack_and_replacement(self):
         register = self.lose_registration()
         with patch.dict(self.observation, {'admitted': 'b' * 32}):

@@ -11,6 +11,8 @@ let
       ../examples/eks-fleet/manifests.nix
       ../examples/eks-fleet/private-postgres.nix
       ../modules/eks/builders.nix
+      ../modules/eks/cloud-cache.nix
+      ../modules/hydra/cache-gateway.nix
       ../modules/eks/constructors.nix
       ../modules/eks/control-plane.nix
       ../modules/eks/daemon.nix

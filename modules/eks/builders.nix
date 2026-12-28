@@ -25,6 +25,8 @@ let
 in
 {
   workerImage,
+  nativeCache ? null,
+  cacheImage ? null,
   receiptA,
   cacheBucket,
   region,
@@ -40,6 +42,17 @@ in
 assert lib.assertMsg (cfg.validWarm warmWorkers) "Invalid warm baseline";
 let
   qa = receiptA.managedWarmQueue;
+  native = nativeCache != null;
+  gateway =
+    if native then
+      import ./cloud-cache.nix {
+        inherit lib;
+        cache = nativeCache;
+        image = cacheImage;
+        reader = false;
+      }
+    else
+      { volumes = [ ]; };
   keyed = secretName: key: {
     inherit secretName;
     items = [
@@ -74,6 +87,11 @@ let
     }
   );
 in
+assert
+  !native
+  || (
+    cacheCredentialsSecret == null && nativeCache.bucket == cacheBucket && nativeCache.region == region
+  );
 k8sList (
   lib.concatMap (
     name:
@@ -83,6 +101,7 @@ k8sList (
       cm = mkCm {
         inherit name;
         data."worker.json" = cfg.workerConfig {
+          cacheUrl = if native then "http://127.0.0.1:18082/cache" else null;
           inherit
             receiptA
             claimant
@@ -122,7 +141,7 @@ k8sList (
         };
         pod = mkPod {
           seccomp = false;
-          volumes = map (v: v.volume) mounts;
+          volumes = map (v: v.volume) mounts ++ gateway.volumes;
           containers = [
             {
               name = "worker";
@@ -158,11 +177,11 @@ k8sList (
                     fieldPath = "metadata.uid";
                   };
                 }
-                {
-                  name = "AWS_CA_BUNDLE";
-                  value = "/etc/ssl/certs/ca-bundle.crt";
-                }
               ]
+              ++ lib.optional (!native) {
+                name = "AWS_CA_BUNDLE";
+                value = "/etc/ssl/certs/ca-bundle.crt";
+              }
               ++ lib.optional (advertisedDerivationCaches != null) {
                 name = "NIX_CONFIG";
                 value = lib.concatStringsSep "\n" nixLines + "\n";
@@ -194,8 +213,15 @@ k8sList (
                 value = cfg.poolFor.${name};
                 effect = "NoSchedule";
               }
-            ];
+            ]
+            ++ lib.optional (native && nativeCache.provider == "azure" && cfg.poolFor.${name} == "burst") {
+              key = "kubernetes.azure.com/scalesetpriority";
+              operator = "Equal";
+              value = "spot";
+              effect = "NoSchedule";
+            };
           }
+          // lib.optionalAttrs native { inherit (gateway) initContainers; }
           // lib.optionalAttrs pooled {
             affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution = [
               {

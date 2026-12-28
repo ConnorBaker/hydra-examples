@@ -24,10 +24,31 @@ let
 in
 {
   inherit two-hosts;
+  cloud-cache = import ./cloud-cache.nix { inherit pkgs; };
+  cloud-recover = pkgs.writeShellApplication {
+    name = "cloud-recover";
+    runtimeInputs = [
+      services.hydra-managed-warm-issuer-postgres
+      pkgs.nix
+      pkgs.postgresql
+    ];
+    text =
+      let
+        client = pkgs.linkFarm "cloud-receiver" {
+          "__main__.py" = ../examples/ec2-receiver/recover.py;
+          "runner.py" = ../modules/hydra/runner.py;
+        };
+      in
+      ''exec ${pkgs.python3}/bin/python3 -IB ${client} "$@"'';
+  };
   cloud-delivery = import ./delivery.nix { inherit pkgs; };
   two-hosts-image = import ../examples/two-hosts/image.nix { inherit pkgs two-hosts; };
 }
 // lib.optionalAttrs (system == "x86_64-linux") {
+  cloud-fleet-image = import ../examples/eks-fleet/image.nix {
+    inherit hydra pkgs;
+    portable = true;
+  };
   eks-fleet-image = import ../examples/eks-fleet/image.nix { inherit hydra pkgs; };
   eks-fleet-worker-image = services.hydra-managed-warm-worker-postgres-pod-image;
 }

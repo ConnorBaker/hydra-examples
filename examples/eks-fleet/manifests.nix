@@ -3,6 +3,7 @@
   builderPools ? null,
   sharedEvaluation ? false,
   installer ? false,
+  portable ? false,
 }:
 let
   cfg = import ./config.nix {
@@ -18,10 +19,16 @@ let
     inherit (cfg) namespace;
   };
   networking = import ../../modules/eks/networking.nix { inherit lib cfg constructors; };
-  daemon = import ../../modules/eks/daemon.nix;
+  daemon = import ../../modules/eks/daemon.nix { inherit constructors portable; };
 in
 cfg
 // {
+  cacheReader =
+    { cache, image }:
+    import ../../modules/eks/cloud-cache.nix {
+      inherit lib cache image;
+      reader = true;
+    };
   mkFoundation = import ../../modules/eks/foundation.nix {
     inherit
       lib

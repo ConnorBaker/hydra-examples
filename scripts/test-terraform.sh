@@ -16,14 +16,26 @@ for dir in examples/azure examples/gcp examples/azure/fleet examples/gcp/fleet e
   tofu -chdir="$dir" validate
   echo "Validated: $dir"
   flags=(-json)
-  if [[ $dir == examples/nixos-ha || $dir == examples/managed-ec2 ]]; then flags+=(-verbose); fi
+  if [[ $dir == examples/nixos-ha || $dir == examples/managed-ec2 || $dir == examples/*/fleet ]]; then flags+=(-verbose); fi
   if ! tofu -chdir="$dir" test "${flags[@]}" > "$scratch/plan"; then
     jq -r 'select(.type == "diagnostic" or .type == "test_run") | .["@message"], (.diagnostic.detail // empty)' "$scratch/plan" >&2
     exit 1
   fi
   # Keep discovery, per-case status and result, not verbose plans or a human summary.
   jq -c 'select(.test_abstract or .test_run or .test_summary) | {(.type): .[.type]}' "$scratch/plan"
-  if [[ $dir == examples/nixos-ha || $dir == examples/managed-ec2 ]]; then
+  if [[ $dir == examples/*/fleet ]]; then
+    for run in ha managed; do
+      jq -ce --arg run "$run" 'select(.test_plan and .["@testrun"] == $run) | .test_plan.output_changes.deployment.after' "$scratch/plan" > "$scratch/vms"
+      # shellcheck disable=SC2016
+      HYDRA_PLANS="$scratch/vms" nix --extra-experimental-features 'nix-command flakes' eval --impure --json --expr '
+        let repo = builtins.getFlake '"$NIX_FLAKE"'; in import '"$EC2_TESTS/cloud-vm.nix"' {
+          inherit repo; plan = builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_PLANS"));
+        }' > "$scratch/checked"
+      PYTHONPATH="$EC2_PYTHON" python3 -BPs "$EC2_TESTS/test_canary.py" "$scratch/checked"
+      jq -er '(.systems|length) as $n | select($n == (if .summary.profile=="managed" then 9 else 12 end)) |
+        "\(.summary.provider) \(.summary.profile): \($n) VM systems and both receiver modes passed"' "$scratch/checked"
+    done
+  elif [[ $dir == examples/nixos-ha || $dir == examples/managed-ec2 ]]; then
     jq -s 'map(select(.test_plan and (.["@testrun"] | startswith("static_"))) |
       {key: .["@testrun"], value: .test_plan.output_changes.deployment.after}) | from_entries' "$scratch/plan" > "$scratch/inventories"
     # shellcheck disable=SC2016

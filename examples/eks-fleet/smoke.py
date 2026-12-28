@@ -91,6 +91,8 @@ def submission_inputs(state, settings, public_key):
     expected = {k: settings[k] for k in ("cluster", "endpoint", "region", "writer", "cache_bucket")}
     expected["cacheKey"] = public_key
     bindings = record.get("bindings")
+    require(isinstance(bindings, dict) and bindings.get("nativeCache") == settings.get("cache"),
+            "installation and native cache identities differ")
     require(isinstance(bindings, dict) and all(isinstance(v, str) and v and bindings.get(k) == v
                                                for k, v in expected.items()),
             "installation or signing key does not match the saved deployment")

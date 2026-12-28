@@ -94,6 +94,11 @@ refuse 2 "$usage" "${op[@]}" replan-lost --lane a --trigger-id id --claimant 1
 refuse 2 "$usage" "${op[@]}" replan-quiesced --lane b --trigger-id id --claimant 2
 refuse 2 'at most one --lane' "${op[@]}" replan-unused --lane a --lane b --trigger-id id --claimant 2
 image="example.invalid/hydra@sha256:$(printf '%064d' 0)"
+refuse 2 "$usage" "${op[@]}" --cloud foreign status
+refuse 2 "$usage" "$eks" --context fixture --cloud azure status
+refuse 2 "$usage" "${op[@]}" --cloud gcp smoke --signing-key key
+refuse 2 "$usage" "${op[@]}" --cloud gcp rds-bootstrap --image "$image"
+refuse 2 "$usage" "${op[@]}" db-bootstrap --image "$image"
 install=("${op[@]}" install --image "$image" --worker-image "$image" --signing-key path)
 refuse 2 'cannot adopt legacy workloads' "${install[@]}" --adopt-legacy
 refuse 2 'Legacy password repair' "${op[@]}" rds-bootstrap --image "$image" --repair-legacy-passwords

@@ -1,4 +1,4 @@
-"""Safety controls at the provider, queue and gateway boundaries. No AWS calls."""
+"""Safety controls at the provider, queue and gateway boundaries. No provider calls."""
 import io
 from contextlib import nullcontext
 import json
@@ -168,6 +168,159 @@ def instance_description(target, owner, zone):
     return disk, vm, dict(OwnerId=owner, Instances=[vm])
 
 
+SUBSCRIPTION = '12345678-1234-1234-1234-123456789abc'
+GROUP = f'/subscriptions/{SUBSCRIPTION}/resourceGroups/site/providers/'
+AZURE = dict(provider='azure', region='eastus2', account=SUBSCRIPTION, image=GROUP + 'Microsoft.Compute/images/nixos')
+GCP = dict(provider='gcp', region='us-central1', account='test-project', image='projects/images-1/global/images/nixos')
+ARM = 'https://management.azure.com'
+GCE = 'https://www.googleapis.com/compute/v1/'
+ZONE = GCE + 'projects/test-project/zones/us-central1-a'
+
+
+def native(provider, role='worker'):
+    if provider == AZURE:
+        return dict(role=role, az='2', ip='10.11.0.42', resource=GROUP + 'Microsoft.Compute/virtualMachines/site-1',
+                    instance_id='11112222-3333-4444-5555-666677778888', root_volume='site-disk')
+    return dict(role=role, az='us-central1-a', ip='10.11.0.42', resource='site-1',
+                instance_id='12345678901234567890', root_volume='site-disk')
+
+
+class Native(unittest.TestCase):
+    def setUp(self):
+        self.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in ('identity', 'known_hosts', 'expected-account'):
+            (self.state / name).touch(mode=0o600)
+        (self.state / 'known_hosts').write_text('10.11.0.42 ssh-ed25519 pin')
+        self.cli = self.enterContext(patch.object(subprocess, 'check_output'))
+
+    def fleet(self, provider, **changes):
+        (self.state / 'expected-account').write_text(provider['account'])
+        inventory = dict(provider, profile='managed', databases={}, hosts={'ctl': native(provider, 'control') | changes})
+        return d.Fleet(inventory, self.state)
+
+    def reject_drift(self, fleet, resources, alterations):
+        for obj, change in alterations:
+            with self.subTest(change=change), patch.dict(obj, change), patch.object(fleet, 'run') as remote:
+                self.cli.reset_mock()
+                self.cli.side_effect = list(map(json.dumps, resources))
+                with self.assertRaises((SystemExit, ValueError, KeyError)):
+                    fleet.describe('ctl')
+                remote.assert_not_called()
+                self.assertFalse(any('post' in a.args[0] or '--async' in a.args[0] for a in self.cli.call_args_list))
+
+    def test_azure_identity_uses_arm_model_and_nic(self):
+        fleet = self.fleet(AZURE)
+        resource = native(AZURE)['resource']
+        nic_id = GROUP + 'Microsoft.Network/networkInterfaces/site-nic'
+        disk = dict(name='site-disk', createOption='FromImage', managedDisk=dict(id=GROUP + 'Microsoft.Compute/disks/site-disk'))
+        storage = dict(osDisk=disk, imageReference=dict(id=AZURE['image']))
+        vm = dict(vmId=native(AZURE)['instance_id'], provisioningState='Succeeded',
+                  networkProfile=dict(networkInterfaces=[dict(id=nic_id)]),
+                  storageProfile=storage, instanceView=dict(statuses=[dict(code='PowerState/running')]))
+        model = dict(id=resource, properties=vm, location='eastus2', zones=['2'])
+        ip = dict(privateIPAddress='10.11.0.42', privateIPAllocationMethod='Static')
+        nic = dict(id=nic_id, properties=dict(virtualMachine=dict(id=resource), ipConfigurations=[dict(properties=ip)]))
+        self.cli.side_effect = list(map(json.dumps, [model, nic]))
+        self.assertEqual(fleet.instance('ctl'), 'running')
+        for req, path in zip(self.cli.call_args_list, [resource + '?api-version=2024-11-01&$expand=instanceView',
+                                                       nic_id + '?api-version=2024-05-01'], strict=True):
+            self.assertEqual(req.args[0], ['az', 'rest', '--method', 'get', '--url', ARM + path,
+                                           '--subscription', SUBSCRIPTION, '--output', 'json', '--only-show-errors'])
+        self.reject_drift(fleet, [model, nic], [
+            (model, dict(id=resource.replace(SUBSCRIPTION, 'foreign'))), (model, dict(location='westus')),
+            (model, dict(zones=['1'])), (vm, dict(vmId=SUBSCRIPTION)), (storage, dict(imageReference=dict(id='other'))),
+            (vm, dict(provisioningState='Failed')), (disk, dict(createOption='Attach')),
+            (disk, dict(managedDisk=dict(id='other'))), (disk, dict(diffDiskSettings=dict(option='Local'))),
+            (vm, dict(networkProfile=dict(networkInterfaces=[dict(id=nic_id + '?other')]))),
+            (ip, dict(privateIPAddress='10.11.0.43')), (ip, dict(publicIPAddress=dict(id='public'))),
+            (nic['properties'], dict(virtualMachine=dict(id='peer'))),
+            (vm, dict(instanceView=dict(statuses=[dict(code='PowerState/running')] * 2)))])
+        for state, expected in [('stopped', 'allocated'), ('deallocating', 'stopping'), ('deallocated', 'stopped')]:
+            vm['instanceView']['statuses'] = [dict(code='PowerState/' + state)]
+            self.cli.side_effect = list(map(json.dumps, [model, nic]))
+            self.assertEqual(fleet.instance('ctl'), expected)
+
+    def test_gcp_identity_includes_actual_boot_disk(self):
+        fleet = self.fleet(GCP)
+        self.assertTrue(fleet.managed)
+        nic = dict(networkIP='10.11.0.42')
+        boot = dict(boot=True, type='PERSISTENT', mode='READ_WRITE', source=ZONE + '/disks/site-disk')
+        model = dict(id=native(GCP)['instance_id'], name='site-1', selfLink=ZONE + '/instances/site-1', zone=ZONE,
+                     status='TERMINATED', networkInterfaces=[nic], disks=[boot])
+        disk = dict(name='site-disk', status='READY', selfLink=boot['source'], users=[model['selfLink']],
+                    sourceImage=GCE + GCP['image'])
+        self.cli.side_effect = list(map(json.dumps, [model, disk]))
+        self.assertEqual(fleet.instance('ctl'), 'stopped')
+        for req, kind, name in zip(self.cli.call_args_list, ['instances', 'disks'], ['site-1', 'site-disk'], strict=True):
+            self.assertEqual(req.args[0], ['gcloud', 'compute', kind, 'describe', name, '--zone', 'us-central1-a',
+                                          '--project', 'test-project', '--quiet', '--format=json'])
+        model['status'] = 'RUNNING'
+        self.reject_drift(fleet, [model, disk], [
+            (model, dict(id='42')), (model, dict(name='peer')), (model, dict(zone=ZONE + 'b')),
+            (model, dict(selfLink=model['selfLink'].replace('test-project', 'other-project'))),
+            (nic, dict(networkIP='10.11.0.43')), (nic, dict(accessConfigs=[{}])), (model, dict(disks=[boot] * 2)),
+            (boot, dict(source=boot['source'] + '-other')), (boot, dict(type='SCRATCH')), (boot, dict(mode='READ_ONLY')),
+            (disk, dict(users=['other'])), (disk, dict(sourceImage=GCE + GCP['image'] + '-other'))])
+        self.cli.side_effect = list(map(json.dumps, [model, disk]))
+        self.assertEqual(fleet.instance('ctl'), 'running')
+
+    def test_bad_input_before_provider_or_transport(self):
+        for provider in (GCP, AZURE):
+            fleet = self.fleet(provider)
+            for account in ('wrong-owner', provider['account'] + '\n'):
+                (self.state / 'expected-account').write_text(account)
+                with self.assertRaises(SystemExit):
+                    d.Fleet(fleet.inventory, self.state)
+            for change in [dict(instance_id='i-' + 'a' * 17), dict(ip='127.0.0.1'), dict(ip='192.0.2.1'),
+                           dict(resource='--project=other'), dict(resource='site-1/other'), dict(az='1;false')]:
+                with self.subTest(change=change), self.assertRaises(SystemExit):
+                    self.fleet(provider, **change)
+            with self.assertRaisesRegex(SystemExit, 'host pins'):
+                self.fleet(provider, ip='10.11.0.43')
+            with self.assertRaisesRegex(SystemExit, 'invalid VM fleet'):
+                self.fleet(dict(provider, provider='unknown'))
+        self.cli.assert_not_called()
+
+    def test_no_automatic_power_outside_managed_workers(self):
+        for provider in (GCP, AZURE):
+            for profile, role in [('nixos-ha', 'worker'), ('managed', 'control'), ('managed', 'database')]:
+                with self.assertRaisesRegex(SystemExit, 'invalid power request'):
+                    d.cloud_vm.power(dict(provider, profile=profile), native(provider, role), 'stop')
+        self.cli.assert_not_called()
+
+    def test_native_bootstrap_checks_controller_before_admin_login(self):
+        fleet = self.fleet(GCP)
+        with patch.object(fleet, 'instance', side_effect=SystemExit('replaced')) as check, \
+                patch.object(d.Transport, 'bootstrap') as admin, patch.object(observer, 'create_login') as create, \
+                self.assertRaisesRegex(SystemExit, 'replaced'):
+            fleet.operator.apply('bootstrap')
+        check.assert_called_once_with('ctl')
+        admin.assert_not_called()
+        create.assert_not_called()
+
+    def test_native_readiness_is_pinned_ssh_not_tcp_alone(self):
+        fleet = self.fleet(AZURE)
+        with patch.object(fleet, 'instance', return_value='running') as read, \
+                patch.object(d.socket, 'create_connection') as connect, patch.object(subprocess, 'run') as ssh:
+            ssh.return_value.returncode = 0
+            self.assertTrue(fleet.connected('ctl'))
+            connect.assert_called_once_with(('10.11.0.42', 22), timeout=5)
+            args = ssh.call_args.args[0]
+            self.assertEqual(args[-2:], ['root@10.11.0.42', 'true'])
+            self.assertFalse(any('ProxyCommand' in arg for arg in args))
+            self.assertIn('StrictHostKeyChecking=yes', args)
+            ssh.return_value.returncode = 255
+            with self.assertRaisesRegex(SystemExit, 'failed'):
+                fleet.select()
+            connect.side_effect = TimeoutError()
+            self.assertFalse(fleet.connected('ctl'))
+            read.side_effect = SystemExit('changed ID')
+            with self.assertRaisesRegex(SystemExit, 'changed ID'):
+                fleet.select()
+            self.assertEqual(ssh.call_count, 2)
+        self.cli.assert_not_called()
+
+
 class ClosureTransfer(unittest.TestCase):
     dependency = '/nix/store/' + 'b' * 32 + '-runtime'
 
@@ -243,6 +396,37 @@ class ClosureTransfer(unittest.TestCase):
         self.sp.check_output.side_effect = ['ssh-ed25519 synthetic', closure, f'{self.dependency}\n{closure}\n']
         fleet.db.run = Mock(side_effect=['', '', '', '', closure])
         return fleet, closure
+
+    def test_native_ha_install_rechecks_vm_before_database_bundle(self):
+        db = self.state / 'database'
+        db.mkdir(mode=0o700)
+        (db / 'identity').touch(mode=0o600)
+        (db / 'known_hosts').write_text('10.11.0.43 ssh-ed25519 other')
+        (db / 'known_hosts').chmod(0o600)
+        (self.state / 'known_hosts').write_text('10.11.0.42 ssh-ed25519 pin')
+        (self.state / 'expected-account').write_text(GCP['account'])
+        ctl = native(GCP, 'control')
+        node = dict(ctl, role='database', resource='site-db', ip='10.11.0.43', instance_id='1234', root_volume='disk-db')
+        inventory = dict(GCP, hosts={'control1': ctl}, databases={'db1': node}, profile='nixos-ha')
+        fleet = d.Fleet(inventory, self.state)
+        self.assertFalse(fleet.managed)
+        self.assertEqual(fleet.db.targets, dict(db1='10.11.0.43'))
+        with self.assertRaisesRegex(SystemExit, 'power scaling'), fleet.coordinate():
+            self.fail('self-managed database cannot use automatic scaling')
+        with patch.object(d.cloud_vm, 'instance', side_effect=['running', SystemExit('VM changed')]) as observe, \
+                patch.object(ec2_boot, 'database_bundle') as bundle, patch.object(fleet.db, 'run') as command, \
+                self.assertRaisesRegex(SystemExit, 'VM changed'):
+            ec2_boot.install(fleet, 'db1')
+        self.assertEqual(observe.call_args_list, [call(inventory, node)] * 2)
+        self.assertEqual(command.call_args_list, [call('db1', ec2_boot.fresh_disk()), call('db1', self.validity)])
+        bundle.assert_not_called()
+        self.assert_stream(fleet.db, 'db1', self.closure)
+        args = self.sp.run.call_args.args[0]
+        self.assertEqual(args[-2], 'root@10.11.0.43')
+        self.assertFalse(any('ProxyCommand' in arg for arg in args))
+        (db / 'known_hosts').write_text('10.11.0.43 ssh-ed25519 pin')
+        with self.assertRaisesRegex(SystemExit, 'reused SSH'):
+            d.Fleet(inventory, self.state)
 
     def test_database_stream_and_bundle_use_separate_transport(self):
         fleet, closure = self.database()
@@ -627,6 +811,94 @@ class Power(unittest.TestCase):
         self.gate.update(held=True, action='keepHeld')
         self.assertEqual(self.ctrl.step()['desired'], 1)
         self.io.provider.assert_not_called()
+
+    def native_worker(self, provider):
+        self.io.inventory.update(provider, profile='managed', hosts={'w': native(provider)})
+        self.io.owner = provider['account']
+        self.io.targets['w'] = '10.11.0.42'
+        self.ctrl = d.Capacity(self.io, self.journal)
+        self.ctrl.slots = dict(w=dict(running=False, revision=1, actor=ACTOR, stopped_boot='old-boot'))
+        self.gate.update(action='waitClosed', admitted=None, directoryMatches=False, live=None, routeReachable=False)
+        self.io.instance.return_value = 'stopped'
+        self.view.update(pending=1)
+        self.ctrl.save()
+
+    def test_native_power_uses_exact_target_and_never_infers_completion(self):
+        self.native_worker(AZURE)
+        self.io.instance.return_value = 'running'
+        with patch.object(subprocess, 'check_output', return_value='') as cli:
+            self.assertEqual(self.ctrl.power('w', 'stop'), dict(worker='w', phase='stopping'))
+            self.assertEqual(cli.call_args.args[0], ['az', 'rest', '--method', 'post', '--url',
+                ARM + native(AZURE)['resource'] + '/deallocate?api-version=2024-11-01',
+                '--subscription', SUBSCRIPTION, '--output', 'json', '--only-show-errors'])
+            for state in ('running', 'allocated', 'stopping'):
+                self.io.instance.return_value = state
+                self.assertEqual(self.restart_step()['observed'], state)
+            self.io.instance.return_value = 'stopped'
+            self.assertEqual(self.restart_step()['phase'], 'stopped')
+            self.assertEqual(self.restart_step()['phase'], 'starting')
+            self.assertIn(ARM + native(AZURE)['resource'] + '/start?api-version=2024-11-01', cli.call_args.args[0])
+            self.assertEqual(cli.call_count, 2)
+        self.io.provider.assert_not_called()
+
+    def test_gce_power_checks_the_async_operation_not_the_requested_name_alone(self):
+        self.native_worker(GCP)
+        operation = dict(targetLink=ZONE + '/instances/site-1', targetId=native(GCP)['instance_id'],
+                         operationType='start', status='DONE')
+        for change in [dict(targetId='42'), dict(targetLink=ZONE + '/instances/site-2'), dict(operationType='stop'),
+                       dict(error={'errors': ['failed']})]:
+            self.ctrl.save()
+            with patch.object(subprocess, 'check_output', return_value=json.dumps([operation | change])) as cli:
+                with self.assertRaisesRegex(SystemExit, 'observe only'):
+                    self.restart_step()
+                self.assertEqual(self.restart_step()['observed'], 'stopped')
+                cli.assert_called_once()
+        self.ctrl.save()
+        with patch.object(subprocess, 'check_output', return_value=json.dumps([operation])) as cli:
+            self.assertEqual(self.restart_step()['phase'], 'starting')
+            self.assertEqual(cli.call_args.args[0], ['gcloud', 'compute', 'instances', 'start', 'site-1', '--async',
+                                                  '--zone', 'us-central1-a', '--project', 'test-project', '--quiet', '--format=json'])
+            self.assertEqual(self.restart_step()['observed'], 'stopped')
+            self.io.connected.return_value = False
+            self.io.instance.return_value = 'running'
+            self.assertEqual(self.restart_step()['waiting'], 'ssh')
+            self.io.listener.assert_not_called()
+            cli.assert_called_once()
+
+        self.ctrl.save()
+        operation.update(operationType='stop', status='PENDING')
+        with patch.object(subprocess, 'check_output', return_value=json.dumps([operation])) as cli:
+            self.assertEqual(self.ctrl.power('w', 'stop')['phase'], 'stopping')
+            self.assertEqual(cli.call_args.args[0][2:6], ['instances', 'stop', 'site-1', '--async'])
+            self.assertEqual(self.restart_step()['observed'], 'running')
+            cli.assert_called_once()
+
+    def test_native_lost_reply_preserves_intent_and_never_replays(self):
+        for provider in (AZURE, GCP):
+            self.native_worker(provider)
+            def dispatch(*args, **kwargs):
+                self.assertEqual(self.journal.load()['change'], dict(worker='w', phase='starting'))
+                self.assertEqual(kwargs['timeout'], 45)
+                raise TimeoutError()
+            with patch.object(subprocess, 'check_output', side_effect=dispatch) as cli:
+                before = self.journal.path.read_bytes()
+                with patch.object(self.io, 'instance', side_effect=SystemExit('VM changed')), \
+                        self.assertRaisesRegex(SystemExit, 'VM changed'):
+                    self.restart_step()
+                self.assertEqual(self.journal.path.read_bytes(), before)
+                cli.assert_not_called()
+                with self.assertRaises(TimeoutError):
+                    self.restart_step()
+                saved = self.journal.path.read_bytes()
+                for state in ('stopped', 'pending'):
+                    self.io.instance.return_value = state
+                    self.assertEqual(self.restart_step()['observed'], state)
+                self.io.instance.return_value = 'running'
+                with self.assertRaisesRegex(SystemExit, 'no new boot'):
+                    self.restart_step()
+                self.assertEqual(self.journal.path.read_bytes(), saved)
+                cli.assert_called_once()
+                self.io.listener.assert_not_called()
 
     def test_ambiguous_power_effect_is_only_observed(self):
         def drain(*args):

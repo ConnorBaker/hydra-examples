@@ -1,5 +1,7 @@
 # Verify both EC2 canaries on a cold receiver
 
+For grouped Azure or GCE VMs, use [cloud recovery](../../docs/cloud-recovery.md). Only the database grants, pair export and evidence checks below are shared.
+
 Keep ingress fenced. Do this after the [grouped EC2 canary](../../docs/ec2.md), before cutover, on **one additional, independent machine**. The canary proves replay and settlement, not that a new store can recover either output from S3. This is an operator procedure for an authorized fresh deployment, not another infrastructure root or evidence of an AWS run.
 
 ## Arrange access before installing the fleet
@@ -7,6 +9,8 @@ Keep ingress fenced. Do this after the [grouped EC2 canary](../../docs/ec2.md), 
 - Provision a dedicated x86_64 Linux Nitro instance with IMDSv2 required, new encrypted storage, a fresh local `/nix/store` and Nix database, Nix flakes and Python 3.11+. Budget for the instance, disk and reads. No shared store, restored worker disk, staging or artifact signing key, installer state or operator credentials. Exclude concurrent users, builds and GC during recovery. Verify the instance, host key, account, region, volume and role independently. Its DMI `board_asset_tag` must report its instance ID.
 - Give **only this instance** a separate cache reader role equivalent to [reader_policy](../../modules/terraform/binary-cache/main.tf): `s3:GetBucketLocation` and `s3:ListBucket` on the installed bucket, `s3:GetObject` on its objects. Review effective permissions, including resource policies: no write, delete or publisher access. Allow private S3 access over HTTPS.
 - Authorize private TCP 5432 from this receiver to the writer only. **Managed EC2:** use the RDS writer name and verified RDS CA bundle. **NixOS HA:** set [the independent receiver address](../nixos-ha/README.md#independent-receiver) before provisioning. Check `receiver_ipv4` against the independently verified instance address, the `/32` `hydra_receiver` rule on each Patroni member and the separate network authorization. Pin `writer.hydra.internal` on the receiver to the independently checked current primary's private IP; verify the writer certificate against the deployment CA. Stop on promotion or route uncertainty. The stock roots do **not** create this machine, its security-group rules, login or grants. Do not insert a receiver into the application inventory or reuse controller access.
+
+### Restricted database login
 
 Have the authorized DBA provision a new, unprivileged login with a unique random password via an authenticated private `psql -X -v ON_ERROR_STOP=1` session. No memberships, journal access or administrative privileges. Do not re-enable a retired bootstrap login.
 
@@ -23,7 +27,7 @@ Check effective privileges and primary/TLS identity independently before use. Re
 
 ## Export the exact pair on the provisioner
 
-Use the same clean, reviewed Git revision and lock on both machines. In the original Bash session from the EC2 guide, set `RECEIVER_ID` to the independently verified instance ID. Require intact original intent and handles. The repeated `fleet canary` must replay those same forced triggers through every controller. Never substitute a recent run or new nonce.
+Use the same clean, reviewed Git revision and lock on both machines. In the original Bash session with `fleet`, `private`, `file` and `state` from the installation guide, set `RECEIVER_ID` to the independently verified instance ID. Require intact original intent and handles. The repeated `fleet canary` must replay those same forced triggers through every controller. Never substitute a recent run or new nonce.
 
 ```sh
 set -eo pipefail
@@ -38,8 +42,10 @@ nix eval --impure --json --expr '
     recipes = builtins.getFlake ("git+file://" + toString ./.);
     read = path: builtins.fromJSON (builtins.readFile path);
     state = builtins.getEnv "STATE";
-  in recipes.lib.mkEc2Receiver {
     deployment = read (builtins.getEnv "DEPLOYMENT");
+    receiver = if deployment ? provider then recipes.lib.mkCloudReceiver else recipes.lib.mkEc2Receiver;
+  in receiver {
+    inherit deployment;
     completed = read (state + "/completed.json");
     keys = read (state + "/public.json");
     instanceId = builtins.getEnv "RECEIVER_ID";
@@ -48,7 +54,7 @@ cp "$STATE"/canary{,-a,-b,-complete}.json "$bundle/"
 (cd "$bundle" && sha256sum profiles.json canary{,-a,-b,-complete}.json)
 ```
 
-Compare both profiles' `trustedPublicKey` with the independently retained **artifact public key**, not a staging key. Verify writer, region, bucket, `wireHistory`, IDs, epochs and paths against the installation and canary. Transfer **only these five files** in a private bundle over an authenticated channel. Verify their hashes from an independent record. Never copy the operator directory.
+Compare both profiles' `trustedPublicKey` with the independently retained **artifact public key**, not a staging key. Verify writer, region, bucket, `wireHistory`, IDs, epochs and paths against the installation and canary. Transfer **only these five files** in a private bundle over an authenticated channel. Azure and GCE readers also need the separately verified public deployment output, outside this bundle. Verify their hashes from an independent record. Never copy the operator directory.
 
 The receiver checks both saved handles against the completion record and the [fixed demo allocation](../../modules/hydra/demo.nix) in each profile. A durable epoch is the string `2` followed by the canonical unsigned decimal value of 16 random bytes. Parent run IDs are integers 1–1000 for `demo/a` and 1001–2000 for `demo/b`, even with shared evaluation. These checks cannot authenticate a plausible but altered pair: the issuer looks up the trigger, not the saved epoch and run ID. Keep the provisioner replay and independent transfer checks.
 
@@ -75,6 +81,8 @@ PATH="$issuer/bin:$PATH" PYTHONPATH="$PWD/modules/hydra" \
   python3 -B examples/ec2-receiver/recover.py "$bundle" >"$evidence"
 cat "$evidence"
 ```
+
+### Evidence checks
 
 Require exit zero and both lanes. For each original `triggerId`, `hydra-managed-warm-issuer-postgres --recover-published-from-cache` checks the installed group, winning result and signed closure. Each successful invocation must return exactly one JSON receipt on stdout. The two published realization request IDs must be distinct; the shared registry allocates them independently of parent run IDs. This demo requires generation zero, **not** assignment zero.
 

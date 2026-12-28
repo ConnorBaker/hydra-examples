@@ -1,10 +1,12 @@
-"""Check both EC2 canary outputs with the pinned, read-only Hydra issuer."""
+"""Check both grouped canary outputs with the pinned, read-only Hydra issuer."""
 import json
 import os
 import re
 import stat
 import subprocess
 import sys
+from contextlib import closing
+from http.client import HTTPConnection
 from pathlib import Path
 
 from runner import (
@@ -42,6 +44,16 @@ def check_inputs(bundle):
             and wire == complete['wireHistory'] and set(runs) == set(profiles) == {'a', 'b'},
             'expected the completed pair from this canary')
     primary = profiles['a']
+    if 'provider' in plan:
+        provider, cache = plan['provider'], plan['cache']
+        require(provider in ('azure', 'gcp') and cache['provider'] == provider
+                and cache['reader'] and cache['reader'] != cache['writer'], 'expected dedicated cache reader')
+        receiver = f"{provider}-canary-{plan['instanceId']}"
+        route = {'cache': 'http://127.0.0.1:18082/cache'}
+    else:
+        receiver = 'ec2-canary-receiver'
+        require(set(primary['privateS3Cache']) == {'bucket', 'region'}, 'unexpected S3 selector')
+        route = {'privateS3Cache': primary['privateS3Cache']}
     for lane, run in runs.items():
         handle = read(bundle / f'canary-{lane}.json')
         require(set(handle) == {'triggerId', 'epoch', 'runId', 'force'}
@@ -55,9 +67,8 @@ def check_inputs(bundle):
         require(profile['project'] == 'demo' and profile['jobset'] == lane and profile['groupedManaged'] is True
                 and queue['wireHistory'] == wire and re.fullmatch('[0-9a-f]{64}', queue['scope'])
                 and all(queue[k] == primary['managedWarmQueue'][k] for k in ('scope', 'destination'))
-                and profile['directory'] == str(WORK / lane) and profile['receiver'] == 'ec2-canary-receiver'
-                and set(profile['privateS3Cache']) == {'bucket', 'region'}
-                and profile['privateS3Cache'] == primary['privateS3Cache']
+                and profile['directory'] == str(WORK / lane) and profile['receiver'] == receiver
+                and {k: profile[k] for k in ('cache', 'privateS3Cache') if k in profile} == route
                 and profile['trustedPublicKey'] == primary['trustedPublicKey'], f'{lane}: foreign profile')
         for role, registry, ledger in [('destination', 'managed', 'managed'),
                                        ('evaluator', 'source_' + lane, 'ledger_' + lane)]:
@@ -78,9 +89,32 @@ def absent(path):
     raise ValueError(f'expected a fresh receiver: {path} already exists')
 
 
+def check_instance(plan):
+    if 'provider' not in plan:
+        instance = Path('/sys/class/dmi/id/board_asset_tag').read_text().strip()
+        require(re.fullmatch('i-[0-9a-f]{17}', instance) and instance == plan['instanceId'], 'wrong EC2 instance')
+        return
+    if plan['provider'] == 'azure':
+        route, headers = '/metadata/instance/{}?api-version=2025-04-07&format=text', {'Metadata': 'true'}
+        paths = ('compute/vmId', 'compute/subscriptionId', 'network/interface/0/ipv4/ipAddress/0/privateIpAddress')
+    else:
+        require(plan['provider'] == 'gcp', 'unknown provider')
+        route, headers = '/computeMetadata/v1/{}', {'Metadata-Flavor': 'Google'}
+        paths = ('instance/id', 'project/project-id', 'instance/network-interfaces/0/ip')
+    # Fixed non-secret leaves only. HTTPConnection uses neither proxies nor redirects.
+    for field, path in zip(('instanceId', 'account', 'receiver_ipv4'), paths, strict=True):
+        with closing(HTTPConnection('169.254.169.254', timeout=3)) as conn:
+            conn.request('GET', route.format(path), headers=headers)
+            with conn.getresponse() as response:
+                require(response.status == 200, 'invalid metadata response')
+                if plan['provider'] == 'gcp':
+                    require(response.getheader('Metadata-Flavor') == 'Google', 'not Google metadata')
+                value = response.read(256).decode('ascii')
+                require(0 < len(value) < 256 and value.rstrip('\r\n').lower() == plan[field], f'wrong receiver {field}')
+
+
 def prepare(plan):
-    instance = Path('/sys/class/dmi/id/board_asset_tag').read_text().strip()
-    require(re.fullmatch('i-[0-9a-f]{17}', instance) and instance == plan['instanceId'], 'wrong EC2 instance')
+    check_instance(plan)
     absent(Path('/var/lib/hydra-fleet-install'))
     runtime = RUNTIME.lstat()
     require(stat.S_ISDIR(runtime.st_mode) and runtime.st_uid == os.geteuid() and not runtime.st_mode & 0o077
@@ -161,7 +195,8 @@ def recover(bundle):
     for lane in 'ab':
         requests[lane], evidence[lane] = recover_lane(plan['profiles'][lane], complete['runs'][lane])
     require(requests['a'] != requests['b'], 'duplicate published request ID')
-    return {'instanceId': plan['instanceId'], 'canary': complete, 'recovery': evidence}
+    identity = {k: plan[k] for k in ('provider', 'account', 'receiver_ipv4', 'instanceId', 'cache') if k in plan}
+    return identity | {'canary': complete, 'recovery': evidence}
 
 
 if __name__ == '__main__':

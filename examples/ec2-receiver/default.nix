@@ -9,6 +9,14 @@
 }:
 let
   group = mkStaticEc2 deployment;
+  cloud = deployment ? provider;
+  provider = deployment.provider or "ec2";
+  idPattern = {
+    azure = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+    gcp = "[1-9][0-9]{0,19}";
+    ec2 = "i-[0-9a-f]{17}";
+  };
+  route = lib.optionalAttrs cloud { cacheUrl = "http://127.0.0.1:18082/cache"; };
   inherit (group) fleet;
   inherit (completed) record;
   inherit (record.bindings) cache writer;
@@ -58,24 +66,43 @@ let
       && destination.registry == expected.managed
       && destination.ledger == expected.managed
     ) "Expected the installed grouped demo receipt for ${lane}";
-    fleet.recoveryConfig {
-      inherit receipt;
-      inherit (cache) region;
-      cacheBucket = cache.bucket;
-      trustedPublicKey = keys.artifact;
-      receiver = "ec2-canary-receiver";
-      directory = "/var/lib/hydra-ec2-receiver/${lane}";
-    }
+    fleet.recoveryConfig (
+      route
+      // {
+        inherit receipt;
+        inherit (cache) region;
+        cacheBucket = cache.bucket;
+        trustedPublicKey = keys.artifact;
+        receiver = if cloud then "${provider}-canary-${instanceId}" else "ec2-canary-receiver";
+        directory = "/var/lib/hydra-ec2-receiver/${lane}";
+      }
+    )
   );
 in
 assert lib.assertMsg (
-  builtins.match "i-[0-9a-f]{17}" instanceId != null
-  && lib.all (node: node.instance_id != instanceId) (builtins.attrValues deployment.nodes)
-) "Provide a separate EC2 receiver instance";
+  (!cloud || provider == "azure" || provider == "gcp")
+  && builtins.isString instanceId
+  && builtins.match idPattern.${provider} instanceId != null
+  && (
+    !cloud || (builtins.isString (deployment.receiver_ipv4 or null) && deployment.receiver_ipv4 != "")
+  )
+  && lib.all (
+    node: lib.toLower node.instance_id != instanceId && (!cloud || node.ip != deployment.receiver_ipv4)
+  ) (builtins.attrValues deployment.nodes)
+) "Provide a separate receiver instance";
 assert lib.assertMsg (
   record.bindings.keys == keys
   && writer == deployment.writer
   && cache == group.summary.cache
+  && (
+    cloud
+    ->
+      cache.provider == provider
+      && cache == deployment.cache
+      && builtins.isString cache.reader
+      && cache.reader != ""
+      && cache.reader != cache.writer
+  )
   && record.bindings.endpoints == group.inventory.endpoints
   && record.bindings.staging == group.inventory.staging
   && routingMatches
@@ -89,3 +116,7 @@ assert lib.assertMsg (
 ) "Installation, public trust and deployment disagree";
 # Refuse a mismatched pair even if a caller selects just one profile.
 builtins.deepSeq profiles { inherit instanceId writer profiles; }
+// lib.optionalAttrs cloud {
+  inherit provider cache;
+  inherit (deployment) account receiver_ipv4;
+}

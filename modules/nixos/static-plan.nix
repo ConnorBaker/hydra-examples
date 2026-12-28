@@ -139,6 +139,7 @@ let
             signingKeyPath = "/run/hydra-fleet/signing";
             advertisedDerivationCaches.builder = staging.url;
             cacheBucket = cache.bucket;
+            cacheUrl = if cache ? provider then "http://127.0.0.1:18082/cache" else null;
             inherit (cache) region;
             cacheEndpoint = cache.endpoint or null;
             compression = cache.compression or null;

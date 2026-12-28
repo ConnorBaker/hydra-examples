@@ -2,14 +2,23 @@
   hydra,
   settings,
   name,
-  interface ? "ens5",
+  interface ? if settings ? provider then "eth0" else "ens5",
 }:
 { lib, pkgs, ... }:
 let
   members = lib.mapAttrs (_: node: node.ip) (
     lib.filterAttrs (_: node: node.role == "database") settings.nodes
   );
-  clients = lib.filterAttrs (_: node: node.role != "database") settings.nodes;
+  # Native deployments supply physical nodes only. Resolve evaluator HBA
+  # lanes with the same checked grouping used by the application modules.
+  clients =
+    if settings ? provider then
+      (import ../ec2/inventory.nix {
+        inherit lib;
+        deployment = settings;
+      }).inventory.hosts
+    else
+      lib.filterAttrs (_: node: node.role != "database") settings.nodes;
   inherit (clients) control1 control2;
   # Keep the receiver out of the application inventory. The guest fixture
   # supplies it directly as a client instead. Remove controls by name so
@@ -33,8 +42,8 @@ let
       second = control2.ip;
       extraClients = map (client: client.ip) extraClients;
       # No virtual IP is installed; only the upstream database roles are used.
-      virtualIP = "10.42.0.99";
-      authority = "aws-hydra";
+      virtualIP = if settings ? provider then "10.0.0.0" else "10.42.0.99";
+      authority = "${settings.provider or "aws"}-hydra";
       environmentFiles = {
         PATRONI_SUPERUSER_PASSWORD = "/run/hydra-db/admin";
         PATRONI_REPLICATION_PASSWORD = "/run/hydra-db/replication";

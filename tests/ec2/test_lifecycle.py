@@ -1,4 +1,4 @@
-"""Offline contracts for EC2 admission evidence."""
+"""Offline contracts for VM admission evidence."""
 from itertools import permutations
 import unittest
 
@@ -22,6 +22,23 @@ class Admission(unittest.TestCase):
                        dict(admitted=other, directoryWorker=other, live=other)]:
             with self.subTest(change=change), self.assertRaises(ValueError):
                 capture(*args, dict(report, members=[member | change]))
+
+        # A named VM can be deleted and recreated. Capture the immutable ID,
+        # but never allow this proof into the EC2-only termination checker.
+        azure = '11111111-2222-3333-4444-555555555555'
+        for provider, account, region, zone, instance in [('gcp', 'test-project', 'us-east1', 'us-east1-a', '9123'),
+                                                           ('azure', azure, 'eastus2', '1', azure)]:
+            node = dict(inventory['hosts']['w'], instance_id=instance, resource='vm', az=zone,
+                        ip='10.11.0.33', root_volume='disk')
+            other_cloud = dict(inventory, provider=provider, account=account, region=region, image='image', hosts={'w': node})
+            proof = capture(other_cloud, 'w', model, account, actor, report)
+            self.assertEqual(proof, dict(binding, provider=provider, account=account, region=region, zone=zone,
+                                         ip=node['ip'], instanceId=instance, resource='vm', root_volume='disk', image='image'))
+            with self.assertRaisesRegex(ValueError, 'EC2 evidence only'):
+                check_binding(proof, report)
+            node.update(instance_id=binding['instanceId'])
+            with self.assertRaisesRegex(ValueError, 'invalid instanceId'):
+                capture(other_cloud, 'w', model, account, actor, report)
 
         # Drain and takeover neither prove loss nor invalidate an existing charge.
         # A positive binding cannot be reconstructed from the later held report.

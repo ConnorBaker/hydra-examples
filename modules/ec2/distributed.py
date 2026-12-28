@@ -1,38 +1,45 @@
-"""Operator for distinct grouped EC2 installations. No implicit admission on boot."""
+"""Operator for distinct grouped VM installations. No implicit admission on boot."""
 from contextlib import contextmanager
+import errno
 import json
 import os
 import re
 import secrets
 import shlex
+import socket
 import subprocess
 import sys
 import time
 
+import cloud_vm
 import coordination
 from host_identity import member, checked_route
 from static_operator import (LEDGERS, Operator, Transport, canonical, check_worker, decode, digest, expected_account,
-                             fingerprint, locked, matches, one_shot, password, private, publish, read, require)
+                             fingerprint, locked, matches, one_shot, password, private, publish, read, require,
+                             require_native_vm)
 
 
 class Fleet(Transport):
     """Keep SSH identity, PostgreSQL hostname verification and role checks together."""
     def __init__(self, inventory, state):
-        super().__init__(inventory, state, False)
-        self.owner = expected_account(password(state / 'expected-account'))
+        direct = 'provider' in inventory
+        if direct:
+            cloud_vm.validate(inventory)
+        super().__init__(inventory, state, False, direct=direct)
+        self.owner = expected_account(password(state / 'expected-account'), inventory)
         databases = inventory['databases']
         if databases:
-            db = Transport(dict(inventory, hosts=databases), state / 'database', False)
+            db = Transport(dict(inventory, hosts=databases), state / 'database', False, direct=direct)
             require(not ({row[2] for row in self.pins} & {row[2] for row in db.pins}), 'reused SSH host key')
             self.db = db
-        self.managed = inventory['profile'] == 'managed-ec2'
+        self.managed = inventory['profile'] == ('managed' if direct else 'managed-ec2')
         self.operator = Operator(self, state)
         self.control = self.operator.primary
         self.controls = self.operator.controls
         self.port = '15432'
 
     def select(self):
-        # A negative SSM status removes only a transport candidate. Never
+        # An offline transport removes only a controller candidate. Never
         # interpret a failed identity or policy check as a reason to skip it.
         self.controls = [host for host in self.operator.controls if self.connected(host)]
         require(self.controls, 'no connected controller')
@@ -53,6 +60,7 @@ class Fleet(Transport):
 
     def forward(self, name):
         require(name in self.operator.controls, 'not a controller')
+        require_native_vm(self, name)
         dest = self.database_env()['PGHOST'] if self.managed else '127.0.0.1'
         args = self.ssh.postgres_forward(self.targets[name], dest, self.port)
         subprocess.run(args, cwd=self.state, check=True)
@@ -66,8 +74,22 @@ class Fleet(Transport):
         return decode(result)
 
     def connected(self, name):
-        # EC2 running is not the same as the SSM agent accepting connections.
+        # Running does not prove that SSH (or the SSM agent) is ready.
         target = self.targets[name]
+        if 'provider' in self.inventory:
+            if self.instance(name) != 'running':
+                return False
+            # Only explicit transport unavailability may skip a candidate.
+            # An open port is not readiness; a failed SSH pin must be fatal.
+            try:
+                with socket.create_connection((target, 22), timeout=5):
+                    pass
+            except OSError as exc:
+                if isinstance(exc, TimeoutError) or exc.errno in (errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH):
+                    return False
+                raise
+            self.run(name, 'true')
+            return True
         result = decode(subprocess.check_output(
             ['aws', '--region', self.inventory['region'], 'ssm', 'get-connection-status', '--target', target,
              '--output', 'json', '--no-cli-pager'], text=True, timeout=30,
@@ -78,6 +100,10 @@ class Fleet(Transport):
 
     def instance(self, name):
         node = (self.inventory['hosts'] | self.inventory['databases'])[name]
+        if 'provider' in self.inventory:
+            tx = self.db if name in self.inventory['databases'] else self
+            require(node['ip'] == tx.targets[name] and self.inventory['account'] == self.owner, 'changed VM binding')
+            return cloud_vm.instance(self.inventory, node)
         value = self.provider('describe-instances', node['instance_id'])
         require(not value.get('NextToken'), 'incomplete instance observation')
         [reservation] = value['Reservations']
@@ -90,8 +116,20 @@ class Fleet(Transport):
                 and host['MetadataOptions']['HttpTokens'] == 'required', 'unexpected EC2 host: ' + name)
         return host['State']['Name']
 
+    def describe(self, name):
+        # Check every target before the batch sends credentials or activates.
+        require_native_vm(self, name)
+        super().describe(name)
+
+    def check_initial_hosts(self):
+        # Database bootstrap/grants write through an existing operator tunnel.
+        # Recheck the original machines before the first administrative effect.
+        for name in self.inventory['hosts'] | self.inventory['databases']:
+            require_native_vm(self, name)
+
     def bootstrap(self):
         from observer import create_login
+        self.check_initial_hosts()
         super().bootstrap()
         create_login(self)
 
@@ -315,6 +353,9 @@ class Capacity:
         require(self.io.instance(name) == before, 'unexpected provider state')
         target = self.io.targets[name]
         self.save(dict(worker=name, phase=transition))
+        if 'provider' in self.io.inventory:
+            cloud_vm.power(self.io.inventory, self.io.inventory['hosts'][name], action)
+            return self.change
         [reply] = self.io.provider(action + '-instances', target)[key]
         require(reply['InstanceId'] == target and reply['PreviousState']['Name'] == before and
                 reply['CurrentState']['Name'] == ('stopping' if stop else 'pending'),
@@ -346,6 +387,7 @@ class Capacity:
         # No timer can reopen this gate. Persist before SSH so that a new
         # coordinator never repeats a stop after an uncertain response.
         actor = self.slots[name]['actor']
+        require_native_vm(self.io, name)
         self.save(dict(worker=name, phase='halting'))
         self.io.run(name, f'test "$(systemctl show -p InvocationID --value hydra-worker)" = {actor} && '
                     'systemctl stop hydra-worker && test "$(systemctl is-active hydra-worker)" = inactive')
@@ -360,8 +402,8 @@ class Capacity:
 
     def resume(self, name, *, recovering=False):
         slot = self.slots[name]
-        # EC2 can still report a state from the PREVIOUS power cycle. A
-        # delayed StopInstances must never be allowed to hit a reopened gate
+        # Providers can still report a state from the PREVIOUS power cycle.
+        # A delayed stop must never be allowed to hit a reopened gate
         # on the same boot, even if the systemd invocation has changed.
         boot = self.io.boot_id(name)
         require(boot != slot['stopped_boot'], 'no new boot since stop intent')
@@ -375,6 +417,7 @@ class Capacity:
         who = self.workers[name]['claimant']
         require(re.fullmatch('[1-9][0-9]*', who), 'bad claimant')
         self.journal.interlock()
+        require_native_vm(self.io, name)
         self.save(dict(worker=name, phase='admitting', actor=actor, boot=boot))
         cfg = dict(self.policy, allowReopen=True, members=[dict(m, expectedWorker=actor) if m['host'] == name else m
                                                          for m in self.policy['members']])
@@ -426,7 +469,8 @@ class Capacity:
                 return dict(worker=name, phase='stopped')
             if phase in ('starting', 'listening') and power == 'running':
                 if not self.io.connected(name):
-                    return decision | dict(observed=power, waiting='ssm')
+                    transport = 'ssh' if 'provider' in self.io.inventory else 'ssm'
+                    return decision | dict(observed=power, waiting=transport)
                 return self.resume(name, recovering=phase == 'listening')
             if phase == 'admitting' and power == 'running':
                 return self.finish_resume(name)
@@ -546,12 +590,15 @@ def main():
     with locked(state):
         if args.action == 'credentials':
             from ec2_boot import credentials
+            if 'provider' in inventory:
+                cloud_vm.validate(inventory)
             return credentials(inventory, state)
         io = Fleet(inventory, state)
         if args.action == 'watch':
             return watch(io)
         if args.action == 'grants':
             from observer import install
+            io.check_initial_hosts()
             return install(io)
         if args.action == 'install':
             from ec2_boot import install

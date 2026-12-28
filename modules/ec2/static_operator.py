@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 
-from host_identity import capture, pending_first, unique_object
+from host_identity import capture, machine, pending_first, unique_object
 
 
 PSQL = ['psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1']
@@ -227,24 +227,35 @@ def observation(query, phase='live'):
         lane: {kind: rows[kind + '_' + lane] for kind in ('source', 'journal', 'ledger')} for lane in 'ab'})
 
 
-def expected_account(account):
-    require(re.fullmatch('[0-9]{12}', account), 'invalid expected owner')
+def expected_account(account, inventory=None):
+    if inventory is not None and 'provider' in inventory:
+        require(account == inventory['account'], 'wrong expected VM owner')
+    else:
+        require(re.fullmatch('[0-9]{12}', account), 'invalid expected owner')
     return account
 
 
+def require_native_vm(io, name):
+    # Nothing to do for the fixture or the existing EC2/SSM transport.
+    if 'provider' in io.inventory:
+        require(io.instance(name) == 'running', 'VM unavailable: ' + name)
+
+
 class Transport:
-    def __init__(self, inventory, state, fixture):
+    def __init__(self, inventory, state, fixture, *, direct=False):
+        # Only the grouped operator validates a native-provider inventory.
+        require(direct == ('provider' in inventory) and not (direct and fixture), 'unexpected transport')
         self.state = state
         self.inventory = inventory
         self.fixture = fixture
-        self.targets = {name: name if fixture else host['instance_id']
+        self.targets = {name: name if fixture else host['ip' if direct else 'instance_id']
                         for name, host in inventory['hosts'].items()}
         # The history and observer packages use the record checks without SSH.
         from ssh_transport import SSH
-        if not fixture:
+        if not (fixture or direct):
             require(all(EC2_TARGET.fullmatch(target) for target in self.targets.values()),
                     'invalid EC2 target')
-        self.ssh = SSH(state, region=inventory.get('region'), fixture=fixture)
+        self.ssh = SSH(state, region=inventory.get('region'), fixture=fixture, direct=direct)
         private(state / 'identity')
         # Exactly one independently pinned, distinct key per inventory target.
         pins = self.pins = sorted(line.split() for line in read(state / 'known_hosts').splitlines())
@@ -746,7 +757,7 @@ class Operator:
     def worker_context(self, worker, renderer):
         require(not self.io.fixture and worker in self.hosts and self.hosts[worker]['role'] == 'worker',
                 'select an EC2 worker for admission or registration')
-        account = expected_account(read(self.state / 'expected-account'))
+        account = expected_account(read(self.state / 'expected-account'), self.io.inventory)
         payload = self.verify_hosts([renderer, worker], renderer=renderer)
         expected = self.plan(renderer, 'expected', dict(names=[worker], **payload))
         files = self.plan(worker, 'files', payload)
@@ -824,6 +835,7 @@ class Operator:
 
         issued = pending()
         if issued:
+            require_native_vm(self.io, worker)
             publish(self.state / f'register-{claimant}.json',
                     dict(binding=binding, claimant=claimant, worker=worker, invocation=invocation))
             # From this point an error may mean a lost acknowledgement.
@@ -838,8 +850,8 @@ class Operator:
             result = one_shot(self.io, once, args, renderer=renderer)
             registration_receipt(result, model, invocation)
             require(not pending(), 'registration not confirmed; keep dispatch disabled and reconcile')
-        return dict(account=account, region=self.io.inventory['region'], instanceId=self.hosts[worker]['instance_id'],
-                    claimant=claimant, invocation=invocation, issued=issued, status='awaiting-advertisement')
+        return dict(machine(self.io.inventory, worker, account), claimant=claimant, invocation=invocation,
+                    issued=issued, status='awaiting-advertisement')
 
     def apply(self, action, *, renderer=None, worker=None, invocation=None):
         require((action in ('admission', 'register-initial')) == (worker is not None),

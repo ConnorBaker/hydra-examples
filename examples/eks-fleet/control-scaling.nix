@@ -113,7 +113,7 @@ let
                 {
                   matchExpressions = [
                     {
-                      key = "eks.amazonaws.com/nodegroup";
+                      key = if settings.native or false then "hydra.io/service" else "eks.amazonaws.com/nodegroup";
                       operator = "In";
                       values = builtins.attrNames groups;
                     }

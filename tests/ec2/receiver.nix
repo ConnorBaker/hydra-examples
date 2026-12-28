@@ -7,13 +7,27 @@
   endpoints,
 }:
 let
+  native = fresh ? provider;
   # Both roots pass their actual three-controller plan here. Supply the public
   # receiver-facing fields independently of mkStaticEc2 and the installer.
   checkReceiver =
     shared:
     let
-      layout = useShared: if useShared then fresh else removeAttrs fresh [ "shared_evaluation" ];
-      instanceId = "i-00000000000000099";
+      layout =
+        useShared:
+        if native then
+          fresh // { shared_evaluation = useShared; }
+        else if useShared then
+          fresh
+        else
+          removeAttrs fresh [ "shared_evaluation" ];
+      instanceId =
+        if !native then
+          "i-00000000000000099"
+        else if fresh.provider == "azure" then
+          "99999999-9999-9999-9999-999999999999"
+        else
+          "1914490037000000000";
       digest = builtins.hashString "sha256";
       key = name: "${name}:${builtins.substring 0 42 (digest name)}A=";
       keys = {
@@ -27,10 +41,14 @@ let
       bindings = {
         inherit keys endpoints;
         inherit (fresh) writer;
-        cache = {
-          inherit (fresh) region;
-          bucket = fresh.cache_bucket;
-        };
+        cache =
+          if native then
+            fresh.cache
+          else
+            {
+              inherit (fresh) region;
+              bucket = fresh.cache_bucket;
+            };
         staging = {
           hosts = builtins.attrNames keys.staging;
           port = 8081;
@@ -97,17 +115,29 @@ let
         completed = { inherit record; };
       };
       rendered = mkEc2Receiver args;
-      expected = lane: {
-        project = "demo";
-        jobset = lane;
-        groupedManaged = true;
-        reserveWhileCold = false;
-        inherit (record."receipt_${lane}") managedWarmQueue;
-        directory = "/var/lib/hydra-ec2-receiver/${lane}";
-        receiver = "ec2-canary-receiver";
-        privateS3Cache = bindings.cache;
-        trustedPublicKey = keys.artifact;
-      };
+      expected =
+        lane:
+        {
+          project = "demo";
+          jobset = lane;
+          groupedManaged = true;
+          reserveWhileCold = false;
+          inherit (record."receipt_${lane}") managedWarmQueue;
+          directory = "/var/lib/hydra-ec2-receiver/${lane}";
+          trustedPublicKey = keys.artifact;
+        }
+        // (
+          if native then
+            {
+              receiver = "${fresh.provider}-canary-${instanceId}";
+              cache = "http://127.0.0.1:18082/cache";
+            }
+          else
+            {
+              receiver = "ec2-canary-receiver";
+              privateS3Cache = bindings.cache;
+            }
+        );
       # Selecting lane A must still reject a mismatched B receipt.
       refuse = patch: fails (mkEc2Receiver (args // patch)).profiles.a;
       badRecord = patch: refuse { completed.record = record // patch; };
@@ -125,12 +155,27 @@ let
     in
     # Exact profiles, not worker or publisher settings with extra fields.
     assert
-      rendered == {
-        inherit instanceId;
-        inherit (fresh) writer;
-        profiles.a = expected "a";
-        profiles.b = expected "b";
-      };
+      rendered == (
+        {
+          inherit instanceId;
+          inherit (fresh) writer;
+          profiles.a = expected "a";
+          profiles.b = expected "b";
+        }
+        // (
+          if native then
+            {
+              inherit (fresh)
+                provider
+                cache
+                account
+                receiver_ipv4
+                ;
+            }
+          else
+            { }
+        )
+      );
     assert builtins.all (node: refuse { instanceId = node.instance_id; }) (
       builtins.attrValues fresh.nodes
     );

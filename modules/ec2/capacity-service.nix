@@ -14,7 +14,7 @@ let
 in
 {
   options.services.hydra-capacity = {
-    enable = lib.mkEnableOption "an elected managed-ec2 capacity replica";
+    enable = lib.mkEnableOption "an elected managed VM capacity replica";
     package = lib.mkOption {
       type = lib.types.package;
       default = import ./static-operator.nix {
@@ -33,6 +33,8 @@ in
     };
     systemd.services.${name} = {
       description = "Elected managed Hydra worker capacity";
+      # Non-AWS supervisors supply their authenticated provider CLI via
+      # systemd.services.hydra-capacity.path; no VM gets a provisioner key.
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];

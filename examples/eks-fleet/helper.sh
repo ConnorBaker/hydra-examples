@@ -37,6 +37,13 @@ helper_overrides() {
 run_helper() {
   local name=$1 image=$2 mode=$5 ov
   ov=$(helper_overrides "$@") || return 1
+  if [[ $name == hydra-cache-recover && -n ${CLOUD:-} ]]; then
+    local reader
+    reader=$(IMAGE="$image" nix_eval 'f.cacheReader { inherit image; cache = cfg.cache; }') || return 1
+    ov=$(jq -ce --argjson r "$reader" '
+      select(.spec.serviceAccountName == "hydra-cache-reader" and .spec.initContainers == null) |
+      .spec.volumes += $r.volumes | .spec.initContainers = $r.initContainers' <<< "$ov") || return 1
+  fi
   if [[ $mode == once ]]; then
     # Keep the create-only Pod and Kubernetes termination receipt across a
     # lost attachment or operator restart. Never delete a previous writer.

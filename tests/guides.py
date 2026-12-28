@@ -81,6 +81,9 @@ def check_argv(argv, targets, apps, *, profile=None):
                 else:
                     assert label in targets['packages'], label
             elif args[0] == 'run':
+                if label in ('cloud-recover', 'cloud-cache'):
+                    assert label in targets['packages'] and len(args[i+1:]) == 2 and args[i+1] == '--', argv
+                    continue
                 assert label in targets['apps'], label
                 apps.add(label)
                 if label == 'test-terraform':

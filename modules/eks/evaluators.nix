@@ -86,18 +86,30 @@ k8sList (
                       value = "/run/hydra/evaluator/evaluator.json";
                     }
                   ];
+                }
+                // lib.optionalAttrs daemon.portable {
+                  # A healthy gRPC listener alone cannot register derivations.
+                  livenessProbe = {
+                    exec.command = [
+                      "/bin/nix"
+                      "--store"
+                      "daemon"
+                      "store"
+                      "info"
+                    ];
+                    initialDelaySeconds = 60;
+                    timeoutSeconds = 5;
+                  };
                 };
               })
             ];
             extra = {
-              initContainers = [
-                (mkContainer {
-                  inherit image;
-                  name = "prepare";
-                  args = [ "prepare-store" ];
-                  volumeMounts = prepMounts;
-                })
-              ];
+              initContainers = lib.optional (!daemon.portable) (mkContainer {
+                inherit image;
+                name = "prepare";
+                args = [ "prepare-store" ];
+                volumeMounts = prepMounts;
+              });
               affinity = {
                 nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution = [
                   {

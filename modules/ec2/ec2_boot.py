@@ -1,4 +1,4 @@
-"""Fresh EC2 host preparation, separate from grouped database provisioning."""
+"""Fresh VM host preparation, separate from grouped database provisioning."""
 import io
 import os
 from pathlib import Path
@@ -75,7 +75,7 @@ SYSTEM = '''
   let
     deployment = builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_SETTINGS"));
     f = builtins.getFlake (builtins.getEnv "HYDRA_FLAKE");
-    g = f.lib.mkStaticEc2 deployment;
+    g = if deployment ? provider then f.lib.mkCloudFleet deployment else f.lib.mkStaticEc2 deployment;
     node = (g.applicationSystems // g.databaseSystems).${builtins.getEnv "HYDRA_HOST"};
   in assert g.summary == builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_EXPECTED"));
      node.config.system.build.toplevel
@@ -96,7 +96,10 @@ def install(io, name):
     io.operator.require_new()
     tx = io.db if database else io
     target = tx.targets[name]
-    require(EC2_TARGET.fullmatch(target), 'invalid installation target')
+    if 'provider' in io.inventory:
+        require(target == tx.inventory['hosts'][name]['ip'], 'wrong installation address')
+    else:
+        require(EC2_TARGET.fullmatch(target), 'invalid installation target')
     deployment = read(Path(os.environ['HYDRA_SETTINGS']))
     public = decode(deployment)['ssh_public_key'].split()
     key = subprocess.check_output(['ssh-keygen', '-y', '-P', '', '-f', str(tx.state / 'identity')], text=True)
@@ -111,7 +114,8 @@ def install(io, name):
              '--no-write-lock-file', '--impure', '--expr', SYSTEM], text=True,
             env=dict(os.environ, HYDRA_SETTINGS=str(settings), HYDRA_HOST=name, HYDRA_EXPECTED=str(expected))).strip()
     require(re.fullmatch('/nix/store/[a-z0-9]{32}-nixos-system-[a-zA-Z0-9._+-]+', closure), 'unexpected closure')
-    require(io.instance(name) == 'running', 'wrong EC2 state')
+    kind = io.inventory.get('provider', 'EC2')
+    require(io.instance(name) == 'running', f'wrong {kind} state')
     tx.run(name, fresh_disk())
     paths = subprocess.check_output(['nix-store', '--query', '--requisites', closure], text=True).splitlines()
     require(closure in paths, 'incomplete closure')
@@ -120,7 +124,7 @@ def install(io, name):
         subprocess.run(args, cwd=tx.state, stdin=source.stdout, check=True, timeout=3600)
     require(source.returncode == 0, 'export failed')
     tx.run(name, f'nix-store --check-validity {closure}')
-    require(io.instance(name) == 'running', 'EC2 host changed during transfer')
+    require(io.instance(name) == 'running', f'{kind} host changed during transfer')
     tx.run(name, fresh_disk())
     if database:
         command = ('umask 077; mkdir /var/lib/hydra-secrets && '

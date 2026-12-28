@@ -150,7 +150,7 @@ class Journal:
         require(row is not None, 'capacity already tracked or lost writer fence')
         self.version, = row
         if (state.get('change') or {}).get('phase') in ('starting', 'stopping'):
-            # The final operation of this pass is a single <=45s EC2 call.
+            # The final operation of this pass is a single <=45s provider CLI call.
             # A hard loss of the replica can strand an idle backend behind
             # the surviving controller's SSH forward long after the host is
             # gone. Bound this lock lifetime on the database side. Losing

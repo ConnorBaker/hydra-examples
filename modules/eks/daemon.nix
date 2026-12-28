@@ -1,4 +1,6 @@
-# Staging and evaluation share the node's Nix daemon. Builders do not.
+# EKS uses the node daemon. Elsewhere, keep the image store read-only
+# and put the private daemon's physical store, DB, socket and roots here.
+{ constructors, portable }:
 let
   host = name: path: mountPath: readOnly: {
     volume = {
@@ -12,13 +14,18 @@ let
   };
   socket = "/nix/var/nix/daemon-socket";
   roots = "/var/lib/hydra-nix";
-  bindings = [
-    (host "nix-store" "/nix/store" "/host/nix/store" true)
-    (host "nix-socket" socket socket true)
-    (host "nix-roots" roots roots false)
-  ];
+  bindings =
+    if portable then
+      [ (constructors.mount "nix-var" "/nix/var" { emptyDir = { }; }) ]
+    else
+      [
+        (host "nix-store" "/nix/store" "/host/nix/store" true)
+        (host "nix-socket" socket socket true)
+        (host "nix-roots" roots roots false)
+      ];
 in
 {
+  inherit portable;
   volumes = map (b: b.volume) bindings;
   mounts = map (b: b.mount) bindings;
 }

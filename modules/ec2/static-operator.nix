@@ -19,6 +19,7 @@ let
       "ec2_boot.py" = ./ec2_boot.py;
       "observer.py" = ./observer.py;
       "coordination.py" = ./coordination.py;
+      "cloud_vm.py" = ./cloud_vm.py;
       postgres = fleetObserver;
       "grant-capacity.sql" = ./grant-capacity.sql;
       "runner.py" = ../hydra/runner.py;

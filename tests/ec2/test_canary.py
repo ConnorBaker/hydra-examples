@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import distributed as d
 import recover
@@ -13,6 +13,32 @@ import recover
 class Canary(unittest.TestCase):
     def test_canary_crash_after_acceptance(self):
         self.exercise('b' * 64)
+
+    @patch('recover.HTTPConnection')
+    def test_receiver_metadata(self, http):
+        response = http.return_value.getresponse.return_value.__enter__.return_value
+        response.getheader.return_value = 'Google'
+        for provider, instance, account in [
+            ('azure', 'abc00000-0000-0000-0000-000000000000', '2bc00000-0000-0000-0000-000000000001'),
+            ('gcp', '12345678901234567890', 'demo-project'),
+        ]:
+            plan = dict(provider=provider, instanceId=instance, account=account, receiver_ipv4='10.9.0.5')
+            response.status = 200
+            metadata = [instance.encode(), account.encode(), b'10.9.0.5']
+            response.read.side_effect = metadata
+            recover.check_instance(plan)
+            http.assert_called_with('169.254.169.254', timeout=3)
+            path = ('/computeMetadata/v1/instance/id' if provider == 'gcp' else
+                    '/metadata/instance/compute/vmId?api-version=2025-04-07&format=text')
+            headers = {'Metadata': 'true'} if provider == 'azure' else {'Metadata-Flavor': 'Google'}
+            http.return_value.request.assert_any_call('GET', path, headers=headers)
+            for key in ('instanceId', 'account', 'receiver_ipv4'):
+                response.read.side_effect = metadata
+                with self.assertRaisesRegex(AssertionError, 'wrong receiver ' + key):
+                    recover.check_instance(plan | {key: 'other'})
+            response.status = 302
+            with self.assertRaisesRegex(AssertionError, 'invalid metadata'):
+                recover.check_instance(plan)
 
     def exercise(self, wire, profile=None):
         state = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -59,6 +85,10 @@ class Canary(unittest.TestCase):
             # These are the files the real operator just wrote. No root or issuer.
             (state / 'profiles.json').write_text(json.dumps(profile))
             self.assertEqual(recover.check_inputs(state), (profile, result))
+            foreign = {lane: p | {'cache': 'http://other.invalid/cache'} for lane, p in profile['profiles'].items()}
+            (state / 'profiles.json').write_text(json.dumps(profile | {'profiles': foreign}))
+            with self.assertRaisesRegex(AssertionError, 'foreign profile'):
+                recover.check_inputs(state)
         epoch = '210000'
         with self.assertRaisesRegex(SystemExit, 'changed canary identity'):
             d.canary(io)

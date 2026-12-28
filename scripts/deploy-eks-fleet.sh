@@ -5,6 +5,7 @@
 # the same option sets the dispatcher checks, not the other way around.
 declare -Ar EKS_REQUIRED=(
   [rds-bootstrap]='--image'
+  [db-bootstrap]='--image'
   [install]='--image --worker-image --signing-key'
   [status]=''
   [smoke]='--signing-key'
@@ -31,7 +32,7 @@ usage() {
     [--port]=18080 [--url]=HTTPS_URL [--signing-public-key]=KEY [--staging-cache-url]=URL
     [--staging-public-key]=KEY [--staging-netrc]=PATH [--staging-ca]=PATH
   )
-  echo 'Usage: nix run .#deploy-eks-fleet -- --context CTX [--state-dir DIR] COMMAND [ARGS...]'
+  echo 'Usage: nix run .#deploy-eks-fleet -- --context CTX [--cloud azure|gcp] [--state-dir DIR] COMMAND [ARGS...]'
   if [[ ${1:-2} != 0 ]]; then exit 2; fi
   for cmd in "${!EKS_REQUIRED[@]}"; do
     printf '  %s' "$cmd"
@@ -39,13 +40,14 @@ usage() {
     for option in ${EKS_OPTIONAL[$cmd]-}; do printf ' [%s%s]' "$option" "${values[$option]:+ ${values[$option]}}"; done
     echo
   done
+  echo 'AKS/GKE: supply --cloud and --state-dir, use db-bootstrap and include --image for smoke.'
   echo 'Use --port for local forwarding or --url for an HTTPS origin, not both.'
   echo 'External staging requires both --staging-cache-url and --staging-public-key.'
   exit 0
 }
 
 parse_eks() {
-  local option allowed='--context --state-dir' value
+  local option allowed='--context --state-dir --cloud' value
   local -A seen=()
   CMD=''
   while (($#)); do
@@ -84,6 +86,11 @@ parse_eks() {
   for option in ${EKS_REQUIRED[$CMD]}; do [[ -n ${seen[$option]-} ]] || usage >&2; done
   CONTEXT=${seen[--context]} STATE_DIR=${seen[--state-dir]-.aws-local/eks-fleet}
   IMAGE=${seen[--image]-} WORKER_IMAGE=${seen[--worker-image]-}
+  CLOUD=${seen[--cloud]-}
+  if [[ -n $CLOUD ]]; then
+    [[ $CLOUD =~ ^(azure|gcp)$ && -n ${seen[--state-dir]-} && $CMD != rds-bootstrap ]] || usage >&2
+    [[ $CMD != smoke || -n $IMAGE ]] || usage >&2
+  elif [[ $CMD == db-bootstrap ]]; then usage >&2; fi
   SIGNING_KEY=${seen[--signing-key]-} PUB=${seen[--signing-public-key]-}
   STOP_AFTER_ROSTER=${seen[--stop-after-roster]-false}
   STAGING_URL=${seen[--staging-cache-url]-} STAGING_PUB=${seen[--staging-public-key]-}
@@ -152,10 +159,19 @@ NS="hydra-fleet"
 if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then usage 0; fi
 parse_eks "$@"
 
+output=eks_fleet
+if [[ -n $CLOUD ]]; then TF_DIR="examples/$CLOUD/fleet"; output=deployment; fi
 [[ -f "$TF_DIR/main.tf" ]] || { echo "Run from the repository root." >&2; exit 1; }
-SETTINGS=$(tofu -chdir="$TF_DIR" output -json eks_fleet)
-jq -e '.writer and .rds_admin_secret_arn and .vpc_cidr and (.worker_capacity | type == "object" and length > 0)' <<< "$SETTINGS" >/dev/null \
-  || { echo "Apply $TF_DIR with OpenTofu first." >&2; exit 1; }
+SETTINGS=$(tofu -chdir="$TF_DIR" output -json "$output")
+jq -es --arg cloud "$CLOUD" '
+  length == 1 and (.[0] | (.worker_capacity | type == "object" and length > 0) and
+    (.writer | type == "string" and test("^[a-zA-Z0-9.-]+\\z")) and
+    (if $cloud == "" then .rds_admin_secret_arn and .vpc_cidr and .provider == null and .cache == null
+     else .provider == $cloud and .profile == "kubernetes" and .cache.provider == $cloud and
+       .cache.region == .region and .cache.bucket == .cache_bucket and .builder_pools != null and
+       .control_cpu_targets != null and .certificate_arn == null and .route53_zone_id == null and
+       .rds_admin_secret_arn == null and (.endpoint | startswith("https://")) end))' <<< "$SETTINGS" >/dev/null || {
+  echo "Expected a matching grouped cluster from $TF_DIR." >&2; exit 1; }
 
 CLUSTER=$(jq -er .cluster <<< "$SETTINGS")
 REGION=$(jq -er .region <<< "$SETTINGS")
@@ -169,12 +185,12 @@ check_digest "$WORKER_IMAGE" --worker-image
 WRITER=$(jq -er .writer <<< "$SETTINGS")
 BUCKET=$(jq -er .cache_bucket <<< "$SETTINGS")
 ENDPOINT=$(jq -er .endpoint <<< "$SETTINGS")
-VPC_ID=$(jq -er .vpc_id <<< "$SETTINGS")
+VPC_ID=$(jq -er '.vpc_id // ""' <<< "$SETTINGS")
 
-HYDRA_CONTROL=$(jq -ce '{control_cpu_targets,listener_cpu_targets,service_groups}' <<< "$SETTINGS")
+HYDRA_CONTROL=$(jq -ce '{control_cpu_targets,listener_cpu_targets,service_groups,native:(.cache != null)}' <<< "$SETTINGS")
 HYDRA_RENDER=$(jq -ce '
   if has("shared_evaluation") and (.shared_evaluation | type != "boolean") then error("Invalid shared_evaluation") end |
-  {builder_pools,shared_evaluation:(.shared_evaluation // false),zones,cache_bucket,region,
+  {cache,builder_pools,shared_evaluation:(.shared_evaluation // false),zones,cache_bucket,region,
    hostname:(.hostname // ""),certificate_arn:(.certificate_arn // ""),vpc_cidr}' <<< "$SETTINGS")
 export HYDRA_CONTROL HYDRA_RENDER
 
@@ -185,7 +201,6 @@ CONTEXT_SERVER=$(kubectl --context "$CONTEXT" config view --minify -o jsonpath='
 [[ "$CONTEXT_SERVER" == "$ENDPOINT" ]] \
   || { echo "Kubernetes context does not match Terraform cluster endpoint." >&2; exit 1; }
 
-mkdir -p "$STATE_DIR"
 nix_eval() {
   nix --extra-experimental-features 'nix-command' eval --store dummy:// --impure --json \
     --expr "let
@@ -193,7 +208,7 @@ nix_eval() {
       json = name: fromJSON (getEnv name);
       cfg = json \"HYDRA_RENDER\";
       f = import $EKS_RENDERER { installer = true; lib = import $NIX_LIB;
-        builderPools = cfg.builder_pools; sharedEvaluation = cfg.shared_evaluation; };
+        portable = cfg.cache != null; builderPools = cfg.builder_pools; sharedEvaluation = cfg.shared_evaluation; };
       r = fromJSON (readFile (getEnv \"HYDRA_RECORD\"));
       warmWorkers = json \"HYDRA_WARM\";
       image = getEnv \"IMAGE\";
@@ -202,7 +217,29 @@ nix_eval() {
     in $1"
 }
 
-# Only service bundles get the EKS overlay, never workers.
+# Check the native identity before any Secret, database or Pod write. An
+# existing installation cannot move to another registry, cache or cluster.
+if [[ -n $CLOUD ]]; then
+  if [[ -n $IMAGE ]]; then
+    IMAGE="$IMAGE" nix_eval 'f.cacheReader { inherit image; cache = cfg.cache; }' >/dev/null
+  fi
+  for record in "$STATE_DIR"/fleet-receipts{,.pending}.json; do
+    if [[ -e $record || -L $record ]]; then
+      jq -es --argjson f "$SETTINGS" '
+        length == 1 and (.[0].bindings as $b |
+          $b.nativeCache == $f.cache and $b.cluster == $f.cluster and $b.endpoint == $f.endpoint and
+          $b.writer == $f.writer and $b.repository == $f.repository and $b.account == $f.account)' "$record" >/dev/null || {
+        echo 'Different cloud installation or object cache. Restore the original settings.' >&2; exit 1; }
+    fi
+  done
+  if [[ $CMD == db-bootstrap || $CMD == install ]]; then
+    openssl x509 -in "$STATE_DIR/ca.pem" -noout -checkend 0 >/dev/null || {
+      echo 'Provide the verified PostgreSQL CA bundle in the state directory.' >&2; exit 1; }
+  fi
+fi
+mkdir -p "$STATE_DIR"
+
+# Only service bundles get the scaling overlay, never workers.
 render_services() {
   nix_eval "let overlay = import $EKS_FILES/control-scaling.nix {
     lib = import $NIX_LIB;
@@ -271,6 +308,7 @@ run_retirement() {
 
 ensure_ca() {
   if [[ ! -s "$STATE_DIR/ca.pem" ]]; then
+    [[ -z $CLOUD ]] || { echo 'Missing database CA.' >&2; return 1; }
     curl -fsS "$RDS_CA_URL" -o "$STATE_DIR/ca.pem.new"
     mv "$STATE_DIR/ca.pem.new" "$STATE_DIR/ca.pem"
   fi
@@ -290,6 +328,7 @@ recover_cache() {
       receipt = (json \"HYDRA_RECEIPTS\").${lane};
       cacheBucket = cfg.cache_bucket;
       inherit (cfg) region;
+      cacheUrl = if cfg.cache != null then \"http://127.0.0.1:18082/cache\" else null;
       trustedPublicKey = getEnv \"HYDRA_PUB\";
       directory = \"/tmp/recovery\";
     }")
@@ -321,10 +360,22 @@ gateway_ready() {
 }
 
 case "$CMD" in
-  rds-bootstrap)
-    prepare_db_passwords bootstrap; ensure_ca
-    SECRET_ARN=$(jq -er .rds_admin_secret_arn <<< "$SETTINGS")
-    ADMIN_PW=$(aws --region "$REGION" secretsmanager get-secret-value --secret-id "$SECRET_ARN" --query SecretString --output text | jq -er .password)
+  rds-bootstrap|db-bootstrap)
+    if [[ -n $CLOUD ]]; then
+      admin=$STATE_DIR/admin-password
+      [[ -f $admin && ! -L $admin && $(stat -c %a "$admin") == 600 && -O $admin ]] || {
+        echo 'Supply a private one-time hydra_admin password file.' >&2; exit 1; }
+      ADMIN_PW=$(cat "$admin")
+      [[ $ADMIN_PW =~ ^[a-f0-9]{64}$ && $(wc -c < "$admin") == 64 ]] || {
+        echo 'Expected exactly 64 lowercase hex characters.' >&2; exit 1; }
+      prepare_db_passwords bootstrap
+      # Never replay the owner bootstrap after an uncertain reply.
+      (set -o noclobber; printf '%s\n' "$WRITER" > "$STATE_DIR/database.started")
+    else
+      prepare_db_passwords bootstrap; ensure_ca
+      SECRET_ARN=$(jq -er .rds_admin_secret_arn <<< "$SETTINGS")
+      ADMIN_PW=$(aws --region "$REGION" secretsmanager get-secret-value --secret-id "$SECRET_ARN" --query SecretString --output text | jq -er .password)
+    fi
     esc_pgpass() { local v=${1//\\/\\\\}; printf '%s' "${v//:/\\:}"; }
     tmp=$(mktemp -d)
     TMP_SECRET=hydra-rds-bootstrap-tmp
@@ -340,7 +391,7 @@ case "$CMD" in
     ov=$(bootstrap_overrides "$EKS_FILES/bootstrap-login.sh")
     "${KCTL[@]}" delete pod hydra-rds-bootstrap --ignore-not-found >/dev/null 2>&1 || true
     "${KCTL[@]}" run hydra-rds-bootstrap --rm -i --quiet --restart=Never "--image=$IMAGE" "--overrides=$ov" < "$BOOTSTRAP_SQL"
-    echo "Bootstrapped least-privilege roles (hydra_control, hydra_worker, hydra_eval_a, hydra_eval_b) and all 7 PostgreSQL databases on RDS."
+    echo "Bootstrapped least-privilege roles (hydra_control, hydra_worker, hydra_eval_a, hydra_eval_b) and all 7 PostgreSQL databases."
     ;;
 
   install)
@@ -431,6 +482,7 @@ case "$CMD" in
       --arg url "$STAGING_URL" --argjson netrc "$INPUT_SECRET" --argjson ca "$INPUT_CA_SECRET" '
       {cluster,endpoint,region,writer,cache_bucket,cacheKey:$cacheKey,
        staging:{key:$stagingKey,url:$url,netrc:$netrc,ca:$ca}} +
+      (if .cache != null then {nativeCache:.cache,account,repository} else {} end) +
       (if .control_cpu_targets == null then {} else
          {controlScaling:{profile:(if .listener_cpu_targets == null then "cpu-v1" else "grow-listeners-v1" end),groups:.service_groups}} end)' <<< "$SETTINGS")
     bootstrap_preflight
@@ -454,6 +506,7 @@ case "$CMD" in
       let staging = json "HYDRA_STAGING";
       in f.mkBuilders {
         workerImage = getEnv "WORKER_IMAGE";
+        nativeCache = cfg.cache; cacheImage = image;
         receiptA = r.receipt_a;
         cacheBucket = cfg.cache_bucket;
         inherit (cfg) region;
@@ -477,9 +530,9 @@ case "$CMD" in
     fi
 
     render_services 'f.mkFoundation {
-      inherit image albVpcCidr; includeBuiltInStaging = (json "HYDRA_STAGING").url == "";
+      inherit image albVpcCidr; nativeCache = cfg.cache; includeBuiltInStaging = (json "HYDRA_STAGING").url == "";
     }' | control_install apply
-    install_addons
+    if [[ -z $CLOUD ]]; then install_addons; fi
 
     "${KCTL[@]}" rollout status deployment/highs --timeout=600s
     if [[ -z $STAGING_URL ]]; then "${KCTL[@]}" rollout status deployment/staging-cache --timeout=600s; fi
@@ -504,7 +557,7 @@ case "$CMD" in
       "${KCTL[@]}" rollout status "deployment/$dep" --timeout=600s
     done
 
-    if [[ -n "$HOSTNAME" || -n "$CERT_ARN" || -n "$ZONE_ID" ]]; then
+    if [[ -z $CLOUD && ( -n "$HOSTNAME" || -n "$CERT_ARN" || -n "$ZONE_ID" ) ]]; then
       DNS_INPUTS=$("$BASH" "$EKS_FILES/dns/observe.sh" "$CONTEXT" <<< "$SETTINGS")
       echo 'Private DNS unchanged. Review the separate alias plan per examples/eks-fleet/dns/README.md:'
       printf '%s\n' "$DNS_INPUTS"
@@ -569,12 +622,16 @@ case "$CMD" in
     echo "$runs" | jq .
     mapfile -t OUTPUTS < <(jq -er '.[].path' <<< "$runs")
     [[ ${#OUTPUTS[@]} == 2 ]] || { echo "Expected outputs from both builds." >&2; exit 1; }
-    nix --extra-experimental-features nix-command store verify \
-      --recursive \
-      --store "s3://$BUCKET?region=$REGION" \
-      --option trusted-public-keys "$PUB" \
-      --option narinfo-cache-positive-ttl 0 --option narinfo-cache-negative-ttl 0 \
-      --sigs-needed 1 -- "${OUTPUTS[@]}"
+    # Native clouds verify through the mandatory cold issuer Pod with its
+    # own reader identity. Never send provider keys to the client or worker.
+    if [[ -z $CLOUD ]]; then
+      nix --extra-experimental-features nix-command store verify \
+        --recursive \
+        --store "s3://$BUCKET?region=$REGION" \
+        --option trusted-public-keys "$PUB" \
+        --option narinfo-cache-positive-ttl 0 --option narinfo-cache-negative-ttl 0 \
+        --sigs-needed 1 -- "${OUTPUTS[@]}"
+    fi
     if [[ -n $IMAGE ]]; then
       jq -r '.[] | [.lane,.triggerId,.path] | @tsv' <<< "$runs" | while IFS=$'\t' read -r lane tid path; do
         recover_cache "$lane" "$tid" "$path" </dev/null
@@ -585,7 +642,7 @@ case "$CMD" in
         if length == 2 and (map(.reference | fromjson | .key | split("-")[2]) | unique | length) == 2
         then .[] else error("Expected recovery of two distinct managed requests") end'
     fi
-    echo "Builds succeeded, S3 signatures verified, and exact replay confirmed."
+    echo "Builds succeeded, cache signatures verified, and exact replay confirmed."
     ;;
 
   inspect-assignment|replan-unused|replan-quiesced|replan-lost)
@@ -609,6 +666,10 @@ case "$CMD" in
   recover-cache)
     receipts="$STATE_DIR/fleet-receipts.json"
     [[ -r $receipts ]] || { echo "Run install first so $receipts exists." >&2; exit 1; }
+    if [[ -n $CLOUD ]]; then
+      jq -e --arg key "$PUB" '.bindings.cacheKey == $key' "$receipts" >/dev/null || {
+        echo 'Unrecognized signing key for this deployment.' >&2; exit 1; }
+    fi
     RECOVERY_INPUTS=$(python3 "$SMOKE_CLIENT" recovery-inputs < "$receipts")
     recover_cache "$LANE" "$TID"
     ;;

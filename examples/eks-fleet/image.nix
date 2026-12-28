@@ -1,6 +1,7 @@
 {
   hydra,
   pkgs,
+  portable ? false,
 }:
 let
   inherit (pkgs) lib;
@@ -47,6 +48,15 @@ let
   sources = pkgs.linkFarm "hydra-fleet-jobs" (
     builtins.listToAttrs (map (lane: lib.nameValuePair "${lane}.nix" (job lane)) jobs)
   );
+  # Only stage the demo inputs, not all control-plane programs. closureInfo
+  # carries both the trusted registration and its referenced store paths.
+  podClosure = pkgs.closureInfo {
+    rootPaths = [
+      sources
+      pkgs.bash
+      pkgs.coreutils
+    ];
+  };
   stagingNginx = pkgs.writeText "hydra-staging-nginx.conf" ''
     daemon off;
     master_process off;
@@ -72,6 +82,7 @@ let
   '';
   run = pkgs.writeShellScriptBin "hydra-fleet" (
     ''
+      readonly POD_CLOSURE=${lib.escapeShellArg (if portable then toString podClosure else "")}
       readonly SOURCES_DIR=${lib.escapeShellArg "${sources}"}
       readonly BASH_IN=${lib.escapeShellArg (builtins.unsafeDiscardStringContext (toString pkgs.bash))}
       readonly COREUTILS_IN=${lib.escapeShellArg (builtins.unsafeDiscardStringContext (toString pkgs.coreutils))}
@@ -86,17 +97,20 @@ let
   );
   root = pkgs.buildEnv {
     name = "hydra-fleet-root";
-    paths = programs ++ [
-      run
-      (pkgs.dockerTools.fakeNss.override {
-        extraPasswdLines = [ "hydra:x:1000:1000:Hydra:/tmp:/bin/sh" ];
-        extraGroupLines = [
-          "hydra:x:1000:"
-          "nogroup:x:65534:"
-        ];
-      })
-      pkgs.dockerTools.caCertificates
-    ];
+    paths =
+      programs
+      ++ lib.optional portable pkgs.rclone
+      ++ [
+        run
+        (pkgs.dockerTools.fakeNss.override {
+          extraPasswdLines = [ "hydra:x:1000:1000:Hydra:/tmp:/bin/sh" ];
+          extraGroupLines = [
+            "hydra:x:1000:"
+            "nogroup:x:65534:"
+          ];
+        })
+        pkgs.dockerTools.caCertificates
+      ];
     pathsToLink = [
       "/bin"
       "/etc"
@@ -104,7 +118,7 @@ let
   };
 in
 pkgs.dockerTools.buildLayeredImage {
-  name = "hydra-eks-fleet";
+  name = if portable then "hydra-portable-fleet" else "hydra-eks-fleet";
   tag = "example";
   contents = [ root ];
   config = {

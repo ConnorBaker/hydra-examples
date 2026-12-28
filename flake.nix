@@ -15,6 +15,38 @@
       let
         inherit (inputs) hydra nixpkgs;
         inherit (nixpkgs) lib;
+        groupedSystems =
+          deployment:
+          let
+            group = import ./modules/ec2/inventory.nix { inherit lib deployment; };
+          in
+          group
+          // {
+            databaseSystems = lib.mapAttrs (
+              name: node:
+              nixpkgs.lib.nixosSystem {
+                system = "x86_64-linux";
+                modules = [
+                  (import ./modules/nixos/ec2.nix {
+                    inherit name node;
+                    settings = deployment;
+                  })
+                  (import ./modules/nixos/patroni.nix {
+                    inherit hydra name;
+                    settings = deployment;
+                  })
+                ];
+              }
+            ) group.databases;
+            applicationSystems = import ./modules/ec2/applications.nix {
+              inherit
+                hydra
+                nixpkgs
+                deployment
+                group
+                ;
+            };
+          };
         eksFleet = import ./examples/eks-fleet/manifests.nix { inherit lib; };
       in
       {
@@ -35,39 +67,36 @@
               inherit lib;
               inherit (inputs.self.lib) mkStaticEc2;
             };
+            mkCloudReceiver = import ./examples/ec2-receiver {
+              inherit lib;
+              mkStaticEc2 = inputs.self.lib.mkCloudFleet;
+            };
             mkStaticEc2 =
               deployment:
-              let
-                group = import ./modules/ec2/inventory.nix { inherit lib deployment; };
-              in
-              group
-              // {
-                databaseSystems = lib.mapAttrs (
-                  name: node:
-                  nixpkgs.lib.nixosSystem {
-                    system = "x86_64-linux";
-                    modules = [
-                      { services.amazon-ssm-agent.enable = true; }
-                      (import ./modules/nixos/ec2.nix {
-                        inherit name node;
-                        settings = deployment;
-                      })
-                      (import ./modules/nixos/patroni.nix {
-                        inherit hydra name;
-                        settings = deployment;
-                      })
-                    ];
-                  }
-                ) group.databases;
-                applicationSystems = import ./modules/ec2/applications.nix {
-                  inherit
-                    hydra
-                    nixpkgs
-                    deployment
-                    group
-                    ;
-                };
-              };
+              assert !(deployment ? provider);
+              groupedSystems deployment;
+            mkCloudFleet =
+              deployment:
+              assert deployment ? provider;
+              groupedSystems deployment;
+            mkCloudImage =
+              { provider, ssh_public_key }:
+              assert builtins.elem provider [
+                "azure"
+                "gcp"
+              ];
+              assert
+                builtins.match "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}( [[:print:]]+)?" ssh_public_key
+                != null;
+              (nixpkgs.lib.nixosSystem {
+                system = "x86_64-linux";
+                modules = [
+                  (import ./modules/nixos/cloud.nix {
+                    settings = { inherit provider ssh_public_key; };
+                    name = "bootstrap";
+                  })
+                ];
+              }).config.system.build.image;
           };
         };
 

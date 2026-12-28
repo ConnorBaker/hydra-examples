@@ -53,6 +53,8 @@ Use a **new** private container or bucket. Seed exactly `cache/nix-cache-info` o
 
 Use Hydra’s HTTP binary-cache policy via a loopback-only rclone process on each trusted publisher or receiver. This is **not** a public S3 service or a FUSE filesystem. Rclone's `serve s3` mode is experimental. No gateway should bind a non-loopback address. Signing belongs to Hydra, not the gateway; a read-only switch is not a substitute for cloud IAM. Never run an untrusted or network-capable build in the gateway's network namespace. A completed build alone does not establish that bytes can be retrieved after publisher loss.
 
+Use [VM cold recovery](cloud-recovery.md) for the two VM profiles. Only after checking both lanes should you enable [private HTTPS](cloud-ingress.md).
+
 ## Release gates
 
 Infrastructure alone does not install Hydra. Keep ingress and delivery closed until the grouped installation, capacity, two-lane canary, replay, release, independent signed recovery and service-loss checks have passed. For managed VMs the [queue consumer](cloud-delivery.md) uses the same durable receipt rule as Lambda. The source is enabled only after a separate review of `ingress`, `delivery`, the exact installed `history` and a separate `sender`. No automation can deduce approval from those values. Never rely on an empty queue as evidence of settlement.

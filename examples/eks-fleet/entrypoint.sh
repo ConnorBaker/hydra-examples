@@ -2,19 +2,61 @@
 # image.nix supplies the readonly bindings.
 set -euo pipefail
 store="daemon?real=/host/nix/store"
+roots=/var/lib/hydra-nix
+
+# Both Nix and Iets use the standard daemon socket and logical /nix/store.
+# Only the physical store is diverted; mounting over /nix/store would hide
+# this image's own binaries. No builders or public substitutes are needed.
+start_pod_store() {
+  local real=/nix/var/store socket=/nix/var/nix/daemon-socket/socket
+  local deadline
+  roots=/nix/var/roots
+  store="daemon?real=$real"
+  export NIX_CONFIG="$NIX_CONFIG"$'\nbuild-users-group =\nmax-jobs = 0\nbuilders =\nsubstitute = false\nsubstituters =\n'
+  mkdir -p "$roots" "${socket%/*}"
+  # emptyDir survives container restarts, including interrupted copies.
+  if [[ ! -d $real ]]; then
+    local -a paths
+    mapfile -t paths < "$POD_CLOSURE/store-paths"
+    mkdir -p "$real.new"
+    chmod -R u+w "$real.new"
+    cp -a --no-preserve=ownership -t "$real.new" -- "${paths[@]}"
+    mv "$real.new" "$real"
+  fi
+  nix-store --store "local?real=$real" --load-db < "$POD_CLOSURE/registration"
+  rm -f "$socket"
+  deadline=$((SECONDS + 60))
+  /bin/nix-daemon --store "local?real=$real" >&2 &
+  daemon_pid=$!
+  # Iets takes the literal daemon URL. Nix CLI operations below additionally
+  # need the physical store path when reading NARs from the filesystem.
+  export NIX_REMOTE=daemon
+  while [[ ! -S $socket ]]; do
+    if (( SECONDS >= deadline )) || ! kill -0 "$daemon_pid"; then
+      echo "Pod Nix daemon failed to start." >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  nix-store --store "$store" --check-validity "$BASH_IN" "$COREUTILS_IN" "$SOURCES_DIR"
+}
 
 prepare_store() {
-  local deadline=$((SECONDS + 600))
-  while [[ ! -S /nix/var/nix/daemon-socket/socket ]]; do
-    (( SECONDS < deadline )) || { echo "Host Nix daemon socket did not appear." >&2; exit 1; }
-    sleep 2
-  done
-  if [[ -n "$(nix-store --store "$store" --check-validity --print-invalid "$BASH_IN" "$COREUTILS_IN")" ]]; then
-    nix copy --from https://cache.nixos.org --to "$store" "$BASH_IN" "$COREUTILS_IN" >&2
+  local deadline=$((SECONDS + 600)) lane
+  if [[ -n $POD_CLOSURE ]]; then
+    start_pod_store
+  else
+    while [[ ! -S /nix/var/nix/daemon-socket/socket ]]; do
+      (( SECONDS < deadline )) || { echo "Host Nix daemon socket did not appear." >&2; exit 1; }
+      sleep 2
+    done
+    if [[ -n "$(nix-store --store "$store" --check-validity --print-invalid "$BASH_IN" "$COREUTILS_IN")" ]]; then
+      nix copy --from https://cache.nixos.org --to "$store" "$BASH_IN" "$COREUTILS_IN" >&2
+    fi
   fi
   for lane in "${JOBS[@]}"; do
     nix-instantiate --store "$store" --impure \
-      --add-root "/var/lib/hydra-nix/hydra-$lane.drv" \
+      --add-root "$roots/hydra-$lane.drv" \
       "$SOURCES_DIR/$lane.nix" -A ci.job
   done
 }
@@ -91,13 +133,24 @@ case "${1:-}" in
     [[ -r "$key" ]] || { echo "Missing staging signing key at $key" >&2; exit 1; }
     cache_dir=/tmp/staging-cache
     mkdir -p "$cache_dir"
-    mapfile -t drvs < <(prepare_store)
+    if [[ -n $POD_CLOSURE ]]; then
+      # Start the daemon in this shell, and propagate setup failures before
+      # signing anything. --add-root prints links to the logical store paths.
+      prepare_store > /nix/var/derivations
+      mapfile -t drvs < /nix/var/derivations
+      [[ ${#drvs[@]} == "${#JOBS[@]}" ]]
+      nix-store --store "$store" --check-validity "${drvs[@]}"
+    else
+      mapfile -t drvs < <(prepare_store)
+    fi
     target="file://$cache_dir?secret-key=$key&compression=none"
     nix copy --derivation --from "$store" --to "$target" "${drvs[@]}"
     nix copy --from "$store" --to "$target" "$BASH_IN" "$COREUTILS_IN"
+    if [[ -n $POD_CLOSURE ]]; then kill "$daemon_pid"; fi
     exec nginx -e stderr -c "$STAGING_NGINX"
     ;;
   evaluator)
+    if [[ -n $POD_CLOSURE ]]; then prepare_store >/dev/null; fi
     exec hydra-evaluator-worker --serve-postgres "${HYDRA_EVALUATOR_CONFIG:-/run/hydra/evaluator/evaluator.json}" 0.0.0.0:20060
     ;;
   observe-fleet)

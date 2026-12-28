@@ -424,16 +424,26 @@ let
     {
       cacheBucket,
       region,
+      cacheUrl ? null,
       cacheEndpoint ? null,
       compression ? null,
       ...
     }:
-    {
-      bucket = cacheBucket;
-      inherit region;
-    }
-    // lib.optionalAttrs (cacheEndpoint != null) { endpoint = cacheEndpoint; }
-    // lib.optionalAttrs (compression != null) { inherit compression; };
+    if cacheUrl != null then
+      # This is an in-host adapter, not a caller-selected upload destination.
+      assert cacheUrl == "http://127.0.0.1:18082/cache" && cacheEndpoint == null && compression == null;
+      {
+        cache = cacheUrl;
+      }
+    else
+      {
+        privateS3Cache = {
+          bucket = cacheBucket;
+          inherit region;
+        }
+        // lib.optionalAttrs (cacheEndpoint != null) { endpoint = cacheEndpoint; }
+        // lib.optionalAttrs (compression != null) { inherit compression; };
+      };
   # Match the worker's HTTP(S) and absolute file cache forms. No query,
   # fragment or escaped controls. The worker still parses the complete URI.
   validCacheSelector =
@@ -462,7 +472,7 @@ let
     );
   hasAdvertisedCaches = caches: caches != null && caches != { };
   workerConfig =
-    {
+    args@{
       receipt,
       claimant,
       directory,
@@ -474,6 +484,7 @@ let
       advertisedDerivationCaches ? null,
       # Grouped workers default to importing signatures for advertised inputs.
       importAdvertisedSignatures ? hasAdvertisedCaches advertisedDerivationCaches,
+      cacheUrl ? null,
       cacheEndpoint ? null,
       compression ? null,
     }:
@@ -506,15 +517,7 @@ let
     ) "importAdvertisedSignatures requires at least one advertisedDerivationCaches entry";
     base
     // {
-      publicationCache = {
-        privateS3Cache = cachePolicy {
-          inherit
-            cacheBucket
-            region
-            cacheEndpoint
-            compression
-            ;
-        };
+      publicationCache = cachePolicy args // {
         signingKey = signingKeyPath;
       };
     }
@@ -522,13 +525,14 @@ let
       inherit advertisedDerivationCaches importAdvertisedSignatures;
     };
   recoveryConfig =
-    {
+    args@{
       receipt,
       cacheBucket,
       region,
       trustedPublicKey,
       directory ? "/tmp/recovery",
       receiver,
+      cacheUrl ? null,
       cacheEndpoint ? null,
       compression ? null,
     }:
@@ -537,15 +541,8 @@ let
       inherit (receipt) project jobset managedWarmQueue;
       inherit receiver directory;
       trustedPublicKey = lib.strings.trim trustedPublicKey;
-      privateS3Cache = cachePolicy {
-        inherit
-          cacheBucket
-          region
-          cacheEndpoint
-          compression
-          ;
-      };
-    };
+    }
+    // cachePolicy args;
   pairedFingerprint =
     receiptA: receiptB:
     let

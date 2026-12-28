@@ -135,7 +135,8 @@ let
     let
       machine = applicationSystems.${name}.config;
     in
-    machine.services.haproxy.enable
+    machine.services.amazon-ssm-agent.enable
+    && machine.services.haproxy.enable
     && poolLines machine == expectedPool
     && builtins.all (orderedProxy machine) controlUnits
     &&

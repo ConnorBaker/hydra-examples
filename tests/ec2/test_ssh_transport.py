@@ -60,7 +60,7 @@ class Policy(unittest.TestCase):
                 client.postgres_forward(TARGET, 'writer.test', '15432', signal_ready=True)
 
     def fleet(self, managed=True):
-        return SimpleNamespace(state=self.state, ssh=self.ssh, managed=managed, targets={'controller': TARGET},
+        return SimpleNamespace(state=self.state, ssh=self.ssh, managed=managed, inventory={}, targets={'controller': TARGET},
                                operator=SimpleNamespace(controls=['controller']), control='controller', port='15432',
                                database_env=lambda: dict(PGHOST='writer.test'))
 
@@ -79,6 +79,25 @@ class Policy(unittest.TestCase):
             self.assertNotIn('LocalCommand=touch ./ready', args)
             self.assertIn('ConnectTimeout=20', args)
             self.assertIn('ServerAliveInterval=30', args)
+
+    def test_native_forward_requires_live_pinned_private_address(self):
+        io = self.fleet()
+        io.ssh = SSH(self.state, region='eastus2', direct=True)
+        io.targets[io.control] = '10.11.0.42'
+        io.instance = MagicMock(side_effect=['stopped', 'running'])
+        io.inventory.update(provider='azure')
+        with patch.object(distributed.subprocess, 'run') as run:
+            with self.assertRaisesRegex(SystemExit, 'VM unavailable'):
+                distributed.Fleet.forward(io, io.control)
+            run.assert_not_called()
+            distributed.Fleet.forward(io, io.control)
+            args = run.call_args.args[0]
+        self.assertEqual(args[-3:], ['-L', '127.0.0.1:15432:writer.test:5432', 'root@10.11.0.42'])
+        effective = self.effective(args)
+        self.assertIn('userknownhostsfile known_hosts', effective)
+        self.assertIn('identityfile identity', effective)
+        self.assertIn('StrictHostKeyChecking=yes', args)
+        self.assertFalse(any(line.startswith('proxycommand') for line in effective))
 
     def test_selected_controllers_each_prove_their_running_policy(self):
         io = self.fleet()

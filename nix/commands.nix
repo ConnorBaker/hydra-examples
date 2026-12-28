@@ -25,8 +25,8 @@ in
   inherit ec2Python ec2Preflight;
   apps = {
     check-ec2-termination = mkApp "Read-only EC2 termination preflight for a grouped systemd fleet" ec2Preflight;
-    deploy-eks-fleet = mkApp "Bootstrap, install, smoke-test, and operate examples/eks-fleet" appsPkg.deployEksFleet;
-    deploy-ec2 = mkApp "Fetch, install, bootstrap, and verify examples/nixos-ha and examples/managed-ec2" appsPkg.deployEc2;
+    deploy-eks-fleet = mkApp "Operate grouped EKS, AKS and GKE deployments" appsPkg.deployEksFleet;
+    deploy-ec2 = mkApp "Install and verify grouped AWS, Azure and Google Cloud VMs" appsPkg.deployEc2;
     test-terraform = mkApp "Validate, test, and lint all example OpenTofu roots" appsPkg.testTerraform;
   };
 }

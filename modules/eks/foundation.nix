@@ -32,8 +32,25 @@ in
   image,
   albVpcCidr ? null,
   includeBuiltInStaging ? true,
+  nativeCache ? null,
 }:
 let
+  cacheAccount =
+    role:
+    res {
+      kind = "ServiceAccount";
+      name = "hydra-cache-${role}";
+      annotations =
+        if nativeCache == null then
+          null
+        else if nativeCache.provider == "azure" then
+          {
+            "azure.workload.identity/client-id" = nativeCache.${role};
+            "azure.workload.identity/tenant-id" = nativeCache.tenant;
+          }
+        else
+          { "iam.gke.io/gcp-service-account" = nativeCache.${role}; };
+    };
   stagingKey = mount "staging-key" "/run/hydra-staging" { secret = privateSecret stagingKeySecret; };
 in
 k8sList (
@@ -47,14 +64,8 @@ k8sList (
       kind = "ServiceAccount";
       name = "hydra-scaler";
     })
-    (res {
-      kind = "ServiceAccount";
-      name = "hydra-cache-writer";
-    })
-    (res {
-      kind = "ServiceAccount";
-      name = "hydra-cache-reader";
-    })
+    (cacheAccount "writer")
+    (cacheAccount "reader")
     (res {
       apiVersion = "rbac.authorization.k8s.io/v1";
       kind = "Role";

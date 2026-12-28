@@ -87,7 +87,7 @@ def parse_operator(kind, argv=None):
 def parse_deploy(argv):
     parser = Parser(prog='nix run .#deploy-ec2 --',
                     description='Use fleet FILE STATE ACTION for grouped deployments. See docs/ec2.md.')
-    profiles = ('nixos-ha', 'managed-ec2')
+    profiles = ('nixos-ha', 'managed-ec2', 'azure/managed', 'azure/nixos-ha', 'gcp/managed', 'gcp/nixos-ha')
     parser.add_argument('profile', choices=profiles)
     profile = argv[0] if argv and argv[0] in profiles else None
     commands = parser.add_subparsers(required=True, dest='command')
@@ -97,7 +97,7 @@ def parse_deploy(argv):
                                  help='experimental: already booted nixos-ha roles with two evaluators')
     for kind, command in [('fleet', fleet), ('static', static)]:
         command.add_argument('file')
-        add_actions(command, kind, capacity=profile == 'managed-ec2')
+        add_actions(command, kind, capacity=profile in ('managed-ec2', 'azure/managed', 'gcp/managed'))
     args = parse(parser, argv)
     if args.command == 'static' and args.profile != 'nixos-ha':
         parser.error('static requires nixos-ha; use fleet for managed-ec2')

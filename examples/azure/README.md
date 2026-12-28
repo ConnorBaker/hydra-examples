@@ -1,5 +1,7 @@
 # Azure: two private VMs or AKS
 
+See the [grouped fleet guide](../../docs/cloud-fleet.md) for managed VMs, NixOS HA and Kubernetes with signed publication. This page covers only the small, separate greeting.
+
 Use **one mode per new installation**, in a fresh checkout, a dedicated
 resource group and empty state. This root creates infrastructure, not Hydra. Never switch
 modes on an existing state. Check quotas and [costs](https://azure.microsoft.com/pricing/calculator/)

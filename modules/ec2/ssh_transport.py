@@ -13,10 +13,10 @@ def _filename(path):
 
 
 class SSH:
-    def __init__(self, state, *, region, fixture=False):
+    def __init__(self, state, *, region, fixture=False, direct=False):
         self.state = state
         self.proxy = None
-        if not fixture:
+        if not (fixture or direct):
             if not isinstance(region, str) or not re.fullmatch(r'[a-z]+-[a-z-]+-[0-9]+', region):
                 raise SystemExit('invalid region')
             self.proxy = (f'ProxyCommand=aws --region {region} ssm start-session --target %h '

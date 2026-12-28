@@ -89,6 +89,19 @@ class Arguments(unittest.TestCase):
             self.assertEqual(cli.parse_deploy(['managed-ec2', *args]).action, action)
             self.refuse(cli.parse_deploy, ['nixos-ha', *args])
 
+    def test_provider_qualified_vm_profiles(self):
+        for provider in ('azure', 'gcp'):
+            for profile in ('managed', 'nixos-ha'):
+                name = provider + '/' + profile
+                self.assertEqual(cli.parse_deploy([name, 'inventory', 'file']).profile, name)
+                self.refuse(cli.parse_deploy, [name, 'static', 'file', 'state', 'verify'])
+                tail = [name, 'fleet', 'file', 'state', 'track']
+                if profile == 'managed':
+                    self.assertEqual(cli.parse_deploy(tail).action, 'track')
+                else:
+                    self.refuse(cli.parse_deploy, tail)
+        self.refuse(cli.parse_deploy, ['gcp/kubernetes', 'inventory', 'file'])
+
     def test_fleet_operands(self):
         for tail in ([], ['forward'], ['install'], ['install', ''], ['install-nix-copy'], ['install-nix-copy', 'worker1'],
                      ['replica'], ['verify', 'extra'], ['verify', '--controller', 'peer'], ['verify', '--'],

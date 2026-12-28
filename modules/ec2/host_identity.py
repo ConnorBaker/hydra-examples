@@ -25,7 +25,7 @@ def member(report, claimant):
 
 
 def exclusive(report, target, actor):
-    # A grouped EC2 machine owns one claimant. Neither the endpoint nor the
+    # A grouped machine owns one claimant. Neither the endpoint nor the
     # instance may simultaneously identify a different claimant, even when
     # only the directory still knows about it.
     for other in report['members']:
@@ -39,12 +39,32 @@ def exclusive(report, target, actor):
                     other.get('directoryMatches') is True), 'indeterminate peer directory route')
 
 
+UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+PROJECT = r'[a-z][a-z0-9-]{4,28}[a-z0-9]'
+IDENTITY = {
+    'azure': (UUID, r'[a-z][a-z0-9]+', UUID),
+    'gcp': (PROJECT, r'[a-z]+-[a-z]+[0-9]+', r'[1-9][0-9]{0,19}'),
+    'ec2': (r'[0-9]{12}', r'[a-z]+(?:-[a-z]+)+-[0-9]+', r'i-[a-f0-9]{17}'),
+}
+
+
+def machine(inventory, worker, account):
+    host = inventory['hosts'][worker]
+    result = dict(account=account, region=inventory['region'], instanceId=host['instance_id'])
+    if 'provider' in inventory:
+        require(account == inventory['account'], 'wrong VM owner')
+        result.update(provider=inventory['provider'], resource=host['resource'], zone=host['az'],
+                      ip=host['ip'], root_volume=host['root_volume'], image=inventory['image'])
+    return result
+
+
 def check_admission(binding):
-    # The operator owns the authenticated EC2 ID <-> invocation binding.
-    # Never look up a replacement by hostname or by a mutable EC2 tag.
-    for key, pattern in (("account", r"[0-9]{12}"), ("region", r"[a-z]+(?:-[a-z]+)+-[0-9]+"),
-                         ("instanceId", r"i-[a-f0-9]{17}"), ("claimant", r"[1-9][0-9]*"),
-                         ("invocation", r"[a-f0-9]{32}")):
+    # The operator owns the authenticated VM ID <-> invocation binding.
+    # Never look up a replacement by hostname or by a mutable tag.
+    require('provider' not in binding or binding['provider'] in ('azure', 'gcp'), 'invalid provider')
+    account, region, instance = IDENTITY[binding.get('provider', 'ec2')]
+    for key, pattern in (("account", account), ("region", region), ("instanceId", instance),
+                         ("claimant", r"[1-9][0-9]*"), ("invocation", r"[a-f0-9]{32}")):
         require(re.fullmatch(pattern, binding[key]), f"invalid {key}")
     before = binding["admission"]
     old = member(before, binding["claimant"])
@@ -65,6 +85,9 @@ def check_route(m, actor):
 
 
 def check_binding(binding, current):
+    # Only EC2 has a termination checker. A deallocation or GCE TERMINATED
+    # observation cannot authorize recovery of a charged assignment.
+    require('provider' not in binding, 'EC2 evidence only; require independent proof of permanent loss')
     old = check_admission(binding)
     now = member(current, binding["claimant"])
     for key in ("pool", "history", "wireHistory", "scope"):
@@ -118,8 +141,7 @@ def pending_first(inventory, worker, model, invocation, report):
 def capture(inventory, worker, model, account, invocation, report):
     """Join a pinned SSH invocation with its *installed*, positively live route."""
     checked_route(inventory, worker, model, report)
-    host = inventory['hosts'][worker]
-    binding = dict(account=account, region=inventory['region'], instanceId=host['instance_id'],
-                   claimant=model['claimant'], invocation=invocation, admission=report)
+    binding = dict(machine(inventory, worker, account), claimant=model['claimant'],
+                   invocation=invocation, admission=report)
     check_admission(binding)
     return binding

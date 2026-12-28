@@ -10,7 +10,12 @@ for arg in "$@"; do
   case "$arg" in -h*|--help) exit 0 ;; esac
 done
 profile=$1 command=$2 file=$3; shift 3
-[[ -f "examples/$profile/main.tf" ]] || { echo 'Run from the repository root.' >&2; exit 1; }
+cloud='' root=examples/$profile renderer=mkStaticEc2
+if [[ $profile == */* ]]; then
+  cloud=${profile%/*} profile=${profile#*/}
+  root=examples/$cloud/fleet renderer=mkCloudFleet
+fi
+[[ -f "$root/main.tf" ]] || { echo 'Run from the repository root.' >&2; exit 1; }
 HYDRA_SETTINGS=$(realpath -- "$file")
 export HYDRA_SETTINGS
 
@@ -25,8 +30,9 @@ layout_error() {
 
 # Validate one JSON value and give Nix the same input, not a path to reopen.
 # Fleet installation still needs HYDRA_SETTINGS for its separate closure check.
-deployment=$(jq -Rser --arg p "$profile" --arg cmd "$command" 'select(fromjson? |
-  type == "object" and .profile == $p and (has("execution") | not) and
+deployment=$(jq -Rser --arg p "$profile" --arg cloud "$cloud" --arg cmd "$command" 'select(fromjson? |
+  type == "object" and .profile == $p and
+  (if $cloud == "" then has("provider") | not else .provider == $cloud end) and (has("execution") | not) and
   (.static_fleet | type == "object" and length > 0) and
   ((has("shared_evaluation") | not) or (.shared_evaluation | type == "boolean")) and
   ($cmd != "static" or .static_fleet.evaluator.count == 2))' "$HYDRA_SETTINGS") || layout_error
@@ -36,7 +42,7 @@ deployment=$(jq -Rser --arg p "$profile" --arg cmd "$command" 'select(fromjson? 
 inventory=$(HYDRA_DEPLOYMENT="$deployment" nix --extra-experimental-features 'nix-command flakes' \
   eval --impure --json --expr '
     let deployment = builtins.fromJSON (builtins.getEnv "HYDRA_DEPLOYMENT");
-    in ((builtins.getFlake '"$NIX_FLAKE"').lib.mkStaticEc2 deployment).summary
+    in ((builtins.getFlake '"$NIX_FLAKE"').lib.'"$renderer"' deployment).summary
   ')
 
 # The summary preserves every pool (including the static listener count) but
@@ -46,6 +52,8 @@ HYDRA_DEPLOYMENT="$deployment" jq -se '
   length == 1 and (.[0] |
     type == "object" and .profile == $plan.profile and (has("execution") | not) and
     has("receiver_ipv4") == ($plan | has("receiver_ipv4")) and .receiver_ipv4 == $plan.receiver_ipv4 and
+    .provider == $plan.provider and .account == $plan.account and
+    (if $plan.provider then .cache == $plan.cache and .image == $plan.image else true end) and
     .pools == $plan.static_fleet and (.pools.evaluator.count | IN(2,4,6,8)) and
     (if has("shared_evaluation") then .shared_evaluation else false end) == ($plan.shared_evaluation // false))' \
   <<< "$inventory" >/dev/null || layout_error

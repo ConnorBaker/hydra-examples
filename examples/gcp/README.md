@@ -1,5 +1,7 @@
 # Private Compute Engine or GKE Standard
 
+See the [grouped fleet guide](../../docs/cloud-fleet.md) for managed VMs, NixOS HA and Kubernetes with signed publication. This page covers only the small, separate greeting.
+
 Choose **one** mode for a fresh installation, not an upgrade. Both run two
 `e2-standard-2` machines (2 vCPU, 8 GiB each) in one zone; neither provides HA.
 Budget for compute, boot disks (50 GB per VM or GKE defaults), egress, NAT,
