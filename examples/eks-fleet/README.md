@@ -133,7 +133,7 @@ nix run .#deploy-eks-fleet -- --context "$cluster" --state-dir "$fleet" install 
 
 ### Reinstall, upgrade and restore
 
-**No in-place upgrade.** For historical installations see [support](../../docs/support.md). A restore needs the original installation, not just matching cluster or jobset names. Verify the database backups, keys, receipts and [worker checkpoints](#receipts-and-worker-checkpoints) independently. Never run fresh bootstrap over a restore.
+**No in-place upgrade.** Keep `database.started` and `database.complete` together. They bind the UID returned by namespace creation, writer, cluster and endpoint. Commands other than status and fresh bootstrap require these receipts and the original active namespace; never create them from a later lookup. Exclude concurrent changes to the namespace throughout deployment. For historical installations see [support](../../docs/support.md). A restore needs the original installation, not just matching cluster or jobset names. Verify the database backups, keys, receipts and [worker checkpoints](#receipts-and-worker-checkpoints) independently. Never run fresh bootstrap over a restore.
 
 ### Staged bootstrap
 

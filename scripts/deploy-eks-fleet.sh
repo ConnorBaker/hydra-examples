@@ -332,6 +332,38 @@ source "$EKS_FILES/helper.sh"
 readonly FLEET_OBJECT="$EKS_FILES/fleet-object.jq"
 source "$EKS_FILES/installation.sh"
 
+# Namespace names and writer endpoints can be reused. Capture the UID from
+# CREATE, never from a later GET. Exclude concurrent namespace administration:
+# a GET cannot fence replacement after the check.
+namespace_binding() {
+  jq -ces --arg ns "$NS" --arg writer "$WRITER" --arg cluster "$CLUSTER" --arg endpoint "$ENDPOINT" '
+    select(length == 1) | .[0] |
+    select(.kind == "Namespace" and .metadata.name == $ns and .metadata.deletionTimestamp == null and
+      .status.phase == "Active" and (.metadata.uid | type == "string" and test("^[a-zA-Z0-9-]+$"))) |
+    {writer:$writer,cluster:$cluster,endpoint:$endpoint,namespace:$ns,uid:.metadata.uid}'
+}
+
+check_namespace() {
+  local live
+  if ! live=$(kubectl --context "$CONTEXT" get namespace "$NS" -o json | namespace_binding) ||
+      [[ $live != "$DB_BINDING" ]]; then
+    echo 'Missing, terminating or changed fleet namespace.' >&2; return 1
+  fi
+}
+
+case "$CMD" in
+  rds-bootstrap|db-bootstrap|status) ;;
+  *)
+    for record in "$STATE_DIR"/database.{started,complete}; do
+      [[ -f $record && ! -L $record && -s $record ]] || {
+        echo 'Unconfirmed database bootstrap. Restore the original namespace receipts.' >&2; exit 1; }
+    done
+    DB_BINDING=$(<"$STATE_DIR/database.started")
+    [[ $DB_BINDING == "$(<"$STATE_DIR/database.complete")" ]] || {
+      echo 'Conflicting database bootstrap receipts.' >&2; exit 1; }
+    check_namespace ;;
+esac
+
 # Check the immutable reader before either new submission or recovery. A
 # replacement Secret with the same name does not identify the original login.
 READER_DB=hydra-postgres-control
@@ -418,8 +450,8 @@ case "$CMD" in
     done
     # A new namespace excludes existing workloads (including dormant Pods
     # waiting for our Secret). Never apply over a restored namespace.
-    kubectl --context "$CONTEXT" create namespace "$NS" >/dev/null
-    (set -o noclobber; printf '%s\n' "$WRITER" > "$STATE_DIR/database.started")
+    DB_BINDING=$(kubectl --context "$CONTEXT" create namespace "$NS" -o json | namespace_binding)
+    roster_publish "$STATE_DIR/database.started" "$DB_BINDING"
     check_portable_image
     prepare_db_passwords bootstrap
     ensure_ca
@@ -448,12 +480,13 @@ case "$CMD" in
       echo 'Bootstrap Pod creation unconfirmed. Reconcile before proceeding.' >&2; exit 1; }
     [[ $created =~ ^[a-zA-Z0-9-]+$ ]] || { echo 'Missing bootstrap Pod UID.' >&2; exit 1; }
     pod_uid=$created
+    check_namespace
     created=$(bootstrap_secret |
       "${KCTL[@]}" create -f - -o jsonpath='{.metadata.uid}' 2>/dev/null) || {
       echo 'Bootstrap Secret creation unconfirmed. Revoke access and reconcile.' >&2; exit 1; }
     [[ $created =~ ^[a-zA-Z0-9-]+$ ]] || { echo 'Missing bootstrap Secret UID.' >&2; exit 1; }
     secret_uid=$created
-    "${KCTL[@]}" wait "pod/$db_pod" --timeout=330s --for=jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}' -o json |
+    "${KCTL[@]}" wait "pod/$db_pod" --timeout=330s --for=jsonpath='{.status.phase}'=Succeeded -o json |
       jq -es --arg uid "$pod_uid" 'length == 1 and (.[0] |
         .metadata.uid == $uid and .metadata.deletionTimestamp == null and
         .status.phase == "Succeeded" and (.status.containerStatuses | length == 1 and
@@ -461,20 +494,12 @@ case "$CMD" in
       echo 'Database bootstrap failed or unconfirmed. Revoke access, reconcile with DBA; do not retry.' >&2; exit 1; }
     trap - EXIT
     cleanup_rds
-    (set -o noclobber; printf '%s\n' "$WRITER" > "$STATE_DIR/database.complete")
+    check_namespace
+    roster_publish "$STATE_DIR/database.complete" "$DB_BINDING"
     echo "Bootstrapped least-privilege roles (hydra_control, hydra_worker, hydra_eval_a, hydra_eval_b) and all 7 PostgreSQL databases."
     ;;
 
   install)
-    # Earlier AWS installs predate these checkpoints. If either exists,
-    # require both, including after an interrupted or occupied bootstrap.
-    if [[ -n $CLOUD || -e $STATE_DIR/database.started || -L $STATE_DIR/database.started ||
-        -e $STATE_DIR/database.complete || -L $STATE_DIR/database.complete ]]; then
-      for record in "$STATE_DIR"/database.{started,complete}; do
-        [[ -f $record && ! -L $record && $(<"$record") == "$WRITER" ]] || {
-          echo 'Unconfirmed database bootstrap. Reconcile with the DBA before installation.' >&2; exit 1; }
-      done
-    fi
     # Older outputs could promise multiple logical workers but cap
     # their physical pool at one node. Keep inspection/recovery usable.
     jq -e '.builder_pools == null or ([.builder_pools[].max_nodes] | add) >= 2' <<< "$SETTINGS" >/dev/null || {
@@ -572,6 +597,7 @@ case "$CMD" in
     RECEIPTS=$STATE_DIR/fleet-receipts.json
     check_worker_set
     cat "$tmp/pg-control.conf" "$tmp/pg-eval-a.conf" "$tmp/pg-eval-b.conf" > "$tmp/pg-bootstrap.conf"
+    check_namespace
     created=$("${KCTL[@]}" create secret generic hydra-postgres-bootstrap \
       "--from-file=pg_service.conf=$tmp/pg-bootstrap.conf" "--from-file=ca.pem=$STATE_DIR/ca.pem" \
       -o jsonpath='{.metadata.uid}' 2>/dev/null) || {
@@ -603,6 +629,7 @@ case "$CMD" in
     apply_builders preflight
     EVALUATORS_JSON=$(render_services 'f.mkEvaluators { inherit image; inherit (r) authorities sources; inherit (cfg) zones; }')
     control_install preflight <<< "$EVALUATORS_JSON"
+    check_namespace
     for secret in "${pending_secrets[@]}"; do
       "${KCTL[@]}" create -f "$secret" >/dev/null
     done

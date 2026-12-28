@@ -43,6 +43,13 @@ let
 in
 assert plan.profile == "kubernetes" && cache.provider == provider;
 assert capacity.fitsElastic load;
+assert lib.all (
+  o:
+  let
+    c = lib.head o.spec.template.spec.containers;
+  in
+  !(c ? livenessProbe) && c.readinessProbe.failureThreshold == 1 && c.readinessProbe ? exec
+) (lib.filter (d: lib.hasPrefix "eval-" d.metadata.name) deps);
 assert
   (plan.listener_cpu_targets or null) == null
   || !(lib.any (d: d.metadata.name == "staging-cache") deps);

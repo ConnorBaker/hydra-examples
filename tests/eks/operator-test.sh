@@ -139,6 +139,12 @@ touch examples/eks-fleet/main.tf
 nix --extra-experimental-features nix-command key generate-secret --key-name fixture-1 > signing-key
 image="example.invalid/hydra@sha256:$(printf '%064d' 0)"
 
+namespace() {
+  jq -nc --arg uid "${NS_UID-fixture-uid}" --arg phase "${NS_PHASE-Active}" '
+    {kind:"Namespace",metadata:{name:"hydra-fleet",uid:$uid},status:{phase:$phase}}'
+  [[ ${NS_FAILED:-} != true ]]
+}
+export -f namespace
 op=("$installer" --context fixture --state-dir "$PWD")
 install=("${op[@]}" install --image "$image" --worker-image "$image" --signing-key signing-key)
 # Require the intended refusal, not just a nonzero exit due to bad fixtures.
@@ -165,6 +171,7 @@ JSON
 }
 
 kubectl() {
+  if [[ $* == '--context fixture get namespace hydra-fleet -o json' ]]; then namespace; return; fi
   if [[ -n ${CONTEXT_EXIT:-} ]]; then echo "$*" >>context-requests; fi
   [[ $1 == --context && $2 == fixture ]] || return 1
   shift 2
@@ -295,10 +302,12 @@ done
       'config view --minify -o jsonpath={.clusters[0].cluster.server}') echo https://example.invalid:443; return ;;
       '-n hydra-fleet get secret hydra-postgres-receiver -o json')
         echo '{"metadata":{"uid":"replacement"},"immutable":true,"type":"Opaque","data":{"ca.pem":"YQ==","pg_service.conf":"YQ=="}}'; return ;;
-      'create namespace hydra-fleet')
+      'get namespace hydra-fleet -o json')
+        if [[ $dbcase == swapped ]]; then NS_UID=changed namespace; else namespace; fi; return ;;
+      'create namespace hydra-fleet -o json')
         echo namespace >>actions
         if [[ $dbcase == namespace ]]; then echo 'Namespace already exists' >&2; return 1; fi
-        return ;;
+        namespace; return ;;
     esac
     [[ $1 == -n && $2 == hydra-fleet ]] || return 1
     shift 2
@@ -331,7 +340,7 @@ done
           echo secret-uid
           [[ $dbcase != secret ]]
         fi ;;
-      'wait pod/hydra-rds-bootstrap '*)
+      'wait pod/hydra-rds-bootstrap --timeout=330s --for=jsonpath={.status.phase}=Succeeded -o json')
         echo wait >>actions
         jq -n --arg fault "$dbcase" '{metadata:{uid:(if $fault == "replacement" then "other" else "pod-uid" end)},
           status:{phase:"Succeeded",containerStatuses:[{name:"bootstrap",restartCount:0,
@@ -348,7 +357,7 @@ done
   }
   aws() { [[ $dbcase != azure ]] && echo '{"password":"mock-admin-only"}'; }
   export -f kubectl aws tofu
-  for dbcase in namespace pod secret replacement failed lost cleanup success wrong-image azure; do
+  for dbcase in namespace swapped pod secret replacement failed lost cleanup success wrong-image azure; do
     state="$PWD/db-$dbcase"
     mkdir "$state"
     cp ca.pem "$state/ca.pem"
@@ -366,15 +375,12 @@ done
       chmod 600 "$state/admin-password"
       refuse 'Expected exactly 64' "${bootstrap[@]}"
       printf '%064d' 0 > "$state/admin-password"
-      refuse 'Missing or changed immutable recovery' "${dbop[@]}" smoke --image "$image" --signing-key signing-key
-      echo original > "$state/receiver.uid"
-      refuse 'Missing or changed immutable recovery' "${dbop[@]}" recover-cache --image "$image" --lane a --trigger-id first --signing-public-key fixture-public
-      rm "$state/receiver.uid"
       [[ ! -s actions ]]
     fi
     case $dbcase in
       wrong-image) reason='Expected cloud-fleet-image'; expected='namespace capability' ;;
       namespace) reason='Namespace already exists'; expected='namespace' ;;
+      swapped) reason='changed fleet namespace'; expected='namespace Pod pod-uid' ;;
       pod) reason='Bootstrap Pod creation unconfirmed'; expected='namespace Pod' ;;
       secret) reason='Bootstrap Secret creation unconfirmed'; expected='namespace Pod Secret pod-uid' ;;
       *) reason='Database bootstrap failed or unconfirmed'; expected='namespace Pod Secret wait secret-uid pod-uid' ;;
@@ -384,6 +390,14 @@ done
     if [[ $dbcase == success || $dbcase == azure ]]; then
       "${bootstrap[@]}" >out 2>err || { cat err >&2; exit 1; }
       cmp "$state/database.started" "$state/database.complete"
+      for bad in NS_UID=other NS_UID= NS_PHASE=Terminating NS_FAILED=true; do
+        refuse 'changed fleet namespace' env "$bad" "${dbop[@]}" install --image "$image" --worker-image "$image" --signing-key signing-key
+      done
+      if [[ $dbcase == azure ]]; then
+        refuse 'Missing or changed immutable recovery' "${dbop[@]}" smoke --image "$image" --signing-key signing-key
+        echo original > "$state/receiver.uid"
+        refuse 'Missing or changed immutable recovery' "${dbop[@]}" recover-cache --image "$image" --lane a --trigger-id first --signing-public-key fixture-public
+      fi
     else
       refuse "$reason" "${bootstrap[@]}"
       [[ ! -e $state/database.complete ]]
@@ -398,6 +412,8 @@ done
   cmp "$BOOTSTRAP_SQL" guarded.sql
 )
 
+# The AWS installation below uses the identity witnessed during bootstrap.
+cp db-success/database.{started,complete} .
 # A partial credential set must stop before a CA download or source Pod mutation.
 (
   mkdir incomplete
@@ -406,7 +422,10 @@ done
   export -f curl
   for phase in rds-bootstrap install; do
     extra=()
-    if [[ $phase == install ]]; then extra=(--worker-image "$image" --signing-key signing-key); fi
+    if [[ $phase == install ]]; then
+      cp database.{started,complete} incomplete/
+      extra=(--worker-image "$image" --signing-key signing-key)
+    fi
     : >context-requests
     CONTEXT_EXIT=0 refuse 'db-password-worker' "$installer" --context fixture --state-dir incomplete "$phase" --image "$image" "${extra[@]}"
     [[ ! -e unexpected-operation && ! -e incomplete/ca.pem && $(wc -l <context-requests) == 1 ]]
@@ -518,6 +537,7 @@ kubectl() {
   if [[ ${3:-} == exec ]]; then echo exec >>dispatches; fi
   case "$*" in
     'config view '*) echo https://example.invalid ;;
+    'get namespace hydra-fleet -o json') namespace ;;
     'get nodes -l hydra.io/builder -o json')
       jq -n '{items:[("steady", "burst") | {metadata:{labels:{"hydra.io/builder":.}}}]}' ;;
     '-n hydra-fleet get deployments -l hydra.io/autoscale=true -o json') cat deployments.json ;;

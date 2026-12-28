@@ -75,7 +75,21 @@ k8sList (
                   postgres.mount
                 ];
                 extra = {
-                  readinessProbe.grpc.port = evalPort;
+                  # Withdraw a broken listener, not a potentially active producer.
+                  # The generic gRPC health check cannot observe the Pod-local store.
+                  readinessProbe =
+                    if daemon.portable then
+                      {
+                        exec.command = [
+                          "/bin/sh"
+                          "-ec"
+                          "/bin/nix --store daemon store info >/dev/null && exec /bin/grpc-health-probe -addr=127.0.0.1:${toString evalPort}"
+                        ];
+                        failureThreshold = 1;
+                        timeoutSeconds = 5;
+                      }
+                    else
+                      { grpc.port = evalPort; };
                   env = [
                     {
                       name = "IETS_CACHE";
@@ -86,20 +100,6 @@ k8sList (
                       value = "/run/hydra/evaluator/evaluator.json";
                     }
                   ];
-                }
-                // lib.optionalAttrs daemon.portable {
-                  # A healthy gRPC listener alone cannot register derivations.
-                  livenessProbe = {
-                    exec.command = [
-                      "/bin/nix"
-                      "--store"
-                      "daemon"
-                      "store"
-                      "info"
-                    ];
-                    initialDelaySeconds = 60;
-                    timeoutSeconds = 5;
-                  };
                 };
               })
             ];

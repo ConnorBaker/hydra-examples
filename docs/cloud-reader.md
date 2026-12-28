@@ -86,6 +86,12 @@ jq -e --arg server "${server:?}" '
   (.provider == "azure" or .provider == "gcp") and .profile == "kubernetes" and
   .ingress == false and (.endpoint | test("^https://[a-zA-Z0-9.-]+$")) and
   .endpoint == ($server | rtrimstr(":443"))' "${deployment:?}" >/dev/null
+cmp "${state:?}/database.started" "$state/database.complete"
+kubectl --context "$context" get namespace hydra-fleet -o json |
+  jq -es --slurpfile pin "$state/database.complete" '
+    length == 1 and ($pin | length) == 1 and .[0].status.phase == "Active" and
+    .[0].metadata.deletionTimestamp == null and (.[0].metadata.uid | type == "string" and length > 0) and
+    .[0].metadata.uid == $pin[0].uid' >/dev/null
 "${k[@]}" create secret generic hydra-postgres-receiver --dry-run=client -o json \
   --from-file="pg_service.conf=$conf" --from-file="ca.pem=$ca" |
   jq '.immutable = true' | "${k[@]}" create -f - -o name
