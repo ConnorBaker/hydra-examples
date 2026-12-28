@@ -4,9 +4,11 @@
 
 ## What these recipes support
 
+[Azure and Google Cloud](portable.md) use the upstream two-host scheduled greeting on fresh VMs or disposable Pods. Their purpose is to demonstrate private placement, identity exchange and a worker-local result. No grouped roster, PostgreSQL continuity, signed remote publication, rescheduling, provider failover or in-place migration is implied. Replacing either Pod ends that demonstration. Never transfer grouped receipts into this topology.
+
 The [three AWS recipes](../README.md#choose-a-recipe) target **new grouped `registration-v2` installations**. The independent EC2 receiver and EKS private DNS root are add-ons, not additional Hydra installations. Use the same locked Hydra services for hosts, images and tests. Never mix binaries from different trials or depend on a neighboring Hydra checkout.
 
-Start with distinct infrastructure and state, empty application databases, new journal identities, new storage and an empty operator directory. Set routing, worker slots, history bindings and access policy before installation. Record the exact release, lock, deployment inputs and external evidence privately. The examples are pre-release; changing the public interface does not grant permission to change persisted data.
+Start with distinct infrastructure and state, empty application databases, new journal identities, new storage and an empty operator directory. Set routing, worker slots, history bindings and access policy before installation. Record the exact release, lock, deployment inputs and external evidence privately. The following recovery rules apply to the grouped AWS fleets. The examples are pre-release; changing the public interface does not grant permission to change persisted data.
 
 - **Restart or restore** preserves the original installation. Match the software, configuration, journal identities, receipts, signing policy, inventory and independent progress witnesses. Recheck pending work and power operations before allowing writes. A connection loss is not proof that a write failed.
 - **Changing routing, roster identity or registration history** is not a restart. Do not rebind a saved receipt to the new configuration or use a fresh setup to repair missing evidence. Stop on a mismatch. There is no automatic adoption, conversion or two-binary upgrade guarantee.
@@ -26,6 +28,6 @@ The [plan](../PLAN.md) and [progress ledger](https://github.com/ConnorBaker/hydr
 
 ## Before adding an interface
 
-Hydra owns protocol decisions, service commands and native regression tests. The recipes own the [grouped configuration, roster and systemd roles](architecture.md#what-the-platforms-share), AWS topology, operator steps and independent platform evidence. Check the recipe’s [read-only observations](../modules/hydra/observe.sh) against the exact schema at each pin change. Use existing Hydra commands and ecosystem tools first. For a new controller, renderer, private schema dependency or compatibility path, record the existing alternative, the missing behavior, its owner, a counterexample and when to remove it. See the [maintainer map](upstream.md).
+Hydra owns protocol decisions, service commands and native regression tests. The recipes own the [grouped configuration, roster and systemd roles](architecture.md#what-the-platforms-share), provider infrastructure, operator steps and independent platform evidence. Check the recipe’s [read-only observations](../modules/hydra/observe.sh) against the exact schema at each pin change. Use existing Hydra commands and ecosystem tools first. For a new controller, renderer, private schema dependency or compatibility path, record the existing alternative, the missing behavior, its owner, a counterexample and when to remove it. See the [maintainer map](upstream.md).
 
 Do not extract private Lean source, edit it in a derivation or add another project revision for comparison. Test the packaged application at the recipe boundary. Keep independent failure tests: a mocked plan does not run Hydra, a successful retry does not establish the outcome of an earlier writer, and a published output does not prove release of charges.

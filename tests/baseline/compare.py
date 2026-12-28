@@ -1,4 +1,4 @@
-"""Check the frozen plan and current grouped contracts, without an older checkout."""
+"""Check the grouped deployment contracts against the frozen profiles."""
 import hashlib
 import json
 import os
@@ -6,19 +6,6 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-
-PLAN = 'a868c4f1ecc5e1eeee29e6f31da1018daac9a33d8fb69959092c12a2a4ad6271'
-CARDS = [f'{c}{i}' for c, start, stop in [('A', 0, 5), ('B', 1, 4), ('C', 0, 8), ('D', 1, 5)]
-         for i in range(start, stop)]
-
-
-def check_plan():
-    if hashlib.sha256(Path('PLAN.md').read_bytes()).hexdigest() != PLAN:
-        raise ValueError('plan drift')
-    ledger = Path('WIP.md').read_text()
-    if re.findall(r'^\| ([A-D]\d+) \|', ledger, re.MULTILINE) != CARDS or PLAN not in ledger:
-        raise ValueError('missing, duplicate or reordered assignment or missing plan digest')
-
 
 def signatures(projection):
     return {name: hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
@@ -72,6 +59,5 @@ def check_fixture(ref, pin):
 
 if __name__ == '__main__':
     if len(sys.argv) != 1:
-        sys.exit('use tests/acceptance/run.py inventory for the public output inventory')
-    check_plan()
+        sys.exit('usage: python3 -B tests/baseline/compare.py')
     print(json.dumps(check_fixture('git+' + Path.cwd().as_uri(), locked_pin()), indent=2, sort_keys=True))

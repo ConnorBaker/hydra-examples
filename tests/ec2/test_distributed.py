@@ -160,6 +160,14 @@ class Installer(unittest.TestCase):
         self.assertEqual(status(), 0)
 
 
+def instance_description(target, owner, zone):
+    disk = dict(VolumeId='vol-1', Status='attached')
+    vm = dict(InstanceId=target, PrivateIpAddress='10.42.0.60', ImageId='ami-1', RootDeviceType='ebs',
+              RootDeviceName='/root', Placement=dict(AvailabilityZone=zone), MetadataOptions=dict(HttpTokens='required'),
+              BlockDeviceMappings=[dict(Ebs=disk, DeviceName='/root')], State=dict(Name='running'))
+    return disk, vm, dict(OwnerId=owner, Instances=[vm])
+
+
 class ClosureTransfer(unittest.TestCase):
     dependency = '/nix/store/' + 'b' * 32 + '-runtime'
 
@@ -178,12 +186,8 @@ class ClosureTransfer(unittest.TestCase):
             (state / name).write_text(data)
             (state / name).chmod(0o600)
         self.io = d.Fleet(inventory, state)
-        self.disk = dict(VolumeId='vol-1', Status='attached')
-        self.host = dict(InstanceId=target, PrivateIpAddress=node['ip'], Placement=dict(AvailabilityZone=node['az']),
-                         RootDeviceType='ebs', RootDeviceName='/root', ImageId='ami-1', State=dict(Name='running'),
-                         MetadataOptions=dict(HttpTokens='required'),
-                         BlockDeviceMappings=[dict(Ebs=self.disk, DeviceName='/root')])
-        self.io.provider = Mock(return_value=dict(Reservations=[dict(OwnerId=self.io.owner, Instances=[self.host])]))
+        self.disk, self.host, reservation = instance_description(target, self.io.owner, 'zone')
+        self.io.provider = Mock(return_value=dict(Reservations=[reservation]))
         descriptor = dict(name='control1', registration='registration-v2', host=node, endpoints={},
                           writer='writer.test', cache={}, staging={})
         self.validity = f'nix-store --check-validity {closure}'
@@ -360,24 +364,43 @@ class Grants(unittest.TestCase):
             file.write_text(name)
             file.chmod(0o600)
 
+    owners = dict(managed='hydra_control', source_a='hydra_control', source_b='hydra_control', ledger_a='hydra_control',
+                  ledger_b='hydra_control', journal_a='hydra_eval_a', journal_b='hydra_eval_b')
+
+    def owner_session(self, db):
+        login = self.owners[db]
+        args = ['psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-U', login, '-d', db]
+        env = self.io.database_env() | {'PGPASSWORD': 'inputs/password-' + login[6:].replace('_', '-'),
+                                        'PGOPTIONS': '-c statement_timeout=15000 -c lock_timeout=5000'}
+        return args, dict(env=env, text=True, timeout=45)
+
+    def test_observer_query_never_uses_owner_credentials(self):
+        with patch.object(d.subprocess, 'check_output', return_value='{}') as query:
+            with self.assertRaises(FileNotFoundError):
+                d.Fleet.observer_query(self.io, 'managed', 'SELECT 1')
+            query.assert_not_called()
+            self.final.hardlink_to(self.state / 'observer-password')
+            self.assertEqual(d.Fleet.observer_query(self.io, 'managed', 'SELECT 1'), {})
+            env = self.io.database_env() | {'PGPASSWORD': 'observer-password',
+                                            'PGOPTIONS': '-c default_transaction_read_only=on -c statement_timeout=10000'}
+            query.assert_called_once_with(['psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-U', 'hydra_observer',
+                                           '-d', 'managed', '-c', 'SELECT 1'], env=env, text=True, timeout=30)
+
     def check_owner_sessions(self, managed):
         self.io.managed = managed
         self.io.observe.side_effect = [self.io.observe.return_value, {'managed': []}]
         self.io.demand.return_value = dict(pending=0, charged=0, selected=0, routes=[])
 
-        def transaction(command, *, env, check, text, timeout):
+        def transaction(command, **options):
             self.assertEqual(probes.call_count, 7)
             self.assertFalse(self.final.exists())
-            self.assertTrue(check)
-            db = observer.DATABASES[write.call_count - 1]
-            login = 'hydra_eval_' + db[-1] if db.startswith('journal_') else 'hydra_control'
-            self.assertEqual(env, self.io.database_env() | {
-                'PGPASSWORD': 'inputs/password-' + login[6:].replace('_', '-'),
-                'PGOPTIONS': '-c statement_timeout=15000 -c lock_timeout=5000'})
+            db = tuple(self.owners)[write.call_count - 1]
+            args, expected = self.owner_session(db)
+            self.assertEqual(options, dict(expected, check=True))
             names = ['observer', 'retirement-audit', 'release-audit', 'settlement-audit']
             if managed and db == 'managed':
                 names.append('capacity')
-            args = [*observer.PSQL, '-U', login, '-d', db, '-1', '-v', f'fleet_database={db}']
+            args.extend(['-1', '-v', f'fleet_database={db}'])
             for name in names:
                 args.extend(['-f', str(Path(observer.__file__).with_name(f'grant-{name}.sql'))])
             self.assertEqual(command, args)
@@ -416,14 +439,10 @@ class Grants(unittest.TestCase):
                 patch.object(observer.subprocess, 'run') as write:
             with self.assertRaisesRegex(SystemExit, 'not a fresh observer installation: journal_b'):
                 observer.install(self.io)
-            for call, db in zip(probes.call_args_list, observer.DATABASES, strict=True):
-                cmd = call.args[0]
-                self.assertEqual(cmd[cmd.index('-d')+1], db)
-                login = 'hydra_eval_' + db[-1] if db.startswith('journal_') else 'hydra_control'
-                self.assertEqual(cmd[cmd.index('-U')+1], login)
-                env = call.kwargs['env']
-                self.assertEqual(env['PGPASSWORD'], 'inputs/password-' + login[6:].replace('_', '-'))
-                self.assertEqual(env['PGSSLMODE'], 'verify-full')
+            for call, db in zip(probes.call_args_list, self.owners, strict=True):
+                args, options = self.owner_session(db)
+                self.assertEqual(call.args[0][:-1], [*args, '-c'])
+                self.assertEqual(call.kwargs, options)
             write.assert_not_called()
             self.assertFalse((self.state / 'grants-started.json').exists())
             probes.side_effect, probes.return_value = None, 't'
@@ -474,6 +493,10 @@ class Power(unittest.TestCase):
         self.ctrl.slots = {'w': dict(running=True, revision=1, actor=ACTOR)}
         self.ctrl.save(initial=True)
 
+    def restart_step(self):
+        # Resume only from the durable journal, not the previous controller's memory.
+        return d.Capacity(self.io, self.journal).step()
+
     def test_replica_is_minimal_and_never_overwrites_a_witness(self):
         source = self.io.state
         destination = source / 'copy'
@@ -509,7 +532,7 @@ class Power(unittest.TestCase):
         self.assertFalse(any('hydra-host-group.timer' in cmd for _, cmd in calls))
         self.assertFalse(any('stop hydra-host-group.service' in cmd for _, cmd in calls))
         with self.assertRaisesRegex(SystemExit, 'cannot confirm idle drain'):
-            d.Capacity(self.io, self.journal).step()
+            self.restart_step()
         self.assertEqual(sum('hydra-scheduler-postgres' in cmd for _, cmd in calls), 1)
         self.io.provider.assert_not_called()
 
@@ -518,7 +541,7 @@ class Power(unittest.TestCase):
                            'routeReachable': False, 'directoryMatches': False, 'directoryRevision': True,
                            'admitted': 'a' * 32, 'drainRequested': True, 'held': True}.items():
             with self.subTest(key=key), patch.dict(self.gate, {key: value}), self.assertRaises(SystemExit):
-                d.Capacity(self.io, self.journal).step()
+                self.restart_step()
         for key, value in {'pending': False, 'charged': 1, 'routes': []}.items():
             with patch.dict(self.view, {key: value}), self.assertRaises(SystemExit):
                 self.ctrl.step()
@@ -557,7 +580,7 @@ class Power(unittest.TestCase):
             PreviousState=dict(Name='stopped'), CurrentState=dict(Name='pending'))])
         self.assertEqual(ctrl.step(), dict(worker='z', phase='starting'))
         self.assertEqual(self.journal.load()['slots']['w'], original)
-        result = d.Capacity(self.io, self.journal).step()
+        result = self.restart_step()
         self.assertEqual((result['charged'], result['unreachable'], result['observed']), (1, ['w'], 'stopped'))
         self.io.provider.assert_called_once_with('start-instances', 'i-2')
         self.io.run.assert_not_called()
@@ -597,32 +620,32 @@ class Power(unittest.TestCase):
         self.gate.update(routeReachable=False, live=None)
         for state in ('running', 'stopping', 'terminated'):
             self.io.instance.return_value = state
-            self.assertEqual(d.Capacity(self.io, self.journal).step()['observed'], state)
+            self.assertEqual(self.restart_step()['observed'], state)
         self.io.instance.return_value = 'stopped'
-        self.assertEqual(d.Capacity(self.io, self.journal).step()['phase'], 'stopped')
+        self.assertEqual(self.restart_step()['phase'], 'stopped')
         self.io.provider.assert_called_once_with('stop-instances', 'i-1')
         self.view['pending'] = 1
         with self.assertRaises(TimeoutError):
-            d.Capacity(self.io, self.journal).step()
-        self.assertEqual(d.Capacity(self.io, self.journal).step()['observed'], 'stopped')
+            self.restart_step()
+        self.assertEqual(self.restart_step()['observed'], 'stopped')
         self.io.instance.return_value = 'running'
         self.io.connected.return_value = False
-        self.assertEqual(d.Capacity(self.io, self.journal).step()['waiting'], 'ssm')
+        self.assertEqual(self.restart_step()['waiting'], 'ssm')
         self.io.listener.assert_not_called()
         self.io.connected.return_value = True
         self.io.listener.return_value = ACTOR
         # Stale EC2 state across a session loss is not a new boot. A delayed
         # stop must still see a closed gate, even with a different actor.
         with self.assertRaisesRegex(SystemExit, 'no new boot'):
-            d.Capacity(self.io, self.journal).step()
+            self.restart_step()
         self.io.listener.assert_not_called()
         self.io.boot_id.return_value = 'new-boot'
         with self.assertRaisesRegex(SystemExit, 'replayed invocation'):
-            d.Capacity(self.io, self.journal).step()
+            self.restart_step()
         self.assertEqual(self.io.provider.call_count, 2)
         self.view['routes'][0][3] = 'other'
         with self.assertRaisesRegex(SystemExit, 'changed directory'):
-            d.Capacity(self.io, self.journal).step()
+            self.restart_step()
 
     def test_listener_lost_before_and_after_start_only_observes(self):
         # Production preflight reads must precede the listening intent. No
@@ -653,11 +676,11 @@ class Power(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 self.ctrl.step()
             with self.assertRaisesRegex(SystemExit, 'not yet listening'):
-                d.Capacity(self.io, self.journal).step()
+                self.restart_step()
             self.assertEqual(self.journal.load()['change']['phase'], 'listening')
             self.io.operator.actor.return_value = 'd' * 32
             with patch.object(d, 'one_shot', side_effect=TimeoutError()), self.assertRaises(TimeoutError):
-                d.Capacity(self.io, self.journal).step()
+                self.restart_step()
         self.assertEqual(self.journal.load()['change']['phase'], 'admitting')
         self.assertEqual(sum('systemctl start' in x for x in commands), 1)
         self.assertEqual(sum('timeout 45' in x for x in commands), 2)
@@ -744,7 +767,7 @@ class Power(unittest.TestCase):
 
     def test_wrong_identity_or_config_refused(self):
         with patch.dict(self.io.inventory, warm_workers=1), self.assertRaisesRegex(SystemExit, 'foreign capacity state'):
-            d.Capacity(self.io, self.journal).step()
+            self.restart_step()
         self.io.managed = False
         with self.assertRaisesRegex(SystemExit, 'managed-ec2 only'):
             d.Capacity(self.io, self.journal)
@@ -753,11 +776,7 @@ class Power(unittest.TestCase):
     def test_instance_binding(self):
         self.io.inventory.update(hosts={'w': dict(ip='10.42.0.60', instance_id='i-1', az='z', root_volume='vol-1')},
                                  databases={}, ami='ami-1')
-        disk = dict(VolumeId='vol-1', Status='attached')
-        vm = dict(InstanceId='i-1', PrivateIpAddress='10.42.0.60', ImageId='ami-1', RootDeviceType='ebs',
-                  RootDeviceName='/root', Placement=dict(AvailabilityZone='z'), MetadataOptions=dict(HttpTokens='required'),
-                  BlockDeviceMappings=[dict(Ebs=disk, DeviceName='/root')], State=dict(Name='running'))
-        reservation = dict(OwnerId=self.io.owner, Instances=[vm])
+        disk, vm, reservation = instance_description('i-1', self.io.owner, 'z')
         self.io.provider.return_value = dict(Reservations=[reservation])
         self.assertEqual(d.Fleet.instance(self.io, 'w'), 'running')
         for obj, key in [(disk, 'VolumeId'), (disk, 'Status'), (vm, 'ImageId'), (vm, 'InstanceId'), (vm, 'RootDeviceType'),

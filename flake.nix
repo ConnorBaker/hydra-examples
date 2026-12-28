@@ -1,5 +1,5 @@
 {
-  description = "Fresh grouped Hydra deployment recipes for AWS";
+  description = "Hydra deployment recipes for AWS, Azure and Google Cloud";
 
   inputs = {
     hydra.url = "github:ConnorBaker/hydra/ce70b077bea732e5d4a6668d5edbeb52f2855bae";
@@ -82,15 +82,6 @@
             source = inputs.self.outPath;
             appsPkg = import ./nix/apps.nix { inherit pkgs source; };
             commands = import ./nix/commands.nix { inherit pkgs appsPkg lib; };
-            fixtures = import ./nix/fixtures.nix {
-              inherit
-                pkgs
-                hydra
-                nixpkgs
-                appsPkg
-                ;
-              images = config.packages;
-            };
           in
           {
             treefmt = {
@@ -103,7 +94,7 @@
             };
 
             inherit (commands) apps;
-            packages = lib.optionalAttrs (system == "x86_64-linux") (
+            packages = lib.optionalAttrs (lib.hasSuffix "-linux" system) (
               import ./nix/packages.nix { inherit pkgs hydra system; }
             );
             checks = import ./nix/checks.nix {
@@ -116,7 +107,6 @@
                 appsPkg
                 commands
                 source
-                fixtures
                 eksFleet
                 ;
             };

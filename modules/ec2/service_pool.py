@@ -21,20 +21,17 @@ COOLDOWN = 60
 # Same demand predicates as grant-capacity.sql, including selected but not
 # yet reserved work. The control role owns these objects on both profiles;
 # no observer grant, extra database or shared writable table is needed.
-DEMAND = """
-SELECT (SELECT count(*) FROM hydra_realization_registration.bindings b
+SAMPLE = f"""
+SELECT NOT pg_catalog.pg_is_in_recovery(),
+       (SELECT count(*) FROM hydra_realization_registration.bindings b
         LEFT JOIN hydra_resource_reserved.recoverable_requests r USING (request_id)
         WHERE r.state IS NULL OR r.state NOT IN ('succeeded','failed','cancelled')) AS pending,
-       (SELECT count(*) FROM hydra_resource_reserved.slot_grants WHERE held) AS held
-"""
-SAMPLE = f"""
-SELECT NOT pg_catalog.pg_is_in_recovery(), pending, held,
+       (SELECT count(*) FROM hydra_resource_reserved.slot_grants WHERE held) AS held,
        ARRAY(SELECT application_name FROM pg_catalog.pg_stat_activity
              WHERE datname = current_database() AND usename = current_user
                AND backend_type = 'client backend' AND application_name = ANY(%s)
                AND state IN ('idle','active')
                AND state_change > statement_timestamp() - interval '{MAX_AGE} seconds')
-FROM ({DEMAND}) AS demand
 """
 
 

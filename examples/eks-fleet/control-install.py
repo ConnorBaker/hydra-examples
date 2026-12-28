@@ -45,8 +45,18 @@ def external_staging(url, key):
             and base64.b64encode(base64.b64decode(encoded, validate=True)).decode() == encoded, error)
 
 
+def listing(kube, *args):
+    # An empty page is not evidence that there are no competing writers.
+    result = kube('get', *args, '-o', 'json')
+    require(isinstance(result.get('items'), list) and result.get('metadata', {}).get('continue', '') == '',
+            f'Incomplete {args[0]} listing')
+    return result['items']
+
+
 def indexed(items, kind):
-    return {obj['metadata']['name']: obj for obj in items if obj['kind'] == kind}
+    result = {obj['metadata']['name']: obj for obj in items}
+    require(len(items) == len(result) and all(obj['kind'] == kind for obj in items), f'Ambiguous {kind} inventory')
+    return result
 
 
 def owned(obj):
@@ -70,11 +80,10 @@ def check_hpa(name, obj, limits):
 def inventory(kube, limits):
     # Check the *whole* dedicated namespace: even a differently named HPA
     # can compete for the same Deployment, including a worker or listener.
-    deployments = {d['metadata']['name']: d for d in kube('get', 'deployments', '-o', 'json')['items']}
+    deployments = indexed(listing(kube, 'deployments'), 'Deployment')
     if LISTENERS & limits.keys():
         require('staging-cache' not in deployments, 'Listener growth requires external staging')
-    for obj in kube('get', 'hpa', '-o', 'json')['items']:
-        name = obj['metadata']['name']
+    for name, obj in indexed(listing(kube, 'hpa'), 'HorizontalPodAutoscaler').items():
         check_hpa(name, obj, limits)
         require(name in deployments, f'Orphaned autoscaler {name}')
     for name, dep in deployments.items():
@@ -109,8 +118,8 @@ def install(kube, bundle, limits, preflight):
         return
 
     items = bundle['items']
-    deps = indexed(items, 'Deployment')
-    hpas = indexed(items, 'HorizontalPodAutoscaler')
+    deps = indexed([d for d in items if d['kind'] == 'Deployment'], 'Deployment')
+    hpas = indexed([h for h in items if h['kind'] == 'HorizontalPodAutoscaler'], 'HorizontalPodAutoscaler')
     if LISTENERS & limits.keys():
         require('staging-cache' not in deps, 'Listener growth requires external staging')
     require(hpas.keys() == deps.keys() & limits.keys(), 'Missing or extra autoscaler')
@@ -127,8 +136,8 @@ def install(kube, bundle, limits, preflight):
         if name in LISTENERS and name not in live:
             # A replacement Deployment could adopt an orphaned ReplicaSet
             # and have Recreate terminate its producers to install this one.
-            matching = kube('get', 'replicasets,pods', '-l', f'app.kubernetes.io/name={name}', '-o', 'json')
-            require(matching['items'] == [], f'Refusing to adopt orphaned resources for {name}')
+            matching = listing(kube, 'replicasets,pods', '-l', f'app.kubernetes.io/name={name}')
+            require(not matching, f'Refusing to adopt orphaned resources for {name}')
         if name in live:
             patch = template_patch(name, live[name], dep)
             if name in LISTENERS:

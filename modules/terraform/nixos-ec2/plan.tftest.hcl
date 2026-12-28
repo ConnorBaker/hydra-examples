@@ -2,9 +2,6 @@ mock_provider "aws" {
   mock_data "aws_partition" {
     defaults = { partition = "aws" }
   }
-  mock_data "aws_iam_policy_document" {
-    defaults = { json = "{\"Version\":\"2012-10-17\",\"Statement\":[]}" }
-  }
 }
 
 variables {
@@ -129,6 +126,15 @@ run "maximum" {
       evaluator = { count = 8, instance_type = "r7i.large", disk_gib = 64 }
       worker    = { count = 32, instance_type = "m7i.xlarge", disk_gib = 1024 }
     }
+  }
+  assert {
+    condition = alltrue([for role in [aws_iam_role.nixos, aws_iam_role.execution] :
+      jsondecode(role.assume_role_policy) == {
+        Version   = "2012-10-17"
+        Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "ec2.amazonaws.com" } }]
+      }
+    ])
+    error_message = "Only EC2 may assume either the host or cache writer role."
   }
   assert {
     condition = (

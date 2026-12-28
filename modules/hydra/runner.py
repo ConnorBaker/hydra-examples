@@ -7,6 +7,7 @@ never a run listing or .latest, even after successful polling.
 import json
 import re
 import time
+from urllib.request import HTTPRedirectHandler, Request
 
 SELECTION = {"name": ["ci", "job"], "output": "out"}
 # Fixed by demo.nix, not by a range supplied in a saved profile.
@@ -38,6 +39,42 @@ def store_name(path):
 def gateway_status(path):
     """Only submission returns Accepted. The exact lookup is a read-only POST."""
     return 202 if path.endswith("/trigger") else 200
+
+
+class UnexpectedStatus(AssertionError):
+    def __init__(self, path, status, body):
+        super().__init__(f"{path}: unexpected status {status}")
+        self.status, self.body = status, body
+
+
+def gateway_reply(path, status, body):
+    if status != gateway_status(path):
+        raise UnexpectedStatus(path, status, body)
+    return json.loads(body, object_pairs_hook=unique_fields)
+
+
+# Only parse stdout after curl (and its enclosing transport) succeeded.
+CURL_STATUS = r"--write-out '\n%{http_code}'"
+
+
+def curl_reply(path, output):
+    body, sep, status = output.rstrip("\r\n").rpartition("\n")
+    require(sep and re.fullmatch("[0-9]{3}", status), "missing curl HTTP status")
+    return gateway_reply(path, int(status), body)
+
+
+class RejectRedirects(HTTPRedirectHandler):
+    # A redirect can turn a lookup POST into an unrelated successful GET.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def http_request(opener, base_url, path, payload, *, timeout):
+    data = None if payload is None else json.dumps(payload).encode()
+    req = Request(base_url + path, data=data, headers={"Content-Type": "application/json"})
+    with opener.open(req, timeout=timeout) as response:
+        status, body = response.status, response.read()
+    return gateway_reply(path, status, body)
 
 
 def durable_epoch(value):

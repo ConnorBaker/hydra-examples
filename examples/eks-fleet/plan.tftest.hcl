@@ -11,9 +11,6 @@ mock_provider "aws" {
   mock_data "aws_caller_identity" {
     defaults = { account_id = "123456789012" }
   }
-  mock_data "aws_iam_policy_document" {
-    defaults = { json = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}" }
-  }
   mock_resource "aws_iam_role" {
     defaults = { arn = "arn:aws:iam::123456789012:role/mock" }
   }
@@ -36,11 +33,12 @@ mock_provider "aws" {
   }
 }
 
+variables {
+  eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
+}
+
 run "eks_fleet" {
   command = plan
-  variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-  }
   override_resource {
     target = module.network.aws_subnet.private["0"]
     values = { id = "subnet-00000000000000001" }
@@ -50,6 +48,15 @@ run "eks_fleet" {
     values = { id = "subnet-00000000000000002" }
   }
 
+  assert {
+    condition = alltrue([for service, role in { eks = aws_iam_role.eks, ec2 = aws_iam_role.eks_node } :
+      jsondecode(role.assume_role_policy) == {
+        Version   = "2012-10-17"
+        Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "${service}.amazonaws.com" } }]
+      }
+    ])
+    error_message = "Only EKS may assume the cluster role and only EC2 may assume the node role."
+  }
   assert {
     condition = (
       length(aws_route53_zone.hydra) == 0 && output.eks_fleet.route53_zone_id == null &&
@@ -79,7 +86,6 @@ run "eks_fleet" {
 run "eks_fleet_cold_builders" {
   command = plan
   variables {
-    eks_admin_principal_arn   = "arn:aws:iam::123456789012:role/operator"
     fleet_keep_on_demand_warm = false
   }
 
@@ -96,9 +102,8 @@ run "eks_fleet_cold_builders" {
 run "eks_fleet_https_ingress" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    hydra_hostname          = "hydra.example.internal"
-    certificate_arn         = "arn:aws:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
+    hydra_hostname  = "hydra.example.internal"
+    certificate_arn = "arn:aws:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
   }
 
   assert {
@@ -115,8 +120,7 @@ run "eks_fleet_https_ingress" {
 run "eks_fleet_unpaired_ingress_rejected" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    hydra_hostname          = "hydra.example.internal"
+    hydra_hostname = "hydra.example.internal"
   }
   expect_failures = [output.eks_fleet]
 }
@@ -124,8 +128,7 @@ run "eks_fleet_unpaired_ingress_rejected" {
 run "eks_fleet_certificate_only_rejected" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    certificate_arn         = "arn:aws:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
+    certificate_arn = "arn:aws:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
   }
   expect_failures = [output.eks_fleet]
 }
@@ -133,9 +136,8 @@ run "eks_fleet_certificate_only_rejected" {
 run "eks_fleet_empty_certificate_rejected" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    hydra_hostname          = "hydra.example.internal"
-    certificate_arn         = ""
+    hydra_hostname  = "hydra.example.internal"
+    certificate_arn = ""
   }
   expect_failures = [var.certificate_arn]
 }
@@ -143,9 +145,8 @@ run "eks_fleet_empty_certificate_rejected" {
 run "eks_fleet_malformed_certificate_rejected" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    hydra_hostname          = "hydra.example.internal"
-    certificate_arn         = "arn:aws:acm:us-east-2:123456789012:certificate/deadbeef"
+    hydra_hostname  = "hydra.example.internal"
+    certificate_arn = "arn:aws:acm:us-east-2:123456789012:certificate/deadbeef"
   }
   expect_failures = [var.certificate_arn]
 }
@@ -153,9 +154,8 @@ run "eks_fleet_malformed_certificate_rejected" {
 run "eks_fleet_wrong_certificate_region_rejected" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    hydra_hostname          = "hydra.example.internal"
-    certificate_arn         = "arn:aws:acm:us-west-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
+    hydra_hostname  = "hydra.example.internal"
+    certificate_arn = "arn:aws:acm:us-west-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
   }
   expect_failures = [output.eks_fleet]
 }
@@ -173,9 +173,8 @@ run "eks_fleet_wrong_certificate_account_rejected" {
 run "eks_fleet_wrong_certificate_partition_rejected" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    hydra_hostname          = "hydra.example.internal"
-    certificate_arn         = "arn:aws-cn:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
+    hydra_hostname  = "hydra.example.internal"
+    certificate_arn = "arn:aws-cn:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
   }
   expect_failures = [output.eks_fleet]
 }
@@ -183,8 +182,7 @@ run "eks_fleet_wrong_certificate_partition_rejected" {
 run "undersized_service_rejected" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    service_instance_type   = "m7i.large"
+    service_instance_type = "m7i.large"
   }
   override_data {
     target = data.aws_ec2_instance_type.service
@@ -196,8 +194,7 @@ run "undersized_service_rejected" {
 run "eight_slot_pools" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    builder_pools           = jsondecode(file("load.tfvars.json")).builder_pools
+    builder_pools = jsondecode(file("load.tfvars.json")).builder_pools
   }
   assert {
     condition = (
@@ -220,7 +217,6 @@ run "eight_slot_pools" {
 run "capacity_is_not_membership" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
     builder_pools = {
       steady = { id = 7, capacity_type = "ON_DEMAND", instance_types = ["m7i.xlarge"], min_nodes = 2, max_nodes = 3, worker_slots = 4, warm_workers = 1 }
       burst  = { id = 1, capacity_type = "SPOT", instance_types = ["m6i.large"], zone_indexes = [1], min_nodes = 0, max_nodes = 2, worker_slots = 2, warm_workers = 1 }
@@ -243,7 +239,6 @@ run "capacity_is_not_membership" {
 run "reject_duplicate_pool_ids" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
     builder_pools = {
       steady = { id = 1, capacity_type = "ON_DEMAND", instance_types = ["m7i.xlarge"], min_nodes = 0, max_nodes = 1, worker_slots = 1, warm_workers = 0 }
       burst  = { id = 1, capacity_type = "SPOT", instance_types = ["m6i.large"], min_nodes = 0, max_nodes = 2, worker_slots = 2, warm_workers = 0 }
@@ -255,7 +250,6 @@ run "reject_duplicate_pool_ids" {
 run "reject_stranded_cold_slots" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
     builder_pools = {
       steady = { id = 1, capacity_type = "ON_DEMAND", instance_types = ["m7i.xlarge"], min_nodes = 0, max_nodes = 2, worker_slots = 3, warm_workers = 2 }
     }
@@ -266,7 +260,6 @@ run "reject_stranded_cold_slots" {
 run "reject_incompatible_builder_shapes" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
     builder_pools = {
       steady = { id = 9, capacity_type = "ON_DEMAND", instance_types = ["m7i.xlarge", "m6i.large"], min_nodes = 0, max_nodes = 2, worker_slots = 2, warm_workers = 0 }
     }
@@ -282,7 +275,6 @@ run "reject_incompatible_builder_shapes" {
 run "reject_single_node_ceiling" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
     builder_pools = {
       steady = { id = 1, capacity_type = "ON_DEMAND", instance_types = ["m7i.xlarge"], min_nodes = 0, max_nodes = 1, worker_slots = 2, warm_workers = 0 }
     }
@@ -294,7 +286,6 @@ run "reject_single_node_ceiling" {
 run "reject_singleton_deployment" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
     builder_pools = {
       steady = { id = 1, capacity_type = "ON_DEMAND", instance_types = ["m7i.xlarge"], min_nodes = 0, max_nodes = 1, worker_slots = 1, warm_workers = 0 }
     }
@@ -305,12 +296,11 @@ run "reject_singleton_deployment" {
 run "elastic_controls" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    service_instance_type   = jsondecode(file("example.tfvars.json")).service_instance_type
-    control_cpu_targets     = jsondecode(file("example.tfvars.json")).control_cpu_targets
-    manage_metrics_server   = jsondecode(file("example.tfvars.json")).manage_metrics_server
-    shared_evaluation       = jsondecode(file("example.tfvars.json")).shared_evaluation
-    builder_pools           = jsondecode(file("example.tfvars.json")).builder_pools
+    service_instance_type = jsondecode(file("example.tfvars.json")).service_instance_type
+    control_cpu_targets   = jsondecode(file("example.tfvars.json")).control_cpu_targets
+    manage_metrics_server = jsondecode(file("example.tfvars.json")).manage_metrics_server
+    shared_evaluation     = jsondecode(file("example.tfvars.json")).shared_evaluation
+    builder_pools         = jsondecode(file("example.tfvars.json")).builder_pools
   }
   override_data {
     target = data.aws_ec2_instance_type.service
@@ -356,8 +346,7 @@ run "elastic_controls" {
 run "elastic_controls_too_small" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    control_cpu_targets     = { gateway = 65, highs = 70, coordinator = 75 }
+    control_cpu_targets = { gateway = 65, highs = 70, coordinator = 75 }
   }
   expect_failures = [data.aws_ec2_instance_type.service]
 }
@@ -365,8 +354,7 @@ run "elastic_controls_too_small" {
 run "elastic_controls_bad_percentage" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    control_cpu_targets     = { gateway = 39, highs = 60.5, coordinator = 91 }
+    control_cpu_targets = { gateway = 39, highs = 60.5, coordinator = 91 }
   }
   override_data {
     target = data.aws_ec2_instance_type.service
@@ -378,8 +366,7 @@ run "elastic_controls_bad_percentage" {
 run "no_autoscaling_evaluators" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    control_cpu_targets     = { gateway = 65, highs = 70, coordinator = 75, eval-a = 60 }
+    control_cpu_targets = { gateway = 65, highs = 70, coordinator = 75, eval-a = 60 }
   }
   override_data {
     target = data.aws_ec2_instance_type.service
@@ -391,10 +378,9 @@ run "no_autoscaling_evaluators" {
 run "elastic_listeners" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    service_instance_type   = "c7i.4xlarge"
-    listener_cpu_targets    = { eval-a = 55, eval-b = 70 }
-    control_cpu_targets     = { gateway = 65, highs = 70, coordinator = 75 }
+    service_instance_type = "c7i.4xlarge"
+    listener_cpu_targets  = { eval-a = 55, eval-b = 70 }
+    control_cpu_targets   = { gateway = 65, highs = 70, coordinator = 75 }
   }
   override_data {
     target = data.aws_ec2_instance_type.service
@@ -427,8 +413,7 @@ run "elastic_listeners" {
 run "listener_growth_requires_controls" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    listener_cpu_targets    = { eval-a = 55, eval-b = 70 }
+    listener_cpu_targets = { eval-a = 55, eval-b = 70 }
   }
   expect_failures = [var.listener_cpu_targets]
 }
@@ -436,8 +421,7 @@ run "listener_growth_requires_controls" {
 run "fixed_metrics_refused" {
   command = plan
   variables {
-    eks_admin_principal_arn = "arn:aws:iam::123456789012:role/operator"
-    manage_metrics_server   = true
+    manage_metrics_server = true
   }
   expect_failures = [var.manage_metrics_server]
 }

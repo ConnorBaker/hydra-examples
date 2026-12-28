@@ -22,6 +22,7 @@ let
     mkPod
     mkContainer
     mkPdb
+    tmp
     ;
 in
 {
@@ -55,13 +56,28 @@ let
       value = "/tmp";
     }
   ];
-  dbPod =
-    secretName: spec:
-    mkPod (
-      spec
-      // {
+  # All persistent database clients share the same rollout, topology and
+  # credential isolation. Only the scaler needs a projected token volume.
+  dbDeployment =
+    {
+      name,
+      config,
+      containers,
+      secretName ? pgSecretControl,
+      podAnnotations ? null,
+      extra ? { },
+    }:
+    mkDep {
+      inherit name podAnnotations;
+      replicas = 2;
+      rolling = true;
+      pod = mkPod {
+        inherit containers;
         nonRoot = true;
-        volumes = spec.volumes ++ [
+        spreadLabel = labels name;
+        volumes = [
+          config
+          tmp.volume
           {
             name = "postgres";
             secret = {
@@ -71,31 +87,20 @@ let
           }
           privatePostgres.volume
         ];
-        extra = (spec.extra or { }) // {
+        extra = extra // {
           initContainers = [ (privatePostgres.init // { inherit image; }) ];
         };
-      }
-    );
+      };
+    };
   pgMount = {
     name = privatePostgres.volume.name;
     mountPath = pgDir;
     readOnly = true;
   };
-  tmpVolume = {
-    name = "tmp";
-    emptyDir = { };
+  configVolume = cm: {
+    name = "config";
+    configMap.name = cm.name;
   };
-  tmpMount = {
-    name = "tmp";
-    mountPath = "/tmp";
-  };
-  configVolumes = cm: [
-    {
-      name = "config";
-      configMap.name = cm.name;
-    }
-    tmpVolume
-  ];
   stdMounts = name: [
     {
       inherit name;
@@ -103,7 +108,7 @@ let
       readOnly = true;
     }
     pgMount
-    tmpMount
+    tmp.mount
   ];
   scalerCm = mkCm {
     name = scalerName;
@@ -174,155 +179,138 @@ in
 k8sList (
   [
     scalerCm.object
-    (mkDep {
+    (dbDeployment {
       name = scalerName;
-      replicas = 2;
-      rolling = true;
-      pod = dbPod pgSecretWorker {
-        spreadLabel = labels scalerName;
-        extra.serviceAccountName = "hydra-scaler";
-        volumes = [
-          {
-            name = "scaler";
-            projected = {
-              defaultMode = 288;
-              sources = [
-                { configMap.name = scalerCm.name; }
-                {
-                  configMap = {
-                    name = "kube-root-ca.crt";
-                    items = [
-                      {
-                        key = "ca.crt";
-                        path = "ca.crt";
-                      }
-                    ];
-                  };
-                }
-                {
-                  serviceAccountToken = {
-                    path = "token";
-                    expirationSeconds = 3600;
-                  };
-                }
-              ];
-            };
-          }
-          tmpVolume
-        ];
-        containers = [
-          (mkContainer {
-            inherit image;
-            name = "scaler";
-            command = [ "/bin/hydra-managed-warm-scaler-postgres" ];
-            args = [ "/run/hydra/scaler/scaler.json" ];
-            nonRoot = true;
-            extra.env = leanEnv;
-            volumeMounts = stdMounts "scaler";
-          })
-        ];
+      secretName = pgSecretWorker;
+      extra.serviceAccountName = "hydra-scaler";
+      config = {
+        name = "scaler";
+        projected = {
+          defaultMode = 288;
+          sources = [
+            { configMap.name = scalerCm.name; }
+            {
+              configMap = {
+                name = "kube-root-ca.crt";
+                items = [
+                  {
+                    key = "ca.crt";
+                    path = "ca.crt";
+                  }
+                ];
+              };
+            }
+            {
+              serviceAccountToken = {
+                path = "token";
+                expirationSeconds = 3600;
+              };
+            }
+          ];
+        };
       };
+      containers = [
+        (mkContainer {
+          inherit image;
+          name = "scaler";
+          command = [ "/bin/hydra-managed-warm-scaler-postgres" ];
+          args = [ "/run/hydra/scaler/scaler.json" ];
+          nonRoot = true;
+          extra.env = leanEnv;
+          volumeMounts = stdMounts "scaler";
+        })
+      ];
     })
     (mkPdb scalerName)
 
     coordCm.object
-    (mkDep {
+    (dbDeployment {
       name = coordinatorName;
-      replicas = 2;
-      rolling = true;
-      pod = dbPod pgSecretControl {
-        spreadLabel = labels coordinatorName;
-        volumes = configVolumes coordCm;
-        containers = [
-          (coordRole "scheduler"
-            [ "/bin/hydra-scheduler-postgres" ]
-            [ "schedule-managed-warm-shared-group" "/run/hydra/config/shared-schedule.json" ]
-          )
-          (coordRole "observer"
-            [ "/bin/hydra-scheduler-postgres" ]
-            [ "advertise-managed-warm-group" "/run/hydra/config/lane-a-schedule.json" ]
-          )
-          (coordRole "reconciler-a"
-            [ "/bin/hydra-evaluation-reconciler-postgres" ]
-            [ "--poll-roster" "/run/hydra/config/reconcile-a.json" ]
-          )
-          (coordRole "reconciler-b"
-            [ "/bin/hydra-evaluation-reconciler-postgres" ]
-            [ "--poll-roster" "/run/hydra/config/reconcile-b.json" ]
-          )
-        ];
-      };
+      config = configVolume coordCm;
+      containers = [
+        (coordRole "scheduler"
+          [ "/bin/hydra-scheduler-postgres" ]
+          [ "schedule-managed-warm-shared-group" "/run/hydra/config/shared-schedule.json" ]
+        )
+        (coordRole "observer"
+          [ "/bin/hydra-scheduler-postgres" ]
+          [ "advertise-managed-warm-group" "/run/hydra/config/lane-a-schedule.json" ]
+        )
+        (coordRole "reconciler-a"
+          [ "/bin/hydra-evaluation-reconciler-postgres" ]
+          [ "--poll-roster" "/run/hydra/config/reconcile-a.json" ]
+        )
+        (coordRole "reconciler-b"
+          [ "/bin/hydra-evaluation-reconciler-postgres" ]
+          [ "--poll-roster" "/run/hydra/config/reconcile-b.json" ]
+        )
+      ];
     })
     (mkPdb coordinatorName)
 
     gwCm.object
-    (mkDep {
+    (dbDeployment {
       name = gatewayName;
+      config = configVolume gwCm;
       podAnnotations."hydra.io/registration" = "registration-v2";
-      replicas = 2;
-      rolling = true;
-      pod = dbPod pgSecretControl {
-        spreadLabel = labels gatewayName;
-        volumes = configVolumes gwCm;
-        containers = [
-          (mkContainer {
-            inherit image;
-            name = "gateway";
-            command = [ "/bin/hydra-web-gateway" ];
-            args = [
-              "/run/hydra/config/gateway.json"
-              "8089"
-            ];
-            volumeMounts = stdMounts "config";
-            cpu = "500m";
-            memory = "512Mi";
-            nonRoot = true;
-            extra = {
-              env = leanEnv;
-              readinessProbe = {
-                exec.command = [
-                  "/bin/curl"
-                  "--fail"
-                  "--silent"
-                  "--max-time"
-                  "4"
-                  "http://127.0.0.1:8089/api/v1/ready"
-                ];
-                periodSeconds = 3;
-                timeoutSeconds = 5;
-              };
-            };
-          })
-          (mkContainer {
-            inherit image;
-            name = "proxy";
-            command = [ "/bin/socat" ];
-            args = [
-              "TCP4-LISTEN:8080,bind=0.0.0.0,reuseaddr,fork"
-              "TCP4:127.0.0.1:8089"
-            ];
-            volumeMounts = [ tmpMount ];
-            cpu = "100m";
-            memory = "128Mi";
-            nonRoot = true;
-            extra = {
-              ports = [
-                {
-                  name = "http";
-                  containerPort = 8080;
-                }
+      containers = [
+        (mkContainer {
+          inherit image;
+          name = "gateway";
+          command = [ "/bin/hydra-web-gateway" ];
+          args = [
+            "/run/hydra/config/gateway.json"
+            "8089"
+          ];
+          volumeMounts = stdMounts "config";
+          cpu = "500m";
+          memory = "512Mi";
+          nonRoot = true;
+          extra = {
+            env = leanEnv;
+            readinessProbe = {
+              exec.command = [
+                "/bin/curl"
+                "--fail"
+                "--silent"
+                "--max-time"
+                "4"
+                "http://127.0.0.1:8089/api/v1/ready"
               ];
-              readinessProbe = {
-                httpGet = {
-                  path = "/api/v1/ready";
-                  port = 8080;
-                };
-                periodSeconds = 3;
-              };
+              periodSeconds = 3;
+              timeoutSeconds = 5;
             };
-          })
-        ];
-      };
+          };
+        })
+        (mkContainer {
+          inherit image;
+          name = "proxy";
+          command = [ "/bin/socat" ];
+          args = [
+            "TCP4-LISTEN:8080,bind=0.0.0.0,reuseaddr,fork"
+            "TCP4:127.0.0.1:8089"
+          ];
+          volumeMounts = [ tmp.mount ];
+          cpu = "100m";
+          memory = "128Mi";
+          nonRoot = true;
+          extra = {
+            ports = [
+              {
+                name = "http";
+                containerPort = 8080;
+              }
+            ];
+            readinessProbe = {
+              httpGet = {
+                path = "/api/v1/ready";
+                port = 8080;
+              };
+              periodSeconds = 3;
+            };
+          };
+        })
+      ];
     })
     (mkPdb gatewayName)
   ]

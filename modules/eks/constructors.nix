@@ -4,6 +4,18 @@ let
   shortHash = value: builtins.substring 0 10 (builtins.hashString "sha256" (builtins.toJSON value));
   labels = name: { "app.kubernetes.io/name" = name; };
 
+  # Keep sources paired with their mounts. Only scratch space is writable.
+  mount = name: mountPath: source: {
+    volume = {
+      inherit name;
+    }
+    // source;
+    mount = {
+      inherit name mountPath;
+    }
+    // lib.optionalAttrs (!(source ? emptyDir)) { readOnly = true; };
+  };
+
   res =
     {
       apiVersion ? "v1",
@@ -26,7 +38,12 @@ let
     // extra;
 in
 {
-  inherit labels res;
+  inherit labels res mount;
+  tmp = mount "tmp" "/tmp" { emptyDir = { }; };
+  privateSecret = secretName: {
+    inherit secretName;
+    defaultMode = 256;
+  };
 
   # Services, NetworkPolicies and Deployments must agree on the whole selector.
   workerSel = name: claimant: {

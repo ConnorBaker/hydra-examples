@@ -4,28 +4,15 @@ import json
 import re
 import secrets
 import sys
+from functools import partial
 from pathlib import Path
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import build_opener
 
-from runner import DemoRun, confirmed_recovery, gateway_status, require, unique_fields
-
-
-class RejectRedirects(HTTPRedirectHandler):
-    # A redirect can turn a lookup POST into an unrelated successful GET.
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+from runner import DemoRun, RejectRedirects, confirmed_recovery, http_request, require, unique_fields
 
 
 def gateway(base_url):
-    opener = build_opener(RejectRedirects())
-
-    def request(path, payload):
-        body = json.dumps(payload).encode() if payload is not None else None
-        req = Request(base_url + path, data=body, headers={"Content-Type": "application/json"})
-        with opener.open(req, timeout=15) as response:
-            require(response.status == gateway_status(path), f"unexpected status {response.status}")
-            return json.load(response, object_pairs_hook=unique_fields)
-    return request
+    return partial(http_request, build_opener(RejectRedirects()), base_url, timeout=15)
 
 
 def burst(request):

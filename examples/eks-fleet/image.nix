@@ -1,7 +1,6 @@
 {
   hydra,
   pkgs,
-  load ? false,
 }:
 let
   inherit (pkgs) lib;
@@ -44,8 +43,7 @@ let
   jobs = [
     "a"
     "b"
-  ]
-  ++ lib.optionals load (map (i: "load-${toString i}") (lib.range 0 10));
+  ];
   sources = pkgs.linkFarm "hydra-fleet-jobs" (
     builtins.listToAttrs (map (lane: lib.nameValuePair "${lane}.nix" (job lane)) jobs)
   );

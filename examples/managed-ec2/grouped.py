@@ -6,15 +6,10 @@ import re
 import urllib.request
 from http.client import HTTPException, HTTPResponse
 
-from runner import demo_run_id, receipt_handle, unique_fields
+from runner import RejectRedirects, demo_run_id, gateway_reply, receipt_handle, unique_fields
 
 LOGGER = logging.getLogger(__name__)
 MAX_RECEIPT_BYTES = 16384
-
-
-class RejectRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 class ReceiptResponse(HTTPResponse):
@@ -55,7 +50,7 @@ def decode(raw):
     try:
         return json.loads(raw, object_pairs_hook=unique_fields)
     except AssertionError as error:
-        raise ValueError("Duplicate field in trigger or receipt") from error
+        raise ValueError("Duplicate field in trigger") from error
 
 
 def submit(base, lane, message):
@@ -86,10 +81,8 @@ def submit(base, lane, message):
             or int(lengths[0]) != len(data)
         ):
             raise ValueError("Incomplete or ambiguous trigger receipt")
-        if response.status != 202:
-            raise ValueError("Unexpected trigger status")
-        receipt = decode(data)
         try:
+            receipt = gateway_reply(request.full_url, response.status, data)
             _, run_id = receipt_handle(receipt, replay=None)
         except AssertionError as error:
             raise ValueError("Expected a durable trigger receipt") from error

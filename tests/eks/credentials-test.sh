@@ -26,13 +26,6 @@ trap 'pg_ctl -w -m immediate stop' EXIT
 psql -X -h "$PWD" -U postgres -v ON_ERROR_STOP=1 -c "CREATE ROLE hydra_admin LOGIN CREATEDB CREATEROLE PASSWORD 'fixture'"
 printf '127.0.0.1:5432:*:hydra_admin:fixture\n' > pgpass
 
-# Feed the exact Secret bytes to the environment references in the real Pod spec.
-bootstrap() {
-  DB_MODE=$1
-  bootstrap_secret > secret.json
-  bootstrap_overrides "${BOOTSTRAP_LOGIN}" > pod.json
-  python3 -I "${CREDENTIAL_POD}" "$1" "${TEST_BOOTSTRAP_SQL}"
-}
 # The shared renderer enables server TCP probes only behind a local
 # Patroni proxy. Inspect the session, not a particular file spelling or
 # the server's own defaults. The second column counts client overrides.
@@ -45,7 +38,35 @@ session_settings() {
                     'tcp_keepalives_count', 'tcp_user_timeout')
     HAVING count(*) = 4"
 }
-check_access() {
+
+if prepare_db_passwords install; then exit 1; fi
+prepare_db_passwords bootstrap
+sha256sum db-password-* > expected
+# Refuse a partial set, a trailing newline or uppercase hex without writes.
+reject_passwords() {
+  local mode before
+  before=$(sha256sum db-password-*)
+  for mode in bootstrap install; do
+    if prepare_db_passwords "$mode"; then exit 1; fi
+    [[ $(sha256sum db-password-*) == "$before" ]]
+  done
+}
+mv db-password-worker original
+reject_passwords
+{ cat original; echo; } > db-password-worker
+reject_passwords
+printf '%063dA' 0 > db-password-worker
+reject_passwords
+mv original db-password-worker
+
+# Fresh setup and retry: feed the real Pod spec the exact Secret bytes.
+for _ in 1 2; do
+  prepare_db_passwords bootstrap
+  bootstrap_secret > secret.json
+  bootstrap_overrides "${BOOTSTRAP_LOGIN}" > pod.json
+  python3 -I "${CREDENTIAL_POD}" "${TEST_BOOTSTRAP_SQL}"
+  sha256sum -c expected
+  prepare_db_passwords install
   render_db_services
   for pair in control:source_a control:ledger_a control:source_b control:ledger_b control:managed worker:managed eval-a:journal_a eval-b:journal_b; do
     session_settings "${pair%:*}" "${pair#*:}" | grep -qxF 't|0'
@@ -56,21 +77,10 @@ check_access() {
     if PGSERVICEFILE="$PWD/pg-$role.conf" psql -Xqw "service=$service dbname=$denied" -c 'SELECT 1' 2>denial; then exit 1; fi
     grep -q 'permission denied for database' denial
   done
-}
+done
+if PGSERVICEFILE="$PWD/pg-control.conf" psql -Xqw 'service=managed password=wrong' -c 'SELECT 1' 2>denial; then exit 1; fi
+grep -q 'password authentication failed' denial
 
-if prepare_db_passwords install; then exit 1; fi
-prepare_db_passwords bootstrap
-sha256sum db-password-* > expected
-mv db-password-worker missing
-if prepare_db_passwords bootstrap; then exit 1; fi
-mv missing db-password-worker
-bootstrap bootstrap
-prepare_db_passwords install
-check_access
-prepare_db_passwords bootstrap
-bootstrap bootstrap
-sha256sum -c expected
-check_access
 # kubectl itself renders the Secret. Stub only the cluster lookup.
 get_or_render() {
   if [[ $1 == get ]]; then cat runtime.json; else kubectl "$@"; fi
@@ -82,31 +92,10 @@ stage_secret control --from-file=pg_service.conf=pg-control.conf --from-file=ca.
 cp "${pending_secrets[0]}" runtime.json
 stage_secret control --from-file=pg_service.conf=pg-control.conf --from-file=ca.pem
 [[ ${#pending_secrets[@]} == 1 ]]
-echo 'wrong' >> pg-control.conf
+echo >> pg-control.conf
 if stage_secret control --from-file=pg_service.conf=pg-control.conf --from-file=ca.pem; then exit 1; fi
-KCTL=(kubectl)
 render_db_services
 
-# Recreate the pre-fix role values with the original SQL, not by editing the catalog.
-pg_ctl -w -m fast stop
-mv "$PGDATA" initial
-initdb --no-locale --encoding=UTF8 --auth-local=trust --auth-host=scram-sha-256 --username=postgres
-cp initial/server.{crt,key} "$PGDATA/"
-pg_ctl -w -l "$PWD/postgres.log" -o "-h 127.0.0.1 -k $PWD -c ssl=on" start
-psql -X -h "$PWD" -U postgres -v ON_ERROR_STOP=1 -c "CREATE ROLE hydra_admin LOGIN CREATEDB CREATEROLE PASSWORD 'fixture'"
-for file in db-password-*; do printf '\n' >> "$file"; done
-if prepare_db_passwords bootstrap; then exit 1; fi
-if prepare_db_passwords install; then exit 1; fi
-bootstrap legacy
-if PGSERVICEFILE="$PWD/pg-control.conf" psql -Xqw 'service=managed' -c 'SELECT 1' 2>legacy; then exit 1; fi
-grep -q 'password authentication failed' legacy
-prepare_db_passwords repair
-bootstrap repair
-bootstrap repair  # retry after Pod exit but before operator files were committed
-finish_db_repair
-sha256sum -c expected
-prepare_db_passwords install
-check_access
 python3 -I "${CONTROL_TEST}" "${CONTROL_INSTALL}" "${CONTROL_CAPACITY}"
 # Supply the sourced helpers only, never the deployer under test.
 FLEET_OBJECT="$TEST_FLEET_OBJECT" PG_PRIVATE="$TEST_PG_PRIVATE" \

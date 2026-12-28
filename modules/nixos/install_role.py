@@ -57,6 +57,13 @@ def bundle(path, names):
     return data
 
 
+def text_bundle(names, values, convert=str.encode):
+    # Validate the same exact, nonempty file set as bundle() without staging stdin.
+    require(isinstance(values, dict) and set(values) == set(names) and
+            all(isinstance(v, str) and v for v in values.values()), 'wrong installation file set')
+    return {name: convert(values[name]) for name in names}
+
+
 def checkpoint(path, data):
     if path.exists():
         require(bundle(path, data) == data, f'{path.name}: incompatible reinstall; original checkpoint retained')
@@ -367,17 +374,12 @@ def check_inputs(spec, request):
     # create STATE or start a service, even on a completely blank machine.
     require(isinstance(request, dict) and set(request) == {'credentials', 'config'}, 'invalid input probe')
     shared = shared_evaluation(spec)
-    values = request['credentials']
-    require(isinstance(values, dict) and set(values) == set(spec['credentials']) and
-            all(isinstance(v, str) and v for v in values.values()), 'invalid credential set')
-    data = {name: value.encode() for name, value in values.items()}
+    data = text_bundle(spec['credentials'], request['credentials'])
     list(credentials(spec, data))
     identity = spec['identity'].encode()
     live = config = None
     if request['config'] is not None:
-        files = request['config']
-        require(isinstance(files, dict) and set(files) == set(spec['config']), 'invalid configuration set')
-        parsed = {name: decode(value) for name, value in files.items()}
+        parsed = text_bundle(spec['config'], request['config'], decode)
         live = parsed['live.json']
         require(isinstance(live, dict), 'expected a live observation')
         # A replacement may have no local provisioning checkpoints. Check
@@ -421,9 +423,7 @@ def main(spec, action='', *args):
         print('validated')
         return
     if action == 'match-credentials' and not args:
-        values = decode(sys.stdin.read())
-        require(set(values) == set(spec['credentials']), 'wrong credential set')
-        request = {name: value.encode() for name, value in values.items()}
+        request = text_bundle(spec['credentials'], decode(sys.stdin.read()))
         request['identity'] = spec['identity'].encode()
         require(bundle(STATE / 'credentials', request) == request, 'preparation credentials changed')
         return
@@ -437,24 +437,23 @@ def main(spec, action='', *args):
         require(data['identity'] == spec['identity'].encode(), 'foreign roster receipt')
         print(data['record.json'].decode())
         return
-    if action == 'receive' and len(args) == 1:
-        # Never put installation secrets in argv, logs or store inputs. Use
-        # the same private directory interface as the local host commands.
-        phase = args[0]
-        require(phase in ('config', 'credentials'), 'invalid transfer phase')
-        values = decode(sys.stdin.read())
-        require(set(values) == set(spec[phase]), 'wrong installation file set')
-        with tempfile.TemporaryDirectory(dir=RUN) as tmp:
-            for name in spec[phase]:
-                (Path(tmp) / name).write_text(values[name])
-            return main(spec, phase, tmp)
+    data = None
+    if action == 'receive':
+        require(len(args) == 1 and args[0] in ('config', 'credentials'), 'invalid transfer phase')
+        data = text_bundle(spec[args[0]], decode(sys.stdin.read()))
     STATE.mkdir(exist_ok=True)
     private(STATE, directory=True)
     # Serialize installers, not the restore jobs they start through systemd.
-    if action != 'restore':
-        check_lock(STATE / '.lock')
-        lock = os.fdopen(os.open(STATE / '.lock', os.O_APPEND | os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'a')
+    if action == 'restore':
+        return install_role(spec, action, args, data)
+    path = STATE / '.lock'
+    check_lock(path)
+    with os.fdopen(os.open(path, os.O_APPEND | os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        return install_role(spec, action, args, data)
+
+
+def install_role(spec, action, args, data):
     identity = spec['identity'].encode()
     if action == 'journal' and not args:
         return journal(spec)
@@ -474,21 +473,18 @@ def main(spec, action='', *args):
         if subprocess.run(['systemctl', 'is-active', '--quiet', 'hydra-fleet.target']).returncode:
             systemctl('start', 'hydra-fleet.target')
         return
-    if action == 'restore' and len(args) == 1:
-        phase = args[0]
-        src = STATE / phase
-    elif action in ('credentials', 'config') and len(args) == 1:
-        phase = action
-        src = Path(args[0])
-    else:
+    if len(args) != 1 or action not in ('credentials', 'config', 'receive', 'restore'):
         raise SystemExit('usage: hydra-fleet-install credentials DIR | journal[-receipt] | setup[-receipt] LANE | config DIR | roster | enable')
+    phase = args[0] if action in ('receive', 'restore') else action
     require(phase in ('credentials', 'config'), 'unknown installation phase')
     if phase == 'config':
         require((STATE / 'credentials').is_dir(), 'install credentials first')
     restoring = action == 'restore'
-    data = bundle(src, spec[phase] + (['identity'] if restoring else []))
     if restoring:
+        data = bundle(STATE / phase, [*spec[phase], 'identity'])
         require(data.pop('identity') == identity, 'checkpoint belongs to another host or role')
+    elif action != 'receive':
+        data = bundle(Path(args[0]), spec[phase])
     files = list((credentials if phase == 'credentials' else configuration)(spec, data))
     if restoring:
         for item in files:

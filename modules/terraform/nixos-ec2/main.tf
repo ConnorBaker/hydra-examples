@@ -69,16 +69,6 @@ data "aws_ami" "nixos" {
   }
 }
 
-data "aws_iam_policy_document" "ec2_assume" {
-  statement {
-    actions = ["sts:AssumeRole"]
-    principals {
-      type        = "Service"
-      identifiers = ["ec2.amazonaws.com"]
-    }
-  }
-}
-
 resource "aws_security_group" "role" {
   for_each    = local.groups
   name        = "${var.name}-${each.key}"
@@ -110,14 +100,22 @@ resource "aws_vpc_security_group_egress_rule" "alb" {
   to_port                      = local.traffic.alb_http.port
 }
 
+locals {
+  ec2_assume = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "ec2.amazonaws.com" } }]
+  })
+  ssm_policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
 resource "aws_iam_role" "nixos" {
   name               = "${var.name}-nixos"
-  assume_role_policy = data.aws_iam_policy_document.ec2_assume.json
+  assume_role_policy = local.ec2_assume
 }
 
 resource "aws_iam_role_policy_attachment" "ssm" {
   role       = aws_iam_role.nixos.name
-  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+  policy_arn = local.ssm_policy_arn
 }
 
 resource "aws_iam_instance_profile" "nixos" {
@@ -129,12 +127,12 @@ resource "aws_iam_instance_profile" "nixos" {
 # and the name bound by the cache writer policy and instance profile.
 resource "aws_iam_role" "execution" {
   name               = "${var.name}-execution"
-  assume_role_policy = data.aws_iam_policy_document.ec2_assume.json
+  assume_role_policy = local.ec2_assume
 }
 
 resource "aws_iam_role_policy_attachment" "execution_ssm" {
   role       = aws_iam_role.execution.name
-  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+  policy_arn = local.ssm_policy_arn
 }
 
 resource "aws_iam_role_policy" "cache_writer" {

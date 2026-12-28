@@ -1,6 +1,6 @@
-# Hydra deployment recipes for AWS
+# Hydra deployment recipes for AWS, Azure and Google Cloud
 
-To try Hydra without AWS, start with [Hydra’s local example](https://github.com/ConnorBaker/hydra/tree/ce70b077bea732e5d4a6668d5edbeb52f2855bae/examples/local). These three recipes target **fresh** AWS installations. Each runs two jobsets, `demo/a` and `demo/b`, on separate evaluator and builder machines and publishes signed outputs to private S3.
+To try Hydra without AWS, start with [Hydra’s local example](https://github.com/ConnorBaker/hydra/tree/ce70b077bea732e5d4a6668d5edbeb52f2855bae/examples/local). For a scheduled build across two private machines, use the portable recipes below. For grouped jobsets, independent evaluators, and signed output recovery, use an AWS recipe. Start from **fresh state** in either case.
 
 > **Development checkout — do not deploy.** The recipes use one [locked](flake.lock), unmodified public Hydra revision (`ce70b077b`). Local checks are not release approval. Start with [local testing](docs/testing.md#start-locally); for an existing installation, see [support and compatibility](docs/support.md#if-you-already-operate-a-fleet).
 
@@ -8,7 +8,18 @@ To try Hydra without AWS, start with [Hydra’s local example](https://github.co
 
 ## Choose a recipe
 
-Each recipe has an [OpenTofu JSON variable file](https://opentofu.org/docs/language/values/variables/#variable-definitions-tfvars-files) for a **new** fleet. Replace the placeholders in a private copy and keep the `.tfvars.json` suffix.
+### Scheduled greeting — Azure and Google Cloud
+
+| Provider | Virtual machines | Managed Kubernetes |
+| --- | --- | --- |
+| [Azure](examples/azure/README.md) | [Two private Ubuntu VMs](examples/azure/vm.tfvars.json) | [Two-node AKS](examples/azure/kubernetes.tfvars.json) |
+| [Google Cloud](examples/gcp/README.md) | [Two Compute Engine VMs](examples/gcp/vm.tfvars.json) | [Two-node GKE Standard](examples/gcp/kubernetes.tfvars.json) |
+
+Choose **one mode per state**. OpenTofu provides the machines or cluster; then follow [one shared Hydra procedure](docs/portable.md). The controller runs the UI, gateway, scheduler and launch authority. A second machine evaluates and builds `demo/hello` using its own Nix daemon. No provider-specific scheduler, database or cloud credentials in Hydra. These are trusted, single-use examples, **not** HA or durable caches. Do not use them for untrusted workloads.
+
+### Grouped fleets — AWS
+
+Each AWS recipe has an [OpenTofu JSON variable file](https://opentofu.org/docs/language/values/variables/#variable-definitions-tfvars-files) for a **new** fleet. Replace the placeholders in a private copy and keep the `.tfvars.json` suffix.
 
 | Example | Choose this when… | Always running | Build capacity |
 | --- | --- | --- | --- |
@@ -18,7 +29,7 @@ Each recipe has an [OpenTofu JSON variable file](https://opentofu.org/docs/langu
 
 Both EC2 examples use an internal HTTPS load balancer and the same [EC2 installation and recovery guide](docs/ec2.md). Managed EC2 also accepts history-qualified SQS messages via Lambda. EKS offers optional private HTTPS ingress. None of these routes should be exposed as an unauthenticated public service.
 
-## How a request runs
+## How a grouped request runs
 
 ```text
                      demo/a or demo/b
@@ -40,7 +51,7 @@ Both EC2 examples use an internal HTTPS load balancer and the same [EC2 installa
 
 Both jobsets can use the same evaluator machines. Each still has its own registration history and four evaluation units in the demo configuration. Sharing listeners does **not** let one jobset borrow the other's unused units. A peer can serve committed reports but cannot resume an arbitrary interrupted computation. See [architecture and failure behavior](docs/architecture.md).
 
-## From a plan to a verified installation
+## From an AWS plan to a verified installation
 
 For a compatible release, use the recipe guide above and its **fresh** `example.tfvars.json`. The defaults when variables are omitted need not match the example. Use a private backend, independent operator records, Nix with flakes and an x86_64 Linux builder for NixOS systems or EKS images. Review compute, database, storage, network and recovery costs before approving resources. Live provisioning and failure drills require separate authorization.
 
@@ -51,10 +62,8 @@ For a compatible release, use the recipe guide above and its **fresh** `example.
 
 ## Local checks
 
-From a clean checkout, run `python3 -B -m unittest discover -s tests/acceptance` for the synthetic runner tests. With flakes enabled, `nix develop` supplies the tools and `nix run .#test-terraform` checks mocked infrastructure plans. These checks do not deploy resources or run a Hydra workload.
-
-The only [flake packages](nix/packages.nix) are the EKS control and worker images. Use the [test runner](docs/testing.md#reproducible-acceptance) for offline inputs, integration scenarios and the larger Linux/KVM drills. Local results do not certify hosted behavior or recovery from arbitrary permanent loss.
+`nix develop` supplies the local tools. Run `nix run .#test-terraform` from a clean checkout for mocked infrastructure plans. See [testing](docs/testing.md) for offline package checks, the shared chart and resource requirements for opt-in guest builds. Local results do not certify hosted behavior.
 
 ## Where to make changes
 
-[Hydra](https://github.com/ConnorBaker/hydra/tree/ce70b077bea732e5d4a6668d5edbeb52f2855bae) supplies the services, including the HiGHS placement planner. This repository supplies the [demo inputs](modules/hydra/demo.nix), [grouped configuration and roster](modules/hydra/grouped/), [systemd roles](modules/nixos/fleet.nix), [EC2 operations](modules/ec2/), [EKS manifests](examples/eks-fleet/manifests.nix) and [OpenTofu modules](modules/terraform/). [Nix](nix/apps.nix) packages the [operator commands](scripts/). See the [fleet tests](tests/fleet/) for replay, release and artifact recovery, and [support](docs/support.md) for prior revisions and the historical execution ledger.
+[Hydra](https://github.com/ConnorBaker/hydra/tree/ce70b077bea732e5d4a6668d5edbeb52f2855bae) supplies the services, including the HiGHS placement planner. This repository supplies the [demo inputs](modules/hydra/demo.nix), [grouped configuration and roster](modules/hydra/grouped/), [systemd roles](modules/nixos/fleet.nix), [EC2 operations](modules/ec2/), [EKS manifests](examples/eks-fleet/manifests.nix) and [OpenTofu modules](modules/terraform/). [Nix](nix/apps.nix) packages the [operator commands](scripts/). See [deployment checks](docs/testing.md) and [support](docs/support.md) for prior revisions and the historical execution ledger.

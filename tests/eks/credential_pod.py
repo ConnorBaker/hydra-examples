@@ -13,9 +13,11 @@ def localize(text):
     return text.replace('/run/pg-secret/', 'mount/').replace('/tmp/', 'scratch/')
 
 
-def bootstrap(mode, sql_path, *, data, spec, environ):
+def bootstrap(sql_path):
+    data = json.loads(Path('secret.json').read_text())['data']
+    spec = json.loads(Path('pod.json').read_text())['spec']
     pod = spec['containers'][0]
-    env = dict(environ)
+    env = os.environ.copy()
     with tempfile.TemporaryDirectory(dir=os.getcwd()) as root:
         # Mount Pod volumes below the sandbox working directory. Execute the real
         # container command and feed SQL on stdin, as kubectl run -i does.
@@ -32,16 +34,9 @@ def bootstrap(mode, sql_path, *, data, spec, environ):
             else:
                 env[e['name']] = localize(e['value'])
         command = [localize(arg) for arg in pod['command']]
-        if mode == 'legacy':
-            env['PGPASSFILE'] = 'mount/pgpass'
-            command = ['psql', '-Xqw', '-v', 'ON_ERROR_STOP=1', '-U', 'hydra_admin', '-d', 'postgres']
         with open(sql_path) as sql:
             subprocess.run(command, env=env, cwd=root, stdin=sql, check=True)
 
 
 if __name__ == '__main__':
-    mode, sql_path = sys.argv[1:]
-    bootstrap(mode, sql_path,
-              data=json.loads(Path('secret.json').read_text())['data'],
-              spec=json.loads(Path('pod.json').read_text())['spec'],
-              environ=os.environ)
+    bootstrap(*sys.argv[1:])

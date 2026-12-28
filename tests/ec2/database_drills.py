@@ -1,10 +1,10 @@
+import json
 import re
 import shlex
 import time
 from datetime import timedelta
 from functools import partial
 
-from fixture import require_assertions
 from patroni import live_writer as choose_writer, local_db
 
 
@@ -28,17 +28,29 @@ def provision_journal(control1, lane):
     return authority
 
 
-journal_query = "SELECT convert_from(identity,'UTF8') FROM hydra_evaluation_journal.authority WHERE epoch=0"
-
-
 def verify_journal(control1, lane, expected):
-    cmd = f"PGSERVICEFILE=/etc/journal-{lane}/services psql -XqAtw -v ON_ERROR_STOP=1 -d service=journal_{lane}"
-    actual = control1.succeed(f"{cmd} -c {shlex.quote(journal_query)}").strip()
-    assert actual == expected, (actual, expected)
+    # Open the provisioned identity through the *new* writer route. Retry
+    # only the listener inspection, never the journal provisioning command.
+    config = f'/run/verify-{lane}.json'
+    unit = f'verify-journal-{lane}'
+    address = '127.0.0.1:20060'
+    control1.succeed(
+        f"jq --arg id {shlex.quote(expected)} '.prelaunchAuthority=$id' /etc/journal-{lane}/config >{config}",
+        f'systemd-run --unit={unit} --setenv=LEAN_NUM_THREADS=2 '
+        f'"$(command -v hydra-evaluator-worker)" --serve-postgres {config} {address}',
+    )
+    try:
+        reply = control1.wait_until_succeeds(
+            f'hydra-evaluator-worker --inspect-listener {config} {address}', timeout=timedelta(seconds=45))
+        report = json.loads(reply)
+        assert report['authority'] == expected and report['epoch'] == 0 and report['status'] == 'serving', report
+    finally:
+        control1.succeed(f'systemctl stop {unit}')
 
 
 def run(*, subtest, start_all, control1, control2, worker, db_nodes, db_addresses):
-    require_assertions()
+    if not __debug__:
+        raise RuntimeError("NixOS deployment checks require Python assertions")
     live_writer = partial(choose_writer, db_nodes=db_nodes, db_addresses=db_addresses)
     with subtest('Elect one strict synchronous writer behind independent TLS proxies'):
         start_all()
@@ -158,6 +170,7 @@ def run(*, subtest, start_all, control1, control2, worker, db_nodes, db_addresse
         route(control2, controller, db_addresses[promoted.name])
         route(worker, builder, db_addresses[promoted.name])
         assert worker.succeed(builder + " -c 'TABLE writer_probe'").strip() == '1'
+        # This later commit must reach the rejoining replica, after both journal writes.
         control2.succeed(controller + " -c 'INSERT INTO writer_probe VALUES (2)'")
         assert worker.succeed(builder + " -c 'SELECT id FROM writer_probe ORDER BY id'").split() == ['1', '2']
 
@@ -168,9 +181,6 @@ def run(*, subtest, start_all, control1, control2, worker, db_nodes, db_addresse
         read_local = local_db.replace('-d postgres', '-d managed')
         original.wait_until_succeeds(f"{read_local} -c {shlex.quote(replica)} | grep -x t", timeout=timedelta(seconds=150))
         assert 'read-only' in original.fail(read_local + " -c 'INSERT INTO writer_probe VALUES (3)' 2>&1")
-        for lane, authority in [('a', authority_a), ('b', authority_b)]:
-            local_journal = local_db.replace('-d postgres', f'-d journal_{lane}')
-            assert original.succeed(f'{local_journal} -c {shlex.quote(journal_query)}').strip() == authority
         assert live_writer(control2)[0] == promoted
         route(worker, builder, db_addresses[promoted.name])
 

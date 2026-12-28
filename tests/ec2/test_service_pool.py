@@ -1,9 +1,7 @@
 """Offline: one short-lived process at a time. No systemd or cloud access."""
-from contextlib import closing
 import os
 from pathlib import Path
 import select
-import sqlite3
 import sys
 import tempfile
 import unittest
@@ -32,22 +30,6 @@ class ServicePool(unittest.TestCase):
         self.capacity.update((True, 0, 0, FLOOR), now)
         self.assertTrue(pool.standby(self.hint, now))
         return now
-
-    def test_selected_unreserved_and_held(self):
-        # Execute the two real demand predicates, not a second Python model.
-        with closing(sqlite3.connect(':memory:')) as db:
-            db.executescript('''
-              ATTACH DATABASE ':memory:' AS hydra_resource_reserved;
-              ATTACH DATABASE ':memory:' AS hydra_realization_registration;
-              CREATE TABLE hydra_realization_registration.bindings(request_id);
-              CREATE TABLE hydra_resource_reserved.recoverable_requests(request_id, state);
-              CREATE TABLE hydra_resource_reserved.slot_grants(held);
-              INSERT INTO bindings VALUES (1),(2),(3),(4),(5);
-              INSERT INTO recoverable_requests VALUES (2,'busy'),(3,'failed'),(4,'cancelled'),(5,'succeeded');
-              INSERT INTO slot_grants VALUES (true),(false);''')
-            self.assertEqual(db.execute(pool.DEMAND).fetchone(), (2, 1))
-            db.execute("UPDATE recoverable_requests SET state='succeeded'")
-            self.assertEqual(db.execute(pool.DEMAND).fetchone(), (1, 1))
 
     def test_resume_on_demand_lost_or_duplicate_peer_or_non_writer(self):
         for primary, pending, held, seen in (

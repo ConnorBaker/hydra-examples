@@ -76,7 +76,7 @@ fi
 source "$1"
 STATE_DIR=$2 scenario=$3
 cd "$STATE_DIR"
-export IMAGE=pinned ADOPT_LEGACY=false tmp=$PWD SOURCES='{}' BINDINGS='{}'
+export IMAGE=pinned tmp=$PWD SOURCES='{}' BINDINGS='{}'
 # shellcheck disable=SC2034  # consumed by the sourced installer
 KCTL=(api)
 case $scenario in

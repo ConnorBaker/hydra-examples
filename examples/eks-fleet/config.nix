@@ -3,12 +3,6 @@
   builderPools ? null,
   sharedEvaluation ? false,
   installer ? false,
-  # The disposable PostgreSQL fixture binds its own services and routes.
-  # manifests.nix always uses the cluster defaults.
-  serviceFile ? null,
-  deploymentSpec ? import ../../modules/hydra/demo.nix,
-  electedHosts ? false,
-  routes ? { },
 }:
 let
   model = import ../../modules/hydra/grouped;
@@ -30,7 +24,7 @@ let
   pgSecretEvalB = "hydra-postgres-eval-b";
   pgSecretBootstrap = "hydra-postgres-bootstrap";
   pgDir = "/run/hydra/postgres";
-  pgServiceFile = if serviceFile == null then "${pgDir}/pg_service.conf" else serviceFile;
+  pgServiceFile = "${pgDir}/pg_service.conf";
   pgCaPath = "${pgDir}/ca.pem";
   cacheKeySecret = "hydra-cache-key";
   cacheKeyPath = "/run/hydra-cache/signing-key";
@@ -40,7 +34,7 @@ let
   plannerHost = dnsHost plannerName;
   stagingUrl = "http://${dnsHost stagingName}:${toString stagingPort}";
 
-  demo = deploymentSpec;
+  demo = import ../../modules/hydra/demo.nix;
   inventory =
     if builderPools == null then
       {
@@ -73,9 +67,9 @@ let
   };
   fleet = model.mkFleet {
     inherit lib spec sharedEvaluation;
-    endpoints = defaultEndpoints // routes;
+    endpoints = defaultEndpoints;
     serviceFile = pgServiceFile;
-    elastic = !electedHosts;
+    elastic = true;
     scalerElection = true;
   };
   inherit (fleet)

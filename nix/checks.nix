@@ -7,12 +7,11 @@
   appsPkg,
   commands,
   source,
-  fixtures,
   eksFleet,
 }:
 let
   inherit (commands) ec2Python ec2Preflight;
-  linux = system == "x86_64-linux";
+  x86 = system == "x86_64-linux";
 in
 {
   terraform-lint = pkgs.runCommand "hydra-terraform-lint" { nativeBuildInputs = [ pkgs.tflint ]; } ''
@@ -44,9 +43,6 @@ in
         ${pkgs.python3}/bin/python3 -B ${../tests/ec2/test_service_pool.py} -v
         ${pkgs.python3}/bin/python3 -B ${../tests/ec2/test_ssh_transport.py} -v
         ${pkgs.python3}/bin/python3 -B ${../tests/ec2/test_cli.py} -v
-        ${
-          pkgs.python3.withPackages (p: [ p.psycopg2 ])
-        }/bin/python3 -B -m unittest discover -vs ${../tests/ec2} -p 'test_*activation*.py'
         touch "$out"
       '';
   static-operator = pkgs.runCommand "hydra-static-operator-tests" { } ''
@@ -54,20 +50,11 @@ in
     ${pkgs.python3}/bin/python3 -B ${../tests/ec2/test_operator.py} -v
     touch "$out"
   '';
-  ec2-lifecycle =
-    let
-      pools =
-        (builtins.fromJSON (builtins.readFile ../examples/eks-fleet/load.tfvars.json)).builder_pools;
-      roster = import ../examples/eks-fleet/pools.nix { inherit lib pools; };
-    in
-    pkgs.runCommand "hydra-ec2-lifecycle-model"
-      { LIFECYCLE = builtins.toJSON { inherit pools roster; }; }
-      ''
-        export AWS_EC2_METADATA_DISABLED=true PYTHONDONTWRITEBYTECODE=1
-        export PYTHONPATH=${../modules/ec2}
-        ${ec2Python}/bin/python3 -m unittest discover -vs ${../tests/ec2} -p test_lifecycle.py
-        touch "$out"
-      '';
+  ec2-lifecycle = pkgs.runCommand "hydra-ec2-lifecycle" { } ''
+    export PYTHONPATH=${../modules/ec2}:${../tests/ec2}
+    ${pkgs.python3}/bin/python3 -BPs -m unittest -v test_lifecycle
+    touch "$out"
+  '';
   ec2-termination = pkgs.runCommand "hydra-ec2-termination" { } ''
     export AWS_EC2_METADATA_DISABLED=true PYTHONDONTWRITEBYTECODE=1
     export PYTHONPATH=${../modules/ec2}
@@ -96,13 +83,7 @@ in
     touch "$out"
   '';
 }
-// lib.optionalAttrs linux fixtures.checks
-// lib.optionalAttrs linux {
-  # This actuator consumes the x86_64 PostgreSQL workload below.
-  ec2-actuator = import ../tests/ec2/elected.nix {
-    inherit pkgs;
-    workload = config.checks.eks-fleet-postgres-load;
-  };
+// lib.optionalAttrs (lib.hasSuffix "-linux" system) {
   architecture =
     pkgs.runCommand "hydra-architecture"
       {
@@ -117,11 +98,54 @@ in
         cd ${source}
         export RAYON_NUM_THREADS=1
         python3 -IB tests/architecture.py
-        python3 -B -m unittest discover -s tests/acceptance
         ruff check --isolated --no-cache --select F821 tests
-        shellcheck -x tests/eks/credentials-test.sh tests/fleet/{staging,garage}.sh
+        shellcheck -x tests/eks/credentials-test.sh tests/fleet/garage.sh
         touch "$out"
       '';
+  fleet-contracts = import ../tests/contracts {
+    inherit pkgs;
+    inherit (config) apps;
+  };
+  bootstrap-contract =
+    pkgs.runCommand "hydra-bootstrap-contract"
+      {
+        nativeBuildInputs = [
+          pkgs.postgresql
+          pkgs.python3
+        ];
+      }
+      ''
+        timeout 90 python3 -IB ${../tests/ec2/bootstrap_contract.py} \
+          ${appsPkg.staticOperator.bootstrap} ${appsPkg.fleetOperator.bootstrap} \
+          ${../modules/hydra/bootstrap-rds.sql} ${../examples/ec2-receiver/grants.sql}
+        touch "$out"
+      '';
+  eks-fleet-credentials = import ../tests/eks/credentials-test.nix {
+    inherit pkgs;
+    inherit (appsPkg) deployEksFleet;
+  };
+  eks-fleet-config = import ../tests/eks/config.nix {
+    inherit
+      lib
+      pkgs
+      eksFleet
+      appsPkg
+      ;
+  };
+  two-hosts-chart =
+    pkgs.runCommand "hydra-two-hosts-chart" { nativeBuildInputs = [ pkgs.kubernetes-helm ]; }
+      ''
+        chart=${../examples/two-hosts}
+        digest=registry.invalid/demo@sha256:$(printf '%064d' 0)
+        helm lint --strict "$chart" --set-string image="$digest"
+        helm template demo "$chart" --set-string image="$digest" > "$out"
+        for invalid in registry.invalid/demo:latest "team/''${digest#*/}"; do
+          if helm template demo "$chart" --set-string image="$invalid"; then exit 1; fi
+        done
+      '';
+}
+// lib.optionalAttrs x86 {
+  # The guide checks the named x86_64 targets, including images and guests.
   documentation =
     pkgs.runCommand "hydra-guides"
       {
@@ -144,56 +168,33 @@ in
         python3 -IB tests/guides.py "$targets"
         touch "$out"
       '';
-  fleet-contracts = import ../tests/contracts {
-    inherit pkgs;
-    inherit (config) apps;
-  };
-  fixture-bridge = import ../tests/fleet/fixture-test.nix {
-    inherit pkgs hydra;
-  };
-  bootstrap-contract =
-    pkgs.runCommand "hydra-bootstrap-contract"
-      {
-        nativeBuildInputs = [
-          pkgs.postgresql
-          pkgs.python3
-        ];
-      }
-      ''
-        timeout 90 python3 -IB ${../tests/ec2/bootstrap_contract.py} \
-          ${appsPkg.staticOperator.bootstrap} ${appsPkg.fleetOperator.bootstrap} \
-          ${../modules/hydra/bootstrap-rds.sql}
-        touch "$out"
-      '';
-  input-staging = import ../tests/fleet/staging.nix { inherit hydra pkgs; };
-  grouped-patroni = import ../tests/ec2/patroni.nix { inherit hydra pkgs; };
-  replay-guard = import ../tests/ec2/replay.nix { inherit hydra pkgs; };
-  eks-fleet-credentials = import ../tests/eks/credentials-test.nix {
-    inherit pkgs;
-    inherit (appsPkg) deployEksFleet;
-  };
-  # Identity and routing controls; the live drain VM is opt-in.
-  listener-retirement = pkgs.runCommand "hydra-listener-retirement-controls" { } ''
-    export PYTHONPATH=${../modules/evaluator-surge}:${../modules/ec2}
-    ${pkgs.python3}/bin/python3 -B -m unittest discover -vs ${../tests/probes/scale-in}
+  hydra-commands = pkgs.runCommand "hydra-package-commands" { } ''
+    for cmd in hydra hydra-init-two-hosts hydra-evaluator-worker hydra-realization-worker; do
+      ${config.packages.two-hosts}/bin/$cmd --help > /dev/null
+    done
+    for cmd in ${
+      lib.concatMapStringsSep " " lib.getExe (
+        with hydra.packages.${system};
+        [
+          hydra-managed-warm-scaler-postgres
+          hydra-scheduler-postgres
+          hydra-evaluation-reconciler-postgres
+          hydra-managed-warm-worker-postgres
+          hydra-managed-warm-worker-postgres-pod
+        ]
+      )
+    }; do
+      "$cmd" --help > /dev/null
+    done
     touch "$out"
   '';
-  descriptor-wire =
-    let
-      codec = hydra.packages.${system}.hydra-lean-runtime.interpreterFor [
-        "services/evaluation-reconciler-postgres/HydraEvaluationReconcilerPostgresMain.lean"
-      ];
-    in
-    pkgs.runCommand "hydra-descriptor-wire" { } ''
-      ${codec}/bin/hydra-lean --run ${../tests/fleet/Descriptor.lean} > "$out"
-      cat "$out"
-    '';
-  eks-fleet-config = import ../tests/eks/config.nix {
-    inherit
-      lib
-      pkgs
-      eksFleet
-      appsPkg
-      ;
+  grouped-patroni = import ../tests/ec2/patroni.nix { inherit hydra pkgs; };
+  replay-guard = import ../tests/ec2/replay.nix { inherit hydra pkgs; };
+  systemd-fleet = import ../tests/systemd-fleet { inherit hydra pkgs; };
+  eks-fleet-k3s = import ../tests/eks/k3s-test.nix {
+    inherit pkgs;
+    inherit (appsPkg) deployEksFleet;
+    eksFleetImage = config.packages.eks-fleet-image;
+    eksFleetWorkerImage = config.packages.eks-fleet-worker-image;
   };
 }

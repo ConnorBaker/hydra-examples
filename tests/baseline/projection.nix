@@ -3,64 +3,12 @@ f:
 let
   inherit (f.inputs.nixpkgs) lib;
   eksFleet = f.lib.eksFleet;
-  img = "example.invalid/hydra@sha256:${lib.concatStrings (lib.replicate 64 "0")}";
-  wImg = "example.invalid/hydra@sha256:${lib.concatStrings (lib.replicate 64 "1")}";
-  authA = "hydra-journal-v1:${lib.concatStrings (lib.replicate 64 "a")}";
-  authB = "hydra-journal-v1:${lib.concatStrings (lib.replicate 64 "b")}";
-  sources = {
-    a = {
-      source = "/nix/store/source/a.nix";
-      evaluationArgs = [
-        "--impure"
-        "--eval-store"
-        "daemon"
-      ];
-    };
-    b = {
-      source = "/nix/store/source/b.nix";
-      evaluationArgs = [
-        "--impure"
-        "--eval-store"
-        "daemon"
-      ];
-    };
-  };
-  inherit (builtins.fromJSON (builtins.readFile ./receipts.json)) receiptA receiptB;
-  found = eksFleet.mkFoundation {
-    image = img;
-    albVpcCidr = "10.42.0.0/16";
-  };
-  evals = eksFleet.mkEvaluators {
-    image = img;
-    authorities = [
-      authA
-      authB
-    ];
-    inherit sources;
-    zones = [
-      "us-east-2a"
-      "us-east-2b"
-    ];
-  };
-  blds = eksFleet.mkBuilders {
-    workerImage = wImg;
-    inherit receiptA;
-    cacheBucket = "hydra-bucket";
-    region = "us-east-2";
-    advertisedDerivationCaches.builder = eksFleet.stagingUrl;
-    trustedPublicKeys = [ "staging-1:AAAA" ];
-  };
-  cp = eksFleet.mkControlPlane {
-    image = img;
-    inherit receiptA receiptB sources;
-    deploymentUids = {
-      worker-a = "uid-a";
-      worker-b = "uid-b";
-    };
-    hostname = "hydra.example.internal";
-    certificateArn = "arn:aws:acm:us-east-2:123456789012:certificate/abc";
-    albVpcCidr = "10.42.0.0/16";
-  };
+  inherit (import ./paired.nix { inherit lib eksFleet; })
+    sources
+    receiptA
+    receiptB
+    resources
+    ;
   renderer =
     sharedEvaluation:
     import (f.outPath + "/examples/eks-fleet/manifests.nix") {
@@ -155,13 +103,6 @@ in
     (rejected (shared.installationFingerprint (removeAttrs inputs [ "authorities" ])))
     (rejected (paired.fleetConfigs args))
   ];
-  resources = {
-    inherit
-      found
-      evals
-      blds
-      cp
-      ;
-  };
+  inherit resources;
   renderer = rendererPath;
 }

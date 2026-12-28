@@ -21,30 +21,35 @@ prepare_store() {
 
 # Verify the bytes actually received (including the final newline) before
 # opening either journal or invoking setup. Do not re-render B in the image.
-staged_request() {
-  local digest
+writer_request() {
+  work=$1; shift
   [[ $# == 2 && $2 =~ ^[0-9a-f]{64}$ ]] || return 1
-  digest=$(sha256sum < "$work/input.json" | cut -d ' ' -f1) || return 1
-  [[ $digest == "$2" ]] || { echo 'Incomplete bootstrap request.' >&2; return 1; }
-  jq --stream -cse -f "$FLEET_OBJECT" "$work/input.json" >/dev/null || return 1
-  jq -es --arg command "$1" '
+  mkdir -p "$work" || return 1
+  cat > "$work/input.json" || return 1
+  input=$(sha256sum < "$work/input.json" | cut -d ' ' -f1) || return 1
+  [[ $input == "$2" ]] || { echo "Incomplete $1 request." >&2; return 1; }
+  jq --stream -cse -f "$FLEET_OBJECT" "$work/input.json" >/dev/null
+}
+
+staged_request() {
+  writer_request /tmp/bootstrap "$@" || return 1
+  jq -e --arg command "$1" '
     def setup($lane):
       .jobset == $lane and .rule.profile == ("lane-" + $lane) and
       .source.service == ("source_" + $lane) and .ledger.service == ("ledger_" + $lane) and
       .managed.service == "managed" and (.host | type == "string" and length > 0) and
       (.port | type == "number" and . > 0 and . <= 65535 and . == floor);
-    length == 1 and (.[0] | type == "object" and
-      if $command == "bootstrap-fleet-a-v1" then
-        .eval_a.postgresJournal.service == "journal_a" and .eval_b.postgresJournal.service == "journal_b" and
-        (.setup_a | setup("a") and (.rule | has("authority") and .authority == null)) and
-        (.setup_b | setup("b") and (.rule | has("authority") and .authority == null))
-      else
-        setup("b") and (.rule.authority | test("^hydra-journal-v1:[0-9a-f]{64}\\z")) and
-        (.existingManaged | keys == ["evaluationOrigin","ledgerHistory","pool","realizationOrigin",
-          "resourceLimits","scope","wireHistory"] and
-          (.resourceLimits | type == "array" and length > 0 and all(.[]; type == "object")) and
-          (del(.resourceLimits) | all(.[]; type == "string" and length > 0)))
-      end)' "$work/input.json" >/dev/null
+    if $command == "bootstrap-fleet-a-v1" then
+      .eval_a.postgresJournal.service == "journal_a" and .eval_b.postgresJournal.service == "journal_b" and
+      (.setup_a | setup("a") and (.rule | has("authority") and .authority == null)) and
+      (.setup_b | setup("b") and (.rule | has("authority") and .authority == null))
+    else
+      setup("b") and (.rule.authority | test("^hydra-journal-v1:[0-9a-f]{64}\\z")) and
+      (.existingManaged | keys == ["evaluationOrigin","ledgerHistory","pool","realizationOrigin",
+        "resourceLimits","scope","wireHistory"] and
+        (.resourceLimits | type == "array" and length > 0 and all(.[]; type == "object")) and
+        (del(.resourceLimits) | all(.[]; type == "string" and length > 0)))
+    end' "$work/input.json" >/dev/null
 }
 
 # Validate the raw journal reply before Bash could strip NULs or newlines.
@@ -58,11 +63,10 @@ bootstrap_journal() {
 # checks these receipts against independent read-only database observations.
 staged_receipt() {
   jq --stream -cse -f "$FLEET_OBJECT" "$2" >/dev/null || return 1
-  jq -ces --slurpfile setup "$1" '
+  jq -ce --slurpfile setup "$1" '
     $setup[0] as $s |
-    if length == 1 and (.[0] | type == "object" and .jobset == $s.jobset and
-      .host == $s.host and .port == $s.port and .managedWarmQueue.rule == $s.rule)
-    then .[0] else error("Missing or conflicting setup receipt") end' "$2"
+    if .jobset == $s.jobset and .host == $s.host and .port == $s.port and .managedWarmQueue.rule == $s.rule
+    then . else error("Missing or conflicting setup receipt") end' "$2"
 }
 
 case "${1:-}" in
@@ -101,9 +105,6 @@ case "${1:-}" in
     exec /bin/bash "$OBSERVE" "$@"
     ;;
   bootstrap-fleet-a-v1)
-    work=/tmp/bootstrap
-    mkdir -p "$work"
-    cat > "$work/input.json"
     staged_request "$@" || exit 1
     # Only omission denotes paired mode. Check before opening either journal.
     jq -e '
@@ -122,25 +123,17 @@ case "${1:-}" in
       jq --arg a "$auth_a" --arg b "$auth_b" '{authorities: [$a,$b], receipt_a: .}' || exit 1
     ;;
   bootstrap-fleet-b-v1)
-    work=/tmp/bootstrap
-    mkdir -p "$work"
-    cat > "$work/input.json"
     staged_request "$@" || exit 1
     hydra-managed-warm-setup-postgres --attach-group "$work/input.json" > "$work/receipt-b.json" || exit
     staged_receipt "$work/input.json" "$work/receipt-b.json"
     ;;
   install-rosters)
-    work=/tmp/roster
-    mkdir -p "$work"
-    cat > "$work/input.json"
-    # An interrupted stdin attachment must not issue partial DDL. Refuse
-    # a read-only termination log *before* invoking any reconciler.
-    input=$(sha256sum < "$work/input.json" | cut -d ' ' -f1)
-    [[ $input == "$2" && -w /dev/termination-log ]]
+    writer_request /tmp/roster "$@" || exit 1
+    # Refuse a read-only termination log before invoking any reconciler.
+    [[ -w /dev/termination-log ]]
     # Check the lane inputs and jq's exit status before issuing any DDL.
     # Only plan metadata goes through Bash; leave the reconciler's stdin at EOF.
-    rows=$(jq -ers --argjson plan "$ROSTER_PLAN" '
-      if length != 1 or (.[0] | type) != "object" then error("Expected one roster request") else .[0] end |
+    rows=$(jq -er --argjson plan "$ROSTER_PLAN" '
       if ($plan.lanes | type) != "array" or ($plan.steps | type) != "array"
       then error("Invalid roster plan") else . end |
       $plan.lanes[] as $lane |

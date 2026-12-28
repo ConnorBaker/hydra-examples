@@ -5,19 +5,20 @@
 
 # kubectl normally combines pages. Reject a partial list, even when the
 # returned page is empty and the command reports success.
-deployment_list() {
-  "${KCTL[@]}" get deployments -o json | jq -ces '
+fleet_list() {
+  local kind=deployment
+  if [[ $1 == pods ]]; then kind=Pod; fi
+  "${KCTL[@]}" get "$@" -o json | jq -ces --arg kind "$kind" '
     if length == 1 and (.[0].items | type) == "array" and (.[0].metadata.continue // "") == ""
-    then .[0] else error("Incomplete deployment listing") end'
+    then .[0] else error("Incomplete \($kind) listing") end'
 }
 
 # A pause for independent history verification, never a way to quiesce
 # an existing installation. The operator must keep other writers fenced.
 require_unstarted_fleet() {
   local pin=$STATE_DIR/worker-deployments.json
-  if [[ -e $pin || -L $pin ]] || ! deployment_list |
-    jq -es 'length == 1 and .[0].items == []' >/dev/null; then
-    echo 'Roster-only staging requires an empty deployment namespace and no worker checkpoint.' >&2; return 1
+  if [[ -e $pin || -L $pin ]] || ! fleet_list deployments | jq -e '.items == []' >/dev/null; then
+    echo "${1:-Roster-only staging requires an empty deployment namespace and no worker checkpoint.}" >&2; return 1
   fi
 }
 
@@ -35,13 +36,11 @@ confirm_staged_fleet() {
 check_worker_set() {
   local deployments workers cm pin=$STATE_DIR/worker-deployments.json
   EXPECTED_UIDS='{}'
-  deployments=$(deployment_list) || return 1
   if [[ ! -e $RECEIPTS ]]; then
-    if [[ -e $pin || -L $pin ]] || ! jq -e '.items == []' <<< "$deployments" >/dev/null; then
-      echo 'Deployment state exists; restore the original installation record.' >&2; return 1
-    fi
+    require_unstarted_fleet 'Deployment state exists; restore the original installation record.'
     return
   fi
+  deployments=$(fleet_list deployments) || return 1
   workers=$(jq -ce --slurpfile record "$RECEIPTS" '
     $record[0].receipt_a.managedWarmQueue as $q |
     ($q.rule.placements | map({key:.id,value:.claimant}) | from_entries) as $slots |
@@ -87,10 +86,8 @@ check_worker_set() {
 # be mistaken for "not found". Never clean up a bootstrap writer, not even
 # a failed one. A leftover --rm writer from an old installer is ambiguous.
 bootstrap_writers() {
-  "${KCTL[@]}" get pods -o json | jq -ces --arg mode "$1" '
-    if length != 1 or (.[0].items | type) != "array" or (.[0].metadata.continue // "") != ""
-    then error("Incomplete Pod listing") else .[0].items end |
-    reduce .[] as $pod ({};
+  fleet_list pods | jq -ce --arg mode "$1" '
+    reduce .items[] as $pod ({};
       $pod.metadata.name as $name |
       if ($name | type) != "string" or $name == "" then error("Invalid Pod identity")
       elif $name == "hydra-fleet-bootstrap"
@@ -173,7 +170,7 @@ bootstrap_preflight() {
   if [[ $staged == true || $pods != '{}' ]]; then
     # Completed Pods may eventually be garbage-collected. Any still present
     # must be the original successful UIDs and commands, not replacements.
-    if [[ $mode != saved || $ADOPT_LEGACY != false ]] ||
+    if [[ $mode != saved ]] ||
         ! writers=$(jq -ces --argjson pods "$pods" '
           if length == 1 and (.[0].writers | keys == ["a","b"] and . + $pods == .)
           then .[0].writers else error("Conflicting bootstrap Pods") end' "$done") ||
@@ -184,7 +181,6 @@ bootstrap_preflight() {
     fi
   fi
   [[ $mode == fresh ]] || return 0
-  [[ $ADOPT_LEGACY == false ]] || { echo 'No legacy record to adopt.' >&2; return 1; }
   for path in "$STATE_DIR"/{fleet-receipts.legacy.json,fleet-roster.started,fleet-roster.complete,worker-deployments.json,.fleet-record.*,.roster.*,.worker-deployments.*}; do
     if [[ -e $path || -L $path ]]; then
       echo 'Operator state exists without an installation record; reconcile before proceeding.' >&2; return 1
@@ -192,10 +188,9 @@ bootstrap_preflight() {
   done
   # Old registration-v2 images silently ignore the extra argument. A zero
   # exit or the normal source manifest does NOT authorize a fresh install.
-  # Require one leaf and its object terminator; ordinary jq parsing would
-  # silently overwrite a conflicting duplicate "bootstrap" field.
+  # fleet_object rejects repeated fields before comparing the whole object.
   run_helper hydra-fleet-capability "$IMAGE" '' nonroot nostdin '' sources-v2 bootstrap-staged-v1 | fleet_object |
-    jq --stream -es '. == [[["bootstrap"],"staged-v1"],[["bootstrap"]]]' >/dev/null || {
+    jq -e '. == {bootstrap:"staged-v1"}' >/dev/null || {
       echo 'Fresh installation requires a staged-v1 control image.' >&2; return 1; }
   BOOTSTRAP_READY=$IMAGE
 }
@@ -290,7 +285,7 @@ prepare_fleet() {
   ROSTER_START=$STATE_DIR/fleet-roster.started
   ROSTER_DONE=$STATE_DIR/fleet-roster.complete
   if [[ -e $ROSTER_START || -e $ROSTER_DONE ]]; then
-    [[ -e $ROSTER_START && ( -e $RECEIPTS || -e $PENDING ) && $ADOPT_LEGACY == false ]] || {
+    [[ -e $ROSTER_START && ( -e $RECEIPTS || -e $PENDING ) ]] || {
       echo 'Restore the original roster and installation records together.' >&2; return 1; }
   fi
   check_worker_set || return 1
@@ -300,7 +295,6 @@ prepare_fleet() {
   elif [[ -e $PENDING ]]; then
     mode=saved; input=$PENDING
   else
-    [[ $ADOPT_LEGACY == false ]] || { echo 'No legacy record to adopt.' >&2; return 1; }
     bootstrap_fresh || return
     mode=boot; input=$tmp/boot.json
   fi
@@ -311,7 +305,7 @@ prepare_fleet() {
   # receipt, sources and bindings are otherwise identical to v1.
   next=$(mktemp "$STATE_DIR/.fleet-record.XXXXXXXX") || return 1
   HYDRA_LIVE="$live" HYDRA_MODE="$mode" HYDRA_INPUT="$input" HYDRA_BINDINGS="$BINDINGS" \
-    HYDRA_SOURCES="$SOURCES" HYDRA_ADOPT="$ADOPT_LEGACY" nix_eval '
+    HYDRA_SOURCES="$SOURCES" nix_eval '
     let json = name: builtins.fromJSON (builtins.getEnv name);
         input = builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_INPUT"));
         fresh = builtins.getEnv "HYDRA_MODE" == "boot";
@@ -322,7 +316,6 @@ prepare_fleet() {
           sources = json "HYDRA_SOURCES";
           bindings = json "HYDRA_BINDINGS";
           live = json "HYDRA_LIVE";
-          adoptLegacy = json "HYDRA_ADOPT";
         };
     in if fresh || witnessed then record // { version = 2; } else record' > "$next" || { rm -f "$next"; return 1; }
   jq -es 'length == 1 and (.[0] | type == "object")' "$next" >/dev/null || { rm -f "$next"; return 1; }
@@ -337,10 +330,6 @@ prepare_fleet() {
     # of Pods is *not* permission to resume or to send either writer again.
     roster_publish "$STATE_DIR/fleet-bootstrap.complete" "$witness" || return 1
     publish_record "$next" "$PENDING" || return 1
-  elif [[ $ADOPT_LEGACY == true ]]; then
-    # Explicit, one-way conversion. Never overwrite the unversioned backup.
-    ln "$RECEIPTS" "$STATE_DIR/fleet-receipts.legacy.json" || return 1
-    mv "$next" "$RECEIPTS" || return 1
   else
     rm "$next" || return 1
   fi
@@ -506,7 +495,7 @@ apply_builders() {
           "Worker template changed at " + ($path | map(tostring) | join("."))' <<< "$preview" >&2
         if ! jq -e '.spec.replicas == 0 and .status.observedGeneration == .metadata.generation and
             (.status.replicas // 0) == 0' <<< "$live" >/dev/null ||
-           ! "${KCTL[@]}" get pods -l "hydra.io/worker=$name" -o json | jq -e '.items == []' >/dev/null; then
+           ! fleet_list pods -l "hydra.io/worker=$name" | jq -e '.items == []' >/dev/null; then
           echo "Drain $name before changing its template." >&2; return 1
         fi
         if [[ $phase == apply ]]; then
@@ -516,7 +505,7 @@ apply_builders() {
     fi
   done <<< "$items"
   [[ $phase == apply ]] || return 0
-  DEPLOYMENT_UIDS=$("${KCTL[@]}" get deployments -o json | jq -ce --argjson accepted "$accepted" '
+  DEPLOYMENT_UIDS=$(fleet_list deployments | jq -ce --argjson accepted "$accepted" '
     [.items[].metadata | select(.labels["hydra.io/autoscale"] == "true") | {key:.name,value:.uid}] |
     from_entries | if . == $accepted then . else error("Worker identity changed during installation") end')
   # Write once, before creating the scaler. An interrupted control-plane
@@ -524,7 +513,6 @@ apply_builders() {
   if [[ ! -e $pin ]]; then
     next=$(mktemp "$STATE_DIR/.worker-deployments.XXXXXXXX")
     printf '%s\n' "$DEPLOYMENT_UIDS" > "$next"
-    ln "$next" "$pin"
-    rm "$next"
+    publish_record "$next" "$pin"
   fi
 }

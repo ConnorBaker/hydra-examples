@@ -2,7 +2,7 @@
 db_roles=(control worker eval-a eval-b)
 
 prepare_db_passwords() {
-  local mode=$1 role file pw count=0
+  local mode=$1 role file pw bytes count=0
   for role in "${db_roles[@]}"; do
     if [[ -e "$STATE_DIR/db-password-$role" ]]; then count=$((count + 1)); fi
   done
@@ -16,30 +16,12 @@ prepare_db_passwords() {
   for role in "${db_roles[@]}"; do
     file="$STATE_DIR/db-password-$role"
     [[ -f $file ]] || { echo "Missing $file; restore the original credentials." >&2; return 1; }
-    pw=$(cat "$file")
-    if [[ ! $pw =~ ^[0-9a-f]{64}$ ]]; then
-      echo "Invalid password file: $file" >&2; return 1
+    # Command substitution strips trailing newlines. Check the file too.
+    bytes=$(wc -c < "$file") || return 1
+    pw=$(cat "$file") || return 1
+    if [[ $bytes != 64 || ! $pw =~ ^[0-9a-f]{64}$ ]]; then
+      echo "Expected exactly 64 lowercase hex bytes in $file; restore the original credentials." >&2; return 1
     fi
-    case $(wc -c < "$file") in
-      64) ;;
-      65) if [[ $mode != repair ]] || ! cmp -s "$file" <(printf '%s\n' "$pw"); then
-            echo "Expected exactly 64 bytes in $file; stop and consult the original installation revision." >&2
-            return 1
-          fi ;;
-      *) echo "Invalid password length: $file" >&2; return 1 ;;
-    esac
-  done
-}
-
-# Only called after the bootstrap Pod has verified all four logins.
-finish_db_repair() {
-  local role file
-  for role in "${db_roles[@]}"; do
-    file="$STATE_DIR/db-password-$role"
-    local normalized
-    normalized=$(mktemp "$file.XXXXXXXX")
-    head -c 64 "$file" > "$normalized"
-    mv "$normalized" "$file"
   done
 }
 
@@ -81,7 +63,7 @@ stage_secret() {
 
 bootstrap_overrides() {
   jq -n --arg img "$IMAGE" --arg host "$WRITER" --arg sec "$TMP_SECRET" \
-    --arg mode "$DB_MODE" --rawfile login "$1" '
+    --rawfile login "$1" '
     { spec: {
         automountServiceAccountToken: false,
         securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000 },
@@ -89,7 +71,6 @@ bootstrap_overrides() {
           name: "bootstrap", image: $img, stdin: true, stdinOnce: true,
           command: ["/bin/sh", "-ec", ("cp /run/pg-secret/pgpass /tmp/pgpass; chmod 0600 /tmp/pgpass; " + $login)],
           env: [
-            { name: "HYDRA_DB_MODE", value: $mode },
             { name: "PGHOST", value: $host },
             { name: "PGPORT", value: "5432" },
             { name: "PGSSLMODE", value: "verify-full" },

@@ -35,7 +35,7 @@ def interactive(args, env):
                 proc.kill()
 
 
-def check(env, wrapper, grouped, shared):
+def check(env, wrapper, grouped, shared, receiver):
     client = ['psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1']
     admin = [*client, '-U', 'hydra_admin', '-d', 'postgres']
 
@@ -132,8 +132,26 @@ def check(env, wrapper, grouped, shared):
     install(shared, ['t'])
     grants('EKS repeat')
 
+    if grouped:
+        sql('CREATE ROLE hydra_receiver LOGIN NOINHERIT')
+        for db in OWNERS:
+            cmd = [*client, '-1', '-U', 'lab', '-d', db, '-f', receiver]
+            if db.startswith('journal_'):
+                result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
+                assert result.returncode and "no rows returned for \\gset" in result.stderr, result
+                assert sql(f"SELECT has_database_privilege('hydra_receiver','{db}','CONNECT')") == 'f'
+                continue
+            sql('CREATE SCHEMA hydra_resource_reserved; CREATE TABLE hydra_resource_reserved.example (id int); '
+                'CREATE SCHEMA hydra_fleet_observer; CREATE VIEW hydra_fleet_observer._private AS SELECT 1', db)
+            subprocess.run(cmd, env=env, check=True, timeout=10)
+            assert sql("""SELECT has_database_privilege('hydra_receiver', current_database(), 'CONNECT')
+                AND has_table_privilege('hydra_receiver','hydra_resource_reserved.example','SELECT')
+                AND NOT has_table_privilege('hydra_receiver','hydra_resource_reserved.example','UPDATE')
+                AND NOT has_schema_privilege('hydra_receiver','hydra_fleet_observer','USAGE')
+                AND NOT has_table_privilege('hydra_receiver','hydra_fleet_observer._private','SELECT')""", db) == 't'
 
-def trial(wrapper, grouped, shared):
+
+def trial(wrapper, grouped, shared, receiver):
     with TemporaryDirectory() as root:
         env = dict(PATH=os.environ['PATH'], LC_ALL='C', PGDATA=root + '/data', PGHOST=root,
                    PGOPTIONS='-c statement_timeout=5000', **{
@@ -149,19 +167,19 @@ def trial(wrapper, grouped, shared):
         subprocess.run(['pg_ctl', '-w', '-l', root + '/log', '-o',
                         f'-k {shlex.quote(root)} -c listen_addresses=', 'start'], env=env, check=True)
         try:
-            check(env, wrapper, grouped, shared)
+            check(env, wrapper, grouped, shared, receiver)
         finally:
             subprocess.run(['pg_ctl', '-w', '-m', 'immediate', 'stop'], env=env, check=True)
 
 
 def main():
-    if len(sys.argv) != 4:
-        sys.exit('usage: bootstrap_contract.py STATIC_SQL FLEET_SQL SHARED_SQL')
+    if len(sys.argv) != 5:
+        sys.exit('usage: bootstrap_contract.py STATIC_SQL FLEET_SQL SHARED_SQL RECEIVER_SQL')
     for script in sys.argv[1:]:
         if not Path(script).is_file():
             sys.exit(f'missing SQL input: {script}')
-    trial(sys.argv[1], False, sys.argv[3])
-    trial(sys.argv[2], True, sys.argv[3])
+    trial(sys.argv[1], False, *sys.argv[3:])
+    trial(sys.argv[2], True, *sys.argv[3:])
 
 
 if __name__ == '__main__':

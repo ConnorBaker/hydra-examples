@@ -1,5 +1,5 @@
 # Exercise the packaged renderer with the same OpenTofu-shaped inventory as
-# the VM load test. The physical bounds and baseline must not affect history.
+# the larger example. The physical bounds and baseline must not affect history.
 {
   lib,
   receiptA,

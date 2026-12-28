@@ -14,8 +14,15 @@ let
       f = import renderer {
         inherit lib sharedEvaluation builderPools;
       };
-      image = "example.invalid/hydra@sha256:${lib.concatStrings (lib.replicate 64 "0")}";
-      workerImage = "example.invalid/hydra@sha256:${lib.concatStrings (lib.replicate 64 "1")}";
+      inherit
+        (import ./paired.nix {
+          inherit lib;
+          eksFleet = repo.lib.eksFleet;
+        })
+        image
+        workerImage
+        sources
+        ;
       inherit (base.shared.inputs) authorities;
       setup = f.setupAConfig { authorityA = builtins.head authorities; };
       withRoster =
@@ -30,14 +37,6 @@ let
       receiptB = withRoster (
         if sharedEvaluation then base.shared.inputs.receiptB else base.paired.receiptB
       );
-      sources = lib.genAttrs [ "a" "b" ] (lane: {
-        source = "/nix/store/source/${lane}.nix";
-        evaluationArgs = [
-          "--impure"
-          "--eval-store"
-          "daemon"
-        ];
-      });
       albVpcCidr = if external then "10.42.0.0/16" else null;
       warmWorkers = [ ];
       deploymentUids = lib.genAttrs (builtins.attrNames f.slots) (n: "uid-${n}");

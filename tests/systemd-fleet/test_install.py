@@ -180,6 +180,34 @@ class Checkpoints(unittest.TestCase):
                 role.journal(self.evaluator, readonly=True)
         self.assertEqual(run.call_count, 1)
 
+    def test_receive_checks_before_writing_and_skips_temporary_transfer_files(self):
+        self.state.rmdir()
+        self.addCleanup(role.os.umask, role.os.umask(0o077))
+        self.enterContext(patch('os.geteuid', return_value=0))
+        self.enterContext(patch.object(role, 'RUN', self.state / 'absent'))
+        login = self.enterContext(patch.object(role, 'check_login'))
+        creds = {'password': 'fixture', 'ca.pem': '-----BEGIN CERTIFICATE-----\n'}
+        cfg = {'live.json': '{}', 'record.json': '{"bindings":{"keys":{}}}'}
+        spec = dict(self.evaluator, credentials=list(creds), config=list(cfg), pg='user=test')
+
+        def receive(phase, files):
+            with patch('sys.stdin', StringIO(json.dumps(files))):
+                role.main(spec, 'receive', phase)
+
+        for bad in (list(creds), {}, dict(creds, extra='x'), dict(creds, password=None), dict(creds, password='')):
+            with self.assertRaisesRegex(SystemExit, 'file set'):
+                receive('credentials', bad)
+        self.assertFalse(self.state.exists())
+        login.assert_not_called()
+        receive('credentials', creds)
+        with self.assertRaisesRegex(ValueError, 'ambiguous JSON key'):
+            receive('config', cfg | {'live.json': '{"x":1,"x":2}'})
+        self.assertFalse((self.state / 'config').exists())
+        receive('config', cfg)
+        login.assert_called_with(spec, {k: v.encode() for k, v in creds.items()}, {})
+        self.assertEqual((self.state / 'config/record.json').read_bytes(), b'{"bindings": {"keys": {}}}')
+        role.systemctl.assert_called_with('start', 'hydra-fleet-config.service')
+
     def test_probe_on_blank_host_then_partial_and_incompatible_state(self):
         spec = dict(self.evaluator, credentials=['ca.pem', 'password'], pg='user=test',
                     config=['record.json', 'live.json'])

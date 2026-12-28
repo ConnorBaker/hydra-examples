@@ -1,8 +1,8 @@
 # How a grouped Hydra fleet works
 
-The [three recipes](../README.md#choose-a-recipe) answer the same question: **if a machine disappears, which work can another machine safely do?** A gateway can look up another gateway's registration. A listener can serve another listener's committed reports. A worker cannot take over another worker's claim just because the old one stopped answering.
+The [three AWS recipes](../README.md#choose-a-recipe) answer the same question: **if a machine disappears, which work can another machine safely do?** A gateway can look up another gateway's registration. A listener can serve another listener's committed reports. A worker cannot take over another worker's claim just because the old one stopped answering.
 
-This describes the target architecture for fresh grouped deployments. Check [release status and compatibility](support.md) first. For commands use the [EC2 runbook](ec2.md) or [EKS guide](../examples/eks-fleet/README.md).
+For Azure and Google Cloud see the [two-host topology](portable.md). This page describes fresh grouped deployments only. Check [release status and compatibility](support.md) first. For commands use the [EC2 runbook](ec2.md) or [EKS guide](../examples/eks-fleet/README.md).
 
 ## Deployment boundaries
 
@@ -94,13 +94,13 @@ In paired mode (`shared_evaluation = false`), A starts on A and can transfer to 
 
 These examples use [Hydra’s shared PostgreSQL journal](https://github.com/ConnorBaker/hydra/blob/ce70b077bea732e5d4a6668d5edbeb52f2855bae/docs/manual/HydraDocs/Deployment/Evaluators.lean#L33-L40) so two machines can agree that an attempt has already begun. Provision a journal once. All its peers need the same protected identity, epoch, service binding, admission policy, executable, source inputs and profiles. A retry through a peer can return committed observations without launching another producer.
 
-A journal is not a checkpoint of the evaluator's stack, heap or pending I/O. A lost producer can leave an open attempt with no reports, or an already selected child with no final seal. Restarting the listener only restores access. The [outage check](../tests/fleet/postgres/outage.py) distinguishes a listener missing *before* Start from a crash *after* durable Begin.
+A journal is not a checkpoint of the evaluator's stack, heap or pending I/O. A lost producer can leave an open attempt with no reports, or an already selected child with no final seal. Restarting the listener only restores access. Distinguish a listener missing *before* Start from a crash *after* durable Begin.
 
 ### Why a shared pool still has separate limits
 
 In a fresh group each originating ledger admits up to **four logical CPU units**. Each demo attempt demands one. A successor charges the original ledger too, so takeover needs headroom. An older B ledger with a one-unit limit cannot fund overlap. These units are not physical cores, Pod requests or a count of listeners.
 
-If A holds four units while B is idle, a fifth A request waits even though B could start. Raising both limits to eight could admit sixteen; it does not implement a shared budget. The [group budget experiment](testing.md) is isolated from deployment.
+If A holds four units while B is idle, a fifth A request waits even though B could start. Raising both limits to eight could admit sixteen; it does not implement a shared budget.
 
 ## Scheduling and worker identity
 
@@ -133,7 +133,7 @@ Hosts use elected registration and advertisement; Kubernetes activates a separat
 
 Distribution means independent machines can do work. Availability means the system can keep making progress after failure. Elasticity means capacity follows demand. None implies the other two. For example, three gateways cannot unblock a missing evaluator producer, and a quorum database should not scale to zero because a queue is empty.
 
-**No deployed evaluator scale-in.** An idle CPU can mean a producer is blocked on I/O. Safe planned removal must identify one listener, remove it from every route, refuse new Starts there, wait for pending and active work, then verify an instance-bound receipt and that exact process's exit. A detached producer may outlive the listener. A PodDisruptionBudget is not a drain receipt. The [retirement experiment](testing.md) is not a host-termination mechanism.
+**No deployed evaluator scale-in.** An idle CPU can mean a producer is blocked on I/O. Safe planned removal must identify one listener, remove it from every route, refuse new Starts there, wait for pending and active work, then verify an instance-bound receipt and that exact process's exit. A detached producer may outlive the listener. A PodDisruptionBudget is not a drain receipt.
 
 ## Evaluation recovery and release
 
@@ -159,7 +159,7 @@ For an incident, establish which state exists before taking action:
 2. **Successful transfer.** Verify the original trigger, assignment chain, shared prefix, sealed successor, immutable selection and delivered child against both journals. A later original report cannot replace the winning selection. The following privileged commands use the originating lane's verified **standalone successor configuration**, not the poller's `managedSuccessorPolicy` object. They are not performed by the observer or ordinary activation.
 3. **Missing or conflicting selection.** Do not fabricate a ticket. On v2 a sealed attempt with no requested job can release both obligations while the request still fails. If the job exists behind a changed prefix, refuse selection and investigate. Release alone does not prove prefix equality. For the original stream use the [archived v1 procedure](support.md#if-you-already-operate-a-fleet).
 
-For the verified transfer in case 2, check each result separately. [Executable release controls](../tests/fleet/release.py) show the expected identities and replay behavior.
+For the verified transfer in case 2, check each result separately.
 
 - `hydra-evaluation-reconciler-postgres --settle-grouped-successor CONFIG TRIGGER` releases the validated successor. Check request, generation, operation and `released`. The original may still be charged.
 - `hydra-evaluation-reconciler-postgres --retire-grouped-predecessor CONFIG TRIGGER --predecessor-quiescent` requires proof from the original quiescent journal. For an unsealed journal, `--host-termination PROVIDER INSTANCE PROOF` is an **alternative**, only with independently trusted proof for that exact producer. The examples do not establish a general EC2 or Kubernetes proof adapter. If uncertain, retain the charge.
@@ -169,4 +169,4 @@ For the verified transfer in case 2, check each result separately. [Executable r
 
 Ask four independent questions: Did the original trigger keep its handle? Did its evaluation finish and deliver the correct child? Did the authorized builder finish and release, with no stranded evaluation charges? Can an independent receiver recover that child's signed output?
 
-The [artifact checks](../tests/fleet/artifacts.py) match the request, winning grant, actor, derivation, path, NAR hash and size, and closure digest. The staging keys authorize inputs; the artifact signing key authorizes outputs. A receiver needs read access and the trusted public key, not the signer. A successful HTTP readiness probe, a warm store or zero balances alone answers none of these questions completely. Consult the [test matrix](testing.md) before relying on any particular failure scenario.
+Use the [receiver](../examples/ec2-receiver/README.md) and [release audit](ec2.md#release-audit) to check the request, winning grant, actor, derivation, path, NAR hash and size, and closure digest. The staging keys authorize inputs; the artifact signing key authorizes outputs. A receiver needs read access and the trusted public key, not the signer. A successful HTTP readiness probe, a warm store or zero balances alone answers none of these questions completely. Consult the [deployment checks](testing.md) before relying on any particular failure scenario.

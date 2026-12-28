@@ -138,6 +138,30 @@ class Installer(unittest.TestCase):
             self.assertEqual(self.k.hpas[name]['spec']['metrics'], [{'target': 75}])
             self.assertEqual(self.k.writes.count(('seed', name)), 1)
 
+    def test_partial_or_ambiguous_inventory_cannot_authorize_creation(self):
+        for kind in ('deployments', 'hpa', 'replicasets,pods'):
+            def partial(*args, **kwargs):
+                if args[:2] == ('get', kind):
+                    return {'metadata': {'continue': 'next-page'}, 'items': []}
+                return self.k(*args, **kwargs)
+
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'Incomplete'):
+                install(partial, self.evals, LIMITS, False)
+        for duplicate in services('gateway')['items']:
+            bundle = services('gateway')
+            bundle['items'].append(duplicate)
+            with self.assertRaisesRegex(ValueError, 'Ambiguous'):
+                install(self.k, bundle, LIMITS, False)
+        self.assertFalse(self.k.writes)
+
+    def test_duplicate_live_scaling_objects_never_seed_listeners(self):
+        install(self.k, services('gateway'), LIMITS, False)
+        self.k.writes.clear()
+        for objects in (self.k.deps, self.k.hpas):
+            with patch.dict(objects, duplicate=objects['gateway']), self.assertRaisesRegex(ValueError, 'Ambiguous'):
+                install(self.k, self.evals, LIMITS, False)
+            self.assertFalse(self.k.writes)
+
     def test_orphaned_replicaset(self):
         self.k.orphans = [{'kind': 'ReplicaSet'}]
         with self.assertRaisesRegex(ValueError, 'orphaned resources'):

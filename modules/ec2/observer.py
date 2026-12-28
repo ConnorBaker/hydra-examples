@@ -4,10 +4,8 @@ from pathlib import Path
 import secrets
 import subprocess
 
-from static_operator import DATABASES, decode, initial_progress, matches, password, publish, read, require
-
-
-PSQL = ['psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1']
+from static_operator import (ADMIN_PSQL, DATABASES, PSQL, decode, initial_progress, matches,
+                             occupied, owner_login, password, publish, read, require)
 
 
 def create_login(io):
@@ -25,15 +23,9 @@ def create_login(io):
         var = 'HYDRA_' + name.upper() + '_PASSWORD'
         env[var] = password(pending)
         statements.extend([rf'\getenv secret {var}', f"CREATE ROLE hydra_{name} LOGIN NOINHERIT PASSWORD :'secret';"])
-    result = subprocess.run([*PSQL, '-U', 'hydra_admin', '-d', 'postgres'], text=True, env=env,
+    result = subprocess.run(ADMIN_PSQL, text=True, env=env,
                             capture_output=True, timeout=30, input='\n'.join([*statements, 'COMMIT;']))
     require(result.returncode == 0, 'databases initialized but observer creation uncertain; inspect before continuing')
-
-
-def owner(db):
-    # The initial schema and tables in managed were created by hydra_control,
-    # a member of the NOLOGIN database owner. The journals have distinct owners.
-    return 'eval-' + db[-1] if db.startswith('journal_') else 'control'
 
 
 def grant_file(name):
@@ -55,9 +47,9 @@ def install(io):
     state, inputs = io.state, io.state / 'inputs'
     original = state / 'observer-password'
     final = inputs / 'observer-password'
-    require(not (final.exists() or final.is_symlink()), 'observer already configured')
+    require(not occupied(final), 'observer already configured')
     started = state / 'grants-started.json'
-    require(not (started.exists() or started.is_symlink()), 'grant installation started; reconcile before continuing')
+    require(not occupied(started), 'grant installation started; reconcile before continuing')
     password(original)
     saved, _ = op.verified(False)
     require(matches(decode(read(op.completed)), dict(record=saved, roster=io.observe('roster')))
@@ -77,10 +69,9 @@ def install(io):
     capacity = grant_file('capacity') if io.managed else []
     sessions = {}
     for db in DATABASES:
-        role = owner(db)
-        login = 'hydra_' + role.replace('-', '_')
+        login, pw = owner_login(inputs, db)
         args = [*PSQL, '-U', login, '-d', db]
-        opts = dict(env=env | {'PGPASSWORD': password(inputs / ('password-' + role))}, text=True, timeout=45)
+        opts = dict(env=env | {'PGPASSWORD': pw}, text=True, timeout=45)
         command = [*args, '-1', '-v', f'fleet_database={db}', *audits]
         if db == 'managed':
             command.extend(capacity)

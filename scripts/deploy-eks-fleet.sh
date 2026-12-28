@@ -170,13 +170,13 @@ WRITER=$(jq -er .writer <<< "$SETTINGS")
 BUCKET=$(jq -er .cache_bucket <<< "$SETTINGS")
 ENDPOINT=$(jq -er .endpoint <<< "$SETTINGS")
 VPC_ID=$(jq -er .vpc_id <<< "$SETTINGS")
-VPC_CIDR=$(jq -er .vpc_cidr <<< "$SETTINGS")
 
-HYDRA_POOLS=$(jq -c .builder_pools <<< "$SETTINGS")
-HYDRA_SHARED_EVALUATION=$(jq -c '
-  if has("shared_evaluation") then .shared_evaluation else false end |
-  if type == "boolean" then . else error("Invalid shared_evaluation") end' <<< "$SETTINGS")
-export HYDRA_POOLS HYDRA_SHARED_EVALUATION
+HYDRA_CONTROL=$(jq -ce '{control_cpu_targets,listener_cpu_targets,service_groups}' <<< "$SETTINGS")
+HYDRA_RENDER=$(jq -ce '
+  if has("shared_evaluation") and (.shared_evaluation | type != "boolean") then error("Invalid shared_evaluation") end |
+  {builder_pools,shared_evaluation:(.shared_evaluation // false),zones,cache_bucket,region,
+   hostname:(.hostname // ""),certificate_arn:(.certificate_arn // ""),vpc_cidr}' <<< "$SETTINGS")
+export HYDRA_CONTROL HYDRA_RENDER
 
 STATE_DIR=$(realpath -m -- "$STATE_DIR")
 KCTL=(kubectl --context "$CONTEXT" -n "$NS")
@@ -188,19 +188,25 @@ CONTEXT_SERVER=$(kubectl --context "$CONTEXT" config view --minify -o jsonpath='
 mkdir -p "$STATE_DIR"
 nix_eval() {
   nix --extra-experimental-features 'nix-command' eval --store dummy:// --impure --json \
-    --expr "let f = import $EKS_RENDERER { installer = true; lib = import $NIX_LIB; builderPools = builtins.fromJSON (builtins.getEnv \"HYDRA_POOLS\");
-      sharedEvaluation = builtins.fromJSON (builtins.getEnv \"HYDRA_SHARED_EVALUATION\"); }; in $1"
+    --expr "let
+      inherit (builtins) fromJSON getEnv readFile;
+      json = name: fromJSON (getEnv name);
+      cfg = json \"HYDRA_RENDER\";
+      f = import $EKS_RENDERER { installer = true; lib = import $NIX_LIB;
+        builderPools = cfg.builder_pools; sharedEvaluation = cfg.shared_evaluation; };
+      r = fromJSON (readFile (getEnv \"HYDRA_RECORD\"));
+      warmWorkers = json \"HYDRA_WARM\";
+      image = getEnv \"IMAGE\";
+      optional = value: if value == \"\" then null else value;
+      albVpcCidr = if cfg.hostname != \"\" && cfg.certificate_arn != \"\" then cfg.vpc_cidr else null;
+    in $1"
 }
 
-# Keep the shared renderer (including K3s) fixed by default. Only
-# the EKS service lists may be passed through this overlay.
-HYDRA_CONTROL=$(jq -ce '{control_cpu_targets,listener_cpu_targets,service_groups}' <<< "$SETTINGS")
-export HYDRA_CONTROL
+# Only service bundles get the EKS overlay, never workers.
 render_services() {
   nix_eval "let overlay = import $EKS_FILES/control-scaling.nix {
     lib = import $NIX_LIB;
-    budget = builtins.fromJSON (builtins.readFile $EKS_FILES/control-capacity.json);
-    settings = builtins.fromJSON (builtins.getEnv \"HYDRA_CONTROL\");
+    settings = json \"HYDRA_CONTROL\";
   }; in overlay ($1)"
 }
 control_install() {
@@ -219,7 +225,6 @@ INVENTORY=$(nix_eval '{ inherit (f) poolFor slots claimants baseline; }' | jq -c
     [$p.min_nodes,$p.max_nodes,$p.warm_workers,$p.worker_slots,$p.capacity_type] !=
     [$v.min_size,$v.max_size,$v.warm_workers,$v.worker_slots,$v.capacity_type])
   then error("Inconsistent builder capacity") else . end')
-WARM_JSON=$(jq -c .baseline <<< "$INVENTORY")
 
 check_claimants() {
   jq -e --arg c "$CLAIMANT" --arg fallback "$FALLBACK" '
@@ -275,33 +280,21 @@ source "$EKS_FILES/helper.sh"
 readonly FLEET_OBJECT="$EKS_FILES/fleet-object.jq"
 source "$EKS_FILES/installation.sh"
 
-prepare_recovery() {
-  local receipts="$STATE_DIR/fleet-receipts.json"
-  [[ -r "$receipts" ]] || { echo "Run install first so $receipts exists." >&2; return 1; }
-  RECOVERY_INPUTS=$(python3 "$SMOKE_CLIENT" recovery-inputs < "$receipts")
-}
-
 recover_cache() {
   local lane=$1 tid=$2 profile history reply
   shift 2
   history=$(jq -er --arg lane "$lane" '.[$lane].managedWarmQueue.wireHistory' <<< "$RECOVERY_INPUTS")
   profile=$(HYDRA_RECEIPTS="$RECOVERY_INPUTS" HYDRA_PUB="$PUB" nix_eval "
-    let r = builtins.fromJSON (builtins.getEnv \"HYDRA_RECEIPTS\");
-    in f.recoveryConfig {
-      receipt = r.${lane};
-      cacheBucket = \"$BUCKET\";
-      region = \"$REGION\";
-      trustedPublicKey = builtins.getEnv \"HYDRA_PUB\";
+    f.recoveryConfig {
+      receipt = (json \"HYDRA_RECEIPTS\").${lane};
+      cacheBucket = cfg.cache_bucket;
+      inherit (cfg) region;
+      trustedPublicKey = getEnv \"HYDRA_PUB\";
       directory = \"/tmp/recovery\";
     }")
   # A complete-looking line followed by a transport error is not a receipt.
   reply=$(run_helper hydra-cache-recover "$IMAGE" hydra-cache-reader root stdin hydra-postgres-control recover-cache "$tid" <<< "$profile")
   python3 "$SMOKE_CLIENT" recover "$history" "$@" <<< "$reply"
-}
-
-coordinator_pod() {
-  "${KCTL[@]}" get pods -l app.kubernetes.io/name=coordinator -o json \
-    | jq -r '([.items[] | select((.status.conditions // []) | any(.type == "Ready" and .status == "True")) | .metadata.name][0]) // ""'
 }
 
 gateway_ready() {
@@ -328,8 +321,7 @@ gateway_ready() {
 
 case "$CMD" in
   rds-bootstrap)
-    DB_MODE=bootstrap
-    ensure_ca; prepare_db_passwords "$DB_MODE"
+    prepare_db_passwords bootstrap; ensure_ca
     SECRET_ARN=$(jq -er .rds_admin_secret_arn <<< "$SETTINGS")
     ADMIN_PW=$(aws --region "$REGION" secretsmanager get-secret-value --secret-id "$SECRET_ARN" --query SecretString --output text | jq -er .password)
     esc_pgpass() { local v=${1//\\/\\\\}; printf '%s' "${v//:/\\:}"; }
@@ -355,7 +347,6 @@ case "$CMD" in
     # their physical pool at one node. Keep inspection/recovery usable.
     jq -e '.builder_pools == null or ([.builder_pools[].max_nodes] | add) >= 2' <<< "$SETTINGS" >/dev/null || {
       echo 'Installation requires capacity for at least two builder nodes.' >&2; exit 1; }
-    ADOPT_LEGACY=false
     if jq -e '.listener_cpu_targets != null' <<< "$HYDRA_CONTROL" >/dev/null; then
       if [[ -z "$STAGING_URL" || -z "$STAGING_PUB" ]] || ! jq -e '.control_cpu_targets != null' <<< "$HYDRA_CONTROL" >/dev/null; then
         echo 'Listener growth requires elastic controls and external staging with a pinned key.' >&2
@@ -377,6 +368,7 @@ case "$CMD" in
       require_unstarted_fleet
     fi
     [[ -r "$SIGNING_KEY" ]] || { echo "Missing readable --signing-key" >&2; exit 1; }
+    prepare_db_passwords install
     # Both sides must opt in. The helper gets no database credentials.
     # A fresh v1 bootstrap would otherwise create incompatible journals
     # before the v2 installation check could reject the ledger policy.
@@ -385,15 +377,11 @@ case "$CMD" in
       echo 'Expected a registration-v2 control image before bootstrap.' >&2
       exit 1
     fi
-    ensure_ca; prepare_db_passwords install
+    ensure_ca
 
     HOSTNAME=$(jq -r '.hostname // ""' <<< "$SETTINGS")
     CERT_ARN=$(jq -r '.certificate_arn // ""' <<< "$SETTINGS")
     ZONE_ID=$(jq -r '.route53_zone_id // ""' <<< "$SETTINGS")
-    ALB_CIDR="null"
-    if [[ -n "$HOSTNAME" && -n "$CERT_ARN" ]]; then ALB_CIDR=$(jq -n --arg c "$VPC_CIDR" '$c'); fi
-    BUILTIN_STAGING=true
-    if [[ -n "$STAGING_URL" ]]; then BUILTIN_STAGING=false; fi
 
     # rds-bootstrap owns namespace creation. Never update workloads,
     # install charts or publish permanent Secrets until admission passes.
@@ -416,8 +404,6 @@ case "$CMD" in
     stage_secret hydra-cache-key "--from-file=signing-key=$SIGNING_KEY"
     INPUT_SECRET="null"; INPUT_CA_SECRET="null"
     if [[ -n "$STAGING_URL" ]]; then
-      ADV_CACHES='{ builder = builtins.getEnv "HYDRA_STAGING_URL"; }'
-      TRUSTED_KEYS='[ (builtins.getEnv "HYDRA_STAGING_PUB") ]'
       if [[ -n "$STAGING_NETRC" ]]; then
         stage_secret hydra-input-cache-netrc "--from-file=netrc=$STAGING_NETRC"
         INPUT_SECRET='"hydra-input-cache-netrc"'
@@ -436,8 +422,6 @@ case "$CMD" in
       fi
       STAGING_PUB=$(nix --extra-experimental-features nix-command key convert-secret-to-public < "$STATE_DIR/staging-signing-key")
       stage_secret hydra-staging-key "--from-file=signing-key=$STATE_DIR/staging-signing-key"
-      ADV_CACHES='{ builder = f.stagingUrl; }'
-      TRUSTED_KEYS='[ (builtins.getEnv "HYDRA_STAGING_PUB") ]'
     fi
 
     # Pin the profile and node groups, not the tunable CPU targets.
@@ -460,32 +444,26 @@ case "$CMD" in
     prepare_fleet
     "${KCTL[@]}" delete secret hydra-postgres-bootstrap >/dev/null
     owns_bootstrap=false
-    candidate=$RECEIPTS
-    if [[ -e $PENDING ]]; then candidate=$PENDING; fi
-    WORKERS_JSON=$(HYDRA_RECEIPTS="$candidate" HYDRA_WARM="$WARM_JSON" HYDRA_STAGING_URL="$STAGING_URL" HYDRA_STAGING_PUB="$STAGING_PUB" nix_eval "
-      let r = builtins.fromJSON (builtins.readFile (builtins.getEnv \"HYDRA_RECEIPTS\"));
+    HYDRA_RECORD=$RECEIPTS
+    if [[ -e $PENDING ]]; then HYDRA_RECORD=$PENDING; fi
+    HYDRA_WARM=$(jq -c .baseline <<< "$INVENTORY")
+    HYDRA_STAGING=$(jq -ce .staging <<< "$BINDINGS")
+    export HYDRA_RECORD HYDRA_WARM HYDRA_STAGING IMAGE WORKER_IMAGE
+    WORKERS_JSON=$(nix_eval '
+      let staging = json "HYDRA_STAGING";
       in f.mkBuilders {
-        workerImage = \"$WORKER_IMAGE\";
+        workerImage = getEnv "WORKER_IMAGE";
         receiptA = r.receipt_a;
-        cacheBucket = \"$BUCKET\";
-        region = \"$REGION\";
-        warmWorkers = builtins.fromJSON (builtins.getEnv \"HYDRA_WARM\");
-        advertisedDerivationCaches = $ADV_CACHES;
-        trustedPublicKeys = $TRUSTED_KEYS;
-        inputCacheSecret = $INPUT_SECRET;
-        inputCacheCaSecret = $INPUT_CA_SECRET;
-      }")
+        cacheBucket = cfg.cache_bucket;
+        inherit (cfg) region;
+        inherit warmWorkers;
+        advertisedDerivationCaches.builder = if staging.url == "" then f.stagingUrl else staging.url;
+        trustedPublicKeys = [ staging.key ];
+        inputCacheSecret = staging.netrc;
+        inputCacheCaSecret = staging.ca;
+      }')
     apply_builders preflight
-    ZONES_JSON=$(jq -c .zones <<< "$SETTINGS")
-
-    EVALUATORS_JSON=$(HYDRA_RECEIPTS="$candidate" HYDRA_ZONES="$ZONES_JSON" render_services "
-      let r = builtins.fromJSON (builtins.readFile (builtins.getEnv \"HYDRA_RECEIPTS\"));
-      in f.mkEvaluators {
-        image = \"$IMAGE\";
-        authorities = r.authorities;
-        sources = r.sources;
-        zones = builtins.fromJSON (builtins.getEnv \"HYDRA_ZONES\");
-      }")
+    EVALUATORS_JSON=$(render_services 'f.mkEvaluators { inherit image; inherit (r) authorities sources; inherit (cfg) zones; }')
     control_install preflight <<< "$EVALUATORS_JSON"
     for secret in "${pending_secrets[@]}"; do
       "${KCTL[@]}" create -f "$secret" >/dev/null
@@ -497,37 +475,29 @@ case "$CMD" in
       exit 0
     fi
 
-    render_services "f.mkFoundation { image = \"$IMAGE\"; albVpcCidr = $ALB_CIDR; includeBuiltInStaging = $BUILTIN_STAGING; }" \
-      | control_install apply
-
+    render_services 'f.mkFoundation {
+      inherit image albVpcCidr; includeBuiltInStaging = (json "HYDRA_STAGING").url == "";
+    }' | control_install apply
     install_addons
 
     "${KCTL[@]}" rollout status deployment/highs --timeout=600s
-    if [[ "$BUILTIN_STAGING" == "true" ]]; then "${KCTL[@]}" rollout status deployment/staging-cache --timeout=600s; fi
+    if [[ -z $STAGING_URL ]]; then "${KCTL[@]}" rollout status deployment/staging-cache --timeout=600s; fi
 
     control_install apply <<< "$EVALUATORS_JSON"
     "${KCTL[@]}" rollout status deployment/eval-a --timeout=600s
     "${KCTL[@]}" rollout status deployment/eval-b --timeout=600s
 
     apply_builders
-    HN_EXPR="null"
-    if [[ -n "$HOSTNAME" ]]; then HN_EXPR="\"$HOSTNAME\""; fi
-    CA_EXPR="null"
-    if [[ -n "$CERT_ARN" ]]; then CA_EXPR="\"$CERT_ARN\""; fi
-
-    HYDRA_RECEIPTS="$RECEIPTS" HYDRA_WARM="$WARM_JSON" HYDRA_UIDS="$DEPLOYMENT_UIDS" render_services "
-      let r = builtins.fromJSON (builtins.readFile (builtins.getEnv \"HYDRA_RECEIPTS\"));
-      in f.mkControlPlane {
-        image = \"$IMAGE\";
+    HYDRA_RECORD=$RECEIPTS HYDRA_UIDS="$DEPLOYMENT_UIDS" render_services '
+      f.mkControlPlane {
+        inherit image warmWorkers albVpcCidr;
         receiptA = r.receipt_a;
         receiptB = r.receipt_b;
         inherit (r) authorities sources;
-        deploymentUids = builtins.fromJSON (builtins.getEnv \"HYDRA_UIDS\");
-        warmWorkers = builtins.fromJSON (builtins.getEnv \"HYDRA_WARM\");
-        hostname = $HN_EXPR;
-        certificateArn = $CA_EXPR;
-        albVpcCidr = $ALB_CIDR;
-      }" | control_install apply
+        deploymentUids = json "HYDRA_UIDS";
+        hostname = optional cfg.hostname;
+        certificateArn = optional cfg.certificate_arn;
+      }' | control_install apply
 
     for dep in scaler coordinator gateway; do
       "${KCTL[@]}" rollout status "deployment/$dep" --timeout=600s
@@ -560,12 +530,12 @@ case "$CMD" in
     PUB=$(nix --extra-experimental-features nix-command key convert-secret-to-public < "$SIGNING_KEY")
     RECOVERY_INPUTS=$(python3 "$SMOKE_CLIENT" submission-inputs "$STATE_DIR" "$PUB" <<< "$SETTINGS")
     HYDRA_RECEIPTS="$RECOVERY_INPUTS" nix_eval '
-      let r = builtins.fromJSON (builtins.getEnv "HYDRA_RECEIPTS");
+      let r = json "HYDRA_RECEIPTS";
       in if r.fingerprint == f.installationFingerprint {
         receiptA = r.a; receiptB = r.b; authorities = r.authorities or null;
       } then true
          else throw "Saved installation fingerprint mismatch"' >/dev/null
-    "${KCTL[@]}" get deployments -l hydra.io/autoscale=true -o json | jq -e \
+    fleet_list deployments -l hydra.io/autoscale=true | jq -e \
       --argjson f "$INVENTORY" --argjson saved "$RECOVERY_INPUTS" '
       $saved.a.managedWarmQueue as $q |
       ($saved.pins | keys) == ($f.slots | keys) and
@@ -589,8 +559,7 @@ case "$CMD" in
     # Do not submit fresh work through a mixed or legacy rollout.
     # As with the other preflights the operator owns the endpoint
     # binding and excludes concurrent changes to the deployment.
-    "${KCTL[@]}" get pods -l app.kubernetes.io/name=gateway -o json | jq -e '
-      (.items | type == "array") and
+    fleet_list pods -l app.kubernetes.io/name=gateway | jq -e '
       all(.items[]; .metadata.annotations["hydra.io/registration"] == "registration-v2") and
       any(.items[]; .metadata.deletionTimestamp == null and
         any(.status.conditions[]?; .type == "Ready" and .status == "True"))' >/dev/null || {
@@ -618,41 +587,28 @@ case "$CMD" in
     echo "Builds succeeded, S3 signatures verified, and exact replay confirmed."
     ;;
 
-  inspect-assignment)
-    POD=$(coordinator_pod); [[ -n "$POD" ]] || { echo "No Ready coordinator Pod." >&2; exit 1; }
-    inspect_assignment inspect
-    ;;
-
-  replan-unused|replan-quiesced)
-    check_claimants
-    POD=$(coordinator_pod); [[ -n "$POD" ]] || { echo "No Ready coordinator Pod." >&2; exit 1; }
-    if [[ "$CMD" == replan-quiesced ]]; then
-      args=(/bin/hydra-replan-quiesced-v2 "/run/hydra/config/lane-$LANE-schedule.json" "$TID" "$CLAIMANT" "$FALLBACK")
-      # Local comparison with a previously recorded termination only.
-      run_retirement quiesced "$UID_VAL"
-      exit 0
+  inspect-assignment|replan-unused|replan-quiesced|replan-lost)
+    if [[ $CMD != inspect-assignment ]]; then check_claimants; fi
+    POD=$(fleet_list pods -l app.kubernetes.io/name=coordinator | jq -r '
+      [.items[] | select((.status.conditions // []) | any(.type == "Ready" and .status == "True")) | .metadata.name][0] // ""')
+    [[ -n $POD ]] || { echo "No Ready coordinator Pod." >&2; exit 1; }
+    if [[ $CMD == inspect-assignment ]]; then inspect_assignment inspect; exit 0; fi
+    # Only the versioned entrypoints: never fall back to an old, unguarded
+    # scheduler command. A quiesced UID is checked locally, not sent.
+    args=("/bin/hydra-$CMD-v2" "/run/hydra/config/lane-$LANE-schedule.json" "$TID" "$CLAIMANT")
+    if [[ $CMD == replan-lost ]]; then args+=("$UID_VAL"); fi
+    if [[ -n $FALLBACK ]]; then args+=("$FALLBACK"); fi
+    if [[ $CMD == replan-unused ]]; then
+      echo 'Only an unclaimed launch is eligible. Use inspect-assignment for read-only observations.' >&2
+      if [[ -n $FALLBACK ]]; then args+=(--require-replacement); fi
     fi
-    echo 'Only an unclaimed launch is eligible. Use inspect-assignment for read-only observations.' >&2
-    # Deliberately absent on old images, where the same unflagged
-    # scheduler command could fence a concurrent launch.
-    args=(/bin/hydra-replan-unused-v2 "/run/hydra/config/lane-$LANE-schedule.json" "$TID" "$CLAIMANT")
-    if [[ -n "$FALLBACK" ]]; then args+=("$FALLBACK"); fi
-    # The writer preserves claimed launches unconditionally. Keep
-    # replacement conditional too if the user specified a fallback.
-    if [[ -n "$FALLBACK" ]]; then args+=(--require-replacement); fi
-    run_retirement unused
-    ;;
-
-  replan-lost)
-    check_claimants
-    POD=$(coordinator_pod); [[ -n "$POD" ]] || { echo "No Ready coordinator Pod." >&2; exit 1; }
-    args=(/bin/hydra-replan-lost-v2 "/run/hydra/config/lane-$LANE-schedule.json" "$TID" "$CLAIMANT" "$UID_VAL")
-    if [[ -n "$FALLBACK" ]]; then args+=("$FALLBACK"); fi
-    run_retirement lost "$UID_VAL"
+    run_retirement "${CMD#replan-}" "$UID_VAL"
     ;;
 
   recover-cache)
-    prepare_recovery
+    receipts="$STATE_DIR/fleet-receipts.json"
+    [[ -r $receipts ]] || { echo "Run install first so $receipts exists." >&2; exit 1; }
+    RECOVERY_INPUTS=$(python3 "$SMOKE_CLIENT" recovery-inputs < "$receipts")
     recover_cache "$LANE" "$TID"
     ;;
 

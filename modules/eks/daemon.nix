@@ -1,43 +1,24 @@
 # Staging and evaluation share the node's Nix daemon. Builders do not.
+let
+  host = name: path: mountPath: readOnly: {
+    volume = {
+      inherit name;
+      hostPath = {
+        inherit path;
+        type = "DirectoryOrCreate";
+      };
+    };
+    mount = { inherit name mountPath readOnly; };
+  };
+  socket = "/nix/var/nix/daemon-socket";
+  roots = "/var/lib/hydra-nix";
+  bindings = [
+    (host "nix-store" "/nix/store" "/host/nix/store" true)
+    (host "nix-socket" socket socket true)
+    (host "nix-roots" roots roots false)
+  ];
+in
 {
-  volumes = [
-    {
-      name = "nix-store";
-      hostPath = {
-        path = "/nix/store";
-        type = "DirectoryOrCreate";
-      };
-    }
-    {
-      name = "nix-socket";
-      hostPath = {
-        path = "/nix/var/nix/daemon-socket";
-        type = "DirectoryOrCreate";
-      };
-    }
-    {
-      name = "nix-roots";
-      hostPath = {
-        path = "/var/lib/hydra-nix";
-        type = "DirectoryOrCreate";
-      };
-    }
-  ];
-  mounts = [
-    {
-      name = "nix-store";
-      mountPath = "/host/nix/store";
-      readOnly = true;
-    }
-    {
-      name = "nix-socket";
-      mountPath = "/nix/var/nix/daemon-socket";
-      readOnly = true;
-    }
-    {
-      name = "nix-roots";
-      mountPath = "/var/lib/hydra-nix";
-      readOnly = false;
-    }
-  ];
+  volumes = map (b: b.volume) bindings;
+  mounts = map (b: b.mount) bindings;
 }

@@ -10,7 +10,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from botocore.session import get_session
 
-from host_identity import check_admission, check_binding, require, unique_object
+from host_identity import check_binding, require, unique_object
 
 
 def confirmed_instance(ec2, binding):

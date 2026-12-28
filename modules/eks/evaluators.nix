@@ -20,6 +20,9 @@ let
     mkDep
     mkPod
     mkContainer
+    mount
+    privateSecret
+    tmp
     ;
 in
 {
@@ -43,12 +46,11 @@ k8sList (
             authority = builtins.elemAt authorities i;
           };
         };
-        prepMounts = daemon.mounts ++ [
-          {
-            name = "tmp";
-            mountPath = "/tmp";
-          }
-        ];
+        config = mount "config" "/run/hydra/evaluator" { configMap.name = cm.name; };
+        postgres = mount "postgres" pgDir {
+          secret = privateSecret (if i == 0 then pgSecretEvalA else pgSecretEvalB);
+        };
+        prepMounts = daemon.mounts ++ [ tmp.mount ];
       in
       [
         cm.object
@@ -57,21 +59,9 @@ k8sList (
           replicas = 1;
           pod = mkPod {
             volumes = daemon.volumes ++ [
-              {
-                name = "config";
-                configMap.name = cm.name;
-              }
-              {
-                name = "postgres";
-                secret = {
-                  secretName = if i == 0 then pgSecretEvalA else pgSecretEvalB;
-                  defaultMode = 256;
-                };
-              }
-              {
-                name = "tmp";
-                emptyDir = { };
-              }
+              config.volume
+              postgres.volume
+              tmp.volume
             ];
             containers = [
               (mkContainer {
@@ -81,16 +71,8 @@ k8sList (
                 cpu = "500m";
                 memory = "1Gi";
                 volumeMounts = prepMounts ++ [
-                  {
-                    name = "config";
-                    mountPath = "/run/hydra/evaluator";
-                    readOnly = true;
-                  }
-                  {
-                    name = "postgres";
-                    mountPath = pgDir;
-                    readOnly = true;
-                  }
+                  config.mount
+                  postgres.mount
                 ];
                 extra = {
                   readinessProbe.grpc.port = evalPort;

@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from shutil import copyfile
 import subprocess
+import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -30,11 +31,12 @@ def grant(db):
       ALTER DEFAULT PRIVILEGES GRANT ALL ON SCHEMAS TO hydra_managed_owner;
       ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO hydra_managed_owner;
       CREATE SCHEMA fleet_evidence;
+      GRANT USAGE ON SCHEMA fleet_evidence TO hydra_observer;
       CREATE SCHEMA hydra_realization_registration;
       CREATE TABLE hydra_realization_registration.bindings (request_id int);
       CREATE SCHEMA hydra_resource_reserved;
       CREATE TABLE hydra_resource_reserved.slot_grants (held boolean);
-      CREATE TABLE hydra_resource_reserved.recoverable_requests (request_id int, state text);
+      CREATE TABLE hydra_resource_reserved.recoverable_requests (request_id int, generation int, state text);
       CREATE SCHEMA hydra_executor_directory;
       CREATE TABLE hydra_executor_directory.roles
         (claimant int, revision int, worker bytea, host bytea, port int, draining boolean);
@@ -70,6 +72,19 @@ with ExitStack() as stack:
         db.autocommit = True
         return db.cursor()
 
+    def disconnect(conn):
+        # close() returns before the backend necessarily leaves pg_stat_activity
+        # or releases its session locks. Never retry the actual election/sample.
+        pid = conn.get_backend_pid()
+        conn.close()
+        deadline = time.monotonic() + 3
+        while True:
+            root.execute('SELECT 1 FROM pg_stat_activity WHERE pid=%s', (pid,))
+            if root.fetchone() is None:
+                return
+            assert time.monotonic() < deadline, f'backend {pid} still present'
+            time.sleep(0.01)
+
     root = session('lab')
     grant(root)
     ca, cb = session(), session()
@@ -82,17 +97,31 @@ with ExitStack() as stack:
         fails(psycopg2.errors.InsufficientPrivilege, lambda: cb.execute(sql))
 
     floor, timer = session('hydra_control', 'hydra-pool-first'), session('hydra_control')
-    floor.execute('SELECT 1')
-    def sample(want):
+    reader = session('hydra_observer')
+    fails(psycopg2.errors.InsufficientPrivilege, lambda: reader.execute('SELECT * FROM hydra_resource_reserved.slot_grants'))
+
+    def sample(selected, pending, charged, *, online=True):
         timer.execute(service_pool.SAMPLE, (['hydra-pool-first'],))
-        assert timer.fetchone() == want
-    sample((True, 0, 0, ['hydra-pool-first']))
+        assert timer.fetchone() == (True, pending, charged, ['hydra-pool-first'] if online else [])
+        reader.execute('SELECT selected, pending, charged, routes FROM fleet_evidence.capacity')
+        assert reader.fetchall() == [(selected, pending, charged, [])]
+
+    floor.execute('SELECT 1')
+    sample(0, 0, 0)
     floor.execute('INSERT INTO hydra_realization_registration.bindings VALUES (9)')
-    sample((True, 1, 0, ['hydra-pool-first']))
-    floor.execute('INSERT INTO hydra_resource_reserved.slot_grants VALUES (true)')
-    sample((True, 1, 1, ['hydra-pool-first']))
-    floor.connection.close()
-    sample((True, 1, 1, []))
+    sample(1, 1, 0)
+    floor.execute('INSERT INTO hydra_resource_reserved.slot_grants VALUES (true),(false)')
+    sample(1, 1, 1)
+    disconnect(floor.connection)
+    sample(1, 1, 1, online=False)
+    # Request 9 is selected but unreserved. A terminal generation must not
+    # hide a later pending one, or turn one selection into two selections.
+    timer.execute("""INSERT INTO hydra_realization_registration.bindings VALUES (2),(3),(4),(5);
+        INSERT INTO hydra_resource_reserved.recoverable_requests VALUES
+          (2,0,'succeeded'),(2,1,'pending'),(3,0,'failed'),(4,0,'cancelled'),(5,0,'succeeded')""")
+    sample(5, 2, 1, online=False)
+    timer.execute("UPDATE hydra_resource_reserved.recoverable_requests SET state='succeeded'")
+    sample(5, 1, 1, online=False)
 
     def replica(cur):
         state = Path(stack.enter_context(TemporaryDirectory()))
@@ -122,7 +151,7 @@ with ExitStack() as stack:
                 io.backend = conn.get_backend_pid()
                 yield j if j.elect() else None
         finally:
-            conn.close()
+            disconnect(conn)
 
     for io in (a.io, b.io):
         io.managed = True
@@ -170,7 +199,7 @@ with ExitStack() as stack:
     assert timer.fetchone() == (True,)
     timer.execute("SELECT document->'change'->>'phase' FROM fleet_capacity.current")
     assert timer.fetchone() == ('closing',)
-    timer.connection.close()
+    disconnect(timer.connection)
     b.interlock()
     assert b.load()['change'] == {'phase': 'closing'} and b.version == 2
     assert original != b.path.read_bytes()
@@ -198,7 +227,7 @@ with ExitStack() as stack:
     cb.execute('SHOW idle_session_timeout')
     assert cb.fetchone() == ('65s',)
     b.save(data)
-    cb.connection.close()
+    disconnect(cb.connection)
 
     # Run the production state machine under separate PostgreSQL sessions.
     # Only the provider, guest and Hydra endpoints are simulated here.

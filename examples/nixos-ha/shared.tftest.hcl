@@ -1,0 +1,1 @@
+../../tests/ec2/shared.tftest.hcl

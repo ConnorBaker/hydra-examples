@@ -130,17 +130,19 @@ class TriggerTests(unittest.TestCase):
         ok = b'{"accepted":true,"durable":true,"runId":42,"replayed":true,"epoch":"21"}'
         # The generic JSON reader can otherwise silently pick the last ID
         # or accept a truncated prefix before an unread suffix.
+        wrong = Response(ok)
+        wrong.status = 200
         send.side_effect = [
-            Response(ok.replace(b'"runId":42', b'"runId":41,"runId":42')),
+            wrong, Response(ok.replace(b'"runId":42', b'"runId":41,"runId":42')),
             Response(ok.ljust(16384) + b'{}'),
             Response(ok.replace(b'"replayed":true', b'"replayed":1')),
             Response(ok.ljust(16384)),
         ]
-        self.assert_rejected([record("bad", "first")])
+        self.assert_rejected([record("wrong-status", "first"), record("duplicate", "second")])
         failed = ("long", "ambiguous")
         batch = {"Records": [record(n, "first") for n in (*failed, "valid")]}
         self.assertEqual(grouped.handler(batch, None), {"batchItemFailures": [{"itemIdentifier": n} for n in failed]})
-        self.assertEqual(send.call_count, 4)
+        self.assertEqual(send.call_count, 5)
 
     @patch.object(grouped.OPENER, "open")
     def test_only_the_record_with_a_wrong_lane_or_invalid_epoch_fails(self, send):

@@ -1,6 +1,5 @@
 """Operator for distinct grouped EC2 installations. No implicit admission on boot."""
 from contextlib import contextmanager
-import hashlib
 import json
 import os
 import re
@@ -12,8 +11,8 @@ import time
 
 import coordination
 from host_identity import member, checked_route
-from static_operator import (Operator, Transport, canonical, check_worker, decode, digest, expected_account,
-                             locked, matches, one_shot, password, private, publish, read, require)
+from static_operator import (Operator, Transport, check_worker, decode, digest, expected_account, fingerprint,
+                             locked, matches, one_shot, password, private, publish, read, read_only, require)
 
 
 class Fleet(Transport):
@@ -97,11 +96,8 @@ class Fleet(Transport):
         create_login(self)
 
     def observer_query(self, db, sql):
-        inputs = self.state / 'inputs'
-        env = dict(self.database_env(), PGPASSWORD=password(inputs / 'observer-password'),
-                   PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=10000')
-        return decode(subprocess.check_output(['psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-U', 'hydra_observer',
-                      '-d', db, '-c', sql], text=True, env=env, timeout=30))
+        env = dict(self.database_env(), PGPASSWORD=password(self.state / 'inputs/observer-password'))
+        return read_only(env, ['-U', 'hydra_observer', '-d', db], sql)
 
     def demand(self):
         return self.observer_query('managed', 'SELECT row_to_json(c) FROM fleet_evidence.capacity c')
@@ -127,10 +123,8 @@ class Fleet(Transport):
         return None
 
     def checked(self):
-        self.describe(self.control)
-        saved, live = self.operator.verified(True, renderer=self.control)
-        payload = dict(saved=saved, live=live)
-        expected = decode(self.run(self.control, 'hydra-fleet-plan files', payload))['host-group.json']
+        payload = self.operator.verify_hosts([self.control], renderer=self.control)
+        expected = self.operator.plan(self.control, 'files', payload)['host-group.json']
         require(expected['allowReopen'] is False and expected['allowDrain'] is True and
                 all(m['drainRequested'] is False and 'expectedWorker' not in m for m in expected['members']),
                 'unexpected controller policy')
@@ -211,7 +205,7 @@ class Capacity:
         self.workers = {m['host']: m for m in self.policy['members']}
         self.floor = io.inventory['warm_workers']
         require(type(self.floor) is int and 0 <= self.floor <= len(self.workers), 'invalid worker floor')
-        self.binding = hashlib.sha256(canonical([io.inventory, io.owner, io.pins, self.policy]).encode()).hexdigest()
+        self.binding = fingerprint([io.inventory, io.owner, io.pins, self.policy])
 
     def save(self, change=None, *, initial=False):
         self.change = change
@@ -441,7 +435,7 @@ class Capacity:
 
 def canary(io):
     """Submit one pair before opening traffic. Resume the exact pair after interruption."""
-    from runner import DemoRun, gateway_status, receipt_handle
+    from runner import CURL_STATUS, DemoRun, curl_reply, receipt_handle
     controls = io.operator.controls
     intent = io.state / 'canary.json'
     wire = io.checked()['wireHistory']
@@ -453,14 +447,12 @@ def canary(io):
     require(data['wireHistory'] == wire and re.fullmatch('[0-9a-f]{20}', data['nonce']), 'foreign canary')
 
     def request(path, payload):
-        cmd = r"curl -q --noproxy '*' -fsS --max-time 12 --write-out '\n%{http_code}' "
+        cmd = f"curl -q --noproxy '*' -fsS --max-time 12 {CURL_STATUS} "
         if payload is not None:
             cmd += '--json @- '
         # io.run requires successful transport even after the body arrived.
         reply = io.run(controller, cmd + shlex.quote('http://127.0.0.1:8082' + path), payload)
-        body, sep, status = reply.rpartition('\n')
-        require(sep and status == str(gateway_status(path)), 'unexpected canary HTTP status')
-        return decode(body)
+        return curl_reply(path, reply)
 
     controller = io.control
     runs = {}

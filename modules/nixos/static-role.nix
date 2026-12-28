@@ -1,5 +1,5 @@
 # The same host-side installer, boot ordering and application services on EC2
-# and in the VM drill. Only the drill injects extra jobs and local S3 credentials.
+# and in the VM drill. Only the drill injects local S3 credentials.
 {
   hydra,
   inventory,
@@ -8,7 +8,6 @@
   cache,
   stagingBackends ? inventory.staging.hosts,
   localWriterProxy ? false,
-  fixtureJobs ? [ ],
   fixtureCredentials ? false,
 }:
 name:
@@ -50,15 +49,10 @@ let
       worker = endpoints.workers.${host.slot}.port;
     }
     .${role};
-  inputs = lanes ++ fixtureJobs;
   source = import ../hydra/demo-job.nix { inherit pkgs; };
   # Both the live provisioning commands and the offline boot check use the
   # pinned paths from this very system, not the installer's ambient PATH.
-  iets =
-    if builtins.elem "--deterministic-reports" inventory.settings.spec.evaluationArgs then
-      packages.hydra-iets
-    else
-      hydra.inputs.iets.packages.${pkgs.stdenv.hostPlatform.system}.default;
+  iets = hydra.inputs.iets.packages.${pkgs.stdenv.hostPlatform.system}.default;
   settings = {
     inherit writer cache;
     inherit (config.hydraExamples) controllerIntervalMs;
@@ -200,7 +194,7 @@ let
       ${lib.concatMapStringsSep "\n" (job: ''
         install -m 0644 ${source job} ${dir}/sources/${job}.nix
         nix-instantiate ${dir}/sources/${job}.nix -A ci.job --add-root ${dir}/sources/${job}.drv
-      '') inputs}
+      '') lanes}
       ${lib.optionalString control ''
         install -m 0755 -d /var/lib/staging
         nix copy --derivation --to 'file:///var/lib/staging?secret-key=${state}/credentials/input-key&compression=none' ${dir}/sources/*.drv

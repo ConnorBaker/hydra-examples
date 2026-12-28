@@ -5,8 +5,7 @@ let
   inherit (pkgs) lib;
   groupedPostgres = ../../modules/hydra/grouped;
   inherit (import ../fleet/infra.nix { inherit pkgs; }) writer tlsCerts;
-  # Use the same wire model and evaluator as the application hosts. Only
-  # journal provisioning runs here; no evaluator or worker listener is needed.
+  # Provision and reopen journals through the same evaluator used by the hosts.
   system = pkgs.stdenv.hostPlatform.system;
   inventory = import ../../modules/nixos/fleet-inventory.nix {
     inherit lib groupedPostgres;
@@ -75,6 +74,7 @@ pkgs.testers.runNixOSTest (
         ]
         ++ lib.optionals (name == "control1") [
           operator
+          pkgs.jq
           hydra.packages.${system}.hydra-evaluator-worker
         ];
         etc = lib.optionalAttrs (name == "control1") (
@@ -119,9 +119,11 @@ pkgs.testers.runNixOSTest (
       import sys
       from importlib import import_module
 
-      sys.path.insert(0, "${(import ../fleet/fixture.nix { inherit pkgs; }).python}")
       sys.path.insert(0, "${
-        pkgs.linkFarm "hydra-database-drills" { "database_drills.py" = ./database_drills.py; }
+        pkgs.linkFarm "hydra-database-drills" {
+          "database_drills.py" = ./database_drills.py;
+          "patroni.py" = ../fleet/patroni.py;
+        }
       }")
       import_module("database_drills").run(
           start_all=start_all, subtest=subtest,

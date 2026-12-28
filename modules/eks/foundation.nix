@@ -23,6 +23,9 @@ let
     mkPod
     mkContainer
     mkPdb
+    tmp
+    mount
+    privateSecret
     ;
 in
 {
@@ -30,6 +33,9 @@ in
   albVpcCidr ? null,
   includeBuiltInStaging ? true,
 }:
+let
+  stagingKey = mount "staging-key" "/run/hydra-staging" { secret = privateSecret stagingKeySecret; };
+in
 k8sList (
   [
     (res {
@@ -104,24 +110,14 @@ k8sList (
       pod = mkPod {
         nonRoot = true;
         spreadLabel = labels plannerName;
-        volumes = [
-          {
-            name = "tmp";
-            emptyDir = { };
-          }
-        ];
+        volumes = [ tmp.volume ];
         containers = [
           (mkContainer {
             inherit image;
             name = "planner";
             command = [ "/bin/hydra-scheduler-highs" ];
             args = [ "0.0.0.0:${toString plannerPort}" ];
-            volumeMounts = [
-              {
-                name = "tmp";
-                mountPath = "/tmp";
-              }
-            ];
+            volumeMounts = [ tmp.mount ];
             nonRoot = true;
             extra.readinessProbe.grpc.port = plannerPort;
           })
@@ -140,17 +136,8 @@ k8sList (
         pod = mkPod {
           spreadLabel = labels stagingName;
           volumes = daemon.volumes ++ [
-            {
-              name = "staging-key";
-              secret = {
-                secretName = stagingKeySecret;
-                defaultMode = 256;
-              };
-            }
-            {
-              name = "tmp";
-              emptyDir = { };
-            }
+            stagingKey.volume
+            tmp.volume
           ];
           containers = [
             (mkContainer {
@@ -158,15 +145,8 @@ k8sList (
               name = "staging";
               args = [ "staging-cache" ];
               volumeMounts = daemon.mounts ++ [
-                {
-                  name = "staging-key";
-                  mountPath = "/run/hydra-staging";
-                  readOnly = true;
-                }
-                {
-                  name = "tmp";
-                  mountPath = "/tmp";
-                }
+                stagingKey.mount
+                tmp.mount
               ];
               extra.readinessProbe.httpGet = {
                 path = "/nix-cache-info";

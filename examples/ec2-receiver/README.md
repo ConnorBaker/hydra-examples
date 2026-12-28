@@ -17,13 +17,7 @@ SET password_encryption = 'scram-sha-256';
 \password hydra_receiver
 ```
 
-After installation and canary, as the authorized owners, run the following in **each** of `source_a`, `ledger_a`, `source_b`, `ledger_b`, `managed` with the same error handling. Review the matched schemas first: this permits reading sensitive raw demo history. Grant only on existing Hydra objects, not future tables, observer views, capacity journals or evaluator journals.
-
-```text
-SELECT format('GRANT CONNECT ON DATABASE %I TO hydra_receiver', current_database()) \gexec
-SELECT format('GRANT USAGE ON SCHEMA %I TO hydra_receiver; GRANT SELECT ON ALL TABLES IN SCHEMA %I TO hydra_receiver', nspname, nspname)
-FROM pg_namespace WHERE starts_with(nspname, 'hydra_') \gexec
-```
+After installation and canary, review [the receiver grants](grants.sql) with each schema owner. They expose sensitive raw demo history. Run `psql -Xw -1 -d DATABASE -f examples/ec2-receiver/grants.sql` as the authorized owner in each of `source_a`, `ledger_a`, `source_b`, `ledger_b` and `managed` against the verified writer. Do not grant by schema prefix: other schemas can contain private observer views. Never grant access to future objects, capacity journals or evaluator journals.
 
 Check effective privileges and primary/TLS identity independently before use. Require SELECT and no write, schema creation, role assumption or privileged function access. A read-only transaction default is not authorization. Stop on partial grants, warnings or uncertainty.
 

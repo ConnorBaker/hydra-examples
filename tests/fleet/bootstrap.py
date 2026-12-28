@@ -2,7 +2,17 @@
 from dataclasses import dataclass, field
 from datetime import timedelta
 import shlex
+import tempfile
 from typing import Any
+
+
+def transfer(machine, path, value):
+    # Keep fixture credentials off shell command lines and out of test logs.
+    with tempfile.NamedTemporaryFile(mode="w") as f:
+        f.write(value)
+        f.flush()
+        machine.copy_from_host(f.name, path)
+    machine.succeed(f"chmod 0600 {path}")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -19,7 +29,6 @@ class Storage:
     eval_b_pw: str = field(repr=False)
 
     def start_storage(self):
-        self.infra.start()
         self.infra.wait_for_unit("postgresql.service", timeout=timedelta(seconds=120))
         self.infra.wait_for_unit("garage.service", timeout=timedelta(seconds=120))
         self.infra.wait_for_open_port(5432, timeout=timedelta(seconds=60))

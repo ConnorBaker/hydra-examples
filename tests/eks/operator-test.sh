@@ -139,6 +139,15 @@ touch examples/eks-fleet/main.tf
 nix --extra-experimental-features nix-command key generate-secret --key-name fixture-1 > signing-key
 image="example.invalid/hydra@sha256:$(printf '%064d' 0)"
 
+op=("$installer" --context fixture --state-dir "$PWD")
+install=("${op[@]}" install --image "$image" --worker-image "$image" --signing-key signing-key)
+# Require the intended refusal, not just a nonzero exit due to bad fixtures.
+refuse() {
+  local reason=$1; shift
+  if "$@" >out 2>err; then echo "Expected refusal: $reason ($*)" >&2; exit 1; fi
+  grep -Eq -- "$reason" err || { cat err >&2; exit 1; }
+}
+
 tofu() {
   [[ $* == '-chdir=examples/eks-fleet output -json eks_fleet' ]] || return 1
   jq --arg mode "${CONTROL_CASE:-fixed}" --arg routing "${BOOTSTRAP_CASE:-}" '
@@ -242,13 +251,26 @@ export -f tofu kubectl
 # Matching stdout cannot authorize a failed context read. Stop before even
 # creating the operator directory, just as for a different endpoint.
 context_status=("$installer" --context fixture --state-dir "$PWD/failed-context" status --url https://example.invalid)
-if CONTEXT_EXIT=71 "${context_status[@]}" >out 2>operator.log; then exit 1; fi
-grep -q 'Cannot read Kubernetes context endpoint' operator.log
+CONTEXT_EXIT=71 refuse 'Cannot read Kubernetes context endpoint' "${context_status[@]}"
 [[ $(<context-requests) == '--context fixture config view --minify -o jsonpath={.clusters[0].cluster.server}' ]]
 [[ ! -s out && ! -e failed-context ]]
-if CONTEXT_REPLY=https://other.invalid "${context_status[@]}" >out 2>operator.log; then exit 1; fi
-grep -q 'Kubernetes context does not match' operator.log
+CONTEXT_REPLY=https://other.invalid refuse 'Kubernetes context does not match' "${context_status[@]}"
 [[ ! -s out && ! -e failed-context && ! -e unexpected-operation ]]
+
+# A partial credential set must stop before a CA download or source Pod mutation.
+(
+  mkdir incomplete
+  cp db-password-control incomplete/
+  curl() { touch unexpected-operation; return 1; }
+  export -f curl
+  for phase in rds-bootstrap install; do
+    extra=()
+    if [[ $phase == install ]]; then extra=(--worker-image "$image" --signing-key signing-key); fi
+    : >context-requests
+    CONTEXT_EXIT=0 refuse 'db-password-worker' "$installer" --context fixture --state-dir incomplete "$phase" --image "$image" "${extra[@]}"
+    [[ ! -e unexpected-operation && ! -e incomplete/ca.pem && $(wc -l <context-requests) == 1 ]]
+  done
+)
 
 # An if condition suppresses errexit. An invalid override must still stop
 # before either deleting a prior Pod or trying to run its replacement.
@@ -261,76 +283,46 @@ if PG_PRIVATE=invalid run_helper hydra-cache-recover "$image" hydra-cache-reader
 
 # Exercise the packaged overlay import, including a good sample followed by
 # a failed command. No bootstrap writes or accidental legacy adoption.
-if CONTROL_CASE=grow "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
-    --worker-image "$image" --signing-key signing-key 2>operator.log; then exit 1; fi
-grep -q 'Listener growth requires elastic controls and external staging' operator.log
-[[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation && ! -e fleet-receipts.json ]]
+refuse_install() {
+  local reason=$1; shift
+  refuse "$reason" "${install[@]}" "$@"
+  [[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation &&
+     ! -e fleet-receipts.json && ! -e fleet-receipts.pending.json ]]
+}
+source_error='Expected a registration-v2 control image before bootstrap'
+CONTROL_CASE=grow refuse_install 'Listener growth requires elastic controls and external staging'
 pub=$(nix --extra-experimental-features nix-command key convert-secret-to-public < signing-key)
 for host in staging-cache staging-cache.hydra-fleet staging-cache.hydra-fleet.svc \
             STAGING-CACHE.hydra-fleet.svc.cluster.local. staging-cache.hydra-fleet.svc.private; do
-  if CONTROL_CASE=grow "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
-      --worker-image "$image" --signing-key signing-key --staging-public-key "$pub" \
-      --staging-cache-url "https://$host:8081" 2>operator.log; then exit 1; fi
-  grep -q 'Listener growth requires an independent HTTPS staging endpoint' operator.log
-  [[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation && ! -e fleet-receipts.json ]]
+  CONTROL_CASE=grow refuse_install 'Listener growth requires an independent HTTPS staging endpoint' \
+    --staging-public-key "$pub" --staging-cache-url "https://$host:8081"
 done
-if CONTROL_CASE=grow SOURCES_CASE=old "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
-    --worker-image "$image" --signing-key signing-key --staging-public-key "$pub" \
-    --staging-cache-url 'https://cache.example.invalid:443/nix' 2>operator.log; then exit 1; fi
-grep -q 'Expected a registration-v2 control image before bootstrap' operator.log
-[[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation && ! -e fleet-receipts.json ]]
-for control in empty failed ready; do
-  if CONTROL_CASE=$control SOURCES_CASE=old "$installer" --context fixture --state-dir "$PWD" install \
-      --image "$image" --worker-image "$image" --signing-key signing-key 2>operator.log; then exit 1; fi
-  if [[ $control == ready ]]; then
-    grep -q 'Expected a registration-v2 control image before bootstrap' operator.log
-  else
-    grep -q 'Expected a working resource metrics API' operator.log
-  fi
-  [[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation && ! -e fleet-receipts.json ]]
+CONTROL_CASE=grow SOURCES_CASE=old refuse_install "$source_error" \
+  --staging-public-key "$pub" --staging-cache-url 'https://cache.example.invalid:443/nix'
+for control in empty failed; do
+  CONTROL_CASE=$control SOURCES_CASE=old refuse_install 'Expected a working resource metrics API'
 done
-if CONTROL_CASE=ready "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
-    --worker-image "$image" --signing-key signing-key --adopt-legacy 2>operator.log; then exit 1; fi
-grep -q 'cannot adopt legacy workloads' operator.log
+CONTROL_CASE=ready SOURCES_CASE=old refuse_install "$source_error"
+CONTROL_CASE=ready refuse_install 'cannot adopt legacy workloads' --adopt-legacy
 for probe in old v1 duplicate lost missing crossed different args extra repeated; do
-  if SOURCES_CASE=$probe "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
-      --worker-image "$image" --signing-key signing-key 2>operator.log; then exit 1; fi
-  grep -q 'Expected a registration-v2 control image before bootstrap' operator.log
-  [[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation && ! -e fleet-receipts.json ]]
+  SOURCES_CASE=$probe refuse_install "$source_error"
 done
 echo 'Refused ten unconfirmed or malformed image responses before creating a bootstrap Secret'
-if "$installer" --context fixture --state-dir "$PWD" install --image "$image" --worker-image "$image" \
-    --signing-key signing-key --stop-after-roster 2>operator.log; then exit 1; fi
-grep -q 'Roster-only staging requires an empty deployment namespace' operator.log
-[[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation ]]
-for probe in legacy duplicate shadowed lost previous partial uncertain paged; do
-  if CAPABILITY=$probe "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
-      --worker-image "$image" --signing-key signing-key 2>operator.log; then exit 1; fi
-  case $probe in
-    paged) grep -q 'Incomplete deployment listing' operator.log ;;
-    previous) grep -q 'Outstanding fleet writer' operator.log ;;
-    partial) grep -q 'Incomplete Pod listing' operator.log ;;
-    uncertain) grep -q 'Unconfirmed bootstrap writer' operator.log ;;
-    *) grep -q 'Fresh installation requires a staged-v1 control image' operator.log ;;
-  esac
-  [[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation ]]
+refuse_install 'Roster-only staging requires an empty deployment namespace' --stop-after-roster
+for probe in legacy duplicate shadowed lost; do
+  CAPABILITY=$probe refuse_install 'Fresh installation requires a staged-v1 control image'
 done
-if "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
-    --worker-image "$image" --signing-key signing-key 2>operator.log; then
-  echo 'Missing receipts accepted' >&2; exit 1
-fi
-grep -q 'restore the original installation record' operator.log || { cat operator.log >&2; exit 1; }
-if [[ -e unexpected-operation ]]; then cat unexpected-operation; exit 1; fi
-[[ ! -e operator.conf && ! -e cleanup-confirmed ]] || { echo "Premature Secret"; exit 1; }
-[[ ! -e fleet-receipts.json ]] || { echo "Unexpected receipt file"; exit 1; }
+CAPABILITY=previous refuse_install 'Outstanding fleet writer'
+CAPABILITY=partial refuse_install 'Incomplete Pod listing'
+CAPABILITY=uncertain refuse_install 'Unconfirmed bootstrap writer'
+CAPABILITY=paged refuse_install 'Incomplete deployment listing'
+refuse_install 'restore the original installation record'
 
 # Exercise the packaged Terraform -> renderer -> create-only helper boundary.
 # Independent simulated namespaces: discard only the synthetic intents here.
 for routing in paired shared; do
   rm -f bootstrap-command bootstrap-request cleanup-confirmed fleet-bootstrap-a.started
-  if BOOTSTRAP_CASE=$routing "$installer" --context fixture --state-dir "$PWD" install --image "$image" \
-      --worker-image "$image" --signing-key signing-key 2>operator.log; then exit 1; fi
-  grep -q 'Fixture stopped at journal provisioning' operator.log || { cat operator.log >&2; exit 1; }
+  BOOTSTRAP_CASE=$routing refuse 'Fixture stopped at journal provisioning' "${install[@]}"
   [[ -e cleanup-confirmed && ! -e unexpected-operation && ! -e fleet-receipts.pending.json ]]
   cat pg-{control,eval-a,eval-b}.conf | sed "s|$PGSSLROOTCERT|/run/hydra/postgres/ca.pem|g" | cmp - operator.conf
   [[ -s fleet-bootstrap-a.started && ! -e fleet-bootstrap-b.started ]]
@@ -468,16 +460,13 @@ nix() {
   fi
 }
 export -f kubectl tofu curl python3 nix
-op=("$installer" --context fixture --state-dir "$PWD")
 # A protocol-level one-slot group is not a redundant deployment.
 cp settings.json multi.json
 jq 'del(.builder_pools.steady, .worker_capacity.steady)' multi.json >settings.json
-if "${op[@]}" status --url https://example.invalid >single 2>err; then exit 1; fi
-grep -q 'Deployment requires at least two logical workers' err
+refuse 'Deployment requires at least two logical workers' "${op[@]}" status --url https://example.invalid
 jq 'del(.builder_pools.burst, .worker_capacity.burst) |
     .builder_pools.steady.max_nodes = 1 | .worker_capacity.steady.max_size = 1' multi.json >settings.json
-if "${op[@]}" install --image "$image" --worker-image "$image" --signing-key signing-key 2>err; then exit 1; fi
-grep -q 'Installation requires capacity for at least two builder nodes' err
+refuse 'Installation requires capacity for at least two builder nodes' "${install[@]}"
 echo 'Refused two cold logical workers capped at one builder node'
 mv multi.json settings.json
 "${op[@]}" status --url https://example.invalid >status.log
@@ -485,19 +474,22 @@ sed -n '/^\[$/,/^\]$/p' status.log | jq -e '
   map([.name,.claimant,.warm]) == [["worker-burst-1","1301",true],
     ["worker-steady-1","1701",false],["worker-steady-2","1702",false]]' >/dev/null
 replacement='{"action":"replanned","claimant":"1702","operation":"1000702","assignment":1}'
-# Older image: never retry with the legacy, unguarded scheduler command.
-: >replans
-if OLD_IMAGE=yes REPLAN_RESPONSE=$replacement "${op[@]}" replan-unused --lane b --trigger-id first --claimant 1301 --fallback 1702 >reply 2>err; then exit 1; fi
-grep -q 'old coordinator lacks the safe entrypoint' err
-grep -q 'Unconfirmed replan' err
-[[ ! -s replans && ! -s reply ]]
-REPLAN_RESPONSE=$replacement "${op[@]}" replan-unused --lane b --trigger-id first --claimant 1301 --fallback 1702 >reply
+retire=("${op[@]}" replan-unused --lane b --trigger-id first --claimant 1301)
+lost=("${op[@]}" replan-lost --lane b --trigger-id second --claimant 1301 --vanished-pod-uid gone)
+# Older images must never fall back to the legacy, unguarded scheduler command.
+refuse_old() {
+  : >replans
+  OLD_IMAGE=yes REPLAN_RESPONSE=$replacement refuse 'Unconfirmed replan' "$@"
+  grep -q 'old coordinator lacks the safe entrypoint' err
+  [[ ! -s replans && ! -s out ]]
+}
+refuse_old "${retire[@]}" --fallback 1702
+REPLAN_RESPONSE=$replacement "${retire[@]}" --fallback 1702 >reply
 grep -Fxq "$replacement" reply
 REPLAN_RESPONSE='{"action":"replanned","claimant":"1701","operation":"1000701","assignment":1}' \
   "${op[@]}" replan-lost --lane a --trigger-id second --claimant 1301 --vanished-pod-uid gone --fallback 1701
 for invalid in 1301 19 20 1703; do
-  if "${op[@]}" replan-unused --lane b --trigger-id x --claimant 1301 --fallback "$invalid" 2>err; then exit 1; fi
-  grep -q 'distinct configured claimant IDs' err
+  refuse 'distinct configured claimant IDs' "${op[@]}" replan-unused --lane b --trigger-id x --claimant 1301 --fallback "$invalid"
 done
 diff -u - replans <<'REPLANS'
 /bin/hydra-replan-unused-v2 /run/hydra/config/lane-b-schedule.json first 1301 1702 --require-replacement
@@ -505,17 +497,11 @@ diff -u - replans <<'REPLANS'
 REPLANS
 # A successful exec alone does not establish successful reassignment.
 # Never retry the write on a lost or indeterminate response.
-retire=("${op[@]}" replan-unused --lane b --trigger-id first --claimant 1301)
-lost=("${op[@]}" replan-lost --lane b --trigger-id second --claimant 1301 --vanished-pod-uid gone)
 refuse_reply() {
-  local reply=$1 reason=$2
-  shift 2
+  local reply=$1 reason=$2; shift 2
   : >replans
-  if REPLAN_RESPONSE=$reply "$@" >out 2>err; then
-    echo "Replan reported success for $reason" >&2; exit 1
-  fi
-  grep -qF "$reason" err || { cat err >&2; exit 1; }
-  [[ ! -s out && $(wc -l <replans) == 1 ]] || exit 1
+  REPLAN_RESPONSE=$reply refuse "$reason" "$@"
+  [[ ! -s out && $(wc -l <replans) == 1 ]]
 }
 # Diagnostic and preflight use the same read-only protocol. No bad
 # snapshot or connection failure may reach the mutating command.
@@ -532,13 +518,9 @@ quoted="trigger with ' spaces"
 "${op[@]}" inspect-assignment --lane a --trigger-id "$quoted" | jq -e --arg id "$quoted" '
   .lane == "a" and .trigger == $id' >/dev/null
 refuse_observation() {
-  local filter=$1
-  shift
-  if READ_FILTER="$filter" REPLAN_RESPONSE=retired-unused "$@" >out 2>err; then
-    echo "Invalid replan preflight: $filter" >&2; exit 1
-  fi
-  [[ ! -s out && ! -s replans ]] || exit 1
-  grep -qF 'No retirement sent' err || { cat err >&2; exit 1; }
+  local filter=$1; shift
+  READ_FILTER=$filter REPLAN_RESPONSE=retired-unused refuse 'No retirement sent' "$@"
+  [[ ! -s out && ! -s replans ]]
 }
 # Only the latest joined or retired-unused operation can request a new assignment.
 closed=' | .occupied=[] | .assignments[0].held=false'
@@ -565,20 +547,8 @@ for bad in "$joined" "$closed" "$gone | .assignments[0].actor=\"other\"" \
 done
 if READ_FILTER="$gone" REPLAN_RESPONSE=$replacement "${resume[@]}" --vanished-pod-uid gone >out 2>err || [[ -s replans ]]; then exit 1; fi
 if REPLAN_RESPONSE=$replacement "${retire[@]}" --vanished-pod-uid gone >out 2>err || [[ -s replans ]]; then exit 1; fi
-for retired in lost quiesced; do
-  if [[ $retired == lost ]]; then
-    check=("${lost[@]}" --fallback 1702); filter=''
-  else
-    check=("${quiesced[@]}"); filter=$joined
-  fi
-  if OLD_IMAGE=yes READ_FILTER=$filter REPLAN_RESPONSE=$replacement "${check[@]}" >reply 2>err; then
-    echo "Old coordinator accepted $retired" >&2; exit 1
-  else
-    grep -q 'Unconfirmed replan' err
-    [[ ! -s replans && ! -s reply ]]
-  fi
-  : >replans
-done
+refuse_old "${lost[@]}" --fallback 1702
+READ_FILTER=$joined refuse_old "${quiesced[@]}"
 READ_FILTER=$gone REPLAN_RESPONSE=$replacement "${resume[@]}" | jq -e '.assignment == 1' >/dev/null
 READ_FILTER=$joined REPLAN_RESPONSE=$replacement "${quiesced[@]}" | jq -e '.assignment == 1' >/dev/null
 READ_FILTER="$closed"' | .assignments[0].launch="retired-unused"' REPLAN_RESPONSE=$replacement \
@@ -608,24 +578,17 @@ READ_EXIT=1 refuse_observation '' "${op[@]}" inspect-assignment --lane b --trigg
 for frame in duplicate nested multiple oversized absent; do
   READ_FRAME=$frame refuse_observation '' "${retire[@]}"
 done
-invalid=0
 for command in retire lost; do
   : >replans
   if [[ $command == retire ]]; then action=("${retire[@]}"); result=retired-unused
   else action=("${lost[@]}"); result=retired-claimed; fi
-  if REPLAN_RESPONSE=$result "${action[@]}" --fallback '' >out 2>err || [[ -s replans ]]; then
-    echo "Explicit empty fallback accepted: $command" >&2; invalid=1
-  fi
-  if REPLAN_RESPONSE=$replacement "${action[@]}" --fallback 1701 --fallback 1702 >out 2>err || [[ -s replans ]]; then
-    echo "Duplicate fallback accepted: $command" >&2; invalid=1
-  fi
+  REPLAN_RESPONSE=$result refuse 'Usage:' "${action[@]}" --fallback ''
+  REPLAN_RESPONSE=$replacement refuse 'at most one --fallback' "${action[@]}" --fallback 1701 --fallback 1702
+  [[ ! -s replans ]]
 done
 for bad in 'del(.state,.winning)' '.assignments=[null]' '.assignments[0].held=1' '.assignments[0].actor="ghost"'; do
-  if READ_FILTER=" | $bad" "${op[@]}" inspect-assignment --lane b --trigger-id first >out 2>err || [[ -s out ]]; then
-    echo "Malformed snapshot accepted: $bad" >&2; invalid=1
-  fi
+  refuse_observation " | $bad" "${op[@]}" inspect-assignment --lane b --trigger-id first
 done
-((invalid == 0))
 # A previous operation (including a refused proposal) cannot be the
 # fallback. A new operation must get the next assignment.
 next=' | .assignments = [(.assignments[0] + {operation:"1000701",claimant:"1701",held:false,launch:"retired-unused"}),
@@ -661,7 +624,6 @@ jq -n 'def dep($name;$pool;$claimant;$n):
    spec:{replicas:$n,template:{spec:{nodeSelector:{"hydra.io/builder":$pool}}}},status:{readyReplicas:$n}};
   {items:[dep("worker-steady-1";"steady";"1701";0),dep("worker-steady-2";"steady";"1702";0),
           dep("worker-burst-1";"burst";"1301";1)]}' > deployments.json
-pub=$(nix --extra-experimental-features nix-command key convert-secret-to-public <signing-key)
 jq -n --arg pub "$pub" --slurpfile cfg settings.json 'def target($s): {service:$s,serviceFile:"/run/hydra/postgres/pg_service.conf"};
   def db($source;$ledger;$id): {registry:target($source),ledger:target($ledger),ledgerHistory:($id*32),
   evaluationOrigin:("1"*64),realizationOrigin:("2"*64),pool:"fixture",resourceLimits:[{name:"cpu",maximum:1}]};
@@ -684,24 +646,19 @@ jq '.items | map({key:.metadata.name,value:.metadata.uid}) | from_entries' deplo
 smoke=("${op[@]}" smoke --url https://example.invalid --signing-key signing-key)
 for lane in a b; do
   rm -f submitted
-  if UNREADY=$lane "${smoke[@]}" >smoke.log 2>err; then exit 1; fi
-  grep -Fq "Gateway not ready: /api/v1/jobsets/demo/$lane/ready" err
+  reason="Gateway not ready: /api/v1/jobsets/demo/$lane/ready"
+  UNREADY=$lane refuse "$reason" "${smoke[@]}"
   [[ ! -e submitted ]]
-  if UNREADY=$lane "${op[@]}" status --url https://example.invalid/ >out 2>err; then exit 1; fi
-  grep -Fq "Gateway not ready: /api/v1/jobsets/demo/$lane/ready" err
+  UNREADY=$lane refuse "$reason" "${op[@]}" status --url https://example.invalid/
 done
 for gw in ' | .items=[]' ' | del(.items[0].metadata.annotations)' \
           ' | .items[1].metadata.annotations["hydra.io/registration"]="registration-v1"' \
-          ' | .items[].status.conditions[0].status="False"'; do
+          ' | .items[].status.conditions[0].status="False"' ' | .metadata.continue="more"'; do
   rm -f submitted
-  if GATEWAY_FILTER=$gw "${smoke[@]}" >smoke.log 2>err; then
-    echo "Stale gateway allowed: $gw" >&2; exit 1
-  else
-    grep -q 'Expected ready registration-v2 gateways' err
-    [[ ! -f submitted ]]
-  fi
+  GATEWAY_FILTER=$gw refuse 'Expected ready registration-v2 gateways' "${smoke[@]}"
+  [[ ! -e submitted ]]
 done
-echo "Refused three old coordinator writes and four unconfirmed gateway rollouts"
+echo "Refused three old coordinator writes and five unconfirmed gateway rollouts"
 "${smoke[@]}" >smoke.log
 # Real client and profile renderer. Stub the helper, including a lost reply
 # after it emitted the complete expected output, and the burst above.
@@ -717,8 +674,7 @@ for option in empty trailing invalid-first duplicate different-repository; do
     duplicate) args=(--image "$image" --image "$image"); reason='at most one --image' ;;
   esac
   rm -f submitted
-  if "${smoke[@]}" "${args[@]}" >response 2>err; then echo "Accepted $option image" >&2; exit 1; fi
-  grep -q -- "$reason" err
+  refuse "$reason" "${smoke[@]}" "${args[@]}"
   [[ ! -e submitted ]]
 done
 echo 'Rejected ambiguous, foreign or empty smoke images before submission'
@@ -729,18 +685,17 @@ receipt=$(jq -nc --arg path "$path" '{status:"confirmed",path:$path,closureSha25
               key:("published-" + ("a"*64) + "-9223372036854775809-0-1")}|tojson)}')
 history=$(printf 'a%.0s' {1..64})
 command python3 "$reader" recover "$history" "$path" <<<"$receipt" | jq -e --argjson r "$receipt" '. == $r' >/dev/null
-if command python3 "$reader" recover "$history" "$path-other" <<<"$receipt" >response 2>err; then exit 1; fi
-grep -q 'recovered output differs' err
-[[ ! -s response ]]
+refuse 'recovered output differs' command python3 "$reader" recover "$history" "$path-other" <<<"$receipt"
+[[ ! -s out ]]
 recover_cmd=("${op[@]}" recover-cache --image "$image" --lane a --trigger-id first --signing-public-key fixture-public)
 refuse_recovery() {
-  if "${recover_cmd[@]}" >response 2>err; then echo 'Accepted bad receiver response' >&2; exit 1; fi
-  [[ ! -s response ]]
+  refuse "$1" "${recover_cmd[@]}"
+  [[ ! -s out ]]
 }
 printf '%s\n' "$receipt" >issued-a
 "${recover_cmd[@]}" | jq -e --argjson r "$receipt" '. == $r' >/dev/null
 [[ $(<recovered) == first ]]
-LOST_REPLY=first refuse_recovery
+if LOST_REPLY=first "${recover_cmd[@]}" >out 2>err || [[ -s out ]]; then exit 1; fi
 [[ $(wc -l < recovered) == 2 ]]
 # Compare the whole argv in the Pod override, including trailing newlines.
 for id in $'first\nsecond' $'-e\t"quoted" \\ id\n'; do
@@ -749,18 +704,14 @@ for id in $'first\nsecond' $'-e\t"quoted" \\ id\n'; do
 done
 for bad in '' "$receipt"$'\n'"$receipt"; do
   printf '%s\n' "$bad" >issued-a
-  refuse_recovery
-  grep -q 'expected exactly one recovery receipt' err
+  refuse_recovery 'expected exactly one recovery receipt'
 done
 printf '{"status":"failed",%s\n' "${receipt:1}" >issued-a
-refuse_recovery
-grep -q 'duplicate JSON field' err
+refuse_recovery 'duplicate JSON field'
 jq -c '.reference |= (fromjson | .key |= sub("published-a";"published-f") | tojson)' <<<"$receipt" >issued-a
-refuse_recovery
-grep -q 'wrong recovery registry or history' err
+refuse_recovery 'wrong recovery registry or history'
 jq -c 'del(.narHash)' <<<"$receipt" >issued-a
-refuse_recovery
-grep -q 'missing artifact evidence' err
+refuse_recovery 'missing artifact evidence'
 # The packaged smoke command must consume both triggers in order. A
 # valid-looking prefix cannot make a failed second helper successful.
 printf '%s\n' "$receipt" >issued-a
@@ -798,10 +749,9 @@ cp fleet-receipts.json good-record
 for change in '.wireHistory = ("b"*64)' '.scope = ("a"*64)' '.destination.ledgerHistory = ("d"*32)' \
               '.evaluator.registry.service = "source_a"' '.evaluator.ledger.serviceFile = "other"' 'del(.rule)' '. = {wireHistory}'; do
   jq ".receipt_b.managedWarmQueue |= ($change)" good-record >fleet-receipts.json
-  refuse_recovery
-  grep -Eq 'wrong lane|different execution group|recovery profile' err
-  if "${pair[@]}" >response 2>err; then exit 1; fi
-  grep -Eq 'wrong lane|different execution group|recovery profile' err
+  reason='wrong lane|different execution group|recovery profile'
+  refuse_recovery "$reason"
+  refuse "$reason" "${pair[@]}"
   [[ ! -e recovered && ! -e submitted ]]
 done
 echo 'Seven malformed, misrouted or inconsistent saved lanes refused before submission and recovery'
@@ -810,14 +760,10 @@ cp deployments.json good-workers
 cp signing-key real-key
 nix --extra-experimental-features nix-command key generate-secret --key-name fixture-1 >different-key
 refuse_submission() {
-  local reason=$1
-  for cold in no yes; do
-    local -a args=("${smoke[@]}")
-    if [[ $cold == yes ]]; then args=("${pair[@]}"); fi
-    if "${args[@]}" >response 2>err; then echo "Unexpected submission: $reason" >&2; exit 1; fi
-    grep -Eq "$reason" err || { cat err >&2; exit 1; }
-    [[ ! -e submitted && ! -e recovered ]]
-  done
+  refuse "$1" "${smoke[@]}"
+  [[ ! -e submitted && ! -e recovered ]]
+  refuse "$1" "${pair[@]}"
+  [[ ! -e submitted && ! -e recovered ]]
 }
 echo not-a-key >signing-key
 refuse_submission 'error:'
@@ -850,6 +796,8 @@ for change in '.uid="replacement"' '.deletionTimestamp="now"' '.annotations["hyd
   jq ".items[1].metadata |= ($change)" good-workers >deployments.json
   refuse_submission 'differ from saved identities'
 done
+jq '.metadata.continue="more"' good-workers >deployments.json
+refuse_submission 'Incomplete deployment listing'
 cp good-workers deployments.json
 # Unlike a new submission, historical recovery must not require the
 # signer, roster witnesses, live worker identities or new credentials.
@@ -900,9 +848,7 @@ witness
 echo 'Packaged recovery: exact path, NAR evidence and receiver; no success on ambiguity, history mismatch or lost reply'
 jq '.items[0].spec.replicas = 1 | .items[0].status.readyReplicas = 1' deployments.json >tmp.json
 mv tmp.json deployments.json
-if "${smoke[@]}" 2>err; then exit 1; fi
-grep -q 'Workers are not at' err
+refuse_submission 'Workers are not at'
 jq '.worker_capacity.steady.max_size = 1' settings.json >tmp.json
 mv tmp.json settings.json
-if "${smoke[@]}" 2>err; then exit 1; fi
-grep -q 'Inconsistent builder capacity' err
+refuse_submission 'Inconsistent builder capacity'

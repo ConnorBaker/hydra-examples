@@ -25,12 +25,9 @@ class FakeRoles:
         self.calls = []
         self.alive = []
         self.issued = []
-        self.models = {
-            'c1': {name + '-schedule.json': {'interval': 1000, 'lanes': ['a', 'b']}
-                   for name in ('shared', 'lane-a', 'lane-b')},
-            'c2': {name + '-schedule.json': {'interval': 2000, 'lanes': ['a', 'b']}
-                   for name in ('shared', 'lane-a', 'lane-b')},
-        }
+        self.models = {host: {name + '-schedule.json': {'interval': interval, 'lanes': ['a', 'b']}
+                              for name in ('shared', 'lane-a', 'lane-b')}
+                       for host, interval in [('c1', 1000), ('c2', 2000)]}
         self.saved = {}
         self.lost = None
         self.diverged = False
@@ -157,59 +154,79 @@ class OperatorTests(unittest.TestCase):
         self.assertFalse(self.operator.completed.exists())
         self.assertFalse(self.io.alive)
 
-    def test_mixed_evaluator_routing_refused_before_provisioning(self):
-        tx = op.Transport.__new__(op.Transport)
-        deployment = dict(endpoints={}, writer='w', cache={}, staging={})
-        for expected, actual in ((True, False), (False, True), (True, 1)):
-            tx.inventory = self.io.inventory | deployment
-            if expected:
-                tx.inventory['shared_evaluation'] = True
+    def installed(self, *, without=()):
+        self.pending()
+        self.operator.apply('finalize')
+        self.operator.apply('checkpoint')
+        self.assertFalse(self.io.alive)
+        self.io.calls.clear()
+        for name in without:
+            (self.inputs / name).unlink()
 
-            def reply(name, command):
-                self.assertEqual(command, 'hydra-fleet-install describe')
-                result = dict(deployment, registration='registration-v2', name=name, host=tx.inventory['hosts'][name])
-                mode = actual if name == 'w2' else expected
-                if mode:
-                    result['shared_evaluation'] = mode
-                return json.dumps(result)
+    def assert_inspections_only(self):
+        self.assertFalse(self.io.alive)
+        self.assertTrue(all(cmd in ('describe', 'installation') for _, cmd in self.io.calls))
 
-            with patch.object(tx, 'run', side_effect=reply), patch.object(self.io, 'describe', tx.describe):
-                with self.assertRaisesRegex(SystemExit, 'w2: wrong installed host'):
-                    self.operator.apply('prepare')
-            self.assertFalse(self.io.calls or self.operator.preparing.exists())
+    def refuse(self, action, reason, **kwargs):
+        with self.assertRaisesRegex(SystemExit, reason):
+            self.operator.apply(action, **kwargs)
 
-    def test_incompatible_role_refused_before_first_transfer(self):
-        # Exercise Transport's real comparison on a mixed fleet. The
-        # routes, inventory and host key alone do not identify the stream.
-        shared = dict(endpoints={}, writer='w', cache={}, staging={})
-        inventory = self.io.inventory | shared
-        tx = op.Transport.__new__(op.Transport)
-        tx.inventory = inventory
-        for target, version in (('c1', None), ('w2', None), ('w2', 'registration-v1')):
-            def reply(name, command):
-                self.assertEqual(command, 'hydra-fleet-install describe')
-                result = dict(shared, name=name, host=inventory['hosts'][name])
-                if target != 'c1' and (name != target or version is not None):
-                    result['registration'] = 'registration-v2' if name != target else version
-                return json.dumps(result)
-            with patch.object(tx, 'run', side_effect=reply) as called, patch.object(self.io, 'describe', tx.describe):
-                with self.assertRaisesRegex(SystemExit, target + ': wrong installed host'):
-                    self.operator.apply('prepare')
-            self.assertEqual([c.args[0] for c in called.call_args_list],
-                             ['c1'] if target == 'c1' else list(inventory['hosts']))
-            self.assertFalse(self.io.calls or self.operator.preparing.exists())
+    def reject_changes(self, attempt, row, **changes):
+        for key, value in changes.items():
+            with self.subTest(key=key, value=value), patch.dict(row, {key: value}), self.assertRaises(ValueError):
+                attempt()
 
-    def test_preparation_intent_requires_the_same_stream(self):
-        self.io.lost = 'journal-a'
+    def lose_preparation(self, stage):
+        self.io.lost = stage
         with self.assertRaises(TimeoutError):
             self.operator.apply('prepare')
+
+    def lose_registration(self):
+        register = self.initial_fixture()
+        self.ack_lost = True
+        with self.assertRaises(TimeoutError):
+            register()
+        return register
+
+    def reject_host(self, target, *, shared=False, actual=False, version='registration-v2'):
+        # Exercise the real inventory comparison on a mixed fleet before any transfer.
+        tx = op.Transport.__new__(op.Transport)
+        deployment = dict(endpoints={}, writer='w', cache={}, staging={})
+        tx.inventory = self.io.inventory | deployment
+        if shared:
+            tx.inventory['shared_evaluation'] = True
+
+        def reply(name, command):
+            self.assertEqual(command, 'hydra-fleet-install describe')
+            result = dict(deployment, name=name, host=tx.inventory['hosts'][name])
+            mode = actual if name == target else shared
+            if mode:
+                result['shared_evaluation'] = mode
+            if name != target or version is not None:
+                result['registration'] = 'registration-v2' if name != target else version
+            return json.dumps(result)
+
+        with patch.object(tx, 'run', side_effect=reply) as called, patch.object(self.io, 'describe', tx.describe):
+            self.refuse('prepare', target + ': wrong installed host')
+        self.assertEqual([c.args[0] for c in called.call_args_list], ['c1'] if target == 'c1' else list(tx.inventory['hosts']))
+        self.assertFalse(self.io.calls or self.operator.preparing.exists())
+
+    def test_mixed_evaluator_routing_refused_before_provisioning(self):
+        for expected, actual in ((True, False), (False, True), (True, 1)):
+            self.reject_host('w2', shared=expected, actual=actual)
+
+    def test_incompatible_role_refused_before_first_transfer(self):
+        for target, version in (('c1', None), ('w2', None), ('w2', 'registration-v1')):
+            self.reject_host(target, version=version)
+
+    def test_preparation_intent_requires_the_same_stream(self):
+        self.lose_preparation('journal-a')
         before = self.io.calls.copy()
         intent = self.operator.preparing
         old = json.loads(intent.read_text())
         old.pop('registration', None)
         intent.write_text(json.dumps(old))
-        with self.assertRaisesRegex(SystemExit, 'changed preparation'):
-            self.operator.apply('resume-prepare')
+        self.refuse('resume-prepare', 'changed preparation')
         self.assertEqual(self.io.calls, before)
 
     def test_all_four_replies_lost_with_receipts(self):
@@ -217,16 +234,14 @@ class OperatorTests(unittest.TestCase):
             self.io.lost = stage
             with self.assertRaisesRegex(TimeoutError, stage):
                 op.Operator(self.io, self.state).apply('prepare' if i == 0 else 'resume-prepare')
-            with self.assertRaisesRegex(SystemExit, 'operator state exists'):
-                self.operator.apply('prepare')
+            self.refuse('prepare', 'operator state exists')
             self.assertFalse(self.io.alive or self.operator.pending.exists())
         self.operator.apply('resume-prepare')
         self.assertEqual(json.loads(op.read(self.operator.pending)), self.record)
         self.assertEqual(self.io.issued, list(self.operator.steps))
         self.assertEqual(sum(action == 'credentials' for _, action in self.io.calls), len(self.io.inventory['hosts']))
         self.assertFalse(self.io.alive)
-        with self.assertRaisesRegex(SystemExit, 'operator state exists'):
-            self.operator.apply('resume-prepare')
+        self.refuse('resume-prepare', 'operator state exists')
 
     def test_replicated_journals_recover_on_original_host_but_enable_every_listener(self):
         # Replica names sort after the original pair. Reordering JSON object
@@ -265,32 +280,24 @@ class OperatorTests(unittest.TestCase):
             self.assertCountEqual([host for host, op in self.io.calls if op == verb], services, verb)
 
     def test_uncertain_journal_never_replayed(self):
-        self.io.lost = 'journal-a'
-        with self.assertRaises(TimeoutError):
-            self.operator.apply('prepare')
+        self.lose_preparation('journal-a')
         self.io.saved.clear()
-        with self.assertRaisesRegex(SystemExit, 'no durable host receipt'):
-            self.operator.apply('resume-prepare')
+        self.refuse('resume-prepare', 'no durable host receipt')
         self.assertEqual(self.io.issued, ['journal-a'])
         self.assertFalse(self.operator.pending.exists() or self.io.alive)
 
     def test_first_group_rechecked_before_attachment(self):
-        self.io.lost = 'setup-a'
-        with self.assertRaises(TimeoutError):
-            self.operator.apply('prepare')
+        self.lose_preparation('setup-a')
         self.io.diverged = True
-        with self.assertRaisesRegex(SystemExit, 'binding mismatch'):
-            self.operator.apply('resume-prepare')
+        self.refuse('resume-prepare', 'binding mismatch')
         self.io.diverged = False
         with patch.object(self.io, 'pins', [['replacement']]), self.assertRaisesRegex(SystemExit, 'changed preparation'):
             self.operator.apply('resume-prepare')
         self.io.saved['journal-a'] = 'hydra-journal-v1:' + 'c' * 64
-        with self.assertRaisesRegex(SystemExit, 'earlier receipt'):
-            self.operator.apply('resume-prepare')
+        self.refuse('resume-prepare', 'earlier receipt')
         self.io.saved['journal-a'] = 'hydra-journal-v1:' + 'a' * 64
         self.operator.steps['setup-a'].unlink()
-        with self.assertRaisesRegex(SystemExit, 'unexpected DB prefix'):
-            self.operator.apply('resume-prepare')
+        self.refuse('resume-prepare', 'unexpected DB prefix')
         self.assertEqual(self.io.issued, ['journal-a', 'journal-b', 'setup-a'])
         self.assertFalse(self.operator.pending.exists() or self.io.alive)
 
@@ -308,46 +315,34 @@ class OperatorTests(unittest.TestCase):
         self.assertNotIn('w1', self.io.alive)
 
     def test_installation_validity_does_not_imply_release(self):
-        self.pending()
-        self.operator.apply('finalize')
-        self.operator.apply('checkpoint')
+        self.installed()
         frozen = self.operator.progress.read_bytes()
-        self.io.calls.clear()
         self.operator.apply('verify-released', renderer='c2')
         for db, count in self.io.balances.items():
             for field in count:
                 count[field] = 2
                 self.operator.apply('verify')
-                with self.assertRaisesRegex(SystemExit, 'outstanding ledger obligations: .*' + db):
-                    self.operator.apply('verify-released')
+                self.refuse('verify-released', 'outstanding ledger obligations: .*' + db)
                 count[field] = 0
-        self.assertFalse(self.io.alive)
-        self.assertTrue(all(cmd in ('describe', 'installation') for _, cmd in self.io.calls))
+        self.assert_inspections_only()
         self.assertEqual(self.operator.progress.read_bytes(), frozen)
 
     def test_no_false_zero_from_incomplete_or_malformed_balances(self):
-        self.pending()
-        self.operator.apply('finalize')
-        self.operator.apply('checkpoint')
+        self.installed()
         original = self.io.balances.pop('ledger_b')
         for value in (None, {}, *[dict(original, held=x) for x in (-1, False, '0', 0.0, None)], dict(original, extra=0)):
             if value is not None:
                 self.io.balances['ledger_b'] = value
-            with self.assertRaisesRegex(SystemExit, 'incomplete or invalid ledger balances'):
-                self.operator.apply('verify-released')
+            self.refuse('verify-released', 'incomplete or invalid ledger balances')
         self.io.balances['ledger_b'] = original
         self.io.facts['ledger_b'] = ['b' * 64]
         self.operator.apply('checkpoint')
         self.io.facts['ledger_b'] = []
-        with self.assertRaisesRegex(SystemExit, 'progress regressed: ledger_b'):
-            self.operator.apply('verify-released')
+        self.refuse('verify-released', 'progress regressed: ledger_b')
 
     def test_settlement_matches_each_accepted_registration_once_across_all_ledgers(self):
-        self.pending()
-        self.operator.apply('finalize')
-        self.operator.apply('checkpoint')
+        self.installed()
         frozen = self.operator.progress.read_bytes()
-        self.io.calls.clear()
         self.operator.apply('verify-settled', renderer='c2')
         a, b, other = [n * 64 for n in 'abc']
         first, second = '1' * 64, '2' * 64
@@ -357,14 +352,12 @@ class OperatorTests(unittest.TestCase):
         evidence['source_a']['tokens'] = [[a, first, None, None, first]]
         evidence['source_b']['tokens'] = [[b, second, None, None, second]]
         self.operator.apply('verify-released')
-        with self.assertRaisesRegex(SystemExit, 'successful evaluations differ: a'):
-            self.operator.apply('verify-settled')
+        self.refuse('verify-settled', 'successful evaluations differ: a')
         evidence['ledger_b']['tokens'] = [[b, second, right, prefix_b, None]]
         evidence['managed']['tokens'] = [[b, None, right, None, None], [a, None, left, None, None]]
         for altered in ([b, second, right, prefix_b, None], [a, second, left, prefix_a, None]):
             evidence['ledger_a']['tokens'] = [altered]
-            with self.assertRaisesRegex(SystemExit, 'successful evaluations differ: a'):
-                self.operator.apply('verify-settled')
+            self.refuse('verify-settled', 'successful evaluations differ: a')
         evidence['ledger_a']['tokens'] = [[a, first, left, prefix_a, None]]
         ca, cb, extra = [a, None, left, None, None], [b, None, right, None, None], [other, None, right, None, None]
         for children in ([ca], [ca, extra], [ca, cb, extra], [ca, cb, ca], [[a, None, right, None, None], [b, None, left, None, None]]):
@@ -374,15 +367,13 @@ class OperatorTests(unittest.TestCase):
         evidence['source_b']['tokens'] = [[a, second, None, None, second]]
         evidence['ledger_b']['tokens'] = [[a, second, right, prefix_b, None]]
         evidence['managed']['tokens'] = [ca]
-        with self.assertRaisesRegex(SystemExit, 'overlapping invocation ranges'):
-            self.operator.apply('verify-settled')
+        self.refuse('verify-settled', 'overlapping invocation ranges')
         evidence['source_b']['tokens'] = [[b, second, None, None, second]]
         evidence['ledger_b']['tokens'] = [[b, second, right, prefix_b, None]]
         evidence['managed']['tokens'] = [cb, ca]
         evidence['journal_a']['tokens'] = [[a, None, None, prefix_a, [0, True, 2, first]]]
         evidence['journal_b']['tokens'] = [[b, None, None, prefix_b, [0, True, 2, second]]]
-        with self.assertRaisesRegex(SystemExit, 'unwitnessed trigger registrations: source_a'):
-            self.operator.apply('verify-settled')
+        self.refuse('verify-settled', 'unwitnessed trigger registrations: source_a')
         self.assertEqual(self.operator.progress.read_bytes(), frozen)
         self.io.facts.update(source_a=['7' * 64], source_b=['8' * 64])
         self.operator.apply('checkpoint')
@@ -393,19 +384,15 @@ class OperatorTests(unittest.TestCase):
         for stale in ([], [[a, None, None, prefix_b, [0, True, 2, second]]], [[other, None, None, prefix_a, [0, True, 2, first]]]):
             evidence['journal_a']['tokens'] = stale
             self.operator.apply('verify-released')
-            with self.assertRaisesRegex(SystemExit, 'sealed journal and successful evaluations differ: a'):
-                self.operator.apply('verify-settled')
+            self.refuse('verify-settled', 'sealed journal and successful evaluations differ: a')
         evidence['journal_a']['tokens'] = [[a, None, None, prefix_a, [0, True, 2, first]]]
         self.operator.apply('verify-settled')
         self.io.facts['source_a'] = ['9' * 64]
-        with self.assertRaisesRegex(SystemExit, 'progress regressed: source_a'):
-            self.operator.apply('verify-settled')
+        self.refuse('verify-settled', 'progress regressed: source_a')
         self.io.facts['source_a'] = ['7' * 64]
         self.io.balances['ledger_b']['held'] = 2
-        with self.assertRaisesRegex(SystemExit, 'outstanding ledger obligations: .*ledger_b'):
-            self.operator.apply('verify-settled')
-        self.assertFalse(self.io.alive)
-        self.assertTrue(all(cmd in ('describe', 'installation') for _, cmd in self.io.calls))
+        self.refuse('verify-settled', 'outstanding ledger obligations: .*ledger_b')
+        self.assert_inspections_only()
         self.assertEqual(self.operator.progress.read_bytes(), frozen)
 
     def shared_record(self):
@@ -438,9 +425,7 @@ class OperatorTests(unittest.TestCase):
 
     def test_delivery_uses_the_verified_capsule_not_a_later_progress_file(self):
         self.shared_record()
-        self.pending()
-        self.operator.apply('finalize')
-        self.operator.apply('checkpoint')
+        self.installed()
         self.operator.require_delivery()  # distributed capacity shrinks use this pair directly
         completed = op.decode(op.read(self.operator.completed))
         replica = op.Operator(self.io, self.state)
@@ -457,9 +442,7 @@ class OperatorTests(unittest.TestCase):
 
     def test_shared_journals_for_both_sources_and_only_authorized_successors(self):
         self.shared_record()
-        self.pending()
-        self.operator.apply('finalize')
-        self.operator.apply('checkpoint')
+        self.installed()
         rows = {db: row['tokens'] for db, row in self.io.delivery.items()}
         for lane in 'ab':
             key, enrollment, trigger, selection, pages, prefix = [lane + c * 63 for c in '123456']
@@ -473,33 +456,27 @@ class OperatorTests(unittest.TestCase):
         # A complete, sealed, legacy-shaped split must not pass as shared.
         primary, recovery = rows['journal_a'], rows['journal_b']
         recovery.append(primary.pop())
-        with self.assertRaisesRegex(SystemExit, 'sealed journal .* differ: b'):
-            self.operator.apply('verify-settled')
+        self.refuse('verify-settled', 'sealed journal .* differ: b')
         primary.append(recovery.pop())
         for lane, original in zip('ab', primary, strict=True):
             ledger, = rows['ledger_' + lane]
             retirement = lane * 64
             prefix = original[4][3]
             recovery.append([ledger[0], None, None, ledger[3], [1, True, 2, prefix]])
-            with self.assertRaisesRegex(SystemExit, 'unexpected journal attempt: b'):
-                self.operator.apply('verify-settled')
+            self.refuse('verify-settled', 'unexpected journal attempt: b')
             original[3:] = [prefix, [0, False, 1, prefix]]
             ledger[4] = [rows['source_' + lane][0][4], 'external-termination', prefix, retirement]
             self.io.facts['ledger_' + lane].append(retirement)
-            with self.assertRaisesRegex(SystemExit, 'unwitnessed evaluator retirement: ' + lane):
-                self.operator.apply('verify-settled')
+            self.refuse('verify-settled', 'unwitnessed evaluator retirement: ' + lane)
             self.operator.apply('checkpoint')
             self.operator.apply('verify-settled')
         # Both grants and child pins still match; only B's physical slots
         # have been swapped to the old routing.
         primary[1], recovery[1] = recovery[1], primary[1]
-        with self.assertRaisesRegex(SystemExit, 'sealed journal .* differ: b'):
-            self.operator.apply('verify-settled')
+        self.refuse('verify-settled', 'sealed journal .* differ: b')
 
     def test_successor_requires_both_attempts_bound_trigger_and_witnessed_retirement(self):
-        self.pending()
-        self.operator.apply('finalize')
-        self.operator.apply('checkpoint')
+        self.installed()
         identity, enrollment, trigger, prefix, late, selected, pages, retirement = [k * 64 for k in '12345678']
         rows = self.io.delivery
         self.io.facts['source_b'] = [enrollment]
@@ -512,15 +489,13 @@ class OperatorTests(unittest.TestCase):
         rows['journal_a']['tokens'] = [replacement]
         rows['journal_b']['tokens'] = [original]
         self.operator.apply('checkpoint')
-        with self.assertRaisesRegex(SystemExit, 'unwitnessed evaluator retirement'):
-            self.operator.apply('verify-settled')
+        self.refuse('verify-settled', 'unwitnessed evaluator retirement')
         self.io.facts['ledger_b'] = [retirement]
         self.operator.apply('checkpoint')
         self.operator.apply('verify-settled')
         # The shared layout is equally invalid for this legacy installation.
         rows['journal_a']['tokens'], rows['journal_b']['tokens'] = [original], [replacement]
-        with self.assertRaisesRegex(SystemExit, 'sealed journal .* differ: b'):
-            self.operator.apply('verify-settled')
+        self.refuse('verify-settled', 'sealed journal .* differ: b')
         rows['journal_a']['tokens'], rows['journal_b']['tokens'] = [replacement], [original]
         for target, index, wrong in ((transfer, 0, late), (transfer, 1, 'journal-quiescent'), (transfer, 3, late),
                                      (original, 3, late), (original[4], 0, 1), (original[4], 1, True),
@@ -540,8 +515,7 @@ class OperatorTests(unittest.TestCase):
         transfer[1] = 'journal-quiescent'
         transfer[3] = '9' * 64
         self.io.facts['ledger_b'].append(transfer[3])
-        with self.assertRaisesRegex(SystemExit, 'unwitnessed evaluator retirement'):
-            self.operator.apply('verify-settled')
+        self.refuse('verify-settled', 'unwitnessed evaluator retirement')
         self.operator.apply('checkpoint')
         self.operator.apply('verify-settled')
         for target in (original[4], replacement):
@@ -551,25 +525,18 @@ class OperatorTests(unittest.TestCase):
             target[3] = saved
         self.operator.apply('verify-settled')
         self.io.facts['ledger_b'] = []
-        with self.assertRaisesRegex(SystemExit, 'progress regressed: ledger_b'):
-            self.operator.apply('verify')
+        self.refuse('verify', 'progress regressed: ledger_b')
 
     def test_settlement_requires_complete_delivery_observations(self):
-        self.pending()
-        self.operator.apply('finalize')
-        self.operator.apply('checkpoint')
+        self.installed()
         for db in op.DELIVERY:
             empty = self.io.delivery.pop(db)
-            with self.assertRaisesRegex(SystemExit, 'incomplete delivery evidence'):
-                self.operator.apply('verify-settled')
-            for bad in (None, {}, dict(invalid=0, tokens=[]), dict(empty, format=1), dict(empty, format=2),
-                        dict(empty, format=3), dict(empty, format=4), dict(empty, format=5), dict(empty, format=6),
-                        dict(empty, format=7.0),
+            self.refuse('verify-settled', 'incomplete delivery evidence')
+            for bad in (None, {}, dict(invalid=0, tokens=[]), *(dict(empty, format=v) for v in (*range(1, 7), 7.0)),
                         dict(empty, invalid=1), dict(empty, invalid=False),
                         dict(empty, tokens=''), dict(empty, tokens=['x']), dict(empty, tokens=[None])):
                 self.io.delivery[db] = bad
-                with self.assertRaisesRegex(SystemExit, 'invalid or unsuccessful delivery evidence: ' + db):
-                    self.operator.apply('verify-settled')
+                self.refuse('verify-settled', 'invalid or unsuccessful delivery evidence: ' + db)
             self.io.delivery[db] = empty
 
     def test_no_ingress_before_initial_progress_floor(self):
@@ -578,12 +545,10 @@ class OperatorTests(unittest.TestCase):
         self.assertFalse(self.io.alive)
         self.io.calls.clear()
         for action in ('activate', 'reinstall', 'restore-controllers', 'restore-services'):
-            with self.assertRaisesRegex(SystemExit, 'missing progress witness'):
-                self.operator.apply(action)
+            self.refuse(action, 'missing progress witness')
         self.io.facts['source_a'] = ['b' * 64]
         seed = self.operator.progress.read_bytes()
-        with self.assertRaisesRegex(SystemExit, 'missing progress witness'):
-            self.operator.apply('checkpoint')
+        self.refuse('checkpoint', 'missing progress witness')
         self.assertFalse(self.io.alive)
         self.assertEqual(self.operator.progress.read_bytes(), seed)
         self.assertTrue(all(cmd in ('describe', 'installation') for _, cmd in self.io.calls))
@@ -593,8 +558,7 @@ class OperatorTests(unittest.TestCase):
         self.operator.started.unlink()  # backup from just before roster DDL
         self.io.calls.clear()
         for action in ('finalize', 'configure'):
-            with self.assertRaisesRegex(SystemExit, 'absence of roster'):
-                self.operator.apply(action)
+            self.refuse(action, 'absence of roster')
         self.assertTrue(all(c in ('describe', 'installation') for _, c in self.io.calls))
         self.assertFalse(self.io.alive)
         self.assertFalse(self.operator.started.exists())
@@ -602,8 +566,7 @@ class OperatorTests(unittest.TestCase):
     def test_unconfirmed_ddl_never_resubmitted(self):
         self.pending()
         before = len(self.io.calls)
-        with self.assertRaisesRegex(SystemExit, 'already started'):
-            self.operator.apply('configure')
+        self.refuse('configure', 'already started')
         for wrong in (None, {'other': 'history'}):
             self.io.receipt = wrong
             with self.assertRaises(SystemExit):
@@ -618,8 +581,7 @@ class OperatorTests(unittest.TestCase):
         self.operator.apply('finalize')
         self.io.calls.clear()
         for action, renderer in [('verify', 'w1'), ('checkpoint', 'ea'), ('prepare', 'c2'), ('finalize', 'c2')]:
-            with self.assertRaisesRegex(SystemExit, 'pinned controller'):
-                self.operator.apply(action, renderer=renderer)
+            self.refuse(action, 'pinned controller', renderer=renderer)
         self.assertFalse(self.io.calls)
         for action in ('checkpoint', 'verify'):
             self.operator.apply(action, renderer='c2')
@@ -627,9 +589,7 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(self.operator.primary, 'c1')
 
     def admission_fixture(self):
-        self.pending()
-        self.operator.apply('finalize')
-        self.operator.apply('checkpoint')
+        self.installed()
         instance = 'i-' + 'a' * 17
         self.io.inventory = dict(region='us-east-2', endpoints={'workers': {'one': dict(host='w1', port=9999)}},
                                  hosts=self.io.inventory['hosts'] | {'w1': dict(role='worker', slot='one', instance_id=instance)})
@@ -672,7 +632,6 @@ class OperatorTests(unittest.TestCase):
             return run(name, cmd, data)
 
         self.io.run = command
-        self.io.calls.clear()
         return lambda: self.operator.apply('admission', renderer='c2', worker='w1')
 
     def initial_fixture(self):
@@ -742,10 +701,7 @@ class OperatorTests(unittest.TestCase):
             self.operator.apply('admission', renderer='c2', worker='w1')
 
     def test_initial_registration_lost_ack_and_replacement(self):
-        register = self.initial_fixture()
-        self.ack_lost = True
-        with self.assertRaises(TimeoutError):
-            register()
+        register = self.lose_registration()
         with patch.dict(self.observation, {'admitted': 'b' * 32}):
             with self.assertRaisesRegex(ValueError, 'different'):
                 register()
@@ -753,10 +709,7 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(len(self.registrations), 1)
 
     def test_first_registration_never_reopens_after_a_lost_reply(self):
-        register = self.initial_fixture()
-        self.ack_lost = True
-        with self.assertRaises(TimeoutError):
-            register()
+        register = self.lose_registration()
         with patch.object(self.io, 'pins', [['new pin']]), self.assertRaisesRegex(SystemExit, 'incompatible registration'):
             register()
         with patch.dict(self.observation, dict(admitted=None, live=None, action='waitClosed')):
@@ -800,14 +753,11 @@ class OperatorTests(unittest.TestCase):
 
     def test_first_registration_refuses_changed_or_nonempty_state(self):
         register = self.initial_fixture()
-        for change in [{'held': True}, {'live': self.actor}, {'action': 'advertise'}, {'directoryRevision': False},
-                       {'expectedWorker': 'b' * 32}, {'host': 'w2'}, {'port': 1}, {'drainRequested': True},
-                       {'routeReachable': False}, {'admitted': 'b' * 32}]:
-            with self.subTest(change=change), patch.dict(self.observation, change), self.assertRaises(ValueError):
-                register()
-        for change in [{'held': True}, {'generation': 1}, {'directoryRevision': 1}, {'directoryWorker': self.actor}, {'live': self.actor}]:
-            with self.subTest(change=change), patch.dict(self.other, change), self.assertRaises(ValueError):
-                register()
+        self.reject_changes(register, self.observation, held=True, live=self.actor, action='advertise',
+                            directoryRevision=False, expectedWorker='b' * 32, host='w2', port=1,
+                            drainRequested=True, routeReachable=False, admitted='b' * 32)
+        self.reject_changes(register, self.other, held=True, generation=1, directoryRevision=1,
+                            directoryWorker=self.actor, live=self.actor)
         with patch.dict(self.group, {'allowReopen': True}), self.assertRaisesRegex(SystemExit, 'controller policy'):
             register()
         with patch.dict(self.actual_worker, {'scope': 'foreign'}), self.assertRaisesRegex(SystemExit, 'configuration'):
@@ -914,40 +864,28 @@ class OperatorTests(unittest.TestCase):
 
     def test_admission_rejects_inconsistent_actor_and_fleet(self):
         inspect = self.admission_fixture()
-        for obj, change in [(self.report, {'mode': 'reconcile'}), (self.report, {'history': 'other'}),
-                            (self.report, {'members': [self.observation]}), (self.other, {'host': 'w1'}),
-                            (self.other, {'live': self.actor}), (self.observation, {'host': 'w2'}),
-                            (self.observation, {'live': 'f' * 32}), (self.observation, {'port': 123}),
-                            (self.observation, {'drainRequested': True}), (self.observation, {'directoryDraining': True}),
-                            (self.observation, {'held': True}), (self.observation, {'directoryMatches': False})]:
-            with self.subTest(change=change), patch.dict(obj, change), self.assertRaises(ValueError):
-                inspect()
+        self.reject_changes(inspect, self.report, mode='reconcile', history='other', members=[self.observation])
+        self.reject_changes(inspect, self.other, host='w1', live=self.actor)
+        self.reject_changes(inspect, self.observation, host='w2', live='f' * 32, port=123, drainRequested=True,
+                            directoryDraining=True, held=True, directoryMatches=False)
 
     def test_mixed_release_requires_every_role_before_any_writes(self):
-        self.pending()
-        self.operator.apply('finalize')
-        self.operator.apply('checkpoint')
-        self.io.calls.clear()
-        self.io.alive.clear()
+        self.installed()
         self.operator.apply('preflight')
         self.assertEqual([h for h, cmd in self.io.calls if cmd == 'files'], sorted(self.io.inventory['hosts']))
         self.io.models['w2'] = {'evaluator.json': {'name': 'w2'}}
         for action in ('preflight', 'reinstall'):
-            with self.assertRaisesRegex(SystemExit, 'w2: missing worker projection'):
-                self.operator.apply(action)
+            self.refuse(action, 'w2: missing worker projection')
         del self.io.models['w2']
         for host, role, wrong in [('w2', 'worker', 'w1'), ('eb', 'evaluator', 'ea')]:
             self.io.models[host] = {role + '.json': {'name': wrong}}
-            with self.assertRaisesRegex(SystemExit, f'{host}: {role} projection disagrees'):
-                self.operator.apply('reinstall')
+            self.refuse('reinstall', f'{host}: {role} projection disagrees')
             del self.io.models[host]
         candidate = self.io.models['c2']['shared-schedule.json']
         candidate['interval'] = 0
-        with self.assertRaisesRegex(SystemExit, 'cadence'):
-            self.operator.apply('reinstall')
+        self.refuse('reinstall', 'cadence')
         candidate.update(interval=2000, lanes=['b', 'a'])
-        with self.assertRaisesRegex(SystemExit, 'projections disagree'):
-            self.operator.apply('restore-controllers')
+        self.refuse('restore-controllers', 'projections disagree')
         self.assertFalse(self.io.alive)
         self.assertTrue(all(cmd in ('describe', 'installation', 'expected', 'files') for _, cmd in self.io.calls))
         candidate['lanes'].reverse()
@@ -960,22 +898,13 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(self.io.alive, ['ea', 'eb', 'c1', 'c2'])
 
     def test_restore_services_without_worker_authority(self):
-        self.pending()
-        self.operator.apply('finalize')
-        self.operator.apply('checkpoint')
-        for name in ('artifacts', 'password-worker'):
-            (self.inputs / name).unlink()
-        self.io.calls.clear()
-        self.io.alive.clear()
+        self.installed(without=('artifacts', 'password-worker'))
         self.io.facts['source_a'].append('1' * 64)
         self.operator.apply('checkpoint')
         self.io.facts['source_a'].clear()
-        with self.assertRaisesRegex(SystemExit, 'progress regressed'):
-            self.operator.apply('restore-services')
-        with self.assertRaisesRegex(SystemExit, 'missing artifact signing key'):
-            self.operator.apply('reinstall')
-        self.assertFalse(self.io.alive)
-        self.assertTrue(all(c in ('describe', 'installation') for _, c in self.io.calls))
+        self.refuse('restore-services', 'progress regressed')
+        self.refuse('reinstall', 'missing artifact signing key')
+        self.assert_inspections_only()
         self.io.facts['source_a'].append('1' * 64)
         self.operator.apply('restore-services')
         self.assertEqual(self.io.alive, ['ea', 'eb', 'c1', 'c2'])
@@ -994,8 +923,7 @@ class OperatorTests(unittest.TestCase):
             return run(name, command, payload)
 
         with patch.object(self.io, 'run', side_effect=interrupted):
-            with self.assertRaisesRegex(SystemExit, 'w2: invalid host input check'):
-                self.operator.apply('prepare')
+            self.refuse('prepare', 'w2: invalid host input check')
         self.assertFalse(self.operator.preparing.exists())
         self.assertFalse(self.io.issued or self.io.alive)
         self.assertEqual(probes, {name: dict(credentials=files, config=None)
@@ -1003,13 +931,7 @@ class OperatorTests(unittest.TestCase):
         self.assertTrue(all(c in ('describe', 'validKeys', 'check-inputs') for _, c in self.io.calls))
 
     def test_stale_service_password_does_not_partially_restore_earlier_roles(self):
-        self.pending()
-        self.operator.apply('finalize')
-        self.operator.apply('checkpoint')
-        for name in ('artifacts', 'password-worker'):
-            (self.inputs / name).unlink()
-        self.io.calls.clear()
-        self.io.alive.clear()
+        self.installed(without=('artifacts', 'password-worker'))
         # Blank machines each check their own credentials on first receipt.
         # A correct observer password doesn't vouch for any of these logins.
         before = self.operator.progress.read_bytes()
@@ -1027,8 +949,7 @@ class OperatorTests(unittest.TestCase):
             return run(name, command, payload)
 
         with patch.object(self.io, 'run', side_effect=guarded):
-            with self.assertRaisesRegex(SystemExit, 'role login failed'):
-                self.operator.apply('restore-services')
+            self.refuse('restore-services', 'role login failed')
             self.assertEqual(installed, [], 'partial restore of an invalid backup')
             self.assertEqual(before, self.operator.progress.read_bytes())
             self.assertFalse(self.io.alive)
@@ -1037,18 +958,10 @@ class OperatorTests(unittest.TestCase):
             self.assertEqual(installed, ['c1', 'c2', 'ea', 'eb'])
 
     def test_restore_preflight_before_remote_writes(self):
-        self.pending()
-        self.operator.apply('finalize')
-        self.operator.apply('checkpoint')
-        self.io.calls.clear()
-        self.io.alive.clear()
-        for name in ('artifacts', 'password-worker', 'password-eval-a', 'password-eval-b'):
-            (self.inputs / name).unlink()
+        self.installed(without=('artifacts', 'password-worker', 'password-eval-a', 'password-eval-b'))
         self.io.scopes = ['b', 'a']
-        with self.assertRaisesRegex(SystemExit, 'roster'):
-            self.operator.apply('restore-controllers')
-        self.assertFalse(self.io.alive)
-        self.assertTrue(all(c in ('describe', 'installation') for _, c in self.io.calls))
+        self.refuse('restore-controllers', 'roster')
+        self.assert_inspections_only()
         self.io.scopes = ['a', 'b']
         self.operator.apply('restore-controllers')
         self.assertEqual(self.io.alive, ['c1', 'c2'])
@@ -1056,10 +969,7 @@ class OperatorTests(unittest.TestCase):
         self.assertFalse(any(c in ('roster', 'provision', 'journal') for _, c in self.io.calls))
 
     def test_restore_refuses_ambiguous_backup_documents(self):
-        self.pending()
-        self.operator.apply('finalize')
-        self.operator.apply('checkpoint')
-        self.io.calls.clear()
+        self.installed()
         before = self.operator.progress.read_bytes()
         for file, name in [(self.operator.completed, 'history'), (self.state / 'public.json', 'artifact')]:
             original = file.read_text()
@@ -1069,8 +979,7 @@ class OperatorTests(unittest.TestCase):
                 file.write_text(original.replace(field, field + ' "other", ' + field))
                 with self.assertRaisesRegex(ValueError, 'ambiguous JSON key'):
                     self.operator.apply('restore-controllers')
-                self.assertFalse(self.io.alive)
-                self.assertTrue(all(c in ('describe', 'installation') for _, c in self.io.calls))
+                self.assert_inspections_only()
                 self.assertEqual(self.operator.progress.read_bytes(), before)
             file.write_text(original)
         self.operator.apply('restore-controllers')
@@ -1087,16 +996,13 @@ class OperatorTests(unittest.TestCase):
         self.assertTrue(register()['issued'])
 
     def test_prepare_refuses_wrong_intent_format_type(self):
-        self.io.lost = 'journal-a'
-        with self.assertRaises(TimeoutError):
-            self.operator.apply('prepare')
+        self.lose_preparation('journal-a')
         intent = self.operator.preparing
         original = intent.read_text()
         for version in (True, 1.0):
             with self.subTest(format=version):
                 intent.write_text(json.dumps(dict(json.loads(original), format=version)))
-                with self.assertRaisesRegex(SystemExit, 'changed preparation'):
-                    self.operator.apply('resume-prepare')
+                self.refuse('resume-prepare', 'changed preparation')
                 self.assertEqual(self.io.issued, ['journal-a'])
         intent.write_text(original)
         self.operator.apply('resume-prepare')
@@ -1106,8 +1012,7 @@ class OperatorTests(unittest.TestCase):
         self.pending()
         self.operator.apply('finalize')
         self.io.alive.clear()
-        with self.assertRaisesRegex(SystemExit, 'missing progress witness'):
-            self.operator.apply('restore-controllers')
+        self.refuse('restore-controllers', 'missing progress witness')
         self.operator.apply('checkpoint')
         for db in op.DATABASES:
             self.io.facts[db] = ['a' * 64]
@@ -1118,21 +1023,17 @@ class OperatorTests(unittest.TestCase):
             for missing in ([], ['b' * 64]):
                 self.io.facts[db] = missing
                 for action in ('checkpoint', 'verify', 'restore-controllers', 'restore-services', 'activate', 'reinstall'):
-                    with self.assertRaisesRegex(SystemExit, 'progress regressed: ' + db):
-                        self.operator.apply(action)
+                    self.refuse(action, 'progress regressed: ' + db)
                 self.assertEqual(self.operator.progress.read_bytes(), floor)
             self.io.facts[db] = ['a' * 64, 'c' * 64]
-        self.assertFalse(self.io.alive)
-        self.assertTrue(all(c in ('describe', 'installation') for _, c in self.io.calls))
+        self.assert_inspections_only()
         self.operator.apply('verify')
         self.operator.apply('checkpoint')
         self.assertNotEqual(self.operator.progress.read_bytes(), floor)
         self.operator.apply('reinstall')
 
     def test_monotonic_directory_before_role_transfers(self):
-        self.pending()
-        self.operator.apply('finalize')
-        self.operator.apply('checkpoint')
+        self.installed()
         key, entry = '1' * 64, ['9', 'a' * 64]
         self.io.facts['directory'] = {key: entry}
         self.operator.apply('checkpoint')
@@ -1144,19 +1045,15 @@ class OperatorTests(unittest.TestCase):
         for routes in ({}, {key: entry}, {key: ['10', 'a' * 64]}, {'2' * 64: ['12', 'b' * 64]}):
             self.io.facts['directory'] = routes
             for action in ('checkpoint', 'verify', 'restore-controllers', 'restore-services', 'activate', 'reinstall'):
-                with self.assertRaisesRegex(SystemExit, 'progress regressed: executor directory'):
-                    self.operator.apply(action)
+                self.refuse(action, 'progress regressed: executor directory')
         self.assertEqual(self.operator.progress.read_bytes(), floor)
         self.assertTrue(all(c in ('describe', 'installation') for _, c in self.io.calls))
         for bad in (10, True, '010', '11.', '0', '-2'):
             self.io.facts['directory'] = {key: [bad, 'a' * 64]}
-            with self.assertRaisesRegex(SystemExit, 'invalid directory'):
-                self.operator.apply('checkpoint')
+            self.refuse('checkpoint', 'invalid directory')
 
     def test_missing_floor_and_rollback_to_empty_is_not_initial_provisioning(self):
-        self.pending()
-        self.operator.apply('finalize')
-        self.operator.apply('checkpoint')
+        self.installed()
         self.operator.apply('activate')
         self.io.facts['managed'] = ['d' * 64]
         self.operator.apply('checkpoint')
@@ -1164,8 +1061,7 @@ class OperatorTests(unittest.TestCase):
         self.io.alive.clear()
         self.io.calls.clear()
         self.io.facts['managed'] = []
-        with self.assertRaisesRegex(SystemExit, 'progress regressed: managed'):
-            self.operator.apply('checkpoint')
+        self.refuse('checkpoint', 'progress regressed: managed')
         self.operator.progress.unlink()
         for action in ('checkpoint', 'activate', 'reinstall', 'restore-controllers', 'restore-services'):
             with self.assertRaisesRegex(SystemExit, 'missing progress witness'):
@@ -1174,13 +1070,11 @@ class OperatorTests(unittest.TestCase):
         self.assertTrue(all(c in ('describe', 'installation') for _, c in self.io.calls))
         # Even the original intents and receipt cannot regenerate the floor.
         self.operator.completed.unlink()
-        with self.assertRaisesRegex(SystemExit, 'missing progress witness'):
-            self.operator.apply('finalize')
+        self.refuse('finalize', 'missing progress witness')
         self.assertFalse(self.operator.progress.exists() or self.operator.completed.exists())
         self.operator.progress.write_bytes(floor)
         self.operator.progress.chmod(0o600)
-        with self.assertRaisesRegex(SystemExit, 'expected an initial progress reservation'):
-            self.operator.apply('finalize')
+        self.refuse('finalize', 'expected an initial progress reservation')
         self.assertEqual(self.operator.progress.read_bytes(), floor)
 
     def test_reservation_before_roster_intent(self):
@@ -1198,8 +1092,7 @@ class OperatorTests(unittest.TestCase):
         seed = self.operator.progress.read_text()
         self.io.calls.clear()
         self.operator.progress.write_text('{"initial": "foreign"}')
-        with self.assertRaisesRegex(SystemExit, 'expected an initial progress reservation'):
-            self.operator.apply('finalize')
+        self.refuse('finalize', 'expected an initial progress reservation')
         self.operator.progress.write_text('{"initial": "foreign",' + seed[1:])
         with self.assertRaisesRegex(ValueError, 'ambiguous JSON key'):
             self.operator.apply('finalize')
@@ -1209,33 +1102,26 @@ class OperatorTests(unittest.TestCase):
             self.operator.apply('finalize')
         self.operator.apply('finalize')
         self.assertEqual(self.operator.progress.read_text(), seed)
-        with self.assertRaisesRegex(SystemExit, 'missing progress witness'):
-            self.operator.apply('verify')
+        self.refuse('verify', 'missing progress witness')
         self.operator.apply('checkpoint')
         self.operator.apply('verify')
         self.assertNotEqual(self.operator.progress.read_text(), seed)
         self.assertEqual(self.io.calls.count(('c1', 'roster')), 1)
 
     def test_witness_cannot_be_reset_on_a_live_installation(self):
-        self.pending()
-        self.operator.apply('finalize')
-        self.operator.apply('checkpoint')
+        self.installed()
         witness = json.loads(op.read(self.operator.progress))
         self.io.facts['managed'] = ['d' * 64]
         self.operator.progress.write_text(json.dumps(witness | {'binding': 'old'}))
-        with self.assertRaisesRegex(SystemExit, 'foreign progress witness'):
-            self.operator.apply('checkpoint')
+        self.refuse('checkpoint', 'foreign progress witness')
         self.operator.progress.unlink()
-        with self.assertRaisesRegex(SystemExit, 'missing progress witness'):
-            self.operator.apply('checkpoint')
+        self.refuse('checkpoint', 'missing progress witness')
         self.io.facts.pop('journal_b')
-        with self.assertRaisesRegex(SystemExit, 'incomplete progress'):
-            self.operator.apply('checkpoint')
+        self.refuse('checkpoint', 'incomplete progress')
 
     def test_no_state_is_not_fresh(self):
         self.io.fresh = False
-        with self.assertRaisesRegex(SystemExit, 'already provisioned'):
-            self.operator.apply('prepare')
+        self.refuse('prepare', 'already provisioned')
         self.assertFalse(self.io.calls)
         self.assertFalse(self.operator.pending.exists())
 
@@ -1245,16 +1131,14 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(roles['w1'], {'ca.pem': 'cert', 'password': 'worker', 'trusted': 'one two', 'signing': 'out'})
         self.assertEqual(roles['c2'], {'ca.pem': 'cert', 'password': 'controller', 'input-key': 'two'})
         (self.inputs / 'staging-c2').write_text('one')
-        with self.assertRaisesRegex(SystemExit, 'wrong staging key'):
-            self.operator.apply('prepare')
+        self.refuse('prepare', 'wrong staging key')
         self.assertFalse(self.io.calls)
 
     def test_trust_rejected_before_first_credential_checkpoint(self):
         # All private keys have matching public keys, but they are not independent.
         (self.inputs / 'artifacts').write_text('one')
         (self.state / 'public.json').write_text(json.dumps(self.keys | {'artifact': 'one'}))
-        with self.assertRaisesRegex(SystemExit, 'independent staging'):
-            self.operator.apply('prepare')
+        self.refuse('prepare', 'independent staging')
         self.assertEqual(self.io.calls[-1], ('c1', 'validKeys'))
         self.assertTrue(all(c == 'describe' for _, c in self.io.calls[:-1]))
         self.assertFalse(self.operator.pending.exists())
@@ -1283,17 +1167,20 @@ class OperatorTests(unittest.TestCase):
 
     def test_fresh_only_bootstrap(self):
         self.operator.apply('prepare')
-        with self.assertRaisesRegex(SystemExit, 'do not provision'):
-            self.operator.apply('bootstrap')
+        self.refuse('bootstrap', 'do not provision')
 
-    def test_database_preflight(self):
-        for name, value in [('identity', 'fixture'),
-                            ('known_hosts', 'c1 ssh-ed25519 one'), ('admin-password', 'fixture-admin')]:
+    def transport(self):
+        for name, value in [('identity', 'fixture'), ('known_hosts', 'c1 ssh-ed25519 one')]:
             file = self.state / name
             file.write_text(value)
             file.chmod(0o600)
         (self.inputs / 'ca.pem').write_text('-----BEGIN CERTIFICATE-----')
-        tx = op.Transport({'writer': 'infra', 'hosts': {'c1': {}}}, self.state, True)
+        return op.Transport({'writer': 'infra', 'hosts': {'c1': {}}}, self.state, True)
+
+    def test_database_preflight(self):
+        tx = self.transport()
+        (self.state / 'admin-password').write_text('fixture-admin')
+        (self.state / 'admin-password').chmod(0o600)
         self.enterContext(patch.dict(os.environ, HYDRA_STATIC_BOOTSTRAP='test.sql', PGHOSTADDR='other'))
         run = self.enterContext(patch.object(op.subprocess, 'run'))
         check = self.enterContext(patch.object(tx, 'observe'))
@@ -1308,21 +1195,21 @@ class OperatorTests(unittest.TestCase):
         tx.bootstrap()
         check.assert_called_once_with('fresh')
         self.assertEqual(run.call_count, 5)
-        for i, call in enumerate(run.call_args_list):
+        logins = [('admin', 'postgres', 'fixture-admin'), ('control', 'source_a', 'controller'),
+                  ('worker', 'managed', 'worker'), ('eval_a', 'journal_a', 'alpha'), ('eval_b', 'journal_b', 'beta')]
+        for call, (role, db, secret) in zip(run.call_args_list, logins, strict=True):
             env = call.kwargs['env']
+            self.assertEqual(call.args[0][:8], ['psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-U', 'hydra_' + role, '-d', db])
+            self.assertEqual(call.kwargs['timeout'], 180 if role == 'admin' else 20)
             self.assertEqual(env['PGSSLMODE'], 'verify-full')
             self.assertEqual(env['PGHOST'], 'infra')
             self.assertNotIn('PGHOSTADDR', env)
             self.assertNotIn('fixture-admin', str(call.args))
-            self.assertEqual(i == 0, env['PGPASSWORD'] == 'fixture-admin')
-            self.assertEqual(i == 0, 'HYDRA_CONTROL_PASSWORD' in env)
+            self.assertEqual(env['PGPASSWORD'], secret)
+            self.assertEqual(role == 'admin', 'HYDRA_CONTROL_PASSWORD' in env)
 
     def test_observations_cannot_override_writer(self):
-        (self.state / 'identity').touch(mode=0o600)
-        (self.state / 'known_hosts').write_text('c1 ssh-ed25519 one')
-        (self.state / 'known_hosts').chmod(0o600)
-        (self.inputs / 'ca.pem').write_text('-----BEGIN CERTIFICATE-----')
-        tx = op.Transport({'writer': 'infra', 'hosts': {'c1': {}}}, self.state, True)
+        tx = self.transport()
         untrusted = self.state / 'observer.conf'
         untrusted.write_text('[managed]\nhostaddr=other\n')
         self.enterContext(patch.dict(os.environ, PGSERVICEFILE=str(untrusted), PGHOSTADDR='other',
@@ -1341,41 +1228,36 @@ class OperatorTests(unittest.TestCase):
             return '{}'
 
         self.enterContext(patch.object(op.subprocess, 'check_output', side_effect=observe))
-        with self.assertRaisesRegex(SystemExit, 'requires the independent observer'):
-            tx.observe('balances')
-        with self.assertRaisesRegex(SystemExit, 'requires the independent observer'):
-            tx.observe('delivery')
+        for phase in ('balances', 'delivery', 'progress'):
+            with self.assertRaisesRegex(SystemExit, 'requires the independent observer'):
+                tx.observe(phase)
         tx.observe()
-        self.assertIn('user=hydra_eval_a\npassword=alpha', files[0][1])
+        expected = dict.fromkeys(('managed', 'source_a', 'source_b', 'ledger_a', 'ledger_b'), ('control', 'controller'))
+        expected.update(journal_a=('eval_a', 'alpha'), journal_b=('eval_b', 'beta'))
+        self.assertEqual(files[0][1], ''.join(f'[{db}]\ndbname={db}\nuser=hydra_{role}\npassword={secret}\n'
+                                              for db, (role, secret) in expected.items()))
         (self.inputs / 'password-eval-a').unlink()
         pw = self.inputs / 'observer-password'
         pw.write_text('independent')
         pw.chmod(0o600)
         tx.observe()
         self.assertEqual(files[1][1].count('user=hydra_observer\npassword=independent'), 7)
-        calls = []
+        ledgers = ('managed', 'ledger_a', 'ledger_b')
+        for phase, databases, row in [
+            ('balances', ledgers, dict(unfinished=1, held=2, unpaired=0)),
+            ('delivery', (*ledgers, 'journal_a', 'journal_b', 'source_a', 'source_b'), dict(format=7, invalid=0, tokens=[])),
+        ]:
+            def query(cmd, *, env, text, timeout):
+                observe(cmd, env=env)
+                self.assertEqual(env['PGOPTIONS'], '-c default_transaction_read_only=on -c statement_timeout=10000')
+                self.assertEqual((text, timeout), (True, 30))
+                self.assertIn('FROM fleet_evidence.' + phase, cmd[-1])
+                return json.dumps(row)
 
-        def balance(cmd, *, env, **kwargs):
-            observe(cmd, env=env)
-            self.assertIn('default_transaction_read_only=on', env['PGOPTIONS'])
-            self.assertIn('FROM fleet_evidence.balances', cmd[-1])
-            calls.append(cmd[cmd.index('-d') + 1])
-            return '{"unfinished":1,"held":2,"unpaired":0}'
-
-        with patch.object(op.subprocess, 'check_output', side_effect=balance):
-            self.assertEqual(tx.observe('balances'), dict.fromkeys(op.LEDGERS, dict(unfinished=1, held=2, unpaired=0)))
-        self.assertEqual(calls, ['service=managed', 'service=ledger_a', 'service=ledger_b'])
-        def delivery(cmd, *, env, **kwargs):
-            observe(cmd, env=env)
-            self.assertIn('default_transaction_read_only=on', env['PGOPTIONS'])
-            self.assertIn('FROM fleet_evidence.delivery', cmd[-1])
-            calls.append(cmd[cmd.index('-d') + 1])
-            return '{"format":7,"invalid":0,"tokens":[]}'
-
-        calls.clear()
-        with patch.object(op.subprocess, 'check_output', side_effect=delivery):
-            self.assertEqual(tx.observe('delivery'), dict.fromkeys(op.DELIVERY, dict(format=7, invalid=0, tokens=[])))
-        self.assertEqual(calls, ['service=' + db for db in (*op.LEDGERS, 'journal_a', 'journal_b', 'source_a', 'source_b')])
+            with patch.object(op.subprocess, 'check_output', side_effect=query) as calls:
+                self.assertEqual(tx.observe(phase), dict.fromkeys(databases, row))
+            commands = [c.args[0] for c in calls.call_args_list]
+            self.assertEqual([cmd[cmd.index('-d') + 1] for cmd in commands], ['service=' + db for db in databases])
         for path, contents in files:
             self.assertFalse(path.exists())
             self.assertNotIn('hostaddr', contents)

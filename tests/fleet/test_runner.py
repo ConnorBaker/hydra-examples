@@ -296,6 +296,8 @@ class Response(io.BytesIO):
 
 
 class SmokeTransportTests(unittest.TestCase):
+    timeout = 15
+
     def setUp(self):
         opener = self.enterContext(patch("smoke.build_opener"))
         self.send = opener.return_value.open
@@ -310,7 +312,7 @@ class SmokeTransportTests(unittest.TestCase):
         def send(req, *, timeout):
             path = req.full_url.removeprefix(self.base)
             paths.append(path)
-            self.assertEqual(timeout, 15)
+            self.assertEqual(timeout, self.timeout)
             self.assertEqual(req.get_header("Content-type"), "application/json")
             if "/runs/" in path:
                 self.assertEqual(req.get_method(), "GET")
@@ -336,6 +338,11 @@ class SmokeTransportTests(unittest.TestCase):
                 with self.subTest(path=path, status=status), self.assertRaisesRegex(AssertionError, "unexpected status"):
                     self.request("/api/v1/jobsets/demo/a/" + path, None if path.startswith("runs") else {})
 
+    def test_ambiguous_receipt(self):
+        self.send.return_value = Response(200, b'{"runId":2,"runId":1}')
+        with self.assertRaisesRegex(AssertionError, "duplicate JSON field"):
+            self.request("/api/v1/jobsets/demo/a/trigger/lookup", {"triggerId": "lost", "force": False})
+
     def test_lookup_failure_is_final(self):
         receipt = b'{"accepted":true,"durable":true,"runId":1,"epoch":"21","replayed":false}'
         lookup = receipt.replace(b"false", b"true")
@@ -350,6 +357,7 @@ class SmokeTransportTests(unittest.TestCase):
             (HTTPError(self.base, 409, "trigger_conflict", HTTPMessage(), None), HTTPError),
             (TimeoutError(), TimeoutError), (LateFailure(200, lookup), IncompleteRead),
             (Response(200, b'{"epoch":"24",' + lookup[1:]), AssertionError),
+            (Response(200, lookup.replace(b'"runId":1', b'"runId":2')), AssertionError),
             (Response(200, lookup + b'{}'), ValueError),
         ]:
             self.send.reset_mock()

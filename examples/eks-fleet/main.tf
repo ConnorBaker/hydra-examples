@@ -228,26 +228,6 @@ data "aws_caller_identity" "ingress" {
 
 data "aws_partition" "current" {}
 
-data "aws_iam_policy_document" "eks_assume" {
-  statement {
-    actions = ["sts:AssumeRole"]
-    principals {
-      type        = "Service"
-      identifiers = ["eks.amazonaws.com"]
-    }
-  }
-}
-
-data "aws_iam_policy_document" "ec2_assume" {
-  statement {
-    actions = ["sts:AssumeRole"]
-    principals {
-      type        = "Service"
-      identifiers = ["ec2.amazonaws.com"]
-    }
-  }
-}
-
 module "network" {
   source                  = "../../modules/terraform/network"
   name                    = var.name
@@ -289,8 +269,11 @@ module "postgres" {
 }
 
 resource "aws_iam_role" "eks" {
-  name               = "${var.name}-eks"
-  assume_role_policy = data.aws_iam_policy_document.eks_assume.json
+  name = "${var.name}-eks"
+  assume_role_policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "eks.amazonaws.com" } }]
+  })
 }
 
 resource "aws_iam_role_policy_attachment" "eks" {
@@ -341,8 +324,11 @@ resource "aws_ecr_repository" "hydra" {
 }
 
 resource "aws_iam_role" "eks_node" {
-  name               = "${var.name}-eks-node"
-  assume_role_policy = data.aws_iam_policy_document.ec2_assume.json
+  name = "${var.name}-eks-node"
+  assume_role_policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "ec2.amazonaws.com" } }]
+  })
 }
 
 resource "aws_iam_role_policy_attachment" "eks_node" {

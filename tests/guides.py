@@ -10,13 +10,10 @@ from urllib.parse import unquote, urlsplit
 from markdown_it import MarkdownIt
 from markdown_it.tree import SyntaxTreeNode
 
-sys.path.insert(0, 'tests/acceptance')
-import run
-
 MARKDOWN = MarkdownIt('commonmark').enable('table')
 HISTORY = {Path('PLAN.md'), Path('WIP.md')}
 EC2 = runpy.run_path('modules/ec2/cli.py')
-PIN = run.compare.locked_pin()['rev']
+PIN = runpy.run_path('tests/baseline/compare.py')['locked_pin']()['rev']
 
 
 def destination(page, href):
@@ -43,7 +40,7 @@ def calls(code):
         if node.get('Type') == 'CallExpr' and node.get('Args'):
             words = [raw[w['Pos']['Offset']:w['End']['Offset']].decode() for w in node['Args']]
             result.append([shlex.split(w)[0] for w in words])
-        elif node.get('Type') == 'FuncDecl' and node['Name']['Value'] in ('fleet', 'accept'):
+        elif node.get('Type') == 'FuncDecl' and node['Name']['Value'] == 'fleet':
             [stmt] = node['Body']['Cmd']['Stmts']
             assert stmt['Cmd']['Type'] == 'CallExpr'
             args = stmt['Cmd']['Args']
@@ -55,13 +52,9 @@ def calls(code):
     return result
 
 
-def check_argv(argv, targets, workloads, apps, *, profile=None):
+def check_argv(argv, targets, apps, *, profile=None):
     command, *args = argv
-    if command == 'accept':
-        parsed = run.parse(['--state', 'unused', *args])
-        if parsed.phase in workloads:
-            run.select(workloads[parsed.phase], parsed.names)
-    elif command == 'fleet':
+    if command == 'fleet':
         for name in ([profile] if profile else ['managed-ec2', 'nixos-ha']):
             EC2['parse_deploy']([name, 'fleet', 'file', 'state', *args])
     elif command in ('admission', 'register-initial'):
@@ -72,7 +65,7 @@ def check_argv(argv, targets, workloads, apps, *, profile=None):
             if name.endswith('.py') and name.startswith(('tests/', 'examples/', 'modules/')):
                 assert Path(name).is_file() and '..' not in Path(name).parts, name
     elif command.startswith('.#'):
-        check_argv(['nix', 'build', *argv], targets, workloads, apps)
+        check_argv(['nix', 'build', *argv], targets, apps)
     elif command == 'nix' and args:
         if '--expr' in args:
             parse_nix(args[args.index('--expr') + 1])
@@ -121,12 +114,9 @@ def parse_nix(code):
 
 
 def audit(targets):
-    run.compare.check_plan()
     pages = set(Path().rglob('*.md')) - HISTORY
     subprocess.run(['lychee', '--offline', '--include-fragments', '--no-progress', *sorted(pages)], check=True)
-    inventory = run.matrix.host_targets(run.matrix.read_scenarios())
-    workloads = run.workloads({name: None for names in inventory.values() for name in names})
-    todo, visited, apps, limits = {Path('README.md')}, set(), set(), {}
+    todo, visited, apps = {Path('README.md')}, set(), set()
     while todo:
         page = todo.pop()
         visited.add(page)
@@ -139,29 +129,15 @@ def audit(targets):
                 parse_nix(node.content)
             elif node.type == 'fence' and node.info in ('sh', 'shell', 'bash'):
                 for argv in calls(node.content):
-                    check_argv(argv, targets, workloads, apps)
-            elif node.type == 'code_inline' and node.content.startswith(('.#', 'nix run ', 'nix build ', 'fleet ', 'accept ',
+                    check_argv(argv, targets, apps)
+            elif node.type == 'code_inline' and node.content.startswith(('.#', 'nix run ', 'nix build ', 'fleet ',
                                                                         'admission ', 'register-initial ', 'python3 ', 'history_tool ')):
                 argv = shlex.split(node.content)
                 profile = 'managed-ec2' if argv[0] == 'fleet' and argv[1] in EC2['CAPACITY'] else None
-                check_argv(argv, targets, workloads, apps, profile=profile)
-            elif page == Path('docs/testing.md') and node.type == 'table':
-                header = [n.content for n in node.children[0].walk() if n.type == 'inline']
-                if header[:1] == ['Cases']:
-                    for row in node.children[1].children:
-                        run.select(workloads['builds'], [n.content for n in row.children[0].walk() if n.type == 'code_inline'])
-                if header[:2] != ['Selection', 'GiB']:
-                    continue
-                for row in node.children[1].children:
-                    names = [n.content.removeprefix('accept guests ') for n in row.children[0].walk() if n.type == 'code_inline']
-                    sizes = [int(n) for n in row.children[1].children[0].content.split('/')]
-                    for name, size in zip(names, sizes * len(names) if len(sizes) == 1 else sizes, strict=True):
-                        assert name not in limits, name
-                        limits[name] = size
+                check_argv(argv, targets, apps, profile=profile)
     assert visited == pages, pages - visited
     assert apps == set(targets['apps']), apps
-    assert limits == run.INVENTORY_GUESTS | {n: run.GUESTS[n] for n in ('ha-roster', 'eks-roster')}, limits
-    print(f'{len(visited)} active guides: links, shell/Nix syntax, operator examples and guest limits')
+    print(f'{len(visited)} active guides: links, shell/Nix syntax, operator examples')
 
 
 if __name__ == '__main__':

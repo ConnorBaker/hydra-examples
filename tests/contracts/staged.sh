@@ -12,19 +12,26 @@ if [[ $# == 5 ]]; then
       dir=$(mktemp -d)
       run() { bash "$0" "$dir" "$1" >"$dir/log" 2>&1; }
       if [[ $scenario == good ]]; then
+        reject() {
+          if run "$1"; then echo "Accepted $1" >&2; exit 1; fi
+          [[ ! -e $dir/unexpected-handoff ]] || { echo "Reached roster: $1" >&2; exit 1; }
+          grep -q "$2" "$dir/log" || { cat "$dir/log" >&2; exit 1; }
+        }
+        printf '{"version":1,"version":2}' >"$dir/fleet-receipts.json"
+        reject duplicate-record 'Repeated fleet field'
+        mv "$dir/fleet-receipts.json" "$dir/fleet-receipts.legacy.json"
+        reject orphan 'Operator state exists without an installation record'
+        rm "$dir/fleet-receipts.legacy.json"
         run good || { cat "$dir/log" >&2; exit 1; }
         run pending || { cat "$dir/log" >&2; exit 1; }
         # A successful original roster command may remain after a lost
         # response. Bind it to the exact pending record, input and image.
         run retained || { cat "$dir/log" >&2; exit 1; }
         rm "$dir/fleet-roster.started"
-        mv "$dir/fleet-receipts.pending.json" "$dir/fleet-receipts.json"
+        cp "$dir/fleet-receipts.pending.json" "$dir/fleet-receipts.json"
+        reject conflicting 'Missing or conflicting installation records'
+        rm "$dir/fleet-receipts.pending.json"
         run saved || { cat "$dir/log" >&2; exit 1; }
-        reject() {
-          if run "$1"; then echo "Accepted $1" >&2; exit 1; fi
-          [[ ! -e $dir/unexpected-handoff ]] || { echo "Reached roster: $1" >&2; exit 1; }
-          grep -q "$2" "$dir/log" || { cat "$dir/log" >&2; exit 1; }
-        }
         reject other-uid 'Conflicting bootstrap Pods'
         reject restarted 'Unconfirmed bootstrap writer'
         reject running-roster 'Unconfirmed bootstrap writer'
@@ -84,7 +91,7 @@ scenario=$2
 source "$INSTALLER"
 # shellcheck disable=SC2034  # Variables referenced by the sourced installer.
 {
-  STATE_DIR=$PWD tmp=$PWD IMAGE=pinned ADOPT_LEGACY=false
+  STATE_DIR=$PWD tmp=$PWD IMAGE=pinned
   KCTL=(api)
   jq -c --argjson shared "$shared" 'if $shared then .shared.eks else .paired.eks end' "$FIXTURE" >case.json
   jq -c .saved case.json >saved
