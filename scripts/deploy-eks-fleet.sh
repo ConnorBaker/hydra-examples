@@ -198,7 +198,10 @@ STATE_DIR=$(realpath -m -- "$STATE_DIR")
 KCTL=(kubectl --context "$CONTEXT" -n "$NS")
 CONTEXT_SERVER=$(kubectl --context "$CONTEXT" config view --minify -o jsonpath='{.clusters[0].cluster.server}') \
   || { echo "Cannot read Kubernetes context endpoint." >&2; exit 1; }
-[[ "$CONTEXT_SERVER" == "$ENDPOINT" ]] \
+# AKS kubeconfig can spell the same private HTTPS origin with port 443.
+# Neither side may introduce a path, credentials or a non-default port.
+[[ $ENDPOINT =~ ^https://[a-zA-Z0-9.-]+(:443)?$ &&
+   ( $CONTEXT_SERVER == "${ENDPOINT%:443}" || $CONTEXT_SERVER == "${ENDPOINT%:443}:443" ) ]] \
   || { echo "Kubernetes context does not match Terraform cluster endpoint." >&2; exit 1; }
 
 nix_eval() {
@@ -233,8 +236,10 @@ if [[ -n $CLOUD ]]; then
     fi
   done
   if [[ $CMD == db-bootstrap || $CMD == install ]]; then
-    openssl x509 -in "$STATE_DIR/ca.pem" -noout -checkend 0 >/dev/null || {
-      echo 'Provide the verified PostgreSQL CA bundle in the state directory.' >&2; exit 1; }
+    if [[ ! -f $STATE_DIR/ca.pem || -L $STATE_DIR/ca.pem ]] ||
+        ! openssl x509 -in "$STATE_DIR/ca.pem" -noout -checkend 0 >/dev/null; then
+      echo 'Provide the verified PostgreSQL CA bundle in the state directory.' >&2; exit 1
+    fi
   fi
 fi
 mkdir -p "$STATE_DIR"
@@ -314,10 +319,33 @@ ensure_ca() {
   fi
 }
 
+delete_owned() {
+  # A name is not proof of ownership. Check the UID on the DELETE itself.
+  local options
+  options=$(jq -cen --arg uid "$3" 'select($uid != "") |
+    {apiVersion:"v1",kind:"DeleteOptions",preconditions:{uid:$uid}}') || return 1
+  "${KCTL[@]}" delete --raw="/api/v1/namespaces/$NS/$1/$2" -f - <<< "$options" >/dev/null
+}
+
 source "$EKS_FILES/db-credentials.sh"
 source "$EKS_FILES/helper.sh"
 readonly FLEET_OBJECT="$EKS_FILES/fleet-object.jq"
 source "$EKS_FILES/installation.sh"
+
+# Check the immutable reader before either new submission or recovery. A
+# replacement Secret with the same name does not identify the original login.
+READER_DB=hydra-postgres-control
+if [[ -n $CLOUD && ( $CMD == smoke || $CMD == recover-cache ) ]]; then
+  READER_DB=hydra-postgres-receiver
+  pin=$STATE_DIR/receiver.uid
+  if [[ ! -f $pin || -L $pin || ! $(<"$pin") =~ ^[a-zA-Z0-9-]+$ ]] ||
+      ! "${KCTL[@]}" get secret "$READER_DB" -o json |
+      jq -es --arg uid "$(<"$pin")" 'length == 1 and (.[0] |
+        .metadata.uid == $uid and .metadata.deletionTimestamp == null and .immutable == true and
+        .type == "Opaque" and (.data | keys) == ["ca.pem","pg_service.conf"])' >/dev/null; then
+    echo 'Missing or changed immutable recovery login. Check receiver.uid before dispatch.' >&2; exit 1
+  fi
+fi
 
 recover_cache() {
   local lane=$1 tid=$2 profile history reply
@@ -333,7 +361,7 @@ recover_cache() {
       directory = \"/tmp/recovery\";
     }")
   # A complete-looking line followed by a transport error is not a receipt.
-  reply=$(run_helper hydra-cache-recover "$IMAGE" hydra-cache-reader root stdin hydra-postgres-control recover-cache "$tid" <<< "$profile")
+  reply=$(run_helper hydra-cache-recover "$IMAGE" hydra-cache-reader root stdin "$READER_DB" recover-cache "$tid" <<< "$profile")
   python3 "$SMOKE_CLIENT" recover "$history" "$@" <<< "$reply"
 }
 
@@ -361,6 +389,12 @@ gateway_ready() {
 
 case "$CMD" in
   rds-bootstrap|db-bootstrap)
+    for record in "$STATE_DIR"/{database.started,database.complete,fleet-*,worker-deployments.json,staging-signing-key} \
+        "$STATE_DIR"/{.fleet-record.*,.roster.*,.worker-deployments.*}; do
+      if [[ -e $record || -L $record ]]; then
+        echo 'Existing installation evidence; do not repeat database bootstrap.' >&2; exit 1
+      fi
+    done
     if [[ -n $CLOUD ]]; then
       admin=$STATE_DIR/admin-password
       [[ -f $admin && ! -L $admin && $(stat -c %a "$admin") == 600 && -O $admin ]] || {
@@ -368,33 +402,78 @@ case "$CMD" in
       ADMIN_PW=$(cat "$admin")
       [[ $ADMIN_PW =~ ^[a-f0-9]{64}$ && $(wc -c < "$admin") == 64 ]] || {
         echo 'Expected exactly 64 lowercase hex characters.' >&2; exit 1; }
-      prepare_db_passwords bootstrap
-      # Never replay the owner bootstrap after an uncertain reply.
-      (set -o noclobber; printf '%s\n' "$WRITER" > "$STATE_DIR/database.started")
-    else
-      prepare_db_passwords bootstrap; ensure_ca
+    fi
+    for role in "${db_roles[@]}"; do
+      if [[ -e $STATE_DIR/db-password-$role || -L $STATE_DIR/db-password-$role ]]; then
+        prepare_db_passwords install
+        echo 'Existing application credentials; do not repeat database bootstrap.' >&2; exit 1
+      fi
+    done
+    # A new namespace excludes existing workloads (including dormant Pods
+    # waiting for our Secret). Never apply over a restored namespace.
+    kubectl --context "$CONTEXT" create namespace "$NS" >/dev/null
+    (set -o noclobber; printf '%s\n' "$WRITER" > "$STATE_DIR/database.started")
+    prepare_db_passwords bootstrap
+    ensure_ca
+    if [[ -z $CLOUD ]]; then
       SECRET_ARN=$(jq -er .rds_admin_secret_arn <<< "$SETTINGS")
       ADMIN_PW=$(aws --region "$REGION" secretsmanager get-secret-value --secret-id "$SECRET_ARN" --query SecretString --output text | jq -er .password)
     fi
     esc_pgpass() { local v=${1//\\/\\\\}; printf '%s' "${v//:/\\:}"; }
     tmp=$(mktemp -d)
-    TMP_SECRET=hydra-rds-bootstrap-tmp
+    db_pod=hydra-rds-bootstrap TMP_SECRET=hydra-rds-bootstrap-tmp
+    pod_uid='' secret_uid=''
     cleanup_rds() {
-      rm -rf "$tmp"
-      "${KCTL[@]}" delete pod hydra-rds-bootstrap --ignore-not-found >/dev/null 2>&1 || true
-      "${KCTL[@]}" delete secret "$TMP_SECRET" --ignore-not-found >/dev/null 2>&1 || true
+      local failed=0
+      rm -rf "$tmp" || failed=1
+      if [[ -n $secret_uid ]]; then delete_owned secrets "$TMP_SECRET" "$secret_uid" || failed=1; fi
+      if [[ -n $pod_uid ]]; then delete_owned pods "$db_pod" "$pod_uid" || failed=1; fi
+      if ((failed)); then echo 'Unconfirmed bootstrap cleanup. Revoke access and reconcile temporary resources.' >&2; return 1; fi
     }
     trap cleanup_rds EXIT
     printf '%s:5432:*:hydra_admin:%s\n' "$WRITER" "$(esc_pgpass "$ADMIN_PW")" > "$tmp/pgpass"
-    kubectl --context "$CONTEXT" create namespace "$NS" --dry-run=client -o yaml | kubectl --context "$CONTEXT" apply -f - >/dev/null
-    bootstrap_secret | "${KCTL[@]}" create -f - >/dev/null
-    ov=$(bootstrap_overrides "$EKS_FILES/bootstrap-login.sh")
-    "${KCTL[@]}" delete pod hydra-rds-bootstrap --ignore-not-found >/dev/null 2>&1 || true
-    "${KCTL[@]}" run hydra-rds-bootstrap --rm -i --quiet --restart=Never "--image=$IMAGE" "--overrides=$ov" < "$BOOTSTRAP_SQL"
+    unset ADMIN_PW
+    # The Pod cannot start without the mounted Secret. Make it the owner
+    # first, so even a lost Secret-create reply permits garbage collection.
+    created=$(bootstrap_overrides "$EKS_FILES/bootstrap-login.sh" |
+      jq -ce --arg pod "$db_pod" '
+        . + {apiVersion:"v1",kind:"Pod",metadata:{name:$pod}} |
+        .spec += {restartPolicy:"Never",activeDeadlineSeconds:300} |
+        .spec.containers[0] |= (del(.stdin,.stdinOnce) + {args:["bootstrap","/run/pg-secret/bootstrap.sql"]})' |
+      "${KCTL[@]}" create -f - -o jsonpath='{.metadata.uid}') || {
+      echo 'Bootstrap Pod creation unconfirmed. Reconcile before proceeding.' >&2; exit 1; }
+    [[ $created =~ ^[a-zA-Z0-9-]+$ ]] || { echo 'Missing bootstrap Pod UID.' >&2; exit 1; }
+    pod_uid=$created
+    created=$(bootstrap_secret |
+      jq -ce --rawfile sql "$BOOTSTRAP_SQL" --arg pod "$db_pod" --arg uid "$pod_uid" '
+        .immutable = true | .data["bootstrap.sql"] = ($sql | @base64) |
+        .metadata.ownerReferences = [{apiVersion:"v1",kind:"Pod",name:$pod,uid:$uid}]' |
+      "${KCTL[@]}" create -f - -o jsonpath='{.metadata.uid}' 2>/dev/null) || {
+      echo 'Bootstrap Secret creation unconfirmed. Revoke access and reconcile.' >&2; exit 1; }
+    [[ $created =~ ^[a-zA-Z0-9-]+$ ]] || { echo 'Missing bootstrap Secret UID.' >&2; exit 1; }
+    secret_uid=$created
+    "${KCTL[@]}" wait "pod/$db_pod" --timeout=330s --for=jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}' -o json |
+      jq -es --arg uid "$pod_uid" 'length == 1 and (.[0] |
+        .metadata.uid == $uid and .metadata.deletionTimestamp == null and
+        .status.phase == "Succeeded" and (.status.containerStatuses | length == 1 and
+          .[0].name == "bootstrap" and .[0].restartCount == 0 and .[0].state.terminated.exitCode == 0))' >/dev/null || {
+      echo 'Database bootstrap failed or unconfirmed. Revoke access, reconcile with DBA; do not retry.' >&2; exit 1; }
+    trap - EXIT
+    cleanup_rds
+    (set -o noclobber; printf '%s\n' "$WRITER" > "$STATE_DIR/database.complete")
     echo "Bootstrapped least-privilege roles (hydra_control, hydra_worker, hydra_eval_a, hydra_eval_b) and all 7 PostgreSQL databases."
     ;;
 
   install)
+    # Earlier AWS installs predate these checkpoints. If either exists,
+    # require both, including after an interrupted or occupied bootstrap.
+    if [[ -n $CLOUD || -e $STATE_DIR/database.started || -L $STATE_DIR/database.started ||
+        -e $STATE_DIR/database.complete || -L $STATE_DIR/database.complete ]]; then
+      for record in "$STATE_DIR"/database.{started,complete}; do
+        [[ -f $record && ! -L $record && $(<"$record") == "$WRITER" ]] || {
+          echo 'Unconfirmed database bootstrap. Reconcile with the DBA before installation.' >&2; exit 1; }
+      done
+    fi
     # Older outputs could promise multiple logical workers but cap
     # their physical pool at one node. Keep inspection/recovery usable.
     jq -e '.builder_pools == null or ([.builder_pools[].max_nodes] | add) >= 2' <<< "$SETTINGS" >/dev/null || {
@@ -421,6 +500,11 @@ case "$CMD" in
     fi
     [[ -r "$SIGNING_KEY" ]] || { echo "Missing readable --signing-key" >&2; exit 1; }
     prepare_db_passwords install
+    if [[ -n $CLOUD ]]; then
+      run_helper hydra-fleet-portable "$IMAGE" '' nonroot nostdin '' sources-v2 cloud-store-v1 |
+        fleet_object | jq -e '. == {cloud:"cloud-store-v1"}' >/dev/null || {
+          echo 'Expected cloud-fleet-image with portable Nix and object cache support.' >&2; exit 1; }
+    fi
     # Both sides must opt in. The helper gets no database credentials.
     # A fresh v1 bootstrap would otherwise create incompatible journals
     # before the v2 installation check could reject the ledger policy.
@@ -438,11 +522,11 @@ case "$CMD" in
     # rds-bootstrap owns namespace creation. Never update workloads,
     # install charts or publish permanent Secrets until admission passes.
     tmp=$(mktemp -d)
-    owns_bootstrap=false
+    bootstrap_uid=''
     cleanup_install() {
       rm -rf "$tmp"
-      if [[ $owns_bootstrap == true ]]; then
-        "${KCTL[@]}" delete secret hydra-postgres-bootstrap --ignore-not-found >/dev/null || echo 'Remove the temporary bootstrap Secret before retrying.' >&2
+      if [[ -n $bootstrap_uid ]]; then
+        delete_owned secrets hydra-postgres-bootstrap "$bootstrap_uid" || echo 'Reconcile the temporary bootstrap Secret before retrying.' >&2
       fi
     }
     trap cleanup_install EXIT
@@ -491,12 +575,15 @@ case "$CMD" in
     RECEIPTS=$STATE_DIR/fleet-receipts.json
     check_worker_set
     cat "$tmp/pg-control.conf" "$tmp/pg-eval-a.conf" "$tmp/pg-eval-b.conf" > "$tmp/pg-bootstrap.conf"
-    "${KCTL[@]}" create secret generic hydra-postgres-bootstrap \
-      "--from-file=pg_service.conf=$tmp/pg-bootstrap.conf" "--from-file=ca.pem=$STATE_DIR/ca.pem" >/dev/null
-    owns_bootstrap=true
+    created=$("${KCTL[@]}" create secret generic hydra-postgres-bootstrap \
+      "--from-file=pg_service.conf=$tmp/pg-bootstrap.conf" "--from-file=ca.pem=$STATE_DIR/ca.pem" \
+      -o jsonpath='{.metadata.uid}' 2>/dev/null) || {
+      echo 'Unconfirmed bootstrap Secret. Reconcile before retrying.' >&2; exit 1; }
+    [[ $created =~ ^[a-zA-Z0-9-]+$ ]] || { echo 'Missing bootstrap Secret UID.' >&2; exit 1; }
+    bootstrap_uid=$created
     prepare_fleet
-    "${KCTL[@]}" delete secret hydra-postgres-bootstrap >/dev/null
-    owns_bootstrap=false
+    delete_owned secrets hydra-postgres-bootstrap "$bootstrap_uid"
+    bootstrap_uid=''
     HYDRA_RECORD=$RECEIPTS
     if [[ -e $PENDING ]]; then HYDRA_RECORD=$PENDING; fi
     HYDRA_WARM=$(jq -c .baseline <<< "$INVENTORY")

@@ -1,6 +1,9 @@
 # Per-node budget: on loss of an AZ the other service node must accommodate
 # every non-builder replica and a rolling update of the largest service.
-{ lib }:
+{
+  lib,
+  elastic ? lib.importJSON ./control-capacity.json,
+}:
 let
   budget = lib.importJSON ./service-capacity.json;
   inherit (budget) node reserve;
@@ -29,7 +32,6 @@ let
   # Count one surge AND one additional terminating Pod per rolling role,
   # not just a single global surge. Unbounded terminating Pods are not a
   # scheduling guarantee: the installer also serializes the rollouts.
-  elastic = lib.importJSON ./control-capacity.json;
   elasticPeak =
     quantity: items:
     let

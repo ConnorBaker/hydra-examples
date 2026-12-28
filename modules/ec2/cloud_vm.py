@@ -3,8 +3,8 @@
 Use trusted, non-interactive az/gcloud profiles for the public clouds. Exclude
 concurrent management (including rename, delete/recreate, disk or image swaps
 and automatic power actions): neither provider's power API accepts a VM-ID
-precondition. Resource paths pin attachments, not disk/image incarnations;
-independently retain and verify those identities. No state here proves loss.
+precondition. Require independent creation evidence for the pinned identities.
+No state here proves loss.
 """
 import ipaddress
 import os
@@ -31,35 +31,49 @@ def validate(inventory):
     account, region = inventory['account'], inventory['region']
     owner, location, identity = IDENTITY[inventory['provider']]
     require(re.fullmatch(owner, account) and re.fullmatch(location, region), 'invalid VM owner or region')
-    image = GROUP + r'Microsoft\.Compute/images/' + ARM_NAME if azure else rf'projects/{PROJECT}/global/images/{NAME}'
-    require(re.fullmatch(image, inventory['image'], (re.I | re.ASCII) if azure else 0), 'invalid pinned image')
+    flags = re.I | re.ASCII if azure else 0
+    image = GROUP + r'Microsoft\.Compute/images/' + ARM_NAME if azure else rf'projects/{account}/global/images/{NAME}'
+    require(re.fullmatch(image, inventory['image'], flags), 'invalid pinned image')
+    principal = UUID if azure else rf'{PROJECT}@{account}\.iam\.gserviceaccount\.com'
+    cache = inventory.get('cache')
+    require(isinstance(cache, dict) and all(isinstance(cache.get(key), str) and re.fullmatch(principal, cache[key], flags)
+                                            for key in ('writer', 'reader'))
+            and cache['writer'].lower() != cache['reader'].lower(), 'invalid cache writer or reader')
     nodes = inventory['hosts'] | inventory['databases']
     require(len(nodes) == len(inventory['hosts']) + len(inventory['databases']), 'ambiguous VM name')
-    for key in ('ip', 'resource', 'instance_id', 'root_volume'):
-        values = [h[key] for h in nodes.values()]
+    for key in ('ip', 'resource', 'instance_id', 'root_volume', 'disk_id'):
+        values = [h.get(key) for h in nodes.values()]
         require(all(isinstance(v, str) and v for v in values), 'invalid VM ' + key)
         if azure and key == 'root_volume':
             values = [v.rsplit('/', 1)[-1] for v in values]
         require(len(set(map(str.lower, values))) == len(values), 'duplicate VM ' + key)
-    for node in nodes.values():
-        require(re.fullmatch(identity, node['instance_id']), 'invalid VM identity')
+    ids = ('instance_id', 'disk_id') if azure else ('instance_id', 'disk_id', 'source_image_id')
+    for name, node in nodes.items():
+        roles = ('database',) if name in inventory['databases'] else ('worker', 'control', 'evaluator')
+        require(node['role'] in roles, 'invalid VM role')
+        for key in ids:
+            value = node.get(key)
+            require(isinstance(value, str) and re.fullmatch(identity, value)
+                    and (azure or int(value) < 2**64), 'invalid VM ' + key)
         ip = ipaddress.IPv4Address(node['ip'])
         require(str(ip) == node['ip'] and any(ip in subnet for subnet in PRIVATE), 'expected private IPv4')
         if azure:
-            vm = re.fullmatch(GROUP + r'Microsoft\.Compute/virtualMachines/' + ARM_NAME, node['resource'], re.I | re.ASCII)
+            vm = re.fullmatch(GROUP + r'Microsoft\.Compute/virtualMachines/' + ARM_NAME, node['resource'], flags)
             require(vm and vm[1].lower() == account and re.fullmatch('[1-9]', node['az']), 'invalid Azure VM identity')
             disk = rf'(?:{GROUP}Microsoft\.Compute/disks/)?{ARM_NAME}'
-            require(re.fullmatch(disk, node['root_volume'], re.I | re.ASCII), 'invalid Azure OS disk')
+            require(re.fullmatch(disk, node['root_volume'], flags), 'invalid Azure OS disk')
         else:
             require(re.fullmatch(NAME, node['resource']) and re.fullmatch(NAME, node['root_volume'])
                     and re.fullmatch(region + '-[a-z]', node['az']), 'invalid GCE identity')
+    if not azure:
+        require(len({h['source_image_id'] for h in nodes.values()}) == 1, 'inconsistent GCE source image')
 
 
-def _az(account, resource, *, post=False, nic=False):
+def _az(account, resource, *, post=False, version='2024-11-01', expand=False):
     # Use raw ARM fields (including the machine-readable power code), not
     # localized `az vm show -d` display strings. POST returns 200/202, no body.
-    url = ARM + resource + '?api-version=' + ('2024-05-01' if nic else '2024-11-01')
-    if not (post or nic):
+    url = ARM + resource + '?api-version=' + version
+    if expand:
         url += '&$expand=instanceView'
     output = subprocess.check_output(['az', 'rest', '--method', 'post' if post else 'get', '--url', url,
                                       '--subscription', account, '--output', 'json', '--only-show-errors'],
@@ -72,23 +86,34 @@ def _az(account, resource, *, post=False, nic=False):
 
 def _azure(inventory, node):
     resource = node['resource']
-    vm = _az(inventory['account'], resource)
+    vm = _az(inventory['account'], resource, expand=True)
+    identity = vm.get('identity') or {}
+    assigned = identity.get('userAssignedIdentities', {})
+    worker = node['role'] == 'worker'
+    expected = [inventory['cache']['writer'].lower()] if worker else []
+    require(identity.get('type', 'None') == ('UserAssigned' if worker else 'None') and not identity.get('principalId')
+            and isinstance(assigned, dict) and [i['clientId'].lower() for i in assigned.values()] == expected,
+            'unexpected Azure service identity')
     props = vm['properties']
     storage = props['storageProfile']
     root = storage['osDisk']
     disk = root['managedDisk']['id']
     group = resource.lower().split('/providers/')[0] + '/providers/'
-    require(vm['id'].lower() == resource.lower() and props['vmId'].lower() == node['instance_id']
+    require(vm['id'].lower() == resource.lower() and props['vmId'].lower() == node['instance_id'].lower()
             and vm['location'] == inventory['region'] and vm['zones'] == [node['az']]
             and storage['imageReference']['id'].lower() == inventory['image'].lower()
-            and root['createOption'] == 'FromImage' and not root.get('diffDiskSettings')
+            and root['createOption'] == 'FromImage' and not root.get('diffDiskSettings') and not storage.get('dataDisks')
             and disk.lower() == group + 'microsoft.compute/disks/' + root['name'].lower()
             and node['root_volume'].lower() in (root['name'].lower(), disk.lower()), 'unexpected Azure VM or OS disk')
+    managed = _az(inventory['account'], disk, version='2024-03-02')
+    require(managed['id'].lower() == disk.lower() and managed['managedBy'].lower() == resource.lower()
+            and not managed.get('managedByExtended')
+            and managed['properties']['uniqueId'].lower() == node['disk_id'].lower(), 'unexpected Azure disk incarnation')
     [interface] = props['networkProfile']['networkInterfaces']
     nic_id = interface['id']
     require(re.fullmatch(re.escape(group) + r'microsoft\.network/networkinterfaces/' + ARM_NAME, nic_id.lower()),
             'unexpected Azure NIC')
-    nic = _az(inventory['account'], nic_id, nic=True)
+    nic = _az(inventory['account'], nic_id, version='2024-05-01')
     [config] = nic['properties']['ipConfigurations']
     ip = config['properties']
     require(nic['id'].lower() == nic_id.lower() and nic['properties']['virtualMachine']['id'].lower() == resource.lower()
@@ -126,18 +151,22 @@ def instance(inventory, node):
     zone = _zone(inventory, node)
     name, volume = node['resource'], node['root_volume']
     vm = _gcloud(inventory, node, 'instances', 'describe', name)
+    accounts = vm.get('serviceAccounts', [])
+    expected = [inventory['cache']['writer']] if node['role'] == 'worker' else []
+    require(isinstance(accounts, list) and [s['email'] for s in accounts] == expected, 'unexpected GCE service account')
     [nic] = vm['networkInterfaces']
-    [boot] = [d for d in vm['disks'] if d['boot'] is True]
+    [boot] = vm['disks']
     require(vm['id'] == node['instance_id'] and vm['name'] == name and _link(vm['zone'], zone)
             and _link(vm['selfLink'], zone + '/instances/' + name) and nic['networkIP'] == node['ip']
             and not nic.get('accessConfigs') and not nic.get('ipv6AccessConfigs')
-            and boot['type'] == 'PERSISTENT' and boot['mode'] == 'READ_WRITE'
+            and boot['boot'] is True and boot['type'] == 'PERSISTENT' and boot['mode'] == 'READ_WRITE'
             and _link(boot['source'], zone + '/disks/' + volume),
             'unexpected GCE VM or boot disk')
     # initializeParams is an input, not proof of the attached disk's image.
     disk = _gcloud(inventory, node, 'disks', 'describe', volume)
     [user] = disk['users']
-    require(disk['name'] == volume and _link(disk['selfLink'], zone + '/disks/' + volume)
+    require(disk['id'] == node['disk_id'] and disk['sourceImageId'] == node['source_image_id']
+            and disk['name'] == volume and _link(disk['selfLink'], zone + '/disks/' + volume)
             and _link(user, zone + '/instances/' + name) and _link(disk['sourceImage'], inventory['image'])
             and disk['status'] == 'READY', 'unexpected GCE disk or image')
     # GCE TERMINATED means stopped; the VM still exists and can restart.

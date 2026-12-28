@@ -25,6 +25,7 @@ let
       "runner.py" = ../hydra/runner.py;
     }
   );
+  # Inline the shared input: the same file runs on hosts and in the bootstrap Pod.
   # Acquire the same session lock as the shared SQL, without a gap between
   # the empty-cluster check and the first CREATE. The first reconnect in
   # that script releases the remaining hold after all DBs have been created.
@@ -38,7 +39,7 @@ let
     \if :occupied
       \echo occupied
     \else
-      \i ${../hydra/bootstrap-rds.sql}
+      ${builtins.readFile ../hydra/bootstrap-rds.sql}
       \echo initialized
     \endif
   '';

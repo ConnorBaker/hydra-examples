@@ -2,15 +2,34 @@
 
 Use only for a **new** `kubernetes` site. Check [zone and SKU availability](https://learn.microsoft.com/azure/aks/availability-zones),
 quota and cost: Standard AKS, two dedicated `Standard_D4s_v5` system nodes,
-one `Standard_D16s_v5` (16 vCPU, 64 GiB) service node per zone and two
-`Standard_D4s_v5` builder pools. Each builder pool scales from zero to two
+one [`Standard_D32s_v5`](https://learn.microsoft.com/azure/virtual-machines/sizes/general-purpose/dsv5-series)
+(32 vCPU, 128 GiB) service node per zone and two `Standard_D4s_v5` builder
+pools. By default each builder pool scales from zero to two
 **total** across zones, not two in each; allow for upgrade surge, 128 GiB
 application node disks, Premium ACR and Private Link. Zone balance and
 [Spot capacity](https://learn.microsoft.com/azure/aks/spot-node-pool) aren't guaranteed.
 `burst` accepts up to regular price and can be evicted without draining.
-AKS automatically updates Kubernetes patches and node images. Plan supported
-minor upgrades separately, control plane then pools; preserve recovery records
-and verify rescheduling before relying on maintenance or failover.
+
+Review [scaling, single-zone headroom and maintenance](../../../docs/cloud-scaling.md).
+[Kubernetes channel upgrades](https://learn.microsoft.com/azure/aks/auto-upgrade-cluster)
+and [automatic node OS updates](https://learn.microsoft.com/azure/aks/auto-upgrade-node-os-image)
+are disabled to avoid unattended drains of protected listeners. **You own
+security patching.** Monitor advisories and support deadlines; schedule
+control plane then pool and image updates under the maintenance fence.
+This doesn't prevent forced upgrades, repairs or evictions.
+
+**Before any application Pod, including DB bootstrap**, enforce a platform
+policy blocking application traffic to Azure IMDS (`169.254.169.254/32`)
+across all pools, including newly scaled nodes. The [pinned provider](https://github.com/hashicorp/terraform-provider-azurerm/blob/v4.81.0/website/docs/r/kubernetes_cluster.html.markdown)
+does not configure [AKS IMDS restriction](https://learn.microsoft.com/azure/aks/imds-restriction).
+Workload Identity alone doesn't block the kubelet identity. Require an
+independently enforced deny, not just one allow-list that another policy
+could widen. Deny host networking and limit privileged access to the
+reviewed [builder](../../../modules/eks/builders.nix) on dedicated nodes.
+Treat that worker as node-trusted; Pod isolation isn't a defense against a
+compromised privileged workload. Keep the kubelet's grants minimal. Verify
+the block without requesting credentials and recheck after changes. If
+unavailable, **do not install**.
 
 - Pre-register `Microsoft.ContainerService`, `Microsoft.ContainerRegistry` and
   `Microsoft.ManagedIdentity` alongside the network and compute providers.
@@ -52,7 +71,7 @@ Require Ready amd64 service nodes `service1` and `service2` in the matching
 After install check `kubectl --context "$context" -n hydra-fleet top pods`
 and `kubectl --context "$context" -n hydra-fleet describe hpa`. Confirm the
 expected service placement, builder taints (including the native Spot taint)
-and actual scale-up from zero under approved load.
+and actual scale-up from the configured floor under approved load.
 
 ## Publish both approved images
 

@@ -113,6 +113,11 @@ staged_receipt() {
 
 case "${1:-}" in
   sources-v2)
+    if [[ $# == 2 && $2 == cloud-store-v1 ]]; then
+      [[ -n $POD_CLOSURE && -r $POD_CLOSURE/registration && -s $POD_CLOSURE/store-paths && -x /bin/rclone && -x /bin/nix-daemon ]]
+      printf '%s\n' '{"cloud":"cloud-store-v1"}'
+      exit 0
+    fi
     # Older images ignore trailing arguments and return the ordinary source
     # manifest. Only this exact affirmative response negotiates staged setup.
     if [[ $# == 2 && $2 == bootstrap-staged-v1 ]]; then

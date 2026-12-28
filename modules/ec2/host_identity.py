@@ -42,7 +42,7 @@ def exclusive(report, target, actor):
 UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 PROJECT = r'[a-z][a-z0-9-]{4,28}[a-z0-9]'
 IDENTITY = {
-    'azure': (UUID, r'[a-z][a-z0-9]+', UUID),
+    'azure': (UUID, r'[a-z][a-z0-9]+', rf'(?i:{UUID})'),
     'gcp': (PROJECT, r'[a-z]+-[a-z]+[0-9]+', r'[1-9][0-9]{0,19}'),
     'ec2': (r'[0-9]{12}', r'[a-z]+(?:-[a-z]+)+-[0-9]+', r'i-[a-f0-9]{17}'),
 }
@@ -55,6 +55,12 @@ def machine(inventory, worker, account):
         require(account == inventory['account'], 'wrong VM owner')
         result.update(provider=inventory['provider'], resource=host['resource'], zone=host['az'],
                       ip=host['ip'], root_volume=host['root_volume'], image=inventory['image'])
+        # Fleet summaries carry the verified disk and publisher pins. Retain
+        # them alongside the mutable names in the operator's evidence.
+        if 'cache' in inventory:
+            result.update(disk_id=host['disk_id'], cache_writer=inventory['cache']['writer'])
+            if inventory['provider'] == 'gcp':
+                result['source_image_id'] = host['source_image_id']
     return result
 
 

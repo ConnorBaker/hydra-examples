@@ -1,14 +1,22 @@
 # Hydra deployment recipes for AWS, Azure and Google Cloud
 
-To try Hydra without AWS, start with [Hydra’s local example](https://github.com/ConnorBaker/hydra/tree/bba84fb592373b26eb50b32f4ca4da512c039ebe/examples/local). For a scheduled build across two private machines, use the portable recipes below. For grouped jobsets, independent evaluators, and signed output recovery, use an AWS recipe. Start from **fresh state** in either case.
+To try Hydra without cloud infrastructure, start with [Hydra’s local example](https://github.com/ConnorBaker/hydra/tree/bba84fb592373b26eb50b32f4ca4da512c039ebe/examples/local). For a scheduled build across two private machines, use the portable recipes below. For grouped jobsets, independent evaluators, and signed output recovery, use a grouped fleet. Start from **fresh state** in every case.
 
 > **Development checkout — do not deploy.** The recipes use one [locked](flake.lock), unmodified public Hydra revision (`bba84fb59`). Local checks are not release approval. Start with [local testing](docs/testing.md#start-locally); for an existing installation, see [support and compatibility](docs/support.md#if-you-already-operate-a-fleet).
 
 [Architecture](docs/architecture.md) · [Local testing](docs/testing.md) · [Maintainer map](docs/upstream.md) · [Maintainer handoff](docs/handoff.md)
-[Grouped Azure and Google Cloud infrastructure](docs/cloud-fleet.md) covers the three fleet profiles. It is separate from the small two-host greeting.
-
 
 ## Choose a recipe
+
+### Grouped fleets — three deployment models on each cloud
+
+| Deployment | AWS | Azure | Google Cloud |
+|---|---|---|---|
+| Self-managed PostgreSQL HA | [EC2](examples/nixos-ha/README.md) | [Azure VMs](examples/azure/fleet/nixos-ha.tfvars.json) | [Compute Engine](examples/gcp/fleet/nixos-ha.tfvars.json) |
+| Managed PostgreSQL, elected VM capacity, messaging | [RDS + SQS](examples/managed-ec2/README.md) | [Flexible Server + Service Bus](examples/azure/fleet/managed.tfvars.json) | [Cloud SQL + Pub/Sub](examples/gcp/fleet/managed.tfvars.json) |
+| Kubernetes, elastic services and builders | [EKS](examples/eks-fleet/README.md) | [AKS](examples/azure/fleet/kubernetes.tfvars.json) | [GKE Standard](examples/gcp/fleet/kubernetes.tfvars.json) |
+
+Start with the [Azure and Google Cloud installation guide](docs/cloud-fleet.md) or the AWS guides below. Azure Blob and Google Cloud Storage use provider identities and a local cache adapter. Keep traffic closed through signed recovery. Provider-specific failover, IAM and live parity have not been verified.
 
 ### Scheduled greeting — Azure and Google Cloud
 
@@ -19,7 +27,7 @@ To try Hydra without AWS, start with [Hydra’s local example](https://github.co
 
 Choose **one mode per state**. OpenTofu provides the machines or cluster; then follow [one shared Hydra procedure](docs/portable.md). The controller runs the UI, gateway, scheduler and launch authority. A second machine evaluates and builds `demo/hello` using its own Nix daemon. No provider-specific scheduler, database or cloud credentials in Hydra. These are trusted, single-use examples, **not** HA or durable caches. Do not use them for untrusted workloads.
 
-### Grouped fleets — AWS
+### AWS reference profiles
 
 Each AWS recipe has an [OpenTofu JSON variable file](https://opentofu.org/docs/language/values/variables/#variable-definitions-tfvars-files) for a **new** fleet. Replace the placeholders in a private copy and keep the `.tfvars.json` suffix.
 
@@ -46,7 +54,7 @@ Both EC2 examples use an internal HTTPS load balancer and the same [EC2 installa
                              │
              shared queue → scheduler → worker
                                          │
-                           signed output in S3
+                           signed output in the private cache
                                          │
                               independent reader
 ```

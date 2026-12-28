@@ -170,19 +170,23 @@ def instance_description(target, owner, zone):
 
 SUBSCRIPTION = '12345678-1234-1234-1234-123456789abc'
 GROUP = f'/subscriptions/{SUBSCRIPTION}/resourceGroups/site/providers/'
-AZURE = dict(provider='azure', region='eastus2', account=SUBSCRIPTION, image=GROUP + 'Microsoft.Compute/images/nixos')
-GCP = dict(provider='gcp', region='us-central1', account='test-project', image='projects/images-1/global/images/nixos')
+AZURE = dict(provider='azure', region='eastus2', account=SUBSCRIPTION, image=GROUP + 'Microsoft.Compute/images/nixos',
+             cache=dict(writer='aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb', reader='bbbbbbbb-1111-2222-3333-aaaaaaaaaaaa'))
+GCP = dict(provider='gcp', region='us-central1', account='test-project', image='projects/test-project/global/images/nixos',
+           cache=dict(writer='writer@test-project.iam.gserviceaccount.com', reader='reader@test-project.iam.gserviceaccount.com'))
 ARM = 'https://management.azure.com'
 GCE = 'https://www.googleapis.com/compute/v1/'
 ZONE = GCE + 'projects/test-project/zones/us-central1-a'
 
 
 def native(provider, role='worker'):
-    if provider == AZURE:
+    if provider['provider'] == 'azure':
         return dict(role=role, az='2', ip='10.11.0.42', resource=GROUP + 'Microsoft.Compute/virtualMachines/site-1',
-                    instance_id='11112222-3333-4444-5555-666677778888', root_volume='site-disk')
+                    instance_id='11112222-3333-4444-5555-666677778888', root_volume='site-disk',
+                    disk_id='dddddddd-3333-4444-5555-666677778888')
     return dict(role=role, az='us-central1-a', ip='10.11.0.42', resource='site-1',
-                instance_id='12345678901234567890', root_volume='site-disk')
+                instance_id='12345678901234567890', root_volume='site-disk', disk_id='12345678901234567891',
+                source_image_id='12345678901234567892')
 
 
 class Native(unittest.TestCase):
@@ -190,23 +194,66 @@ class Native(unittest.TestCase):
         self.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for name in ('identity', 'known_hosts', 'expected-account'):
             (self.state / name).touch(mode=0o600)
-        (self.state / 'known_hosts').write_text('10.11.0.42 ssh-ed25519 pin')
         self.cli = self.enterContext(patch.object(subprocess, 'check_output'))
 
-    def fleet(self, provider, **changes):
+    def fleet(self, provider, *, worker=False, **changes):
         (self.state / 'expected-account').write_text(provider['account'])
-        inventory = dict(provider, profile='managed', databases={}, hosts={'ctl': native(provider, 'control') | changes})
+        ctl = native(provider, 'control') | changes
+        hosts = {'ctl': ctl}
+        pins = '10.11.0.42 ssh-ed25519 pin'
+        if worker:
+            hosts['worker'] = native(provider)
+            ctl.update(ip='10.11.0.41', resource=ctl['resource'] + '-ctl', root_volume='site-ctl',
+                       instance_id=ctl['instance_id'][:-1] + '2', disk_id=ctl['disk_id'][:-1] + '3')
+            pins += '\n10.11.0.41 ssh-ed25519 ctl'
+        (self.state / 'known_hosts').write_text(pins)
+        inventory = dict(provider, profile='managed', databases={}, hosts=hosts, warm_workers=1,
+                         writer='writer.test', endpoints={}, staging={})
         return d.Fleet(inventory, self.state)
+
+    def observe(self, resources):
+        self.cli.reset_mock()
+        self.cli.side_effect = list(map(json.dumps, resources))
+
+    def assert_reads_only(self):
+        for req in self.cli.call_args_list:
+            args = req.args[0]
+            self.assertEqual(args[3], 'get' if args[0] == 'az' else 'describe')
 
     def reject_drift(self, fleet, resources, alterations):
         for obj, change in alterations:
             with self.subTest(change=change), patch.dict(obj, change), patch.object(fleet, 'run') as remote:
-                self.cli.reset_mock()
-                self.cli.side_effect = list(map(json.dumps, resources))
+                self.observe(resources)
                 with self.assertRaises((SystemExit, ValueError, KeyError)):
                     fleet.describe('ctl')
                 remote.assert_not_called()
-                self.assertFalse(any('post' in a.args[0] or '--async' in a.args[0] for a in self.cli.call_args_list))
+                self.assert_reads_only()
+
+    def check_worker(self, provider, resources, alterations):
+        from host_identity import machine
+        fleet = self.fleet(provider, worker=True)
+        self.observe(resources)
+        self.assertEqual(fleet.instance('worker'), 'running')
+        pins = machine(fleet.inventory, 'worker', fleet.owner)
+        self.assertEqual(pins['disk_id'], native(provider)['disk_id'])
+        self.assertEqual(pins['cache_writer'], provider['cache']['writer'])
+        if provider == GCP:
+            self.assertEqual(pins['source_image_id'], native(provider)['source_image_id'])
+        policy = dict(wireHistory=WIRE, members=[dict(host='worker')])
+        with patch.object(fleet, 'checked', return_value=policy), patch.object(fleet.operator, 'admission') as admit:
+            ctrl = d.Capacity(fleet, Mock())
+            for obj, change in alterations:
+                with self.subTest(change=change), patch.dict(obj, change):
+                    self.observe(resources)
+                    with self.assertRaises(SystemExit):
+                        ctrl.power('worker', 'stop')
+                    ctrl.journal.save.assert_not_called()
+                    self.assert_reads_only()
+                    self.observe(resources)
+                    with self.assertRaises(SystemExit):
+                        fleet.admissions()
+                    admit.assert_not_called()
+                    self.assert_reads_only()
 
     def test_azure_identity_uses_arm_model_and_nic(self):
         fleet = self.fleet(AZURE)
@@ -220,13 +267,21 @@ class Native(unittest.TestCase):
         model = dict(id=resource, properties=vm, location='eastus2', zones=['2'])
         ip = dict(privateIPAddress='10.11.0.42', privateIPAllocationMethod='Static')
         nic = dict(id=nic_id, properties=dict(virtualMachine=dict(id=resource), ipConfigurations=[dict(properties=ip)]))
-        self.cli.side_effect = list(map(json.dumps, [model, nic]))
+        managed = dict(id=disk['managedDisk']['id'], managedBy=resource, properties=dict(uniqueId=native(AZURE)['disk_id']))
+        resources = [model, managed, nic]
+        writer = dict(clientId=AZURE['cache']['writer'])
+        identity = dict(type='UserAssigned', userAssignedIdentities={'writer': writer})
+        self.observe(resources)
         self.assertEqual(fleet.instance('ctl'), 'running')
         for req, path in zip(self.cli.call_args_list, [resource + '?api-version=2024-11-01&$expand=instanceView',
+                                                       managed['id'] + '?api-version=2024-03-02',
                                                        nic_id + '?api-version=2024-05-01'], strict=True):
             self.assertEqual(req.args[0], ['az', 'rest', '--method', 'get', '--url', ARM + path,
                                            '--subscription', SUBSCRIPTION, '--output', 'json', '--only-show-errors'])
-        self.reject_drift(fleet, [model, nic], [
+        self.reject_drift(fleet, resources, [
+            (model, dict(identity=identity)), (model, dict(identity=dict(type='SystemAssigned'))),
+            (storage, dict(dataDisks=[{}])), (managed, dict(id='peer')), (managed, dict(managedBy='peer')),
+            (managed, dict(managedByExtended=['peer'])), (managed['properties'], dict(uniqueId=SUBSCRIPTION)),
             (model, dict(id=resource.replace(SUBSCRIPTION, 'foreign'))), (model, dict(location='westus')),
             (model, dict(zones=['1'])), (vm, dict(vmId=SUBSCRIPTION)), (storage, dict(imageReference=dict(id='other'))),
             (vm, dict(provisioningState='Failed')), (disk, dict(createOption='Attach')),
@@ -237,8 +292,15 @@ class Native(unittest.TestCase):
             (vm, dict(instanceView=dict(statuses=[dict(code='PowerState/running')] * 2)))])
         for state, expected in [('stopped', 'allocated'), ('deallocating', 'stopping'), ('deallocated', 'stopped')]:
             vm['instanceView']['statuses'] = [dict(code='PowerState/' + state)]
-            self.cli.side_effect = list(map(json.dumps, [model, nic]))
+            self.observe(resources)
             self.assertEqual(fleet.instance('ctl'), expected)
+        vm['instanceView']['statuses'] = [dict(code='PowerState/running')]
+        model['identity'] = identity
+        self.check_worker(AZURE, resources, [
+            (model, dict(identity=None)), (identity, dict(type='SystemAssigned, UserAssigned')),
+            (identity, dict(principalId=SUBSCRIPTION)),
+            (writer, dict(clientId=AZURE['cache']['reader'])), (identity['userAssignedIdentities'], dict(extra=writer)),
+            (managed['properties'], dict(uniqueId=SUBSCRIPTION))])
 
     def test_gcp_identity_includes_actual_boot_disk(self):
         fleet = self.fleet(GCP)
@@ -248,21 +310,29 @@ class Native(unittest.TestCase):
         model = dict(id=native(GCP)['instance_id'], name='site-1', selfLink=ZONE + '/instances/site-1', zone=ZONE,
                      status='TERMINATED', networkInterfaces=[nic], disks=[boot])
         disk = dict(name='site-disk', status='READY', selfLink=boot['source'], users=[model['selfLink']],
-                    sourceImage=GCE + GCP['image'])
-        self.cli.side_effect = list(map(json.dumps, [model, disk]))
+                    sourceImage=GCE + GCP['image'], id=native(GCP)['disk_id'], sourceImageId=native(GCP)['source_image_id'])
+        resources = [model, disk]
+        account = dict(email=GCP['cache']['writer'])
+        self.observe(resources)
         self.assertEqual(fleet.instance('ctl'), 'stopped')
         for req, kind, name in zip(self.cli.call_args_list, ['instances', 'disks'], ['site-1', 'site-disk'], strict=True):
             self.assertEqual(req.args[0], ['gcloud', 'compute', kind, 'describe', name, '--zone', 'us-central1-a',
                                           '--project', 'test-project', '--quiet', '--format=json'])
         model['status'] = 'RUNNING'
-        self.reject_drift(fleet, [model, disk], [
+        self.reject_drift(fleet, resources, [
+            (model, dict(serviceAccounts=[account])), (model, dict(disks=[boot, dict(boot=False)])),
+            (disk, dict(id='42')), (disk, dict(sourceImageId='42')),
             (model, dict(id='42')), (model, dict(name='peer')), (model, dict(zone=ZONE + 'b')),
             (model, dict(selfLink=model['selfLink'].replace('test-project', 'other-project'))),
             (nic, dict(networkIP='10.11.0.43')), (nic, dict(accessConfigs=[{}])), (model, dict(disks=[boot] * 2)),
             (boot, dict(source=boot['source'] + '-other')), (boot, dict(type='SCRATCH')), (boot, dict(mode='READ_ONLY')),
             (disk, dict(users=['other'])), (disk, dict(sourceImage=GCE + GCP['image'] + '-other'))])
-        self.cli.side_effect = list(map(json.dumps, [model, disk]))
+        self.observe(resources)
         self.assertEqual(fleet.instance('ctl'), 'running')
+        model['serviceAccounts'] = [account]
+        self.check_worker(GCP, resources, [
+            (model, dict(serviceAccounts=[])), (model, dict(serviceAccounts=[account, account])),
+            (account, dict(email=GCP['cache']['reader'])), (disk, dict(id='42')), (disk, dict(sourceImageId='42'))])
 
     def test_bad_input_before_provider_or_transport(self):
         for provider in (GCP, AZURE):
@@ -271,14 +341,37 @@ class Native(unittest.TestCase):
                 (self.state / 'expected-account').write_text(account)
                 with self.assertRaises(SystemExit):
                     d.Fleet(fleet.inventory, self.state)
-            for change in [dict(instance_id='i-' + 'a' * 17), dict(ip='127.0.0.1'), dict(ip='192.0.2.1'),
-                           dict(resource='--project=other'), dict(resource='site-1/other'), dict(az='1;false')]:
+            for change in [dict(disk_id='bad'), dict(disk_id=123), dict(instance_id='i-' + 'a' * 17),
+                           dict(ip='127.0.0.1'), dict(ip='192.0.2.1'), dict(resource='--project=other'),
+                           dict(resource='site-1/other'), dict(az='1;false')]:
                 with self.subTest(change=change), self.assertRaises(SystemExit):
                     self.fleet(provider, **change)
+            host = fleet.inventory['hosts']['ctl']
+            for key in ('disk_id', 'source_image_id') if provider == GCP else ('disk_id',):
+                with self.subTest(key=key), patch.dict(host), self.assertRaisesRegex(SystemExit, 'invalid VM ' + key):
+                    del host[key]
+                    d.cloud_vm.validate(fleet.inventory)
+            for bad in ({}, dict(provider['cache'], reader=provider['cache']['writer'])):
+                with self.assertRaisesRegex(SystemExit, 'invalid cache writer'):
+                    self.fleet(dict(provider, cache=bad))
             with self.assertRaisesRegex(SystemExit, 'host pins'):
                 self.fleet(provider, ip='10.11.0.43')
             with self.assertRaisesRegex(SystemExit, 'invalid VM fleet'):
                 self.fleet(dict(provider, provider='unknown'))
+        for bad in ('0', '012', '18446744073709551616', 17):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                self.fleet(GCP, source_image_id=bad)
+        self.cli.assert_not_called()
+
+    def test_replicas_refuse_conflicting_pins_across_roles(self):
+        for provider in (GCP, AZURE):
+            fleet = self.fleet(provider, worker=True)
+            ctl = fleet.inventory['hosts']['ctl']
+            with patch.dict(ctl, disk_id=native(provider)['disk_id']), self.assertRaisesRegex(SystemExit, 'duplicate'):
+                d.cloud_vm.validate(fleet.inventory)
+            if provider == GCP:
+                with patch.dict(ctl, source_image_id='42'), self.assertRaisesRegex(SystemExit, 'source image'):
+                    d.cloud_vm.validate(fleet.inventory)
         self.cli.assert_not_called()
 
     def test_no_automatic_power_outside_managed_workers(self):
@@ -406,7 +499,7 @@ class ClosureTransfer(unittest.TestCase):
         (self.state / 'known_hosts').write_text('10.11.0.42 ssh-ed25519 pin')
         (self.state / 'expected-account').write_text(GCP['account'])
         ctl = native(GCP, 'control')
-        node = dict(ctl, role='database', resource='site-db', ip='10.11.0.43', instance_id='1234', root_volume='disk-db')
+        node = dict(ctl, role='database', resource='site-db', ip='10.11.0.43', instance_id='1234', disk_id='1235', root_volume='disk-db')
         inventory = dict(GCP, hosts={'control1': ctl}, databases={'db1': node}, profile='nixos-ha')
         fleet = d.Fleet(inventory, self.state)
         self.assertFalse(fleet.managed)

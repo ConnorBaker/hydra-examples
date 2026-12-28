@@ -60,6 +60,20 @@ run "ha" {
     error_message = "Expect a three-zone Patroni deployment with private key-only VMs, worker-only publishers and closed ingress."
   }
 }
+run "ha_open" {
+  command = plan
+  variables { site = merge(jsondecode(file("nixos-ha.tfvars.json")).site, { ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA fixture", ingress = true }) }
+  assert {
+    condition = (azurerm_lb_rule.vm[0].backend_port == 8443 && length(azurerm_network_interface_backend_address_pool_association.vm) == 3 &&
+    length(distinct([for name in keys(azurerm_network_interface_backend_address_pool_association.vm) : local.nodes[name].az])) == 3 && output.delivery == null)
+    error_message = "HA ingress needs private HTTPS with a control in every zone and no managed delivery."
+  }
+}
+run "refuse_ha_missing_control_zone" {
+  command = plan
+  variables { site = merge(jsondecode(file("nixos-ha.tfvars.json")).site, { ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA fixture", counts = { control = 2 } }) }
+  expect_failures = [var.site]
+}
 run "managed" {
   command = plan
   variables { site = merge(jsondecode(file("managed.tfvars.json")).site, { ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA fixture" }) }
@@ -79,6 +93,36 @@ run "kubernetes" {
       azurerm_federated_identity_credential.store["reader"].subject == "system:serviceaccount:hydra-fleet:hydra-cache-reader" && output.deployment.cache.reader != output.deployment.cache.writer && azurerm_role_assignment.store["reader"].role_definition_name == "Storage Blob Data Reader" &&
     !jsondecode(azurerm_resource_group_template_deployment.store.template_content).resources[0].properties.allowSharedKeyAccess && jsondecode(azurerm_resource_group_template_deployment.store.template_content).resources[0].properties.publicNetworkAccess == "Disabled")
     error_message = "AKS must use private endpoints, native workload identity, separate scaling pools and a read-only Blob receiver."
+  }
+  assert {
+    condition = (azurerm_kubernetes_cluster.fleet[0].node_os_upgrade_channel == "None" && azurerm_kubernetes_cluster.fleet[0].automatic_upgrade_channel == null &&
+      alltrue([for p in azurerm_kubernetes_cluster_node_pool.kube_service : p.vm_size == "Standard_D32s_v5" && p.node_count == 1 && p.max_pods == 110]) &&
+      output.deployment.listener_cpu_targets == null && output.deployment.control_cpu_targets == tomap({ coordinator = 75, gateway = 65, highs = 70 }) &&
+      alltrue([for p in output.deployment.worker_capacity : p.worker_slots == 2 && p.warm_workers == 0]) &&
+    alltrue([for b in output.builder_budget : b.idle_nodes == 0 && b.max_nodes == 2 && b.max_root_gib == 256]))
+    error_message = "Reserve service headroom in either zone. Default to four cold worker slots and no listener growth."
+  }
+}
+run "warm_and_growing" {
+  command = plan
+  variables {
+    site = merge(jsondecode(file("kubernetes.tfvars.json")).site, {
+      builder_pools = {
+        steady = { worker_slots = 4, min_nodes = 2, max_nodes = 3, warm_workers = 1 }
+        burst  = { worker_slots = 3, min_nodes = 0, max_nodes = 2, warm_workers = 1 }
+      }
+      control_cpu_targets  = { coordinator = 40, gateway = 75, highs = 90 }
+      listener_cpu_targets = { eval-a = 55, eval-b = 70 }
+    })
+  }
+  assert {
+    condition = (alltrue([for name, p in azurerm_kubernetes_cluster_node_pool.kube_builder : p.min_count == var.site.builder_pools[name].min_nodes && p.node_count == p.min_count && p.max_count == var.site.builder_pools[name].max_nodes]) &&
+      output.deployment.control_cpu_targets == tomap(var.site.control_cpu_targets) && output.deployment.listener_cpu_targets == tomap(var.site.listener_cpu_targets) &&
+      output.deployment.builder_pools.steady.id == 1 && output.deployment.builder_pools.burst.id == 2 &&
+      alltrue([for name, p in output.deployment.worker_capacity : (p.worker_slots == var.site.builder_pools[name].worker_slots && p.warm_workers == var.site.builder_pools[name].warm_workers &&
+      p.min_size == var.site.builder_pools[name].min_nodes && p.max_size == var.site.builder_pools[name].max_nodes)]) &&
+    output.builder_budget.ON_DEMAND.idle_nodes == 2 && output.builder_budget.SPOT.idle_nodes == 1 && output.builder_budget.ON_DEMAND.max_root_gib == 384)
+    error_message = "Keep stable IDs, export both HPA settings and distinguish worker slots, warm Pods, idle nodes and pool caps."
   }
 }
 run "dispatch" {
@@ -110,5 +154,31 @@ run "refuse_public_client" {
 run "refuse_queue_before_history" {
   command = plan
   variables { site = merge(jsondecode(file("managed.tfvars.json")).site, { ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA fixture", delivery = true }) }
+  expect_failures = [var.site]
+}
+run "refuse_stranded_cold_slots" {
+  command = plan
+  variables {
+    site = merge(jsondecode(file("kubernetes.tfvars.json")).site, {
+      builder_pools = {
+        steady = { worker_slots = 4, min_nodes = 1, max_nodes = 2, warm_workers = 2 }
+        burst  = { worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0 }
+      }
+    })
+  }
+  expect_failures = [var.site]
+}
+run "refuse_bad_control_target" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { control_cpu_targets = { coordinator = 60, gateway = 90.5, highs = 70 } }) }
+  expect_failures = [var.site]
+}
+run "refuse_missing_pool" {
+  command = plan
+  variables {
+    site = merge(jsondecode(file("kubernetes.tfvars.json")).site, {
+      builder_pools = { steady = { worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0 } }
+    })
+  }
   expect_failures = [var.site]
 }

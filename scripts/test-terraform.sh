@@ -24,8 +24,17 @@ for dir in examples/azure examples/gcp examples/azure/fleet examples/gcp/fleet e
   # Keep discovery, per-case status and result, not verbose plans or a human summary.
   jq -c 'select(.test_abstract or .test_run or .test_summary) | {(.type): .[.type]}' "$scratch/plan"
   if [[ $dir == examples/*/fleet ]]; then
-    for run in ha managed; do
+    for run in ha managed kubernetes warm_and_growing; do
       jq -ce --arg run "$run" 'select(.test_plan and .["@testrun"] == $run) | .test_plan.output_changes.deployment.after' "$scratch/plan" > "$scratch/vms"
+      if [[ $run == kubernetes || $run == warm_and_growing ]]; then
+        # shellcheck disable=SC2016
+        HYDRA_PLANS="$scratch/vms" nix --extra-experimental-features 'nix-command flakes' eval --impure --json --expr '
+          let repo = builtins.getFlake '"$NIX_FLAKE"'; in import '"$EC2_TESTS/../eks/cloud.nix"' {
+            inherit repo; plan = builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_PLANS"));
+          }' > "$scratch/pods"
+        jq -er '"\(.provider): \(.items | length) objects including private ingress, peak \(.requests.cpuMillis)m CPU, \(.requests.pods) Pods"' "$scratch/pods"
+        continue
+      fi
       # shellcheck disable=SC2016
       HYDRA_PLANS="$scratch/vms" nix --extra-experimental-features 'nix-command flakes' eval --impure --json --expr '
         let repo = builtins.getFlake '"$NIX_FLAKE"'; in import '"$EC2_TESTS/cloud-vm.nix"' {

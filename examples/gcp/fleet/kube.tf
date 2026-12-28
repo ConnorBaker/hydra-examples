@@ -105,16 +105,24 @@ resource "google_container_node_pool" "kube" {
   node_locations = each.value.zones
   network_config { enable_private_nodes = true }
 
-  # Static counts are per zone. Builder autoscaling limits are per pool instead.
+  # Initial counts are per zone, autoscaling limits are totals. GKE does not
+  # necessarily add nodes below min without pending Pods. Round up at startup.
+  max_pods_per_node  = each.value.builder == null ? 110 : 32 # /24 services, /26 builders
   node_count         = each.value.builder == null ? 1 : null
-  initial_node_count = each.value.builder == null ? null : 0
-  lifecycle { ignore_changes = [initial_node_count] }
+  initial_node_count = each.value.builder == null ? null : ceil(each.value.builder.min_nodes / length(each.value.zones))
+  lifecycle {
+    ignore_changes = [initial_node_count]
+    precondition {
+      condition     = each.value.builder == null ? true : ceil(each.value.builder.min_nodes / length(each.value.zones)) * length(each.value.zones) <= each.value.builder.max_nodes
+      error_message = "GKE initializes both zones equally. For an odd min_nodes, leave room for one more node at startup."
+    }
+  }
   dynamic "autoscaling" {
     for_each = each.value.builder[*]
     content {
       total_min_node_count = autoscaling.value.min_nodes
       total_max_node_count = autoscaling.value.max_nodes
-      location_policy      = each.value.spot ? "ANY" : "BALANCED"
+      location_policy      = each.value.spot && autoscaling.value.min_nodes == 0 ? "ANY" : "BALANCED"
     }
   }
   management {
@@ -122,13 +130,13 @@ resource "google_container_node_pool" "kube" {
     auto_upgrade = true
   }
   node_config {
-    machine_type    = each.value.builder == null ? "e2-standard-16" : "e2-standard-4"
+    machine_type    = each.value.builder == null ? "e2-standard-32" : "e2-standard-4"
     image_type      = "COS_CONTAINERD"
     service_account = google_service_account.kube_node[0].email
     oauth_scopes    = local.kube_scopes
     spot            = each.value.spot
     labels          = each.value.builder == null ? { "hydra.io/service" = each.key } : { "hydra.io/builder" = each.key }
-    boot_disk { size_gb = 128 }
+    boot_disk { size_gb = each.value.builder == null ? 128 : local.builder_disk_gib }
     workload_metadata_config { mode = "GKE_METADATA" }
     dynamic "taint" {
       for_each = each.value.builder[*]

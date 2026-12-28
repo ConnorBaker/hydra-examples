@@ -17,11 +17,17 @@ let
       if azure then
         {
           instance_id = "aaaaaaaa-0000-4000-8888-0000000000${i}";
+          disk_id = "dddddddd-0000-4000-8888-0000000000${i}";
           root_volume = "${arm}/disks/${name}";
           resource = "${arm}/virtualMachines/${name}";
         }
       else
-        { instance_id = "10000000000000000${i}"; }
+        assert node ? disk_id && node ? source_image_id;
+        {
+          instance_id = "10000000000000000${i}";
+          disk_id = "20000000000000000${i}";
+          source_image_id = "10000000000000000001";
+        }
     )
   ) plan.nodes;
   deployment = plan // {

@@ -58,7 +58,7 @@ def check(env, wrapper, grouped, shared, receiver):
         assert result.strip() == 'occupied' and snapshot() == before, (script, result)
 
     def install(script, expected):
-        # Single-step the actual file (including \i and \gexec). Before each
+        # Single-step the actual file (including \gexec). Before each
         # statement inspect its backend from an independent postgres session.
         steps, output = [], []
         with interactive([*admin, '-s', '-f', script], env) as proc:
@@ -113,6 +113,9 @@ def check(env, wrapper, grouped, shared, receiver):
                            SET ROLE {peer}; INSERT INTO probe.t DEFAULT VALUES RETURNING id; ROLLBACK''', 'managed') == '1'
         print(f'{phase}: lock through creation, release at reconnect, ownership and grants verified')
 
+    # The guarded file must be self-contained: the client-side Nix store
+    # path of the shared SQL is not available inside the bootstrap Pod.
+    assert Path(shared).read_text() in Path(wrapper).read_text()
     sql('CREATE ROLE hydra_admin LOGIN CREATEDB CREATEROLE')
     # Each reserved name alone must suffice, including the fleet-only logins.
     roles = ROLES + (['hydra_observer', 'hydra_capacity'] if grouped else [])

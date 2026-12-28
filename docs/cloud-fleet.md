@@ -55,6 +55,88 @@ Use Hydra’s HTTP binary-cache policy via a loopback-only rclone process on eac
 
 Use [VM cold recovery](cloud-recovery.md) for the two VM profiles. Only after checking both lanes should you enable [private HTTPS](cloud-ingress.md).
 
+## Install grouped VMs
+
+Use the `nixos-ha` or `managed` sample. These are NixOS roles, not Ubuntu and not `hydra-init-two-hosts`. Before provisioning, build the boot image on a trusted x86_64 Linux builder from a **clean** checkout. Supply only `cloud` (`azure` or `gcp`) and `pubfile` (one Ed25519 **public** key, also used for `site.ssh_public_key`):
+
+```bash
+set -euo pipefail
+export HYDRA_CLOUD=${cloud:?} HYDRA_PUBLIC_KEY=$(cat "${pubfile:?}")
+nix build --no-write-lock-file --out-link "$record/boot" --impure --expr '
+  (builtins.getFlake ("git+file://" + toString ./.)).lib.mkCloudImage {
+    provider = builtins.getEnv "HYDRA_CLOUD";
+    ssh_public_key = builtins.getEnv "HYDRA_PUBLIC_KEY";
+  }'
+```
+
+Record the build and check the artifact hash. For Azure [upload the fixed-size VHD](https://learn.microsoft.com/azure/virtual-machines/linux/create-upload-generic) and register a generalized Gen2 Linux **managed image** in the target subscription and region. For Google [import the raw archive](https://cloud.google.com/compute/docs/import/import-existing-image) containing `disk.raw` into the target project. Use the pinned name, not an image family. Boot and check a disposable copy first. Verify DHCP on the single private NIC, disk growth, fresh SSH host keys, authorized root access and no previous Hydra or PostgreSQL state. Don't substitute a stock provider OS.
+
+After the closed apply and cache preparation, [pin actual instance, disk and image identities](cloud-identities.md). From the checkout root with the matching authenticated `az` or `gcloud` on `PATH`, use the original `$record` and the exact `profile`, e.g. `azure/nixos-ha`, `azure/managed`, `gcp/nixos-ha` or `gcp/managed`. **Do not** use the AWS example files or SSM transport. Set `file` to the verified Azure `pinned.json` or Google `deployment.json`.
+
+```bash
+set -euo pipefail
+umask 077
+state="$record/operator"
+mkdir -m 700 "$state"
+nix run .#deploy-ec2 -- "$profile" inventory "$file" > "$record/inventory.json"
+fleet() { nix run .#deploy-ec2 -- "$profile" fleet "$file" "$state" "$@"; }
+```
+
+Review the inventory. Use one operator, no concurrent edits, mode 0700 directories and 0600 files. Each numbered step is a checkpoint, not a batch script.
+
+1. Run `fleet credentials` **once**. Back up the inputs, signing keys and HA PKI securely off-host. Place the corresponding SSH private key in `identity`, independently verified `PRIVATE_IP ssh-ed25519 BASE64` pins for exactly the application hosts in `known_hosts`, and the approved lowercase Azure subscription UUID or Google project ID in `expected-account` (no newline), all under `$state`. HA uses separate `database/identity` and `database/known_hosts` for its three members, same authorized client key but distinct host keys.
+2. For HA only run `fleet install databases` **once**. All three transfers precede coordinated activation so etcd can reach quorum. A lost reply can leave an active cluster. Reconcile before doing anything else. For either profile run `fleet install NAME` once per application host in the inventory. Check the generation, IP, firewall, service and disk on each. Do not use an additional data volume. The [host installer](../modules/ec2/ec2_boot.py) uses the persistent OS disk.
+3. For HA perform the [Patroni writer checks](ec2.md#grouped-patroni-routing) with private-IP SSH instead of SSM. For managed VMs follow the provider DBA guide above, putting the verified CA in `$state/inputs/ca.pem` and temporary `hydra_admin` password in `$state/admin-password` without a newline. In another shell repeat only the variables and function definition, run `fleet forward control1` in the foreground, and verify the TLS writer through `127.0.0.1:15432` with its **logical** name. Finish the HA temporary-login check now. Keep the verified forward for the installation.
+4. With the DBA present run `fleet bootstrap` once, then revoke temporary access and remove the admin password **even on failure**. After confirmed success perform `fleet prepare`, `fleet finalize` and `fleet grants` individually. Verify the [observer grants](ec2.md#observer-provisioning), including the owners' ability to call `pg_control_system()` on this provider. Follow the [same interruption rules](ec2.md#action-order-and-retry-rules); never initialize a replacement under an old name.
+5. Run `fleet checkpoint`, `fleet verify` and `fleet verify-settled` separately and archive the verified unused installation. Run `fleet first-start`, then `fleet activate`. Once advertised, save `fleet admissions` and compare every invocation and route to the original worker. For `managed` only, perform `fleet track` once before dispatch. Complete [both canaries and independent cold recovery](cloud-recovery.md), including the release audit.
+6. Managed only: seed the two separately provisioned trusted [capacity supervisors](ec2.md#starting-replicas) with `fleet replica DESTINATION` (one new private directory per copy). Preserve the exact inventory and pins. Supply the authenticated CLI in each service PATH with permission to inspect the fleet, disks and NICs and **only** start/deallocate Azure workers or start/stop GCE workers. Use attached identities and direct SSH; never seed DBA or signing credentials. Check `fleet capacity`, then `fleet watch` and elected takeover under the [same power and reconciliation rules](ec2.md#decisions-and-recovery). Verify cold workers rejoin with fresh boot and invocation IDs. Do not use the AWS role or SSM examples here. Standby does not grant a second controller authority to replay a lost response.
+
+## Install AKS or GKE
+
+Use the `kubernetes` sample and read [pool sizing, listener growth and maintenance](cloud-scaling.md) before planning. Use a private supported cluster (Kubernetes 1.33+ with native sidecars), working metrics and enforced network policies. Use only trusted builds: the sandboxed Nix worker itself is a **privileged Pod**. Require network and admission policies on **every** pool before bootstrap. Block access to the AKS node identity; on GKE use the restricted Pod metadata service. Preserve required DNS, API, PostgreSQL, staging and storage routes. The namespace's ingress policies do not enforce outbound restrictions. Do not mistake GKE Pod identity for per-container isolation.
+
+Use a clean x86_64 Linux builder and the provider's registry guide above. Build **these two archives**, in this order, not `eks-fleet-image` or `two-hosts-image`:
+
+```bash
+set -euo pipefail
+umask 077
+control_image=$(nix build --no-link --print-out-paths .#cloud-fleet-image)
+worker_image=$(nix build --no-link --print-out-paths .#eks-fleet-worker-image)
+control_source="docker-archive:$control_image"
+worker_source="oci-archive:$worker_image"
+```
+
+Publish both, verify both digests and the private API endpoint. The portable controller also provides Pod-local Nix, input staging and the loopback cache sidecar. Pin the image provenance; a capability probe is not authentication. Use the matching checkout and initialized backend; the command reads the current `deployment` output in `examples/$cloud/fleet`, **not** the greeting root. Select `cloud=azure` or `cloud=gcp`, an authenticated `context` and the protected registry `record` containing both digests. From the checkout root:
+
+```bash
+set -euo pipefail
+umask 077
+state="$record/installer"
+mkdir -m 700 "$state"
+repo=$(jq -er '.repository' "$record/deployment.json")
+control="$repo@$(cat "$record/control.digest")"
+worker="$repo@$(cat "$record/worker.digest")"
+cluster_op=(nix run .#deploy-eks-fleet -- --cloud "$cloud" --context "$context" --state-dir "$state")
+```
+
+1. Confirm an unused namespace name `hydra-fleet` and an empty installation. Follow the provider DBA guide. Place the verified PEM bundle in `$state/ca.pem` and a one-time `hydra_admin` password (64 lowercase hex characters, mode 0600, no newline) in `$state/admin-password`. Run `"${cluster_op[@]}" db-bootstrap --image "$control"` once. Revoke that login and remove the temporary file even on failure. Check the Pod, Secret cleanup and seven databases. A missing `database.complete` or ambiguous response requires independent reconciliation, not rerunning bootstrap.
+2. Generate a fresh protected Nix signing key, back up the operator directory independently and run the installer. For listener growth add the required external staging arguments from the scaling guide to the install command. Do not change the roster or secrets of a running installation.
+
+```bash
+set -euo pipefail
+umask 077
+(set -C; nix key generate-secret --key-name "${cloud}-artifacts-1" > "$state/signing-key")
+# Pause here to verify and securely back up the inputs before installation.
+```
+
+```bash
+"${cluster_op[@]}" install --image "$control" --worker-image "$worker" --signing-key "$state/signing-key"
+```
+
+3. Verify the [staged receipts](../examples/eks-fleet/README.md#staged-bootstrap), original namespace UID, immutable Secrets, worker UIDs, HPA metrics, listener placement and service readiness (`"${cluster_op[@]}" status`). Preserve the exact installer directory after each step. On failure follow the [receipt rules](../examples/eks-fleet/README.md#receipts-and-worker-checkpoints). No automatic recovery of a failed setup writer.
+4. Provision and pin the [restricted database reader](cloud-reader.md) in addition to the provider cache reader. Verify both baseline pools before **new work**. Capture the trigger IDs from stderr and the results from stdout privately. Run `"${cluster_op[@]}" smoke --image "$control" --signing-key "$state/signing-key"` once. Require the two exact replays and cold confirmations on distinct managed requests, followed by the [settlement audit](../examples/eks-fleet/README.md#verify-settlement). Never repeat a burst to repair a lost reply. For readback use `recover-cache` with the original lane, trigger, public key and image. Keep the same operator prefix for [assignment inspection and replan rules](../examples/eks-fleet/README.md#choose-one-replan); never use a missing Pod as sole evidence of physical termination.
+5. Verify placement and release through controlled node loss, service failover and scale-down before [opening private TLS](cloud-ingress.md#aks-or-gke). Leave `site.ingress` false on Kubernetes: the reviewed overlay owns this LB, not the VM root. Use no AWS add-ons, RDS bootstrap, S3 credentials or Route 53 commands.
+
 ## Release gates
 
 Infrastructure alone does not install Hydra. Keep ingress and delivery closed until the grouped installation, capacity, two-lane canary, replay, release, independent signed recovery and service-loss checks have passed. For managed VMs the [queue consumer](cloud-delivery.md) uses the same durable receipt rule as Lambda. The source is enabled only after a separate review of `ingress`, `delivery`, the exact installed `history` and a separate `sender`. No automation can deduce approval from those values. Never rely on an empty queue as evidence of settlement.

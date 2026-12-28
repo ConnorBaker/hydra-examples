@@ -1,0 +1,100 @@
+# A separate recovery login for AKS and GKE
+
+**After `install` completes both rosters and before `smoke`**, provision this reader once for a fresh [AKS or GKE fleet](cloud-fleet.md). Keep ingress fenced. This separately authorized step also enables standalone `recover-cache`. For VMs use [VM recovery](cloud-recovery.md).
+
+The [pinned](support.md) `hydra-managed-warm-issuer-postgres --recover-published-from-cache` reads sensitive raw history through the installed [service references](../examples/eks-fleet/config.nix). The `hydra-cache-reader` service account authorizes object reads, not database access. Never give the issuer controller or observer credentials or a signing key.
+
+## DBA and schema owners: private writer only
+
+On the trusted private admin host, match the deployment’s `writer` to `bindings.writer` in `fleet-receipts.json` and independent records. Verify private DNS from host and cluster. Set `writer` to that hostname, `ca` to the absolute path of the verified installation `ca.pem` and `dba` as follows:
+
+| Cluster | Writer and trust | `dba` |
+|---|---|---|
+| [AKS](../examples/azure/fleet/kube.md) | [Flexible Server](../examples/azure/fleet/db.md) returned FQDN, Azure root bundle; confirm `PUBLIC` cannot create in `public` | `fleetdba` |
+| [GKE](../examples/gcp/fleet/kube.md) | [Cloud SQL](../examples/gcp/fleet/db.md) `PRIVATE_SERVICES_ACCESS` instance DNS name without trailing dot, global and regional shared CA bundle | `postgres` |
+
+Use Bash and PostgreSQL 18 `psql` in the reviewed checkout. Never use an IP, alias, public endpoint, retired bootstrap login or Cloud SQL users API (it can grant admin membership). Disable tracing and recording; keep passwords out of arguments, logs, Git, Nix and OpenTofu.
+
+```bash
+set -euo pipefail
+umask 077
+owner=(env -i PATH="$PATH" PGHOST="${writer:?}" PGPORT=5432 PGSSLMODE=verify-full
+       PGSSLROOTCERT="${ca:?}" PGTARGETSESSIONATTRS=read-write psql -X -W -v ON_ERROR_STOP=1)
+"${owner[@]}" -U "${dba:?}" -d postgres
+```
+
+Check `\conninfo` and require `SELECT pg_is_in_recovery();` to return false. Create a **new** role as in the [restricted login procedure](../examples/ec2-receiver/README.md#restricted-database-login), but leave login disabled until grants are checked. Use a unique vaulted random password (64 lowercase hex characters) at the prompt.
+
+```text
+CREATE ROLE hydra_receiver NOLOGIN NOINHERIT;
+ALTER ROLE hydra_receiver SET default_transaction_read_only = on;
+SET password_encryption = 'scram-sha-256';
+\password hydra_receiver
+\q
+```
+
+Have the authorized owner review [the shared grants](../examples/ec2-receiver/grants.sql). Confirm `hydra_control` owns both sources and ledgers and inherits `hydra_managed_owner` on `managed` as [bootstrapped](../modules/hydra/bootstrap-rds.sql). Supply its password only at the prompt here.
+
+```bash
+for db in source_a ledger_a source_b ledger_b managed; do
+  "${owner[@]}" -U hydra_control -1 -d "$db" -f examples/ec2-receiver/grants.sql
+done
+```
+
+Each database commits separately. Stop on warnings, missing expected schemas, uncertain replies or partial grants. Check **effective** privileges including `PUBLIC`: of seven fleet databases, only these five, and only CONNECT, USAGE on the listed schemas and SELECT on existing tables. Require no write, schema creation, role membership or assumption, admin rights, privileged functions, private observer views, evaluator or capacity journals, or future-object grants. A read-only default does not enforce this. Do not broaden grants to fix a failure. Only after review, reconnect as the same DBA on `postgres`, recheck the writer and run `ALTER ROLE hydra_receiver LOGIN;`.
+
+## Operator: create one immutable Secret
+
+On the verified private operator host prepare a new directory `reader` (absolute path, mode `0700`, outside Git) containing only two regular files, mode `0600`: `ca.pem` (the same verified bundle) and `pg_service.conf`. Do **not** copy another Secret. Repeat the stanza below once per database (`source_a`, `ledger_a`, `source_b`, `ledger_b`, `managed`), changing section and `dbname` together. Substitute the exact hostname and receiver password without quotes. No passfile or other mount is available.
+
+```ini
+[source_a]
+host=WRITER
+port=5432
+user=hydra_receiver
+password=RECEIVER_PASSWORD
+dbname=source_a
+sslmode=verify-full
+sslrootcert=/run/hydra/postgres/ca.pem
+target_session_attrs=primary
+options=-c default_transaction_read_only=on
+```
+
+Independently review all five entries and match both receipts’ PostgreSQL `serviceFile` to `/run/hydra/postgres/pg_service.conf`. Test all five locally, overriding only the Pod CA path (use a simple path without spaces or quoting characters). Require TLS, the correct database, `hydra_receiver`, primary (`f`), read-only (`on`) and no journal CONNECT (`f`, `f`). Use `primary`, not `read-write`, for a read-only session on the writer.
+
+```bash
+set -euo pipefail
+umask 077
+conf="${reader:?}/pg_service.conf"
+ca="$reader/ca.pem"
+for db in source_a ledger_a source_b ledger_b managed; do
+  env -i PATH="$PATH" PGSERVICEFILE="$conf" psql -Xw -v ON_ERROR_STOP=1 \
+    -d "service=$db sslrootcert=$ca" -c '\conninfo' \
+    -c "SELECT current_database(), current_user, pg_is_in_recovery(), current_setting('transaction_read_only'),
+               has_database_privilege('journal_a','CONNECT'), has_database_privilege('journal_b','CONNECT');"
+done
+```
+
+Export the private `KUBECONFIG`. Set `context`, `state` (private installer directory) and `deployment` (path to the original deployment JSON). Verify the account, cluster, namespace UID and writer independently. Require Secret encryption at rest, restrict Pod creation, exec and Secret access, and exclude Secret bodies from logs. Create only; never overwrite.
+
+```bash
+set -euo pipefail
+umask 077
+k=(kubectl --context "${context:?}" -n hydra-fleet)
+server=$("${k[@]}" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+jq -e --arg server "${server:?}" '
+  (.provider == "azure" or .provider == "gcp") and .profile == "kubernetes" and
+  .ingress == false and (.endpoint | test("^https://[a-zA-Z0-9.-]+$")) and
+  .endpoint == ($server | rtrimstr(":443"))' "${deployment:?}" >/dev/null
+"${k[@]}" create secret generic hydra-postgres-receiver --dry-run=client -o json \
+  --from-file="pg_service.conf=$conf" --from-file="ca.pem=$ca" |
+  jq '.immutable = true' | "${k[@]}" create -f - -o name
+uid=$("${k[@]}" get secret hydra-postgres-receiver -o json |
+  jq -er --rawfile pg "$conf" --rawfile ca "$ca" '
+    select(.immutable == true and .type == "Opaque" and .metadata.deletionTimestamp == null and
+      .data == {"pg_service.conf": ($pg | @base64), "ca.pem": ($ca | @base64)})
+    | .metadata.uid | select(type == "string" and length > 0)')
+(set -C; printf '%s\n' "${uid:?}" > "${state:?}/receiver.uid")
+```
+
+Retain `receiver.uid` in the installer backup, along with the Secret UID and verified inputs privately. After an ambiguous create, reconcile independently using the readback only. The [root helper](../examples/eks-fleet/helper.sh) must mount this Secret read-only at `/run/hydra/postgres` (mode `0400`, no `fsGroup`), not in the [object-cache sidecar](../modules/eks/cloud-cache.nix). Stop on any mismatch. `smoke` submits real work. Require cold confirmation for both original triggers and [separate settlement evidence](../examples/eks-fleet/README.md#verify-settlement) before cutover. Never resubmit `smoke` to repair missing recovery evidence.

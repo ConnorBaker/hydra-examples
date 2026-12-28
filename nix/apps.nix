@@ -65,7 +65,7 @@ let
       readonly NIX_LIB=${lib.escapeShellArg "${pkgs.path}/lib"}
       readonly PG_PRIVATE=${lib.escapeShellArg (builtins.toJSON (import ../examples/eks-fleet/private-postgres.nix))}
       readonly EVALUATION_ARGS=${lib.escapeShellArg (builtins.toJSON (import ../modules/hydra/demo.nix).evaluationArgs)}
-      readonly BOOTSTRAP_SQL=${lib.escapeShellArg "${../modules/hydra/bootstrap-rds.sql}"}
+      readonly BOOTSTRAP_SQL=${lib.escapeShellArg "${fleetOperator.bootstrap}"}
       readonly SMOKE_CLIENT=${lib.escapeShellArg "${smoke}/smoke.py"}
     ''
     + builtins.readFile ../scripts/deploy-eks-fleet.sh;

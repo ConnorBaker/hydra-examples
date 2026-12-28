@@ -183,7 +183,8 @@ kubectl() {
     'create secret generic '*' --dry-run=client -o json') command kubectl "$@" ;;
     'create secret generic hydra-postgres-bootstrap '*)
       # Reuse the real generated inputs to check all seven rendered services.
-      cp "${5#--from-file=pg_service.conf=}" operator.conf ;;
+      cp "${5#--from-file=pg_service.conf=}" operator.conf || return 1
+      echo bootstrap-uid ;;
     'run hydra-fleet-sources '*)
       jq -e '[.spec.volumes[] | select(.secret)] == [] and (.spec.initContainers == null) and
         (.spec.containers[0].args == ["sources-v2"])' \
@@ -242,7 +243,8 @@ kubectl() {
       cat > bootstrap-request
       echo 'Fixture stopped at journal provisioning' >&2
       return 73 ;;
-    'delete secret hydra-postgres-bootstrap --ignore-not-found') touch cleanup-confirmed ;;
+    'delete --raw=/api/v1/namespaces/hydra-fleet/secrets/hydra-postgres-bootstrap -f -')
+      jq -e '.kind == "DeleteOptions" and .preconditions.uid == "bootstrap-uid"' >/dev/null && touch cleanup-confirmed ;;
     *) echo "Unmocked action: $1 $2 $3" >>unexpected-operation; return 1 ;;
   esac
 }
@@ -254,8 +256,137 @@ context_status=("$installer" --context fixture --state-dir "$PWD/failed-context"
 CONTEXT_EXIT=71 refuse 'Cannot read Kubernetes context endpoint' "${context_status[@]}"
 [[ $(<context-requests) == '--context fixture config view --minify -o jsonpath={.clusters[0].cluster.server}' ]]
 [[ ! -s out && ! -e failed-context ]]
-CONTEXT_REPLY=https://other.invalid refuse 'Kubernetes context does not match' "${context_status[@]}"
-[[ ! -s out && ! -e failed-context && ! -e unexpected-operation ]]
+for server in https://other.invalid https://other.invalid:443 http://example.invalid:443 \
+    https://example.invalid:8443 https://example.invalid:443:443 https://example.invalid:443/ \
+    https://example.invalid:443/path https://example.invalid?x https://example.invalid#x \
+    https://user@example.invalid:443 https://example.invalid:443@other.invalid; do
+  CONTEXT_REPLY=$server refuse 'Kubernetes context does not match' "${context_status[@]}"
+  [[ ! -s out && ! -e failed-context && ! -e unexpected-operation ]]
+done
+
+# Drive the real client-side manifests. No --rm or delete-by-name on an
+# uncertain create, no installation after an unconfirmed owner bootstrap.
+(
+  export dbcase
+  # The native path uses the same guard with the AKS-style explicit port,
+  # a pre-supplied CA and the one-time DBA login instead of Secrets Manager.
+  tofu -chdir=examples/eks-fleet output -json eks_fleet | jq '
+    del(.rds_admin_secret_arn) | .provider="azure" | .profile="kubernetes" |
+    .cache={provider,region,bucket:.cache_bucket,account:"fixture",
+      tenant:"00000000-0000-0000-0000-000000000001",reader:"00000000-0000-0000-0000-000000000002",
+      writer:"00000000-0000-0000-0000-000000000003"} |
+    .builder_pools={steady:{id:1,min_nodes:0,max_nodes:2,warm_workers:0,worker_slots:2,capacity_type:"ON_DEMAND"}} |
+    .worker_capacity=(.builder_pools | map_values({min_size:.min_nodes,max_size:.max_nodes,capacity_type,warm_workers,worker_slots})) |
+    .control_cpu_targets={gateway:65,highs:70,coordinator:75}' >azure.json
+  mkdir -p examples/azure/fleet
+  touch examples/azure/fleet/main.tf
+  tofu -chdir=examples/eks-fleet output -json eks_fleet >aws-db.json
+  tofu() {
+    case "$*" in
+      '-chdir=examples/azure/fleet output -json deployment') cat azure.json ;;
+      '-chdir=examples/eks-fleet output -json eks_fleet') cat aws-db.json ;;
+      *) return 1 ;;
+    esac
+  }
+  kubectl() {
+    [[ $1 == --context && $2 == fixture ]] || return 1
+    shift 2
+    case "$*" in
+      'config view --minify -o jsonpath={.clusters[0].cluster.server}') echo https://example.invalid:443; return ;;
+      '-n hydra-fleet get secret hydra-postgres-receiver -o json')
+        echo '{"metadata":{"uid":"replacement"},"immutable":true,"type":"Opaque","data":{"ca.pem":"YQ==","pg_service.conf":"YQ=="}}'; return ;;
+      'create namespace hydra-fleet')
+        echo namespace >>actions
+        if [[ $dbcase == namespace ]]; then echo 'Namespace already exists' >&2; return 1; fi
+        return ;;
+    esac
+    [[ $1 == -n && $2 == hydra-fleet ]] || return 1
+    shift 2
+    case "$*" in
+      'create secret generic hydra-rds-bootstrap-tmp '*' --dry-run=client -o json') command kubectl "$@" ;;
+      'create -f - -o jsonpath={.metadata.uid}')
+        local manifest kind
+        manifest=$(cat) || return 1
+        kind=$(jq -er .kind <<< "$manifest") || return 1
+        echo "$kind" >>actions
+        if [[ $kind == Pod ]]; then
+          jq -e '.metadata.name == "hydra-rds-bootstrap" and .spec.restartPolicy == "Never" and
+            .spec.containers[0].args == ["bootstrap","/run/pg-secret/bootstrap.sql"] and
+            .spec.volumes[0].secret.secretName == "hydra-rds-bootstrap-tmp"' <<< "$manifest" >/dev/null || return 1
+          echo pod-uid
+          [[ $dbcase != pod ]]
+        else
+          jq -er 'select(.kind == "Secret" and .immutable and .metadata.name == "hydra-rds-bootstrap-tmp" and
+            .metadata.ownerReferences == [{apiVersion:"v1",kind:"Pod",name:"hydra-rds-bootstrap",uid:"pod-uid"}]) |
+            .data["bootstrap.sql"] | @base64d' <<< "$manifest" > guarded.sql || return 1
+          echo secret-uid
+          [[ $dbcase != secret ]]
+        fi ;;
+      'wait pod/hydra-rds-bootstrap '*)
+        echo wait >>actions
+        jq -n --arg fault "$dbcase" '{metadata:{uid:(if $fault == "replacement" then "other" else "pod-uid" end)},
+          status:{phase:"Succeeded",containerStatuses:[{name:"bootstrap",restartCount:0,
+          state:{terminated:{exitCode:(if $fault == "failed" then 1 else 0 end)}}}]}}'
+        [[ $dbcase != lost ]] ;;
+      'delete --raw=/api/v1/namespaces/hydra-fleet/'*' -f -')
+        local path=${2##*/} uid=pod-uid
+        if [[ $path == hydra-rds-bootstrap-tmp ]]; then uid=secret-uid; fi
+        jq -e --arg uid "$uid" '.kind == "DeleteOptions" and .preconditions.uid == $uid' >/dev/null || return 1
+        echo "$uid" >>actions
+        [[ $dbcase != cleanup || $uid != secret-uid ]] ;;
+      *) echo unexpected >>actions; return 1 ;;
+    esac
+  }
+  aws() { [[ $dbcase != azure ]] && echo '{"password":"mock-admin-only"}'; }
+  export -f kubectl aws tofu
+  for dbcase in namespace pod secret replacement failed lost cleanup success azure; do
+    state="$PWD/db-$dbcase"
+    mkdir "$state"
+    cp ca.pem "$state/ca.pem"
+    : >actions
+    dbop=("$installer" --context fixture --state-dir "$state")
+    bootstrap=("${dbop[@]}" rds-bootstrap --image "$image")
+    if [[ $dbcase == azure ]]; then
+      dbop+=(--cloud azure)
+      bootstrap=("${dbop[@]}" db-bootstrap --image "$image")
+      rm "$state/ca.pem"
+      refuse 'Provide the verified PostgreSQL CA' "${bootstrap[@]}"
+      cp ca.pem "$state/ca.pem"
+      refuse 'Supply a private one-time' "${bootstrap[@]}"
+      printf '%064d\n' 0 > "$state/admin-password"
+      chmod 600 "$state/admin-password"
+      refuse 'Expected exactly 64' "${bootstrap[@]}"
+      printf '%064d' 0 > "$state/admin-password"
+      refuse 'Missing or changed immutable recovery' "${dbop[@]}" smoke --image "$image" --signing-key signing-key
+      echo original > "$state/receiver.uid"
+      refuse 'Missing or changed immutable recovery' "${dbop[@]}" recover-cache --image "$image" --lane a --trigger-id first --signing-public-key fixture-public
+      rm "$state/receiver.uid"
+      [[ ! -s actions ]]
+    fi
+    case $dbcase in
+      namespace) reason='Namespace already exists'; expected='namespace' ;;
+      pod) reason='Bootstrap Pod creation unconfirmed'; expected='namespace Pod' ;;
+      secret) reason='Bootstrap Secret creation unconfirmed'; expected='namespace Pod Secret pod-uid' ;;
+      *) reason='Database bootstrap failed or unconfirmed'; expected='namespace Pod Secret wait secret-uid pod-uid' ;;
+    esac
+    if [[ $dbcase == cleanup ]]; then reason='Unconfirmed bootstrap cleanup'; fi
+    if [[ $dbcase == success || $dbcase == azure ]]; then
+      "${bootstrap[@]}" >out 2>err || { cat err >&2; exit 1; }
+      cmp "$state/database.started" "$state/database.complete"
+    else
+      refuse "$reason" "${bootstrap[@]}"
+      [[ ! -e $state/database.complete ]]
+      if [[ $dbcase != namespace ]]; then
+        refuse 'Unconfirmed database bootstrap' "${dbop[@]}" install --image "$image" --worker-image "$image" --signing-key signing-key
+      fi
+    fi
+    if [[ $dbcase != namespace ]]; then refuse 'Existing installation evidence' "${bootstrap[@]}"; fi
+    [[ $(paste -sd' ' actions) == "$expected" ]]
+  done
+  # The fixture already has all seven databases. Even with valid logins
+  # the mounted SQL must stop before replaying grants or trying role logins.
+  refuse 'Database or role already present' "$BASH" "$BOOTSTRAP_LOGIN" guarded.sql
+)
 
 # A partial credential set must stop before a CA download or source Pod mutation.
 (
@@ -384,7 +515,9 @@ kubectl() {
     '-n hydra-fleet delete pod hydra-cache-recover --ignore-not-found') ;;
     '-n hydra-fleet run hydra-cache-recover --rm -i --quiet '*)
       local tid="${FIRST_TRIGGER:-first}" lane
-      lane=$(jq -er --arg first "$tid" 'select(.spec.serviceAccountName == "hydra-cache-reader") |
+      lane=$(jq -er --arg first "$tid" 'select(.spec.serviceAccountName == "hydra-cache-reader" and
+        (.spec.containers[0] | .stdin == true and .stdinOnce == true) and
+        (.spec.volumes | any(.secret.secretName == "hydra-postgres-control"))) |
         .spec.containers[0].args |
         if . == ["recover-cache", $first] then "a"
         elif . == ["recover-cache", "second"] then "b"

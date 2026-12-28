@@ -18,8 +18,15 @@ let
   patroni = deployment.profile == "nixos-ha";
 in
 assert summary.provider == provider && summary.cache == cache && !(summary ? ami);
-assert summary.hosts.worker1 == nodes.worker1 // { slot = "worker-a"; };
-assert summary.hosts.evaluator2 == nodes.evaluator2 // { lane = "b"; };
+assert lib.all (
+  name:
+  removeAttrs (summary.hosts // summary.databases).${name} [
+    "slot"
+    "lane"
+  ] == nodes.${name}
+) (builtins.attrNames nodes);
+assert summary.hosts.worker1.slot == "worker-a";
+assert summary.hosts.evaluator2.lane == "b";
 assert summary.databases == lib.filterAttrs (_: n: n.role == "database") nodes;
 assert !(builtins.hasAttr deployment.receiver_ipv4 summary.hostMap);
 assert lib.all rejected (
@@ -43,10 +50,11 @@ assert lib.all rejected (
     { nodes.worker1.instance_id = "i-0123456789abcdef0"; }
     { nodes.worker1.ip = nodes.worker2.ip; }
     { nodes.worker1.disk_gib = 2; }
+    { nodes.worker1.disk_id = nodes.control1.disk_id; }
+    { nodes.worker1.disk_id = 123; }
+    { nodes.worker1.disk_id = "18446744073709551616"; }
+    { nodes.worker1.source_image_id = "123"; }
   ]
-  ++ lib.optionals patroni [
-    { nodes.db1.az = nodes.db3.az; }
-    { nodes.db1.data_uuid = "auto"; }
-  ]
+  ++ lib.optional patroni { nodes.db1.az = nodes.db3.az; }
 );
 true

@@ -88,40 +88,34 @@ let
   arm = "/subscriptions/${account}/resourceGroups/[A-Za-z0-9_.-]+/providers/Microsoft[.]Compute";
   disk = "[A-Za-z0-9][A-Za-z0-9_.-]{0,79}";
   gce = "[a-z]([-a-z0-9]{0,61}[a-z0-9])?";
-  serviceAccount = matches "[a-z][-a-z0-9]{4,28}[a-z0-9]@${account}[.]iam[.]gserviceaccount[.]com";
+  gceId =
+    value:
+    matches "[1-9][0-9]{0,19}" value
+    && (builtins.stringLength value < 20 || value <= "18446744073709551615");
+  # Reuse the gateway's identity, bucket and field checks even when only
+  # the summary is requested (no NixOS system evaluated).
+  cacheArgs = import ../hydra/cache-gateway.nix {
+    inherit lib cache;
+    reader = false;
+    pod = false;
+  };
   validProvider =
     if azure then
-      uuid account
-      && matches "[a-z][a-z0-9]{2,31}" region
-      && matches "${arm}/images/${disk}" image
-      && matches "[a-z0-9]{3,24}" cache.account
-      && matches "[a-z0-9][a-z0-9-]{1,61}[a-z0-9]" cache.bucket
-      && !lib.hasInfix "--" cache.bucket
-      && lib.all uuid [
-        cache.writer
-        cache.reader
-        cache.tenant
-      ]
+      uuid account && matches "[a-z][a-z0-9]{2,31}" region && matches "${arm}/images/${disk}" image
     else
       matches "[a-z][-a-z0-9]{4,28}[a-z0-9]" account
       && matches "[a-z]+-[a-z]+[0-9]+" region
       && matches "projects/${account}/global/images/${gce}" image
-      && cache.account == account
-      && cache.tenant == ""
-      && matches "[a-z0-9][a-z0-9_-]{1,61}[a-z0-9]" cache.bucket
-      && serviceAccount cache.writer
-      && serviceAccount cache.reader;
+      && cache.account == account;
   validNative =
     lib.all (key: builtins.hasAttr key deployment) (
       fields "account cache cache_bucket image region shared_evaluation ssh_public_key warm_workers writer"
     )
-    && builtins.isAttrs cache
-    && names cache == fields "account bucket provider reader region tenant writer"
+    && builtins.seq cacheArgs true
     && cache.provider == deployment.provider
     && cache.region == region
     && cache.bucket == deployment.cache_bucket
     && validProvider
-    && lib.toLower cache.reader != lib.toLower cache.writer
     && matches "(ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}|ssh-rsa AAAAB3NzaC1yc2E[A-Za-z0-9+/]{340,1024}={0,2})( [[:print:]]+)?" deployment.ssh_public_key
     && builtins.isInt deployment.warm_workers
     && deployment.warm_workers >= 0
@@ -137,7 +131,9 @@ let
   validNode =
     name: h:
     builtins.isAttrs h
-    && names h == fields "az disk_gib instance_id ip resource role root_volume"
+    &&
+      names h == fields "az disk_gib disk_id instance_id ip resource role root_volume"
+      ++ lib.optional (!azure) "source_image_id"
     && h.role == expected.${name}.role
     && builtins.isInt h.disk_gib
     && h.disk_gib >= 32
@@ -147,12 +143,15 @@ let
     && (
       if azure then
         uuid h.instance_id
+        && uuid h.disk_id
         && matches "[123]" h.az
         && matches "${arm}/virtualMachines/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}" h.resource
         && matches "(${arm}/disks/)?${disk}" h.root_volume
       else
-        matches "[1-9][0-9]{0,19}" h.instance_id
-        && (builtins.stringLength h.instance_id < 20 || h.instance_id <= "18446744073709551615")
+        gceId h.instance_id
+        && gceId h.disk_id
+        && gceId h.source_image_id
+        && h.source_image_id == nodes.control1.source_image_id
         && matches "${region}-[a-z]" h.az
         && matches gce h.resource
         && matches gce h.root_volume
@@ -161,7 +160,8 @@ let
     validNative
     && assignable (deployment.nodes.control1.ip or null)
     && lib.all (name: validNode name deployment.nodes.${name}) (names nodes)
-    && allUnique (map (h: lib.toLower h.resource) hosts);
+    && allUnique (map (h: lib.toLower h.resource) hosts)
+    && allUnique (map (h: lib.toLower h.disk_id) hosts);
   # EC2 has one private /24 per AZ. Check the correspondence across roles.
   subnet = h: builtins.elemAt (lib.splitString "." h.ip) 2;
   zoneCount = if patroni then 3 else 2;

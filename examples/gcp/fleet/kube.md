@@ -17,12 +17,21 @@ Dataplane V2 enforces NetworkPolicy; allow necessary
 [metadata egress](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy)
 (`169.254.169.254/32`, TCP 80/8080) and access to Google APIs for cache clients.
 
-Budget for two always-on `e2-standard-16` service nodes, each in its own zone,
-and 0–2 `e2-standard-4` builders **total per pool**, not per zone. Nodes use
+Budget for two always-on [`e2-standard-32`](https://docs.cloud.google.com/compute/docs/general-purpose-machines#e2_machine_types)
+service nodes (32 vCPU, 128 GB each), one per zone, and by default 0–2
+`e2-standard-4` builders **total per pool**, not per zone. Nodes use
 128 GB boot disks. Also allow for the temporary bootstrap pool, surge capacity,
-GKE, NAT, storage, registry, telemetry and transfer costs. `burst` uses
-[Spot with ANY placement](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/cluster-autoscaler);
-capacity and notice aren't guaranteed. Regular-channel upgrades and auto-repair
+GKE, NAT, storage, registry, telemetry and transfer costs. Review
+[scaling, single-zone headroom and maintenance](../../../docs/cloud-scaling.md).
+Service nodes allow 110 Pods each; builders allow 32. Their respective
+[Pod blocks](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/flexible-pod-cidr)
+are `/24` and `/26` so even 32 builder nodes fit the `/20` with surge room.
+
+GKE seeds both zones equally: an odd `min_nodes` starts one extra node
+until scale-down, so leave room in `max_nodes`. `burst` uses Spot with
+[ANY placement](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/cluster-autoscaler)
+at a zero minimum, otherwise BALANCED. Capacity, notice and even distribution
+aren't guaranteed. Regular-channel upgrades and auto-repair
 can evict Pods despite disruption budgets. Plan maintenance windows, fence
 submissions, reconcile pending writes and preserve recovery evidence before
 maintenance; never force a drain to clear an unresolved attempt. Cluster deletion

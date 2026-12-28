@@ -48,8 +48,9 @@ resource "azurerm_kubernetes_cluster" "fleet" {
   role_based_access_control_enabled   = true
   oidc_issuer_enabled                 = true
   workload_identity_enabled           = true
-  automatic_upgrade_channel           = "patch"
-  node_os_upgrade_channel             = "NodeImage"
+  # No automatic_upgrade_channel: even patch or image upgrades can drain
+  # protected listeners. Schedule upgrades under the maintenance fence.
+  node_os_upgrade_channel = "None"
 
   identity {
     type         = "UserAssigned"
@@ -102,7 +103,7 @@ resource "azurerm_kubernetes_cluster_node_pool" "kube_service" {
   zones                  = [each.value]
   vnet_subnet_id         = var.site.subnet_id
   node_public_ip_enabled = false
-  vm_size                = "Standard_D16s_v5"
+  vm_size                = "Standard_D32s_v5"
   os_sku                 = "Ubuntu"
   os_disk_size_gb        = 128
   max_pods               = 110
@@ -119,7 +120,7 @@ resource "azurerm_kubernetes_cluster_node_pool" "kube_builder" {
   node_public_ip_enabled = false
   vm_size                = "Standard_D4s_v5"
   os_sku                 = "Ubuntu"
-  os_disk_size_gb        = 128
+  os_disk_size_gb        = local.builder_disk_gib
   priority               = each.value.capacity_type == "SPOT" ? "Spot" : "Regular"
   eviction_policy        = each.value.capacity_type == "SPOT" ? "Delete" : null
   spot_max_price         = each.value.capacity_type == "SPOT" ? -1 : null

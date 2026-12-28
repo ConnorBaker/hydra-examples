@@ -36,9 +36,11 @@ helper_overrides() {
 
 run_helper() {
   local name=$1 image=$2 mode=$5 ov
+  local -a timeout_args=()
   ov=$(helper_overrides "$@") || return 1
   if [[ $name == hydra-cache-recover && -n ${CLOUD:-} ]]; then
     local reader
+    timeout_args=(--pod-running-timeout=8m)
     reader=$(IMAGE="$image" nix_eval 'f.cacheReader { inherit image; cache = cfg.cache; }') || return 1
     ov=$(jq -ce --argjson r "$reader" '
       select(.spec.serviceAccountName == "hydra-cache-reader" and .spec.initContainers == null) |
@@ -73,6 +75,6 @@ run_helper() {
     "${KCTL[@]}" delete pod "$name" --ignore-not-found >/dev/null 2>&1 || true
     [[ "$phase" == "Succeeded" && $log_status == 0 ]]
   else
-    "${KCTL[@]}" run "$name" --rm -i --quiet --restart=Never "--image=$image" "--overrides=$ov"
+    "${KCTL[@]}" run "$name" --rm -i --quiet --restart=Never "--image=$image" "--overrides=$ov" "${timeout_args[@]}"
   fi
 }

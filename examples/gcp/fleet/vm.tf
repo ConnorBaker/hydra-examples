@@ -6,9 +6,11 @@ locals {
     database  = "n2-standard-2"
   }
   vm_nodes = { for name, node in local.nodes : name => merge(node, {
-    instance_id = google_compute_instance.vm[name].instance_id
-    resource    = google_compute_instance.vm[name].name
-    root_volume = google_compute_disk.vm[name].name
+    instance_id     = google_compute_instance.vm[name].instance_id
+    disk_id         = tostring(google_compute_disk.vm[name].disk_id)
+    source_image_id = tostring(google_compute_disk.vm[name].source_image_id)
+    resource        = google_compute_instance.vm[name].name
+    root_volume     = google_compute_disk.vm[name].name
   }) }
 
   vm_ingress = local.vm && var.site.ingress

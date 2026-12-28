@@ -16,7 +16,7 @@ openssl x509 -in "$leaf" -noout -fingerprint -sha256 -dates -ext subjectAltName
 
 ## VM controllers
 
-Import [cloud-tls.nix](../modules/nixos/cloud-tls.nix) on **each controller** alongside [hydra-ingress](../modules/ec2/ingress.nix), also when `deployment.ingress = false`. The latter remains reachable over loopback. Use the default NixOS iptables backend. The TLS module enables the host firewall, rejects non-loopback TCP 8080 and 8082, and leaves the staging and writer services independent. Deny both cleartext ports in the cloud too. Permit staging 8081 only from authorized workers.
+The VM roles already import [cloud-tls.nix](../modules/nixos/cloud-tls.nix) on **each controller** alongside [hydra-ingress](../modules/ec2/ingress.nix), also when `deployment.ingress = false`. The latter remains reachable over loopback. Use the default NixOS iptables backend. The TLS module enables the host firewall, rejects non-loopback TCP 8080 and 8082, and leaves the staging and writer services independent. Deny both cleartext ports in the cloud too. Permit staging 8081 only from authorized workers.
 
 With `ingress = true`, review the private LB, controller-only backends, source rules and probe health independently:
 
