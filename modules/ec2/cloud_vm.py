@@ -174,6 +174,36 @@ def instance(inventory, node):
             'PENDING_STOP': 'stopping', 'STOPPING': 'stopping'}[vm['status']]
 
 
+def deleted(pins, evidence):
+    """Match authenticated operator inputs, not an API for authorizing retirement."""
+    resource = pins['resource']
+    if pins['provider'] == 'gcp':
+        zone = f"projects/{pins['account']}/zones/{pins['zone']}"
+        require(evidence['operationType'] == 'delete' and evidence['status'] == 'DONE'
+                and _link(evidence['targetLink'], zone + '/instances/' + resource)
+                and evidence['targetId'] == pins['instanceId'] and evidence['endTime']
+                and _link(evidence['selfLink'], zone + '/operations/' + evidence['name'])
+                and re.fullmatch(r'[a-z][a-z0-9-]+', evidence['name'])
+                and not any(k in evidence for k in ('error', 'httpErrorStatusCode', 'httpErrorMessage')),
+                'no completed delete for this GCE instance')
+        return evidence['name']
+    # Azure's event identifies a path, NOT an incarnation. Require a separate
+    # pre-delete record from the administrator who fenced name reuse. Neither
+    # a 202 acceptance nor a 204 (resource already absent) is sufficient.
+    before, event = evidence['before'], evidence['event']
+    require(pins['provider'] == 'azure' and before['id'].lower() == resource.lower()
+            and before['vmId'].lower() == pins['instanceId'].lower()
+            and before['diskId'].lower() == pins['disk_id'].lower()
+            and re.fullmatch(UUID, before['clientRequestId'])
+            and event['httpRequest']['clientRequestId'] == before['clientRequestId']
+            and event['subscriptionId'].lower() == pins['account'] and event['resourceId'].lower() == resource.lower()
+            and event['operationName']['value'].lower() == 'microsoft.compute/virtualmachines/delete'
+            and event['status']['value'] == 'Succeeded' and event['subStatus']['value'] == 'OK'
+            and event['eventTimestamp'] and re.fullmatch(UUID, event['eventDataId']),
+            'no matching completed Azure delete and independent identity record')
+    return event['eventDataId']
+
+
 def power(inventory, node, action):
     """Exactly one CLI invocation AFTER durable intent. Never infer resulting state."""
     require(inventory['provider'] in ('azure', 'gcp') and inventory['profile'] == 'managed'

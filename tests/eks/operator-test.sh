@@ -303,6 +303,15 @@ done
     [[ $1 == -n && $2 == hydra-fleet ]] || return 1
     shift 2
     case "$*" in
+      'delete pod hydra-fleet-portable --ignore-not-found') ;;
+      'run hydra-fleet-portable '*)
+        jq -e '(.spec.volumes | all(has("secret") | not)) and
+          .spec.containers[0].args == ["sources-v2","cloud-store-v1"]' <<< "${5#--overrides=}" >/dev/null ;;
+      'get pod hydra-fleet-portable '*) echo Succeeded ;;
+      'logs hydra-fleet-portable')
+        echo capability >>actions
+        if [[ $dbcase == wrong-image ]]; then echo '{"registration":"registration-v2"}'
+        else echo '{"cloud":"cloud-store-v1"}'; fi ;;
       'create secret generic hydra-rds-bootstrap-tmp '*' --dry-run=client -o json') command kubectl "$@" ;;
       'create -f - -o jsonpath={.metadata.uid}')
         local manifest kind
@@ -339,14 +348,14 @@ done
   }
   aws() { [[ $dbcase != azure ]] && echo '{"password":"mock-admin-only"}'; }
   export -f kubectl aws tofu
-  for dbcase in namespace pod secret replacement failed lost cleanup success azure; do
+  for dbcase in namespace pod secret replacement failed lost cleanup success wrong-image azure; do
     state="$PWD/db-$dbcase"
     mkdir "$state"
     cp ca.pem "$state/ca.pem"
     : >actions
     dbop=("$installer" --context fixture --state-dir "$state")
     bootstrap=("${dbop[@]}" rds-bootstrap --image "$image")
-    if [[ $dbcase == azure ]]; then
+    if [[ $dbcase == azure || $dbcase == wrong-image ]]; then
       dbop+=(--cloud azure)
       bootstrap=("${dbop[@]}" db-bootstrap --image "$image")
       rm "$state/ca.pem"
@@ -364,11 +373,13 @@ done
       [[ ! -s actions ]]
     fi
     case $dbcase in
+      wrong-image) reason='Expected cloud-fleet-image'; expected='namespace capability' ;;
       namespace) reason='Namespace already exists'; expected='namespace' ;;
       pod) reason='Bootstrap Pod creation unconfirmed'; expected='namespace Pod' ;;
       secret) reason='Bootstrap Secret creation unconfirmed'; expected='namespace Pod Secret pod-uid' ;;
       *) reason='Database bootstrap failed or unconfirmed'; expected='namespace Pod Secret wait secret-uid pod-uid' ;;
     esac
+    if [[ $dbcase == azure ]]; then expected="${expected/namespace/namespace capability}"; fi
     if [[ $dbcase == cleanup ]]; then reason='Unconfirmed bootstrap cleanup'; fi
     if [[ $dbcase == success || $dbcase == azure ]]; then
       "${bootstrap[@]}" >out 2>err || { cat err >&2; exit 1; }

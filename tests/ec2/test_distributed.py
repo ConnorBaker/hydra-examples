@@ -255,6 +255,53 @@ class Native(unittest.TestCase):
                     admit.assert_not_called()
                     self.assert_reads_only()
 
+    def test_matching_deletion_and_held_route_required(self):
+        slot = dict(host='worker', port=20070, claimant='19')
+        active = dict(slot, held=False, action='keepServing', admitted=ACTOR, directoryWorker=ACTOR,
+                      directoryRevision=1, directoryMatches=True, live=ACTOR, routeReachable=True)
+        first = dict(status='ok', mode='inspect', pool='p', scope='s', history='h', wireHistory=WIRE, members=[active])
+        lost = dict(active, held=True, live=None, routeReachable=False, action='keepHeld')
+        uid = '11111111-2222-3333-4444-555555555555'
+        for provider in (AZURE, GCP):
+            fleet = self.fleet(provider, worker=True)
+            pins = d.machine(fleet.inventory, 'worker', fleet.owner)
+            binding = dict(pins, claimant='19', invocation=ACTOR, admission=first)
+            if provider == GCP:
+                entry = dict(name='operation-12', selfLink=ZONE + '/operations/operation-12',
+                             operationType='delete', status='DONE', targetLink=ZONE + '/instances/site-1',
+                             targetId=pins['instanceId'], endTime='2026-12-27T12:13:14Z')
+                bad = [entry | change for change in [dict(targetId='1'), dict(operationType='stop'),
+                       dict(status='TERMINATED'), dict(error={}), dict(httpErrorStatusCode=404),
+                       dict(targetLink='other'), dict(selfLink='other'), dict(status='RUNNING')]]
+            else:
+                before = dict(id=pins['resource'], vmId=pins['instanceId'], diskId=pins['disk_id'], clientRequestId=uid)
+                event = dict(resourceId=pins['resource'], subscriptionId=SUBSCRIPTION, eventDataId=uid,
+                             eventTimestamp='2026-12-27T12:13:14Z', httpRequest=dict(clientRequestId=uid),
+                             operationName=dict(value='Microsoft.Compute/virtualMachines/delete'),
+                             status=dict(value='Succeeded'), subStatus=dict(value='OK'))
+                entry = dict(before=before, event=event)
+                bad = [dict(before=before | change, event=event) for change in
+                       (dict(vmId=uid), dict(diskId=uid), dict(clientRequestId=SUBSCRIPTION))]
+                bad += [dict(before=before, event=event | change) for change in
+                        (dict(status=dict(value='Failed')), dict(subStatus=dict(value='Accepted')),
+                         dict(subStatus=dict(value='NoContent')), dict(resourceId='other'),
+                         dict(operationName=dict(value='Microsoft.Compute/virtualMachines/deallocate/action')))]
+            with patch.object(fleet, 'select'), patch.object(fleet, 'checked', return_value=first), \
+                    patch.object(fleet.operator, 'inspect', return_value=dict(first, members=[lost])) as inspect:
+                self.assertEqual(fleet.check_loss(binding, entry)['instanceId'], pins['instanceId'])
+                for evidence in bad:
+                    with self.subTest(evidence=evidence), self.assertRaises(SystemExit):
+                        fleet.check_loss(binding, evidence)
+                with self.assertRaisesRegex(SystemExit, 'disk binding'):
+                    fleet.check_loss(dict(binding, disk_id='other'), entry)
+                with patch.object(fleet, 'checked', return_value=dict(first, scope='other')), \
+                        self.assertRaisesRegex(SystemExit, 'worker policy'):
+                    fleet.check_loss(binding, entry)
+                inspect.return_value = dict(first, members=[dict(lost, directoryRevision=2)])
+                with self.assertRaisesRegex(ValueError, 'route or revision'):
+                    fleet.check_loss(binding, entry)
+        self.cli.assert_not_called()
+
     def test_azure_identity_uses_arm_model_and_nic(self):
         fleet = self.fleet(AZURE)
         resource = native(AZURE)['resource']

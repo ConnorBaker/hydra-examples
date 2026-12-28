@@ -95,11 +95,14 @@ class Arguments(unittest.TestCase):
                 name = provider + '/' + profile
                 self.assertEqual(cli.parse_deploy([name, 'inventory', 'file']).profile, name)
                 self.refuse(cli.parse_deploy, [name, 'static', 'file', 'state', 'verify'])
+                parsed = cli.parse_deploy([name, 'fleet', 'file', 'state', 'check-loss', 'original', 'event'])
+                self.assertEqual((parsed.binding, parsed.evidence), (Path('original'), Path('event')))
                 tail = [name, 'fleet', 'file', 'state', 'track']
                 if profile == 'managed':
                     self.assertEqual(cli.parse_deploy(tail).action, 'track')
                 else:
                     self.refuse(cli.parse_deploy, tail)
+        self.refuse(cli.parse_deploy, ['nixos-ha', 'fleet', 'file', 'state', 'check-loss', 'original', 'event'])
         self.refuse(cli.parse_deploy, ['gcp/kubernetes', 'inventory', 'file'])
 
     def test_fleet_operands(self):

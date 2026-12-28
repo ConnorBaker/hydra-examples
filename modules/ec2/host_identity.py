@@ -91,9 +91,12 @@ def check_route(m, actor):
 
 
 def check_binding(binding, current):
-    # Only EC2 has a termination checker. A deallocation or GCE TERMINATED
-    # observation cannot authorize recovery of a charged assignment.
     require('provider' not in binding, 'EC2 evidence only; require independent proof of permanent loss')
+    check_lost_route(binding, current)
+
+
+def check_lost_route(binding, current):
+    # A charged, unreachable actor is necessary but never proves deletion.
     old = check_admission(binding)
     now = member(current, binding["claimant"])
     for key in ("pool", "history", "wireHistory", "scope"):
@@ -105,6 +108,7 @@ def check_binding(binding, current):
     require(all(old[k] == now[k] for k in ("host", "port", "directoryRevision")), "route or revision changed")
     require(now["held"] is True and now["action"] == "keepHeld", "no held assignment")
     require(now["live"] is None and now["routeReachable"] is False, "route still live or reused")
+    return now
 
 
 def checked_route(inventory, worker, model, report):

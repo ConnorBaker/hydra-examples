@@ -6,12 +6,13 @@ import sys
 from textwrap import shorten
 
 
+CLOUD_PROFILES = ('azure/managed', 'azure/nixos-ha', 'gcp/managed', 'gcp/nixos-ha')
 COMMON = ('bootstrap', 'prepare', 'resume-prepare', 'configure', 'finalize', 'preflight',
           'activate', 'reinstall', 'restore-controllers', 'restore-services')
 CHECKS = ('checkpoint', 'verify', 'verify-released', 'verify-settled')
 CAPACITY = ('track', 'capacity', 'audit', 'scale', 'watch', 'replica')
 FLEET = (*COMMON, *CHECKS, 'first-start', 'admissions', 'canary', 'credentials', 'grants',
-         *CAPACITY, 'forward', 'install')
+         *CAPACITY, 'forward', 'install', 'check-loss')
 STATIC = (*COMMON, *CHECKS, 'admission', 'register-initial')
 
 
@@ -45,6 +46,9 @@ def add_actions(parser, kind, *, fixture=False, capacity=True):
                 action.add_argument('controller')
             elif name == 'install':
                 action.add_argument('host')
+            elif name == 'check-loss':
+                action.add_argument('binding', type=Path, help='saved worker admission (Azure or GCE)')
+                action.add_argument('evidence', type=Path, help='independently authenticated deletion evidence')
             elif name == 'replica':
                 action.add_argument('destination', type=Path)
     else:
@@ -87,7 +91,7 @@ def parse_operator(kind, argv=None):
 def parse_deploy(argv):
     parser = Parser(prog='nix run .#deploy-ec2 --',
                     description='Use fleet FILE STATE ACTION for grouped deployments. See docs/ec2.md.')
-    profiles = ('nixos-ha', 'managed-ec2', 'azure/managed', 'azure/nixos-ha', 'gcp/managed', 'gcp/nixos-ha')
+    profiles = ('nixos-ha', 'managed-ec2', *CLOUD_PROFILES)
     parser.add_argument('profile', choices=profiles)
     profile = argv[0] if argv and argv[0] in profiles else None
     commands = parser.add_subparsers(required=True, dest='command')
@@ -99,6 +103,8 @@ def parse_deploy(argv):
         command.add_argument('file')
         add_actions(command, kind, capacity=profile in ('managed-ec2', 'azure/managed', 'gcp/managed'))
     args = parse(parser, argv)
+    if getattr(args, 'action', None) == 'check-loss' and args.profile not in CLOUD_PROFILES:
+        parser.error('check-loss requires Azure or GCE; use check-ec2-termination for EC2')
     if args.command == 'static' and args.profile != 'nixos-ha':
         parser.error('static requires nixos-ha; use fleet for managed-ec2')
     return args

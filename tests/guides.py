@@ -55,7 +55,8 @@ def calls(code):
 def check_argv(argv, targets, apps, *, profile=None):
     command, *args = argv
     if command == 'fleet':
-        for name in ([profile] if profile else ['managed-ec2', 'nixos-ha']):
+        profiles = EC2['CLOUD_PROFILES'] if args[0] == 'check-loss' else ['managed-ec2', 'nixos-ha']
+        for name in ([profile] if profile else profiles):
             EC2['parse_deploy']([name, 'fleet', 'file', 'state', *args])
     elif command in ('admission', 'register-initial'):
         EC2['parse_deploy'](['nixos-ha', 'static', 'file', 'state', command,

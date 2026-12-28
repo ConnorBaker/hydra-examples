@@ -347,6 +347,13 @@ if [[ -n $CLOUD && ( $CMD == smoke || $CMD == recover-cache ) ]]; then
   fi
 fi
 
+check_portable_image() {
+  [[ -n $CLOUD ]] || return 0
+  run_helper hydra-fleet-portable "$IMAGE" '' nonroot nostdin '' sources-v2 cloud-store-v1 |
+    fleet_object | jq -e '. == {cloud:"cloud-store-v1"}' >/dev/null || {
+      echo 'Expected cloud-fleet-image with portable Nix and object cache support.' >&2; return 1; }
+}
+
 recover_cache() {
   local lane=$1 tid=$2 profile history reply
   shift 2
@@ -413,6 +420,7 @@ case "$CMD" in
     # waiting for our Secret). Never apply over a restored namespace.
     kubectl --context "$CONTEXT" create namespace "$NS" >/dev/null
     (set -o noclobber; printf '%s\n' "$WRITER" > "$STATE_DIR/database.started")
+    check_portable_image
     prepare_db_passwords bootstrap
     ensure_ca
     if [[ -z $CLOUD ]]; then
@@ -500,11 +508,7 @@ case "$CMD" in
     fi
     [[ -r "$SIGNING_KEY" ]] || { echo "Missing readable --signing-key" >&2; exit 1; }
     prepare_db_passwords install
-    if [[ -n $CLOUD ]]; then
-      run_helper hydra-fleet-portable "$IMAGE" '' nonroot nostdin '' sources-v2 cloud-store-v1 |
-        fleet_object | jq -e '. == {cloud:"cloud-store-v1"}' >/dev/null || {
-          echo 'Expected cloud-fleet-image with portable Nix and object cache support.' >&2; exit 1; }
-    fi
+    check_portable_image
     # Both sides must opt in. The helper gets no database credentials.
     # A fresh v1 bootstrap would otherwise create incompatible journals
     # before the v2 installation check could reject the ledger policy.

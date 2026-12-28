@@ -13,7 +13,7 @@ import time
 
 import cloud_vm
 import coordination
-from host_identity import member, checked_route
+from host_identity import member, checked_route, check_lost_route, machine
 from static_operator import (LEDGERS, Operator, Transport, canonical, check_worker, decode, digest, expected_account,
                              fingerprint, locked, matches, one_shot, password, private, publish, read, require,
                              require_native_vm)
@@ -209,6 +209,23 @@ class Fleet(Transport):
         for name, actor in actors.items():
             self.operator.register_initial(name, self.control, actor)
         return actors
+
+    def check_loss(self, binding, evidence):
+        # Preserve the controller's read-only policy checks. Never contact a
+        # replacement at the lost address, or change admission or capacity.
+        require('provider' in self.inventory, 'expected an Azure or GCE fleet')
+        self.select()
+        policy = self.checked()
+        now = check_lost_route(binding, self.operator.inspect(self.control))
+        name = now['host']
+        [slot] = [m for m in policy['members'] if m['host'] == name]
+        require(all(policy[k] == binding['admission'][k] for k in ('pool', 'history', 'wireHistory', 'scope'))
+                and slot['claimant'] == binding['claimant'] and slot['port'] == now['port']
+                and self.inventory['hosts'][name]['role'] == 'worker', 'changed worker policy')
+        pins = machine(self.inventory, name, self.owner)
+        require(all(binding[k] == v for k, v in pins.items()), 'changed worker or disk binding')
+        return dict(provider=pins['provider'], instanceId=pins['instanceId'], claimant=binding['claimant'],
+                    invocation=binding['invocation'], deletionRecord=cloud_vm.deleted(pins, evidence))
 
     def admissions(self):
         policy = self.checked()
@@ -605,6 +622,8 @@ def main():
             return install(io, args.host)
         if args.action == 'first-start':
             result = io.start()
+        elif args.action == 'check-loss':
+            result = io.check_loss(decode(read(args.binding)), decode(read(args.evidence)))
         elif args.action == 'admissions':
             result = io.admissions()
         elif args.action == 'canary':
