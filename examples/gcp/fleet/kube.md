@@ -1,0 +1,94 @@
+# Regional GKE Standard (`kubernetes` only)
+
+Use a fresh, dedicated project. [Workload Identity](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/workload-identity#identity_sameness)
+trusts identically named namespace/service-account pairs across project clusters.
+Restrict cluster creation, admin, Pod and service-account access accordingly.
+Enable Kubernetes Engine, IAM, IAM Service Account Credentials, Artifact Registry,
+Logging and Monitoring APIs. Allow provisioning to create and act as the node
+service account and grant its project and repository roles. Don't grant cache
+access to the nodes. Check inherited IAM, firewall rules and project metadata.
+
+Use the approved same-region private admin route (TCP 443). Allow GKE to manage
+firewall rules and a free `10.244.0.0/20` [Pod range](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/alias-ips).
+Check routing for overlaps including connected networks, Private Google Access
+and Cloud NAT for primary **and** secondary ranges. The private API uses a
+subnet address. Artifact Registry is IAM-private, not a network perimeter.
+Dataplane V2 enforces NetworkPolicy; allow necessary
+[metadata egress](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy)
+(`169.254.169.254/32`, TCP 80/8080) and access to Google APIs for cache clients.
+
+Budget for two always-on `e2-standard-16` service nodes, each in its own zone,
+and 0–2 `e2-standard-4` builders **total per pool**, not per zone. Nodes use
+128 GB boot disks. Also allow for the temporary bootstrap pool, surge capacity,
+GKE, NAT, storage, registry, telemetry and transfer costs. `burst` uses
+[Spot with ANY placement](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/cluster-autoscaler);
+capacity and notice aren't guaranteed. Regular-channel upgrades and auto-repair
+can evict Pods despite disruption budgets. Plan maintenance windows, fence
+submissions, reconcile pending writes and preserve recovery evidence before
+maintenance; never force a drain to clear an unresolved attempt. Cluster deletion
+protection is off. Retire only after separate approval and backup.
+
+## Verify access after provisioning
+
+From this root set `vars` to the reviewed JSON input and `record` to a private
+new directory outside Git. Install `gke-gcloud-auth-plugin`. Use Bash, stop on
+any error and compare the account, cluster, endpoints, zones and repository with
+the reviewed `deployment` output before writes.
+
+```bash
+set -euo pipefail
+umask 077
+project=$(jq -er .site.project "${vars:?}")
+region=$(jq -er .site.region "$vars")
+cluster=$(jq -er .site.name "$vars")
+context="gke_${project}_${region}_${cluster}"
+export KUBECONFIG="${record:?}/kubeconfig"
+gcloud auth list --filter=status:ACTIVE
+gcloud container clusters describe "$cluster" --project="$project" --region="$region" \
+  --format='yaml(name,location,controlPlaneEndpointsConfig,privateClusterConfig,masterAuthorizedNetworksConfig)'
+gcloud container clusters get-credentials "$cluster" --project="$project" --region="$region" --internal-ip
+k=(kubectl --context "$context")
+"${k[@]}" config view --minify
+"${k[@]}" auth whoami
+gcloud container node-pools list --cluster="$cluster" --project="$project" --region="$region" \
+  --format='yaml(name,locations,config.machineType,config.spot,config.labels,config.taints,autoscaling)'
+"${k[@]}" get nodes -o wide -L topology.kubernetes.io/zone,hydra.io/service,hydra.io/builder,kubernetes.io/arch
+"${k[@]}" top nodes
+```
+
+Require private API access only, Ready Linux amd64 `service1`/`service2` nodes
+in the two expected zones without external IPs and fresh metrics. Check the
+`steady` and `burst` pools for builder labels and taints even at zero nodes. Verify
+`kubectl --context "$context" -n hydra-fleet top pods` and HPA targets after
+install. No separate node autoscaler or metrics-server installation is needed.
+
+## Publish by digest
+
+Grant a separate trusted publisher `roles/artifactregistry.writer` **only on
+this repository**. Use `docker-credential-gcloud` on PATH with its verified
+active identity. Set `control_source` and `worker_source` to reviewed Linux
+amd64 [Skopeo transport references](https://github.com/containers/image/blob/main/docs/containers-transports.5.md)
+(e.g. `docker-archive:/path/to/archive` or `oci-archive:/path/to/archive`),
+`policy` to the reviewed containers policy file and `release` to a unique tag
+suffix. The helper config references [short-lived authentication](https://docs.cloud.google.com/artifact-registry/docs/docker/authentication);
+never pass a publisher credential to Pods or OpenTofu.
+
+```bash
+set -euo pipefail
+repo="${region}-docker.pkg.dev/${project}/${cluster}/hydra"
+auth="$record/registry.json"
+jq -n --arg host "${repo%%/*}" '{credHelpers:{($host):"gcloud"}}' > "$auth"
+images=(skopeo --policy "${policy:?}" --override-os linux --override-arch amd64)
+"${images[@]}" copy --dest-authfile "$auth" --digestfile "$record/control.digest" \
+  "${control_source:?}" "docker://$repo:control-${release:?}"
+"${images[@]}" copy --dest-authfile "$auth" --digestfile "$record/worker.digest" \
+  "${worker_source:?}" "docker://$repo:worker-$release"
+for image in control worker; do
+  digest=$("${images[@]}" inspect --authfile "$auth" --format '{{.Digest}}' "docker://$repo:$image-$release")
+  [[ $digest == sha256:* && $digest == "$(cat "$record/$image.digest")" ]] || exit 1
+  printf '%s %s@%s\n' "$image" "$repo" "$digest"
+done
+```
+
+Install with the two verified `@sha256:…` references. Tags are immutable and
+nodes pull with their own repository reader role; no pull Secret is required.

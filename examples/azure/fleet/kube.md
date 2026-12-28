@@ -1,0 +1,86 @@
+# Private AKS and image access
+
+Use only for a **new** `kubernetes` site. Check [zone and SKU availability](https://learn.microsoft.com/azure/aks/availability-zones),
+quota and cost: Standard AKS, two dedicated `Standard_D4s_v5` system nodes,
+one `Standard_D16s_v5` (16 vCPU, 64 GiB) service node per zone and two
+`Standard_D4s_v5` builder pools. Each builder pool scales from zero to two
+**total** across zones, not two in each; allow for upgrade surge, 128 GiB
+application node disks, Premium ACR and Private Link. Zone balance and
+[Spot capacity](https://learn.microsoft.com/azure/aks/spot-node-pool) aren't guaranteed.
+`burst` accepts up to regular price and can be evicted without draining.
+AKS automatically updates Kubernetes patches and node images. Plan supported
+minor upgrades separately, control plane then pools; preserve recovery records
+and verify rescheduling before relying on maintenance or failover.
+
+- Pre-register `Microsoft.ContainerService`, `Microsoft.ContainerRegistry` and
+  `Microsoft.ManagedIdentity` alongside the network and compute providers.
+  Permit role assignments: AKS gets Network Contributor on the **isolated VNet**
+  and Managed Identity Operator on the kubelet identity. Only the kubelet gets
+  `AcrPull` here. Allow time for grants to propagate.
+- Attach a [user-assigned NAT gateway](https://learn.microsoft.com/azure/aks/nat-gateway)
+  to the dedicated node subnet before provisioning. Keep **all** connected networks
+  clear of `10.244.0.0/16` (overlay Pods) and `10.245.0.0/16` (Services).
+  Off-cluster traffic uses node source IPs. Reserve two more endpoint-subnet IPs
+  for [ACR](https://learn.microsoft.com/azure/container-registry/container-registry-private-link).
+  Require private routes and DNS from nodes and the approved operator; avoid
+  conflicting AKS and `privatelink.azurecr.io` zone links. The API is private,
+  not IP-allowlisted: constrain access at the network boundary.
+- Use the reviewed subscription, Cluster User Role and membership in the
+  restricted Entra admin group. Set `cluster` to the approved site name
+  (also the resource group and registry name), `repo` to its output repository
+  ending in `/hydra`, and `KUBECONFIG` to a new private path outside Git.
+  Use Bash, stop on errors and compare the private API name and identity
+  with the deployment before continuing. Never request `--admin` credentials.
+
+```bash
+set -euo pipefail
+umask 077
+export KUBECONFIG="${KUBECONFIG:?}"
+context="${ARM_SUBSCRIPTION_ID:?}-${cluster:?}"
+az aks show --subscription "$ARM_SUBSCRIPTION_ID" -g "$cluster" -n "$cluster" --query '{id:id,server:privateFqdn}'
+az aks get-credentials --subscription "$ARM_SUBSCRIPTION_ID" -g "$cluster" -n "$cluster" \
+  --context "$context" --file "$KUBECONFIG" --format exec
+kubelogin convert-kubeconfig -l azurecli
+kubectl --context "$context" cluster-info
+kubectl --context "$context" auth whoami
+kubectl --context "$context" get nodes -L topology.kubernetes.io/zone,hydra.io/service,hydra.io/builder,kubernetes.io/arch
+kubectl --context "$context" top nodes
+```
+
+Require Ready amd64 service nodes `service1` and `service2` in the matching
+`region-N` zones, real samples from AKS metrics-server.
+After install check `kubectl --context "$context" -n hydra-fleet top pods`
+and `kubectl --context "$context" -n hydra-fleet describe hpa`. Confirm the
+expected service placement, builder taints (including the native Spot taint)
+and actual scale-up from zero under approved load.
+
+## Publish both approved images
+
+Use a dedicated publisher with `AcrPush` and Reader on this registry. With tracing off,
+[authenticate](https://learn.microsoft.com/azure/container-registry/container-registry-authentication)
+only into a temporary private `skopeo` auth file. Verify the approved registry's
+login and regional data names resolve to its endpoint before pushing. Use a
+fresh `tag`, a reviewed containers `policy`, a private `record` directory and
+the trusted amd64 `control_image` and `worker_image` archive paths. Keep the
+digests for immutable deployment; never give Pods a push credential.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  registry=$(az acr show --subscription "$ARM_SUBSCRIPTION_ID" -n "$cluster" --query loginServer -o tsv)
+  test "${repo:?}" = "$registry/hydra"
+  auth=$(mktemp -d)
+  trap 'rm -f "$auth/login.json"; rmdir "$auth"' EXIT
+  export REGISTRY_AUTH_FILE="$auth/login.json"
+  printf '%s\n' '{"auths":{}}' > "$REGISTRY_AUTH_FILE"
+  az acr login --subscription "$ARM_SUBSCRIPTION_ID" -n "$cluster" --expose-token --query accessToken -o tsv |
+    skopeo login --username 00000000-0000-0000-0000-000000000000 --password-stdin "$registry"
+  skopeo --policy "${policy:?}" copy --digestfile "${record:?}/control.digest" "docker-archive:${control_image:?}" "docker://$repo:control-${tag:?}"
+  skopeo --policy "$policy" copy --digestfile "$record/worker.digest" "oci-archive:${worker_image:?}" "docker://$repo:worker-$tag"
+  for role in control worker; do
+    digest=$(az acr repository show --subscription "$ARM_SUBSCRIPTION_ID" -n "$cluster" --image "hydra:$role-$tag" --query digest -o tsv)
+    test -n "$digest" && test "$digest" = "$(cat "$record/$role.digest")" || exit 1
+  done
+)
+```

@@ -5,6 +5,8 @@ To try Hydra without AWS, start with [Hydra’s local example](https://github.co
 > **Development checkout — do not deploy.** The recipes use one [locked](flake.lock), unmodified public Hydra revision (`bba84fb59`). Local checks are not release approval. Start with [local testing](docs/testing.md#start-locally); for an existing installation, see [support and compatibility](docs/support.md#if-you-already-operate-a-fleet).
 
 [Architecture](docs/architecture.md) · [Local testing](docs/testing.md) · [Maintainer map](docs/upstream.md) · [Maintainer handoff](docs/handoff.md)
+[Grouped Azure and Google Cloud infrastructure](docs/cloud-fleet.md) covers the three fleet profiles. It is separate from the small two-host greeting.
+
 
 ## Choose a recipe
 

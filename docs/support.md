@@ -4,7 +4,9 @@
 
 ## What these recipes support
 
-[Azure and Google Cloud](portable.md) use the upstream two-host scheduled greeting on fresh VMs or disposable Pods. Their purpose is to demonstrate private placement, identity exchange and a worker-local result. No grouped roster, PostgreSQL continuity, signed remote publication, rescheduling, provider failover or in-place migration is implied. Replacing either Pod ends that demonstration. Never transfer grouped receipts into this topology.
+[The small Azure and Google Cloud demos](portable.md) use the upstream two-host scheduled greeting on fresh VMs or disposable Pods. Their purpose is to demonstrate private placement, identity exchange and a worker-local result. No grouped roster, PostgreSQL continuity, signed remote publication, rescheduling, provider failover or in-place migration is implied. Replacing either Pod ends that demonstration. Never transfer grouped receipts into this topology.
+
+The [grouped cloud roots](cloud-fleet.md) target fresh fleets with native provider infrastructure. Their database, IAM, HA and recovery paths require separate live validation. Never reuse the greeting’s state or move an installation between clouds by changing a variable.
 
 The [three AWS recipes](../README.md#choose-a-recipe) target **new grouped `registration-v2` installations**. The independent EC2 receiver and EKS private DNS root are add-ons, not additional Hydra installations. Use the same locked Hydra services for hosts, images and tests. Never mix binaries from different trials or depend on a neighboring Hydra checkout.
 

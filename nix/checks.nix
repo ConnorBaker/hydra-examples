@@ -66,6 +66,7 @@ in
   lambda-trigger = pkgs.runCommand "hydra-lambda-trigger" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     export PYTHONPATH=${../examples/managed-ec2}:${../modules/hydra}
     python3 -B ${../tests/ec2/test_delivery_handler.py}
+    PYTHONPATH=$PYTHONPATH:${../tests/ec2} python3 -B ${../tests/ec2/test_cloud_delivery.py}
     touch "$out"
   '';
   apps-shellcheck = pkgs.runCommand "hydra-apps-shellcheck" { nativeBuildInputs = [ pkgs.jq ]; } ''

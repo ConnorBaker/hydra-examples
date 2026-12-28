@@ -24,6 +24,7 @@ let
 in
 {
   inherit two-hosts;
+  cloud-delivery = import ./delivery.nix { inherit pkgs; };
   two-hosts-image = import ../examples/two-hosts/image.nix { inherit pkgs two-hosts; };
 }
 // lib.optionalAttrs (system == "x86_64-linux") {

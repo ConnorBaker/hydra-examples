@@ -10,7 +10,7 @@ export TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-for dir in examples/azure examples/gcp examples/nixos-ha examples/managed-ec2 examples/eks-fleet examples/eks-fleet/dns modules/terraform/nixos-ec2; do
+for dir in examples/azure examples/gcp examples/azure/fleet examples/gcp/fleet examples/nixos-ha examples/managed-ec2 examples/eks-fleet examples/eks-fleet/dns modules/terraform/nixos-ec2; do
   echo "=== $dir ==="
   tofu -chdir="$dir" init -backend=false -input=false -upgrade=false
   tofu -chdir="$dir" validate

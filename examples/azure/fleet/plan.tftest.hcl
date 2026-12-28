@@ -1,0 +1,114 @@
+mock_provider "azurerm" {
+  mock_resource "azurerm_resource_group" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test" }
+  }
+  mock_resource "azurerm_network_interface" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.Network/networkInterfaces/nic" }
+  }
+  mock_resource "azurerm_network_security_group" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.Network/networkSecurityGroups/nsg" }
+  }
+  mock_resource "azurerm_user_assigned_identity" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.ManagedIdentity/userAssignedIdentities/test", principal_id = "11111111-1111-1111-1111-111111111111", client_id = "22222222-2222-2222-2222-222222222222", tenant_id = "33333333-3333-3333-3333-333333333333" }
+  }
+  override_resource {
+    target = azurerm_user_assigned_identity.writer
+    values = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.ManagedIdentity/userAssignedIdentities/writer", principal_id = "44444444-4444-4444-4444-444444444444", client_id = "55555555-5555-5555-5555-555555555555", tenant_id = "33333333-3333-3333-3333-333333333333" }
+  }
+  mock_resource "azurerm_storage_container" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.Storage/storageAccounts/storage/blobServices/default/containers/hydra" }
+  }
+  mock_resource "azurerm_lb" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.Network/loadBalancers/lb" }
+  }
+  mock_resource "azurerm_lb_probe" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.Network/loadBalancers/lb/probes/tls" }
+  }
+  mock_resource "azurerm_lb_backend_address_pool" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.Network/loadBalancers/lb/backendAddressPools/controllers" }
+  }
+  mock_resource "azurerm_private_dns_zone" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.Network/privateDnsZones/test" }
+  }
+  mock_resource "azurerm_postgresql_flexible_server" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.DBforPostgreSQL/flexibleServers/test", fqdn = "test.postgres.database.azure.com" }
+  }
+  mock_resource "azurerm_servicebus_namespace" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.ServiceBus/namespaces/test", endpoint = "https://sb-demo.servicebus.windows.net:443/" }
+  }
+  mock_resource "azurerm_servicebus_queue" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.ServiceBus/namespaces/test/queues/test" }
+  }
+  mock_resource "azurerm_container_registry" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.ContainerRegistry/registries/test", login_server = "test.azurecr.io" }
+  }
+  mock_resource "azurerm_kubernetes_cluster" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.ContainerService/managedClusters/test", private_fqdn = "kube.private.test", oidc_issuer_url = "https://issuer.invalid/" }
+  }
+}
+variables {
+  db_password = "Fixture-1-never-an-actual-secret"
+}
+run "ha" {
+  command = plan
+  variables { site = merge(jsondecode(file("nixos-ha.tfvars.json")).site, { ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA fixture" }) }
+  assert {
+    condition = (length(output.deployment.nodes) == 12 && length(azurerm_postgresql_flexible_server.db) == 0 && output.deployment.writer == "writer.hydra.internal" && length(azurerm_servicebus_namespace.queue_delivery) == 0 && length(azurerm_lb_rule.vm) == 0 &&
+      length(azurerm_network_interface_backend_address_pool_association.vm) == 0 && length(azurerm_network_interface_security_group_association.vm) == 12 &&
+      alltrue([for name, node in local.nodes : (azurerm_linux_virtual_machine.vm[name].zone == node.az && azurerm_network_interface.vm[name].ip_configuration[0].public_ip_address_id == null && (node.role == "worker" ? one(azurerm_linux_virtual_machine.vm[name].identity).type == "UserAssigned" : length(azurerm_linux_virtual_machine.vm[name].identity) == 0))]) &&
+    anytrue([for rule in azurerm_network_security_group.vm[0].security_rule : rule.name == "deny-rest" && rule.access == "Deny" && rule.source_address_prefix == "*"]) && local.nodes.db1.az != local.nodes.db2.az && local.nodes.db2.az != local.nodes.db3.az && local.nodes.db1.az != local.nodes.db3.az)
+    error_message = "Expect a three-zone Patroni deployment with private key-only VMs, worker-only publishers and closed ingress."
+  }
+}
+run "managed" {
+  command = plan
+  variables { site = merge(jsondecode(file("managed.tfvars.json")).site, { ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA fixture" }) }
+  assert {
+    condition = (length(output.deployment.nodes) == 9 && local.nodes.evaluator1.az != local.nodes.evaluator3.az && local.nodes.evaluator2.az != local.nodes.evaluator4.az &&
+      !azurerm_postgresql_flexible_server.db[0].public_network_access_enabled && azurerm_postgresql_flexible_server.db[0].high_availability[0].mode == "ZoneRedundant" && azurerm_postgresql_flexible_server_configuration.db_tls[0].value == "on" && azurerm_postgresql_flexible_server.db[0].administrator_password == null && output.deployment.writer == "test.postgres.database.azure.com" &&
+    !azurerm_servicebus_namespace.queue_delivery[0].public_network_access_enabled && !azurerm_servicebus_namespace.queue_delivery[0].local_auth_enabled && azurerm_servicebus_queue.queue_delivery[0].status == "Disabled" && azurerm_servicebus_queue.queue_delivery[0].dead_lettering_on_message_expiration && length(azurerm_role_assignment.queue_sender) == 0 && output.delivery == null && length(azurerm_lb_rule.vm) == 0)
+    error_message = "Require private HA PostgreSQL, spread listeners and no sender or load-balancer rule on a fresh fleet."
+  }
+}
+run "kubernetes" {
+  command = plan
+  variables { site = jsondecode(file("kubernetes.tfvars.json")).site }
+  assert {
+    condition = (length(local.vm_nodes) == 0 && length(azurerm_postgresql_flexible_server.db) == 1 && length(azurerm_servicebus_namespace.queue_delivery) == 0 && azurerm_kubernetes_cluster.fleet[0].private_cluster_enabled && azurerm_kubernetes_cluster.fleet[0].local_account_disabled && azurerm_kubernetes_cluster.fleet[0].workload_identity_enabled && !azurerm_container_registry.kube[0].public_network_access_enabled &&
+      length(local.service_groups) == 2 && azurerm_kubernetes_cluster_node_pool.kube_builder["burst"].priority == "Spot" && alltrue([for n, p in azurerm_kubernetes_cluster_node_pool.kube_builder : p.min_count == 0 && p.max_count == 2 && p.auto_scaling_enabled && p.node_labels["hydra.io/builder"] == n]) &&
+      azurerm_federated_identity_credential.store["reader"].subject == "system:serviceaccount:hydra-fleet:hydra-cache-reader" && output.deployment.cache.reader != output.deployment.cache.writer && azurerm_role_assignment.store["reader"].role_definition_name == "Storage Blob Data Reader" &&
+    !jsondecode(azurerm_resource_group_template_deployment.store.template_content).resources[0].properties.allowSharedKeyAccess && jsondecode(azurerm_resource_group_template_deployment.store.template_content).resources[0].properties.publicNetworkAccess == "Disabled")
+    error_message = "AKS must use private endpoints, native workload identity, separate scaling pools and a read-only Blob receiver."
+  }
+}
+run "dispatch" {
+  command = plan
+  variables { site = merge(jsondecode(file("managed.tfvars.json")).site, { ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA fixture", ingress = true, delivery = true, sender = "88888888-8888-8888-8888-888888888888", history = format("%064d", 7) }) }
+  assert {
+    condition     = (azurerm_lb_rule.vm[0].backend_port == 8443 && length(azurerm_network_interface_backend_address_pool_association.vm) == 3 && azurerm_servicebus_queue.queue_delivery[0].status == "Active" && length(azurerm_role_assignment.queue_sender) == 1 && output.delivery.history == var.site.history)
+    error_message = "Only enable the private backend and history-bound Service Bus after admission."
+  }
+}
+run "missing_password" {
+  command = plan
+  variables {
+    site        = jsondecode(file("kubernetes.tfvars.json")).site
+    db_password = null
+  }
+  expect_failures = [var.db_password]
+}
+run "refuse_shared_zone" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { zones = ["1", "1"] }) }
+  expect_failures = [var.site]
+}
+run "refuse_public_client" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { client_cidr = "0.0.0.0/0" }) }
+  expect_failures = [var.site]
+}
+run "refuse_queue_before_history" {
+  command = plan
+  variables { site = merge(jsondecode(file("managed.tfvars.json")).site, { ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA fixture", delivery = true }) }
+  expect_failures = [var.site]
+}
