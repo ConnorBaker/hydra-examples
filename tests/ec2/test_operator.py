@@ -56,7 +56,7 @@ class FakeRoles:
             return self.balances
         if phase == 'progress':
             return self.facts
-        if phase == 'roster':
+        if phase in ('roster', 'owner-roster'):
             if not self.receipt:
                 raise SystemExit('incomplete roster')
             return self.scopes
@@ -1034,15 +1034,16 @@ class OperatorTests(unittest.TestCase):
 
     def test_monotonic_directory_before_role_transfers(self):
         self.installed()
-        key, entry = '1' * 64, ['9', 'a' * 64]
+        revision = '1' + '0' * 5000
+        key, entry = '1' * 64, ['9' * 5000, 'a' * 64]
         self.io.facts['directory'] = {key: entry}
         self.operator.apply('checkpoint')
-        self.io.facts['directory'] = {key: ['10', 'b' * 64]}
+        self.io.facts['directory'] = {key: [revision, 'b' * 64]}
         self.operator.apply('verify')
         self.operator.apply('checkpoint')
         self.io.calls.clear()
         floor = self.operator.progress.read_bytes()
-        for routes in ({}, {key: entry}, {key: ['10', 'a' * 64]}, {'2' * 64: ['12', 'b' * 64]}):
+        for routes in ({}, {key: entry}, {key: [revision, 'a' * 64]}, {'2' * 64: ['12', 'b' * 64]}):
             self.io.facts['directory'] = routes
             for action in ('checkpoint', 'verify', 'restore-controllers', 'restore-services', 'activate', 'reinstall'):
                 self.refuse(action, 'progress regressed: executor directory')
@@ -1227,44 +1228,86 @@ class OperatorTests(unittest.TestCase):
             files.append((path, path.read_text()))
             return '{}'
 
-        self.enterContext(patch.object(op.subprocess, 'check_output', side_effect=observe))
-        for phase in ('balances', 'delivery', 'progress'):
+        shell = self.enterContext(patch.object(op.subprocess, 'check_output', side_effect=observe))
+        for phase in ('live', 'roster', 'balances', 'delivery', 'progress'):
             with self.assertRaisesRegex(SystemExit, 'requires the independent observer'):
                 tx.observe(phase)
-        tx.observe()
+        shell.assert_not_called()
+        tx.observe('owner-live')
+        self.assertEqual(shell.call_args.args[0], ['observe-static-fleet', 'live'])
         expected = dict.fromkeys(('managed', 'source_a', 'source_b', 'ledger_a', 'ledger_b'), ('control', 'controller'))
         expected.update(journal_a=('eval_a', 'alpha'), journal_b=('eval_b', 'beta'))
         self.assertEqual(files[0][1], ''.join(f'[{db}]\ndbname={db}\nuser=hydra_{role}\npassword={secret}\n'
                                               for db, (role, secret) in expected.items()))
+        self.assertFalse(files[0][0].exists())
+        (self.state / 'grants-started.json').touch()
+        with self.assertRaisesRegex(SystemExit, 'owner observations disabled'):
+            tx.observe('owner-live')
         (self.inputs / 'password-eval-a').unlink()
         pw = self.inputs / 'observer-password'
         pw.write_text('independent')
         pw.chmod(0o600)
-        tx.observe()
-        self.assertEqual(files[1][1].count('user=hydra_observer\npassword=independent'), 7)
         ledgers = ('managed', 'ledger_a', 'ledger_b')
-        for phase, databases, row in [
-            ('balances', ledgers, dict(unfinished=1, held=2, unpaired=0)),
-            ('delivery', (*ledgers, 'journal_a', 'journal_b', 'source_a', 'source_b'), dict(format=7, invalid=0, tokens=[])),
+        for phase, databases, row, sql in [
+            ('balances', ledgers, dict(unfinished=1, held=2, unpaired=0),
+             'SELECT evidence FROM hydra_fleet_observer.balances WHERE NOT pg_is_in_recovery()'),
+            ('delivery', (*ledgers, 'journal_a', 'journal_b', 'source_a', 'source_b'), dict(format=7, invalid=0, tokens=[]),
+             "SELECT evidence->'delivery' FROM hydra_fleet_observer.snapshot"),
         ]:
-            def query(cmd, *, env, text, timeout):
-                observe(cmd, env=env)
-                self.assertEqual(env['PGOPTIONS'], '-c default_transaction_read_only=on -c statement_timeout=10000')
-                self.assertEqual((text, timeout), (True, 30))
-                self.assertIn('FROM fleet_evidence.' + phase, cmd[-1])
-                return json.dumps(row)
-
-            with patch.object(op.subprocess, 'check_output', side_effect=query) as calls:
+            with patch.object(op.subprocess, 'check_output', return_value=json.dumps(row)) as calls:
                 self.assertEqual(tx.observe(phase), dict.fromkeys(databases, row))
-            commands = [c.args[0] for c in calls.call_args_list]
-            self.assertEqual([cmd[cmd.index('-d') + 1] for cmd in commands], ['service=' + db for db in databases])
-        for path, contents in files:
-            self.assertFalse(path.exists())
-            self.assertNotIn('hostaddr', contents)
+            for call, db in zip(calls.call_args_list, databases, strict=True):
+                self.assertEqual(call.args[0], [*op.PSQL, '-U', 'hydra_observer', '-d', db, '-c', sql])
+                self.assertEqual(call.kwargs, dict(text=True, timeout=30, env=tx.database_env() | dict(
+                    PGPASSWORD='independent', PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=10000')))
         pw.write_text('independent\nhost=other')
         with self.assertRaisesRegex(SystemExit, 'password format'):
             tx.observe()
-        self.assertEqual(len(files), 2 + len(op.LEDGERS) + len(op.DELIVERY))
+        shell.assert_called_once()
+
+    def test_observer_projects_the_original_owner_shapes(self):
+        tx = self.transport()
+        op.publish(self.inputs / 'observer-password', 'independent')
+        scopes = dict(a='1122', b='3344')
+        rows = {db: dict(db=db, kind=db.split('_')[0], oid=i, sysId='123', field=db)
+                for i, db in enumerate(op.DATABASES, 1)}
+        for lane in 'ab':
+            rows['ledger_' + lane]['scope'] = scopes[lane]
+        rows['managed']['scope'] = '5566'
+        directory = {'a' * 64: ['9' * 5000, 'b' * 64]}
+        facts = {db: [op.fingerprint(db)] for db in op.DATABASES}
+        progress = {db: dict(facts=v, directory=directory if db == 'managed' else {}) for db, v in facts.items()}
+
+        def query(cmd, **kwargs):
+            db, _, sql = cmd[-3:]
+            self.assertEqual(cmd[-5:-3], ['hydra_observer', '-d'])
+            if sql == 'SELECT evidence FROM hydra_fleet_observer.progress WHERE NOT pg_is_in_recovery()':
+                return json.dumps(progress[db])
+            self.assertEqual(sql, 'SELECT evidence FROM hydra_fleet_observer.installation WHERE NOT pg_is_in_recovery()')
+            return json.dumps(rows[db])
+
+        with patch.object(op.subprocess, 'check_output', side_effect=query):
+            self.assertEqual(tx.observe(), dict(managed=dict(field='managed', scope='5566'), lanes={
+                lane: {kind: dict(field=f'{kind}_{lane}') for kind in ('source', 'journal', 'ledger')} for lane in 'ab'}))
+            self.assertEqual(tx.observe('roster'), [dict(lane=k, scope=v) for k, v in scopes.items()])
+            self.assertEqual(tx.observe('progress'), facts | dict(directory=directory))
+            progress['source_b']['directory'] = directory
+            with self.assertRaisesRegex(SystemExit, 'invalid progress'):
+                tx.observe('progress')
+            for bad in (dict(db='journal_a'), dict(kind='managed'), dict(sysId='456'), dict(oid=1), dict(oid=True)):
+                with patch.dict(rows['journal_b'], bad), self.assertRaises(SystemExit):
+                    tx.observe()
+        # All owner passwords are still present. Even on a failed query
+        # with apparently valid output, no second connection is allowed.
+        failure = op.subprocess.CalledProcessError(1, 'psql', output=json.dumps(rows['managed']))
+        with patch.object(op.subprocess, 'check_output', side_effect=failure) as calls:
+            with self.assertRaises(op.subprocess.CalledProcessError):
+                tx.observe()
+            calls.assert_called_once()
+        for raw in ('', '{}\n{}', '{"x":0,"x":1}'):
+            with patch.object(op.subprocess, 'check_output', return_value=raw) as calls, self.assertRaises(ValueError):
+                tx.observe('progress')
+            calls.assert_called_once()
 
     def test_known_hosts_aliases(self):
         for file in ['identity', 'known_hosts']:

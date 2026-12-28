@@ -114,6 +114,10 @@ def initial_progress(saved):
     return {'initial': fingerprint(saved)}
 
 
+def empty_progress():
+    return {db: [] for db in DATABASES} | {'directory': {}}
+
+
 def progress_witness(completed, facts):
     # Detect a damaged file, wrong installation or incompatible version.
     # As with the roster, authenticate the backup separately.
@@ -180,6 +184,49 @@ def read_only(env, connection, sql):
     return decode(subprocess.check_output([*PSQL, *connection, '-c', sql], text=True, env=env, timeout=30))
 
 
+def observation(query, phase='live'):
+    # One read-only statement per database, not a cross-database snapshot.
+    # Delivery is public only through snapshot; avoid computing it on routine reads.
+    if phase == 'delivery':
+        sql = "SELECT evidence->'delivery' FROM hydra_fleet_observer.snapshot"
+        return {db: query(db, sql) for db in DELIVERY}
+    if phase == 'balances':
+        sql = 'SELECT evidence FROM hydra_fleet_observer.balances WHERE NOT pg_is_in_recovery()'
+        return {db: query(db, sql) for db in LEDGERS}
+    if phase == 'progress':
+        facts = {}
+        for db in DATABASES:
+            row = query(db, 'SELECT evidence FROM hydra_fleet_observer.progress WHERE NOT pg_is_in_recovery()')
+            require(isinstance(row, dict) and set(row) == {'facts', 'directory'} and
+                    (db == 'managed' or row['directory'] == {}), 'invalid progress: ' + db)
+            facts[db] = row['facts']
+            if db == 'managed':
+                facts['directory'] = row['directory']
+        return facts
+
+    require(phase in ('live', 'roster'), 'unknown observer phase')
+    # Project exactly the pre-grant renderer inputs. The ledger's immutable
+    # scope is checked separately against the original completed roster.
+    rows = {}
+    # Detect mixed reads, not a site replacement. Logical restore may change OIDs;
+    # the deployment must authenticate its writer and backup independently.
+    cluster, oids = set(), set()
+    for db in ('ledger_a', 'ledger_b') if phase == 'roster' else DATABASES:
+        row = query(db, 'SELECT evidence FROM hydra_fleet_observer.installation WHERE NOT pg_is_in_recovery()')
+        require(isinstance(row, dict) and row.pop('db') == db and row.pop('kind') == db.split('_')[0]
+                and type(row['oid']) is int and row['oid'] > 0 and isinstance(row['sysId'], str)
+                and re.fullmatch('[1-9][0-9]*', row['sysId']), 'wrong database identity: ' + db)
+        cluster.add(row.pop('sysId'))
+        oids.add(row.pop('oid'))
+        rows[db] = row
+    require(len(cluster) == 1 and len(oids) == len(rows), 'mixed or repeated database identities')
+    roster = [dict(lane=lane, scope=rows['ledger_' + lane].pop('scope')) for lane in 'ab']
+    if phase == 'roster':
+        return roster
+    return dict(managed=rows['managed'], lanes={
+        lane: {kind: rows[kind + '_' + lane] for kind in ('source', 'journal', 'ledger')} for lane in 'ab'})
+
+
 def expected_account(account):
     require(re.fullmatch('[0-9]{12}', account), 'invalid expected owner')
     return account
@@ -243,25 +290,31 @@ class Transport:
         require(result.returncode == 0, f'{name}: {command} failed; check host and operator checkpoints')
         return result.stdout.strip()
 
+    def observer_query(self, db, sql):
+        env = dict(self.database_env(), PGPASSWORD=password(self.state / 'inputs/observer-password'))
+        return read_only(env, ['-U', 'hydra_observer', '-d', db], sql)
+
     def observe(self, phase='live'):
-        env = self.database_env()
+        # Only bootstrap, prepare and the original roster operation may use
+        # owner logins. A missing or broken observer is never a fallback.
         inputs = self.state / 'inputs'
-        # A recovery operator can use an independent SELECT-only login in
-        # place of the evaluator credentials needed during first installation.
         observer = inputs / 'observer-password'
-        readonly = observer.exists()
-        require(phase not in ('progress', 'balances', 'delivery') or readonly, f'{phase} requires the independent observer')
+        if phase not in ('fresh', 'journal-a', 'journal-b', 'setup-a', 'setup-b',
+                          'unrostered', 'owner-live', 'owner-roster'):
+            check = 'verification of installation and progress' if phase == 'live' else phase
+            require(occupied(observer), f'{check} requires the independent observer')
+            return observation(self.observer_query, phase)
+        require(not occupied(observer) and not occupied(self.state / 'grants-started.json'),
+                'owner observations disabled after grants')
+        env = self.database_env()
         with tempfile.NamedTemporaryFile(mode='w', dir=self.state) as services:
             for db in DATABASES:
-                name, pw = ('hydra_observer', password(observer)) if readonly else owner_login(inputs, db)
+                name, pw = owner_login(inputs, db)
                 services.write(f'[{db}]\ndbname={db}\nuser={name}\npassword={pw}\n')
             services.flush()
             env['PGSERVICEFILE'] = services.name
-            if phase in ('balances', 'delivery'):
-                databases = LEDGERS if phase == 'balances' else DELIVERY
-                sql = f'SELECT row_to_json(b) FROM fleet_evidence.{phase} b'
-                return {db: read_only(env, ['-d', f'service={db}'], sql) for db in databases}
-            output = subprocess.check_output(['observe-static-fleet', phase], text=True, env=env, timeout=120)
+            output = subprocess.check_output(['observe-static-fleet', phase.removeprefix('owner-')],
+                                             text=True, env=env, timeout=120)
         if phase != 'fresh':
             return decode(output)
 
@@ -467,7 +520,7 @@ class Operator:
         data = decode(read(self.completed if completed else self.pending))
         saved = data['record'] if completed else data
         keys = decode(read(self.state / 'public.json'))
-        live = self.io.observe()
+        live = self.io.observe('live' if completed else 'owner-live')
         checked = self.plan(renderer or self.primary, 'installation', dict(saved=saved, live=live, keys=keys))
         require(matches(checked, saved), 'record differs from live installation')
         if completed:
@@ -663,11 +716,11 @@ class Operator:
                 if not reserved:
                     publish(self.progress, initial_progress(saved))
                 publish(self.started, saved)
-                result = self.io.run(self.primary, 'hydra-fleet-install roster', self.io.observe())
+                result = self.io.run(self.primary, 'hydra-fleet-install roster', self.io.observe('owner-live'))
         if not configured:
             if action == 'finalize':
                 require(matches(decode(result), saved), 'unexpected roster result')
-                publish(self.completed, {'record': saved, 'roster': self.io.observe('roster')})
+                publish(self.completed, {'record': saved, 'roster': self.io.observe('owner-roster')})
             # The observer views depend on the roster tables. Do not open
             # ingress while a DBA is granting access and before the first
             # verified progress floor is durable.
@@ -737,7 +790,7 @@ class Operator:
         self.check_controllers(renderer, self.controls, expected, guard=check,
                                mismatch='controller policy differs from initial installation')
         facts = self.io.observe('progress')
-        require(facts == ({db: [] for db in DATABASES} | {'directory': {}}), 'not a fresh fleet; cannot register')
+        require(facts == empty_progress(), 'not a fresh fleet; cannot register')
 
         # A no-work admission followed by closeIdle need not leave any
         # directory or progress facts. Preserve the original attempt before

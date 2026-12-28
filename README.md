@@ -1,8 +1,8 @@
 # Hydra deployment recipes for AWS, Azure and Google Cloud
 
-To try Hydra without AWS, start with [Hydra’s local example](https://github.com/ConnorBaker/hydra/tree/ce70b077bea732e5d4a6668d5edbeb52f2855bae/examples/local). For a scheduled build across two private machines, use the portable recipes below. For grouped jobsets, independent evaluators, and signed output recovery, use an AWS recipe. Start from **fresh state** in either case.
+To try Hydra without AWS, start with [Hydra’s local example](https://github.com/ConnorBaker/hydra/tree/bba84fb592373b26eb50b32f4ca4da512c039ebe/examples/local). For a scheduled build across two private machines, use the portable recipes below. For grouped jobsets, independent evaluators, and signed output recovery, use an AWS recipe. Start from **fresh state** in either case.
 
-> **Development checkout — do not deploy.** The recipes use one [locked](flake.lock), unmodified public Hydra revision (`ce70b077b`). Local checks are not release approval. Start with [local testing](docs/testing.md#start-locally); for an existing installation, see [support and compatibility](docs/support.md#if-you-already-operate-a-fleet).
+> **Development checkout — do not deploy.** The recipes use one [locked](flake.lock), unmodified public Hydra revision (`bba84fb59`). Local checks are not release approval. Start with [local testing](docs/testing.md#start-locally); for an existing installation, see [support and compatibility](docs/support.md#if-you-already-operate-a-fleet).
 
 [Architecture](docs/architecture.md) · [Local testing](docs/testing.md) · [Maintainer map](docs/upstream.md) · [Maintainer handoff](docs/handoff.md)
 
@@ -66,4 +66,4 @@ For a compatible release, use the recipe guide above and its **fresh** `example.
 
 ## Where to make changes
 
-[Hydra](https://github.com/ConnorBaker/hydra/tree/ce70b077bea732e5d4a6668d5edbeb52f2855bae) supplies the services, including the HiGHS placement planner. This repository supplies the [demo inputs](modules/hydra/demo.nix), [grouped configuration and roster](modules/hydra/grouped/), [systemd roles](modules/nixos/fleet.nix), [EC2 operations](modules/ec2/), [EKS manifests](examples/eks-fleet/manifests.nix) and [OpenTofu modules](modules/terraform/). [Nix](nix/apps.nix) packages the [operator commands](scripts/). See [deployment checks](docs/testing.md) and [support](docs/support.md) for prior revisions and the historical execution ledger.
+[Hydra](https://github.com/ConnorBaker/hydra/tree/bba84fb592373b26eb50b32f4ca4da512c039ebe) supplies the services, including the HiGHS placement planner. This repository supplies the [demo inputs](modules/hydra/demo.nix), [grouped configuration and roster](modules/hydra/grouped/), [systemd roles](modules/nixos/fleet.nix), [EC2 operations](modules/ec2/), [EKS manifests](examples/eks-fleet/manifests.nix) and [OpenTofu modules](modules/terraform/). [Nix](nix/apps.nix) packages the [operator commands](scripts/). See [deployment checks](docs/testing.md) and [support](docs/support.md) for prior revisions and the historical execution ledger.

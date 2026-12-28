@@ -2,6 +2,7 @@
   pkgs,
   fixture ? null,
   fleetSource ? null,
+  fleetObserver ? null,
 }:
 let
   grouped = fleetSource != null;
@@ -18,10 +19,7 @@ let
       "ec2_boot.py" = ./ec2_boot.py;
       "observer.py" = ./observer.py;
       "coordination.py" = ./coordination.py;
-      "grant-observer.sql" = ./grant-observer.sql;
-      "grant-retirement-audit.sql" = ./grant-retirement-audit.sql;
-      "grant-release-audit.sql" = ./grant-release-audit.sql;
-      "grant-settlement-audit.sql" = ./grant-settlement-audit.sql;
+      postgres = fleetObserver;
       "grant-capacity.sql" = ./grant-capacity.sql;
       "runner.py" = ../hydra/runner.py;
     }
@@ -52,6 +50,9 @@ let
     text = builtins.readFile ../hydra/observe.sh;
   };
 in
+assert pkgs.lib.assertMsg (
+  !grouped || fleetObserver != null
+) "Grouped operator requires the pinned Hydra input";
 pkgs.writeShellApplication {
   passthru = { inherit bootstrap; };
   name = if grouped then "hydra-fleet-operator" else "hydra-static-operator";

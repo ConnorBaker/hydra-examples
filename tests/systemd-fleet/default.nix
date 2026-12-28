@@ -56,11 +56,24 @@ let
   observerPassword = "observer-vm-test";
   observerGrants = ''
     CREATE ROLE hydra_observer LOGIN PASSWORD '${observerPassword}';
-    \i ${../../modules/ec2/grant-observer.sql}
-    \i ${../../modules/ec2/grant-retirement-audit.sql}
-    \i ${../../modules/ec2/grant-release-audit.sql}
-    \i ${../../modules/ec2/grant-settlement-audit.sql}
-  '';
+    \set fleet_observer hydra_observer
+  ''
+  + lib.concatMapStrings (
+    db:
+    let
+      journal = lib.hasPrefix "journal_" db;
+      owner = if journal then "hydra_eval_${lib.removePrefix "journal_" db}" else "hydra_control";
+    in
+    ''
+      \connect ${db}
+      \set fleet_kind ${builtins.head (lib.splitString "_" db)}
+      BEGIN;
+      SET LOCAL ROLE ${owner};
+      GRANT CONNECT ON DATABASE ${db} TO hydra_observer;
+      \i ${hydra.lib.fleetObserver}/fleet-observer.sql
+      COMMIT;
+    ''
+  ) fleet.fleetDatabases;
   receiverGrants = ''
     CREATE ROLE hydra_receiver LOGIN NOINHERIT PASSWORD '${receiverPassword}';
   ''

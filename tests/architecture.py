@@ -112,12 +112,18 @@ def hydra_source(path, text, revision=None):
 _PRIVATE_OBJECT = re.compile(r'(?<![./])\b(hydra_[a-z_]\w*)\b"?\s*\.\s*"?([a-z_]\w*)', re.I)
 
 
+# Only the four published, redacted views are a stable deployment contract.
+_PUBLIC_VIEWS = {f'hydra_fleet_observer.{name}' for name in ('installation', 'progress', 'balances', 'snapshot')}
+
+
 def private_sql(files, limits):
     # Quoted names also occur inside Python, shell and Nix string literals.
     # Keep the per-file inventory exact so deleted reads leave no allowance.
     for path in sorted(files.keys() | limits.keys()):
         text = files.get(path, '').replace(r'\"', '"')
         actual = Counter(f'{schema}.{name}'.lower() for schema, name in _PRIVATE_OBJECT.findall(text))
+        for view in _PUBLIC_VIEWS:
+            actual.pop(view, None)
         allowed = Counter(limits.get(path, {}))
         if extra := actual - allowed:
             raise ValueError(f'new private Hydra SQL references in {path}: {dict(extra)}')
@@ -219,7 +225,8 @@ def negative_controls():
     allowance = {reader: {'hydra_resource_reserved.slot_grants': 1}}
     query = 'SELECT * FROM hydra_resource_reserved.slot_grants;'
     private_sql({reader: query}, allowance)
-    private_sql({reader: 'SELECT * FROM fleet_evidence.balances'}, {})
+    private_sql({reader: 'SELECT * FROM hydra_fleet_observer.balances'}, {})
+    refuse('new private', private_sql, {reader: 'SELECT * FROM hydra_fleet_observer._delivery'}, {})
     private_sql({'site.tf': 'aws_instance.hydra_worker.id', 'site.nix': './hydra_boot.py'}, {})
     refuse('remove obsolete', private_sql, {}, allowance)
     refuse('remove obsolete', private_sql, {reader: ''}, allowance)

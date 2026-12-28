@@ -374,6 +374,7 @@ tofu() { cat settings.json; }
 kubectl() {
   [[ $1 == --context && $2 == fixture ]] || return 1
   shift 2
+  if [[ ${3:-} == exec ]]; then echo exec >>dispatches; fi
   case "$*" in
     'config view '*) echo https://example.invalid ;;
     'get nodes -l hydra.io/builder -o json')
@@ -400,10 +401,11 @@ kubectl() {
                    status:{conditions:[{type:"Ready",status:"True"}]}}; {items:[gateway,gateway]}'"${GATEWAY_FILTER:-}" ;;
     '-n hydra-fleet get pods -l app.kubernetes.io/name=coordinator -o json')
       echo '{"items":[{"metadata":{"name":"leader"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}' ;;
-    '-n hydra-fleet exec -i leader -c scheduler -- /bin/timeout --kill-after=2s 30s /bin/bash -s -- '*)
-      [[ $# == 16 && ${15} =~ ^[ab]$ ]] || return 1
-      grep -Fq 'Expected one bound realization' || return 1
-      local lane=${15} tid=${16}
+    '-n hydra-fleet exec leader -c scheduler -- /bin/timeout --kill-after=2s 30s '*)
+      shift 10
+      [[ $# == 5 && $1 == /bin/hydra-scheduler-postgres && $2 == inspect-assignment-managed-warm-group &&
+         $3 =~ ^/run/hydra/config/lane-([ab])-schedule\.json$ && $5 == --single-selection ]] || return 1
+      local lane=${BASH_REMATCH[1]} tid=$4
       # Keep these IDs strings: normal invocation numbers exceed 2^53.
       local row='{"project":"demo","invocation":"100000000000000001","request":"9223372036854775809",
                   "state":"pending","generation":"0","winning":"1000301","occupied":["1301"],"assignments":[
@@ -514,13 +516,14 @@ READ_FILTER=' | .occupied=[] | .assignments[0] += {held:false,launch:"retired-cl
 jq -e '.lane == "b" and .trigger == "first" and (has("project") or has("jobset") | not) and
   .invocation == "100000000000000001" and .request == "9223372036854775809" and
   .assignments[0].launch == null' snapshot >/dev/null
-quoted="trigger with ' spaces"
+quoted=$'-trigger with \' spaces\n* --single-selection'
 "${op[@]}" inspect-assignment --lane a --trigger-id "$quoted" | jq -e --arg id "$quoted" '
   .lane == "a" and .trigger == $id' >/dev/null
 refuse_observation() {
   local filter=$1; shift
+  : >dispatches
   READ_FILTER=$filter REPLAN_RESPONSE=retired-unused refuse 'No retirement sent' "$@"
-  [[ ! -s out && ! -s replans ]]
+  [[ ! -s out && ! -s replans && $(<dispatches) == exec ]]
 }
 # Only the latest joined or retired-unused operation can request a new assignment.
 closed=' | .occupied=[] | .assignments[0].held=false'
@@ -564,7 +567,7 @@ READ_FILTER=$joined refuse_reply retired-claimed 'Unconfirmed replan' "${quiesce
 READ_FILTER=$joined REPLAN_EXIT=1 refuse_reply "$replacement" 'Unconfirmed replan' "${quiesced[@]}"
 : >replans
 for bad in '.state="succeeded"' '.trigger="different"' '.project="wrong"' '.jobset="a"' '.winning="82"' \
-           'del(.project)' '.lane="b"' '.lane="b" | del(.project,.jobset)' '.request=42' '.generation="1"' '.occupied=[]' \
+           'del(.project)' '.lane="b"' '.lane="b" | del(.project,.jobset)' '.invocation=42' '.request=42' '.generation="1"' '.occupied=[]' \
            '.assignments[0].claimant="1701"' '.assignments[0].held=false' '.assignments=[]' \
            '.assignments[0] += {launch:"claimed",actor:"late"}' '.assignments += .assignments'; do
   refuse_observation " | $bad" "${retire[@]}"

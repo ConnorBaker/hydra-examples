@@ -1,6 +1,6 @@
 # Support and compatibility
 
-**Development status:** not a deployment release. The [flake](../flake.nix) and [lock](../flake.lock) pin [public Hydra](https://github.com/ConnorBaker/hydra/tree/ce70b077bea732e5d4a6668d5edbeb52f2855bae) directly. Do not substitute a local override, patch or unpublished build. Before release, verify [acceptance evidence](testing.md) for the exact recipes commit and lock, including the guest drills. Live operations need separate approval.
+**Development status:** not a deployment release. The [flake](../flake.nix) and [lock](../flake.lock) pin [public Hydra](https://github.com/ConnorBaker/hydra/tree/bba84fb592373b26eb50b32f4ca4da512c039ebe) directly. Do not substitute a local override, patch or unpublished build. Before release, verify [acceptance evidence](testing.md) for the exact recipes commit and lock, including the guest drills. Live operations need separate approval.
 
 ## What these recipes support
 

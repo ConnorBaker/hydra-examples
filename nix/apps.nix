@@ -1,13 +1,14 @@
 {
   pkgs,
   source,
+  fleetObserver,
 }:
 let
   inherit (pkgs) lib;
   # EC2 queries embed a quoted Nix string inside a shell argument.
   flakeLiteral = lib.escapeShellArg (lib.strings.escapeNixString source);
   fleetOperator = import ../modules/ec2/static-operator.nix {
-    inherit pkgs;
+    inherit pkgs fleetObserver;
     fleetSource = source;
   };
   staticOperator = import ../modules/ec2/static-operator.nix { inherit pkgs; };
@@ -33,7 +34,6 @@ let
       ../examples/eks-fleet/db-credentials.sh
       ../examples/eks-fleet/fleet-object.jq
       ../examples/eks-fleet/helper.sh
-      ../examples/eks-fleet/inspect-assignment.sh
       ../examples/eks-fleet/installation.sh
       ../examples/eks-fleet/replan.py
       ../examples/eks-fleet/sources.py

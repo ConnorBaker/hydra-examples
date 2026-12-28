@@ -4,31 +4,31 @@
 
 ## Revision boundaries
 
-[Public Hydra `ce70b077b`](https://github.com/ConnorBaker/hydra/tree/ce70b077bea732e5d4a6668d5edbeb52f2855bae) supplies the unmodified services. The [deployment model, ordered roster and systemd roles](architecture.md#what-the-platforms-share) live here. Check the recipe’s [installation reads](../modules/hydra/observe.sh) and [EKS assignment preflight](architecture.md#scheduling-and-worker-identity) against the pinned schema. Neither requires an upstream patch.
+[Public Hydra `bba84fb59`](https://github.com/ConnorBaker/hydra/tree/bba84fb592373b26eb50b32f4ca4da512c039ebe) supplies the unmodified services. The [deployment model, ordered roster and systemd roles](architecture.md#what-the-platforms-share) live here. Check the recipe’s [pre-roster reads](../modules/hydra/observe.sh), [observer projections](ec2.md#observer-provisioning) and [strict scheduler preflight](architecture.md#scheduling-and-worker-identity) at the pin. Neither requires an upstream patch.
 
 ## Recovery cases
 
-These are test sources, **not pass reports**. The linked native cases run under Hydra’s [postgres-core shard](https://github.com/ConnorBaker/hydra/blob/ce70b077bea732e5d4a6668d5edbeb52f2855bae/lean-tests/default.nix#L927-L980) (`checks.x86_64-linux.lean-laws.shards.postgres-core`). Run the [recipe checks](testing.md) separately.
+These are test sources, **not pass reports**. The linked native cases run under Hydra’s [postgres-core shard](https://github.com/ConnorBaker/hydra/blob/bba84fb592373b26eb50b32f4ca4da512c039ebe/lean-tests/default.nix#L927-L980) (`checks.x86_64-linux.lean-laws.shards.postgres-core`). Run the [recipe checks](testing.md) separately.
 
 ### H12 Evaluator progress
 
-- **Hydra:** [SealedMultiPageRecovery](https://github.com/ConnorBaker/hydra/blob/ce70b077bea732e5d4a6668d5edbeb52f2855bae/lean-tests/gateways/SealedMultiPageRecovery.lean#L220-L267) drops the reply after committing 128 of 129 reports. Recovery must reach 129 with one stable child and no evaluation hold.
+- **Hydra:** [SealedMultiPageRecovery](https://github.com/ConnorBaker/hydra/blob/bba84fb592373b26eb50b32f4ca4da512c039ebe/lean-tests/gateways/SealedMultiPageRecovery.lean#L220-L267) drops the reply after committing 128 of 129 reports. Recovery must reach 129 with one stable child and no evaluation hold.
 
 ### H13 Installation and run handles
 
-- **Hydra:** [SetupPrecommitRecovery](https://github.com/ConnorBaker/hydra/blob/ce70b077bea732e5d4a6668d5edbeb52f2855bae/lean-tests/control/SetupPrecommitRecovery.lean#L246-L282) requires inspection and continuation to reject a same-name replacement database with a different OID. It restores the original before continuing and recovering the receipt. This is not permission to resume a recipe install.
+- **Hydra:** [SetupPrecommitRecovery](https://github.com/ConnorBaker/hydra/blob/bba84fb592373b26eb50b32f4ca4da512c039ebe/lean-tests/control/SetupPrecommitRecovery.lean#L246-L282) requires inspection and continuation to reject a same-name replacement database with a different OID. It restores the original before continuing and recovering the receipt. This is not permission to resume a recipe install.
 
 ### H14 Worker incident replay
 
-- **Hydra:** [PrejoinCrossVersionReplay](https://github.com/ConnorBaker/hydra/blob/ce70b077bea732e5d4a6668d5edbeb52f2855bae/lean-tests/control/PrejoinCrossVersionReplay.lean#L209-L254) seeds old recovery rows. Replaying the old incident must reconcile only 301/302 and preserve replacement grant 303. A new incident retires 303. This is not a two-binary upgrade test.
+- **Hydra:** [PrejoinCrossVersionReplay](https://github.com/ConnorBaker/hydra/blob/bba84fb592373b26eb50b32f4ca4da512c039ebe/lean-tests/control/PrejoinCrossVersionReplay.lean#L209-L254) seeds old recovery rows. Replaying the old incident must reconcile only 301/302 and preserve replacement grant 303. A new incident retires 303. This is not a two-binary upgrade test.
 
 ### H15 Shared admission
 
-- **Hydra:** [SharedGroupEvaluationBudget](https://github.com/ConnorBaker/hydra/blob/ce70b077bea732e5d4a6668d5edbeb52f2855bae/lean-tests/gateways/SharedGroupEvaluationBudget.lean#L434-L466) stages a takeover with two tokens. Cancelling one must not admit competing work at the four-unit limit.
+- **Hydra:** [SharedGroupEvaluationBudget](https://github.com/ConnorBaker/hydra/blob/bba84fb592373b26eb50b32f4ca4da512c039ebe/lean-tests/gateways/SharedGroupEvaluationBudget.lean#L434-L466) stages a takeover with two tokens. Cancelling one must not admit competing work at the four-unit limit.
 
 ### H16 Worker readmission before dispatch
 
-- **Hydra:** [HostGroupFencedActivation](https://github.com/ConnorBaker/hydra/blob/ce70b077bea732e5d4a6668d5edbeb52f2855bae/lean-tests/control/HostGroupFencedActivation.lean#L322-L420) checks that the activation barrier blocks new grants and claims and rejects a stale token after reopening.
+- **Hydra:** [HostGroupFencedActivation](https://github.com/ConnorBaker/hydra/blob/bba84fb592373b26eb50b32f4ca4da512c039ebe/lean-tests/control/HostGroupFencedActivation.lean#L322-L420) checks that the activation barrier blocks new grants and claims and rejects a stale token after reopening.
 
 ## Contributing a case
 

@@ -242,8 +242,9 @@ operation_for() {
 inspect_assignment() {
   local observed
   # Bound the complete bracketed read as well as each database statement.
-  if ! observed=$("${KCTL[@]}" exec -i "$POD" -c scheduler -- /bin/timeout --kill-after=2s 30s \
-        /bin/bash -s -- "$LANE" "$TID" < "$EKS_FILES/inspect-assignment.sh" |
+  if ! observed=$("${KCTL[@]}" exec "$POD" -c scheduler -- /bin/timeout --kill-after=2s 30s \
+        /bin/hydra-scheduler-postgres inspect-assignment-managed-warm-group \
+        "/run/hydra/config/lane-$LANE-schedule.json" "$TID" --single-selection |
       python3 "$EKS_FILES/replan.py" inspect "$1" "$LANE" "$TID" "${2:-}" "${3:-}" "${4:-}" "${5:-}"); then
     echo 'Cannot verify grant. No retirement sent.' >&2
     return 1

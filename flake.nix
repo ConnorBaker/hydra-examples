@@ -2,7 +2,7 @@
   description = "Hydra deployment recipes for AWS, Azure and Google Cloud";
 
   inputs = {
-    hydra.url = "github:ConnorBaker/hydra/ce70b077bea732e5d4a6668d5edbeb52f2855bae";
+    hydra.url = "github:ConnorBaker/hydra/bba84fb592373b26eb50b32f4ca4da512c039ebe";
     nixpkgs.follows = "hydra/nixpkgs";
     flake-parts.url = "github:hercules-ci/flake-parts";
     flake-parts.inputs.nixpkgs-lib.follows = "nixpkgs";
@@ -26,7 +26,9 @@
         imports = [ treefmt-nix.flakeModule ];
 
         flake = {
-          nixosModules.ec2-capacity = import ./modules/ec2/capacity-service.nix;
+          nixosModules.ec2-capacity = import ./modules/ec2/capacity-service.nix {
+            inherit (hydra.lib) fleetObserver;
+          };
           lib = {
             inherit eksFleet;
             mkEc2Receiver = import ./examples/ec2-receiver {
@@ -80,7 +82,10 @@
             # Use a Git flake reference, never path:. on an operator checkout
             # containing local state. EKS deploys from nix/eks-renderer.nix.
             source = inputs.self.outPath;
-            appsPkg = import ./nix/apps.nix { inherit pkgs source; };
+            appsPkg = import ./nix/apps.nix {
+              inherit pkgs source;
+              inherit (hydra.lib) fleetObserver;
+            };
             commands = import ./nix/commands.nix { inherit pkgs appsPkg lib; };
           in
           {

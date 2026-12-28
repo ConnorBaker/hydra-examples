@@ -30,16 +30,11 @@ def grant(db):
       SET ROLE hydra_control;
       ALTER DEFAULT PRIVILEGES GRANT ALL ON SCHEMAS TO hydra_managed_owner;
       ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO hydra_managed_owner;
-      CREATE SCHEMA fleet_evidence;
-      GRANT USAGE ON SCHEMA fleet_evidence TO hydra_observer;
       CREATE SCHEMA hydra_realization_registration;
       CREATE TABLE hydra_realization_registration.bindings (request_id int);
       CREATE SCHEMA hydra_resource_reserved;
       CREATE TABLE hydra_resource_reserved.slot_grants (held boolean);
       CREATE TABLE hydra_resource_reserved.recoverable_requests (request_id int, generation int, state text);
-      CREATE SCHEMA hydra_executor_directory;
-      CREATE TABLE hydra_executor_directory.roles
-        (claimant int, revision int, worker bytea, host bytea, port int, draining boolean);
     ''')
     db.execute('RESET ROLE')
     command = [*observer.PSQL, '-U', 'hydra_control', '-d', 'managed', '-1', '-v', 'fleet_database=managed',
@@ -49,9 +44,8 @@ def grant(db):
                             capture_output=True, text=True)
     assert failed.returncode and 'force_rollback' in failed.stderr, failed
     db.execute("""SELECT to_regnamespace('fleet_capacity') IS NULL,
-                         to_regclass('fleet_evidence.capacity') IS NULL,
                          NOT has_database_privilege('hydra_capacity', 'managed', 'CONNECT')""")
-    assert db.fetchone() == (True, True, True)
+    assert db.fetchone() == (True, True)
     subprocess.run(command, check=True)
 
 
@@ -100,28 +94,26 @@ with ExitStack() as stack:
     reader = session('hydra_observer')
     fails(psycopg2.errors.InsufficientPrivilege, lambda: reader.execute('SELECT * FROM hydra_resource_reserved.slot_grants'))
 
-    def sample(selected, pending, charged, *, online=True):
+    def sample(pending, charged, *, online=True):
         timer.execute(service_pool.SAMPLE, (['hydra-pool-first'],))
         assert timer.fetchone() == (True, pending, charged, ['hydra-pool-first'] if online else [])
-        reader.execute('SELECT selected, pending, charged, routes FROM fleet_evidence.capacity')
-        assert reader.fetchall() == [(selected, pending, charged, [])]
 
     floor.execute('SELECT 1')
-    sample(0, 0, 0)
+    sample(0, 0)
     floor.execute('INSERT INTO hydra_realization_registration.bindings VALUES (9)')
-    sample(1, 1, 0)
+    sample(1, 0)
     floor.execute('INSERT INTO hydra_resource_reserved.slot_grants VALUES (true),(false)')
-    sample(1, 1, 1)
+    sample(1, 1)
     disconnect(floor.connection)
-    sample(1, 1, 1, online=False)
+    sample(1, 1, online=False)
     # Request 9 is selected but unreserved. A terminal generation must not
-    # hide a later pending one, or turn one selection into two selections.
+    # hide a later pending one.
     timer.execute("""INSERT INTO hydra_realization_registration.bindings VALUES (2),(3),(4),(5);
         INSERT INTO hydra_resource_reserved.recoverable_requests VALUES
           (2,0,'succeeded'),(2,1,'pending'),(3,0,'failed'),(4,0,'cancelled'),(5,0,'succeeded')""")
-    sample(5, 2, 1, online=False)
+    sample(2, 1, online=False)
     timer.execute("UPDATE hydra_resource_reserved.recoverable_requests SET state='succeeded'")
-    sample(5, 1, 1, online=False)
+    sample(1, 1, online=False)
 
     def replica(cur):
         state = Path(stack.enter_context(TemporaryDirectory()))
@@ -135,9 +127,12 @@ with ExitStack() as stack:
     actor, new_actor = 'a' * 32, 'b' * 32
     slot = dict(running=False, actor=actor, revision=1, stopped_boot='old')
     gate = dict(member, held=False, expectedWorker=None, drainRequested=False,
+                generation=1, directoryHost='cold', directoryPort=20070, readyForLaunch=False,
+                blockingReasons=[dict(kind='gateClosed')],
                 directoryDraining=False, directoryWorker=actor, directoryRevision=1,
                 directoryMatches=False, admitted=None, live=None, routeReachable=False, action='waitClosed')
-    demand = dict(pending=1, charged=0, routes=[['19', '1', actor, 'cold', 20070, False]])
+    demand = dict(pending=1, charged=0, pulse=3, selected=1, unreserved=0, singleStatementSnapshot=True,
+                  routes=[['19', '1', actor, 'cold', 20070, False]])
     provider_state, boot = 'stopped', 'old'
     calls = []
 
@@ -162,8 +157,8 @@ with ExitStack() as stack:
         io.targets = {'cold': 'i-1'}
         io.coordinate = lambda io=io, **kw: coordinate(io, **kw)
         io.checked = lambda: policy
-        io.demand = lambda: demand
-        io.operator.inspect = lambda _: dict(policy, status='ok', mode='inspect', members=[gate])
+        io.operator.inspect = lambda _: dict(policy, status='ok', mode='inspect', members=[gate],
+                                              demand=demand, pulse=3, epoch=1)
         io.operator.actor = lambda _: new_actor
         io.instance = lambda _: provider_state
         io.connected = lambda _: True
@@ -268,7 +263,7 @@ with ExitStack() as stack:
         assert args == f'register-managed-host-group "$cfg" 19 {new_actor} --once'
         calls.append('gate')
         gate.update(live=new_actor, admitted=new_actor, routeReachable=True, action='keepServing',
-                    directoryRevision=2, directoryWorker=new_actor, directoryMatches=True)
+                    readyForLaunch=True, blockingReasons=[], directoryRevision=2, directoryWorker=new_actor, directoryMatches=True)
         demand['routes'][0][1:3] = ['2', new_actor]
         die(io, 'admitting')
 

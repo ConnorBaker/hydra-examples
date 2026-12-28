@@ -203,34 +203,26 @@ nix run .#deploy-eks-fleet -- --context "$cluster" --state-dir "$fleet" recover-
 
 **A cold signature check and idle nodes are not settlement.** Fence all clients and redrive, let accepted work finish, then quiesce writers. Keep the original receipts and an independent log of every intent and result, including the two smoke submissions. Reconcile uncertain replies first. Recheck each saved body with `POST /api/v1/jobsets/demo/<lane>/trigger/lookup` (HTTP 200, not submission's 202). Require the original epoch and run ID; read `GET /api/v1/jobsets/demo/<lane>/runs/<epoch>/<runId>`, never the latest. Require successful evaluation and exactly one successful `ci.job/out`. Use [inspect-assignment](#choose-one-replan) to match the original trigger, invocation, request and winning assignment against the [cold receipt](#cold-recovery). Any failed, missing or additional registration blocks cutover or teardown.
 
-EKS does not install the EC2 observer automatically. Arrange a DBA-authorized audit **after the roster exists**, either on the fenced writer or on an independently verified, isolated, consistent restore of all seven databases at that boundary. The restore must not serve applications. With a new unprivileged `hydra_observer` login, the owners or a DBA with grant authority across all seven databases must review and apply [metadata](../../modules/ec2/grant-observer.sql), [retirement](../../modules/ec2/grant-retirement-audit.sql), [release](../../modules/ec2/grant-release-audit.sql) and [delivery](../../modules/ec2/grant-settlement-audit.sql) in order (`psql -X -v ON_ERROR_STOP=1 -f FILE`). This is **separately authorized DDL**, once, not part of the read below. Don't assume the bootstrap login has these privileges, change application ownership or grant the observer access to raw requests, reports or results. Verify owners, definitions and grants before use.
+EKS does not install the EC2 observer automatically. Arrange a DBA-authorized audit **after the roster exists**, either on the fenced writer or on an independently verified, isolated, consistent restore of all seven databases at that boundary. The restore must not serve applications. Use the same [owner-provisioned observer](../../docs/ec2.md#observer-provisioning) as EC2. This is **separately authorized DDL**, once, not part of the read below. Don't assume the bootstrap login has these privileges, change application ownership or grant the observer access to raw requests, reports or results. Verify owners, definitions and grants before use.
 
-On a trusted audit host, set `PGSERVICEFILE` to a private mode-0600 libpq file outside the checkout, with one section per database below, matching `dbname`, verified host, `port=5432`, `user=hydra_observer`, protected authentication, `sslmode=verify-full` and the trusted CA. Verify the same writer, history and roster independently. Use only the literal database/view pairs below. These reads check release and **collect** delivery evidence for comparison:
+On a trusted audit host, set `PGSERVICEFILE` to a private mode-0600 libpq file outside the checkout, with one section per database below, matching `dbname`, verified host, `port=5432`, `user=hydra_observer`, protected authentication, `sslmode=verify-full` and the trusted CA. Verify the same writer, history and roster independently. For the pinned seven-service reader, use the packaged setup command, not a running installer’s credentials. Collect **one** complete report before checking it:
 
 ```sh
 (
-  set -eo pipefail
-  export PGSERVICEFILE=/private/audit/observer.conf PGCONNECT_TIMEOUT=10
-  export PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=10000'
-  read_view() {
-    psql -XqAtw -v ON_ERROR_STOP=1 -d "service=$1" -c "
-      SELECT row_to_json(v) FROM fleet_evidence.$2 v
-      WHERE current_database() = '$1' AND current_user = 'hydra_observer'
-        AND NOT pg_is_in_recovery() AND current_setting('transaction_read_only') = 'on'"
-  }
-  for db in ledger_a ledger_b managed; do
-    read_view "$db" balances | jq -es '. == [{unfinished:0, held:0, unpaired:0}]'
-  done
-  for db in source_a source_b ledger_a ledger_b journal_a journal_b managed; do
-    read_view "$db" delivery | jq -ces --arg db "$db" '
-      if length == 1 and (.[0] | .format == 7 and .invalid == 0 and (.tokens | type == "array"))
-      then {database:$db, tokens:(.[0].tokens | sort_by(.[0]))}
-      else error("invalid delivery evidence: " + $db) end'
-  done
+  set -euo pipefail
+  report=$(hydra-managed-warm-setup-postgres --inspect-fleet /private/audit/observer.conf)
+  jq -ces '
+    ["journal_a","journal_b","ledger_a","ledger_b","managed","source_a","source_b"] as $names |
+    if length == 1 and (.[0] | keys) == $names and (.[0] | to_entries | all(.[];
+       .key == .value.installation.db and
+       (.value.balances == (if (.key == "managed" or (.key | startswith("ledger_")))
+         then {unfinished:0, held:0, unpaired:0} else {} end)) and
+       (.value.delivery | .format == 7 and .invalid == 0 and (.tokens | type == "array"))))
+    then .[0] else error("incomplete or unsettled fleet") end' <<< "$report"
 )
 ```
 
-Require three `true` results, seven complete summaries and a successful exit. **Then compare** `[identity, enrollment, selection, pages, extra]` tokens by identity, not just count. For the shared demo with no evaluation transfers:
+Require successful exit and compare the seven installation identities, journal authorities, roster scopes and progress against the independently saved originals. Do not accept a swapped pair of lanes just because they are internally consistent. **Then compare** `[identity, enrollment, selection, pages, extra]` tokens by identity, not just count. For the shared demo with no evaluation transfers:
 
 - Each saved invocation's identity is the SHA-256 of its decimal text without a newline. Require exactly these identities in each lane's source and ledger, matching enrollment digests and no overlap between lanes. Reject duplicates, missing digests or extras.
 - `managed` must contain exactly the union, matching each ledger's selection digest. `journal_a` must contain that same union with matching pages and sealed attempt zero (`extra` starts with `[0,true]`). Both ledgers have null `extra`; `journal_b` must be empty.
@@ -245,7 +237,7 @@ For optional HTTPS, follow the [separate DNS root](./dns/README.md) only after v
 
 ### Choose one replan
 
-**Inspect before writing.** The `inspect-assignment` lookup runs via `kubectl exec` in an existing scheduler using its mounted control profile, not a new provisioner. For the pinned single-selection jobsets the [reader](inspect-assignment.sh) requires one token in the dedicated lane database, verifies its project and jobset, and brackets a single managed-ledger lookup with the same registration. It stops on additional bindings or generations. The pinned scheduler can return a specific generation without reporting others; it is not a fallback. `invocation` identifies the original run. `request` identifies its realization; keep both as strings. `assignments` includes recorded refusals (`assignment: null`). Match the winning operation, held flag, claimant, launch, actor and quiet evidence. `occupied` lists all charged execution claimants in the snapshot. A pending request with no held grant is **not** a lost-worker case. Neither an empty Pod list nor a UID in this response proves termination.
+**Inspect before writing.** The `inspect-assignment` lookup runs via `kubectl exec` in an existing scheduler using its mounted control profile, not a new provisioner. For the pinned single-selection jobsets, the [operator](../../scripts/deploy-eks-fleet.sh) requires the scheduler’s `--single-selection` mode. It checks one token in the dedicated lane database, verifies its project and jobset, and brackets a single managed-ledger lookup with the same registration. It stops on additional bindings or generations. The unflagged scheduler can select a single generation without reporting others; never retry without the flag. `invocation` identifies the original run. `request` identifies its realization; keep both as strings. `assignments` includes recorded refusals (`assignment: null`). Match the winning operation, held flag, claimant, launch, actor and quiet evidence. `occupied` lists all charged execution claimants in the snapshot. A pending request with no held grant is **not** a lost-worker case. Neither an empty Pod list nor a UID in this response proves termination.
 
 ```sh
 # Select the actual assigned claimant and an available On-Demand fallback

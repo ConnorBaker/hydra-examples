@@ -11,8 +11,8 @@ import time
 
 import coordination
 from host_identity import member, checked_route
-from static_operator import (Operator, Transport, check_worker, decode, digest, expected_account, fingerprint,
-                             locked, matches, one_shot, password, private, publish, read, read_only, require)
+from static_operator import (LEDGERS, Operator, Transport, canonical, check_worker, decode, digest, expected_account,
+                             fingerprint, locked, matches, one_shot, password, private, publish, read, require)
 
 
 class Fleet(Transport):
@@ -95,32 +95,24 @@ class Fleet(Transport):
         super().bootstrap()
         create_login(self)
 
-    def observer_query(self, db, sql):
-        env = dict(self.database_env(), PGPASSWORD=password(self.state / 'inputs/observer-password'))
-        return read_only(env, ['-U', 'hydra_observer', '-d', db], sql)
-
-    def demand(self):
-        return self.observer_query('managed', 'SELECT row_to_json(c) FROM fleet_evidence.capacity c')
-
-    def shrink_wait(self):
-        # Normal work can be in the gap between trigger registration and a
-        # worker reservation. Use cheap negative checks only to DEFER drains;
-        # they never authorize a power change or replace the full audits.
+    def shrink_wait(self, selected):
+        # Independent observer reads may DEFER a drain, never authorize one.
+        balances = self.observe('balances')
+        require(isinstance(balances, dict) and balances.keys() == set(LEDGERS), 'incomplete ledger balances')
         for db in ('ledger_a', 'ledger_b', 'managed'):
-            row = self.observer_query(db, 'SELECT row_to_json(b) FROM fleet_evidence.balances b')
-            require(set(row) == {'held', 'unfinished', 'unpaired'} and row['unpaired'] == 0 and
-                    all(type(n) is int and n >= 0 for n in row.values()), 'invalid or unpaired grants: ' + db)
+            row = balances[db]
+            require(isinstance(row, dict) and set(row) == {'held', 'unfinished', 'unpaired'} and row['unpaired'] == 0
+                    and all(type(n) is int and n >= 0 for n in row.values()), 'invalid or unpaired grants: ' + db)
             if row['held'] or row['unfinished']:
                 return 'in-flight-' + db
-        # Exactly one source progress digest per accepted demo trigger and
-        # one managed binding per selected child on the pinned profiles.
-        counts = [self.observer_query('source_' + lane, 'SELECT count(*) FROM fleet_evidence.progress')
-                  for lane in 'ab']
-        bound = self.observer_query('managed', 'SELECT selected FROM fleet_evidence.capacity')
-        require(all(type(n) is int and n >= 0 for n in [*counts, bound]), 'bad selection count')
-        if sum(counts) > bound:
+        # One source fact per accepted demo trigger. Compare with the earlier
+        # demand cut: a new registration can only defer this drain.
+        progress = self.observe('progress')
+        sources = [progress['source_a'], progress['source_b']]
+        require(all(isinstance(rows, list) and all(map(digest, rows)) and len(set(rows)) == len(rows)
+                    for rows in sources), 'invalid source progress')
+        if sum(map(len, sources)) > selected:
             return 'unselected-registration'
-        return None
 
     def checked(self):
         payload = self.operator.verify_hosts([self.control], renderer=self.control)
@@ -195,6 +187,24 @@ class Fleet(Transport):
         return dict(wireHistory=wire, admissions=result)
 
 
+def capacity_demand(report):
+    require(isinstance(report, dict) and report.get('status') == 'ok' and report.get('mode') == 'inspect'
+            and type(report.get('epoch')) is int and report['epoch'] >= 0 and isinstance(report.get('members'), list)
+            and report['members'] and all(isinstance(m, dict) and 'status' not in m and
+                isinstance(m.get('blockingReasons'), list) and m.get('readyForLaunch') is (not m['blockingReasons'])
+                for m in report['members']),
+            'invalid host inspection')
+    view = report.get('demand')
+    counts = {'pending', 'charged', 'selected', 'unreserved', 'pulse'}
+    require(isinstance(view, dict) and view.keys() == counts | {'singleStatementSnapshot', 'routes'}
+            and view['singleStatementSnapshot'] is True and isinstance(view['routes'], list) and len(view['routes']) <= 4096
+            and all(type(view[k]) is int and view[k] >= 0 for k in counts)
+            and type(report.get('pulse')) is int and report['pulse'] == view['pulse']
+            and view['unreserved'] <= view['pending'] and (not view['pending'] or view['selected']),
+            'invalid capacity observation')
+    return view
+
+
 class Capacity:
     """One elected step. Persist an exclusive intent before each external effect."""
     def __init__(self, io, journal):
@@ -233,27 +243,28 @@ class Capacity:
         return result
 
     def snapshot(self):
-        # A read-only inspection samples holds *before* probing the roster.
-        # In particular, the first reservation can land while a cold peer
-        # times out. Repeat only the reads, never a gate or provider command.
+        return self.sample(self.observe)[1]
+
+    def sample(self, validate):
+        # Gates are observed separately from the single demand/directory cut.
+        # Retry only charge disagreement, never malformed evidence or a write.
         for _ in range(3):
-            held, view = self.observe()
-            if held == view['charged']:
-                return view
+            report = self.io.operator.inspect(self.io.control)
+            view = capacity_demand(report)
+            result = validate(report, view['routes'])
+            if sum(row['held'] for row in report['members']) == view['charged']:
+                return result, view
         raise SystemExit('inconsistent charge observation; inspect again')
 
-    def observe(self):
-        report = self.io.operator.inspect(self.io.control)
-        require(all(report[k] == self.policy[k] for k in ('pool', 'history', 'wireHistory', 'scope')),
+    def observe(self, report, routes):
+        require(all(report.get(k) == self.policy[k] for k in ('pool', 'history', 'wireHistory', 'scope'))
+                and report.get('workerActivationBarrier', False) is self.policy.get('workerActivationBarrier', False),
                 'foreign worker group')
-        view = self.io.demand()
-        for key in ('pending', 'charged'):
-            require(type(view[key]) is int and view[key] >= 0, 'invalid capacity observation')
-        require(len(self.workers) == len(report['members']) == len(view['routes']) and
+        require(len(self.policy['members']) == len(self.workers) == len(report['members']) == len(routes) and
                 len(set(s['actor'] for s in self.slots.values())) == len(self.slots), 'ambiguous worker roster')
         self.members = {}
         self.unreachable = []
-        held = 0
+        expected = []
         for name, m in self.workers.items():
             claimant = m['claimant']
             slot = self.slots[name]
@@ -261,18 +272,19 @@ class Capacity:
                     and re.fullmatch('[a-f0-9]{32}', slot['actor']), 'invalid worker checkpoint')
             row = member(report, claimant)
             self.members[name] = row
-            require(row['host'] == name and row['port'] == m['port'] and row['drainRequested'] is False
+            require(row['host'] == row['directoryHost'] == name and type(row['port']) is type(row['directoryPort']) is int
+                    and row['port'] == row['directoryPort'] == m['port'] and row['drainRequested'] is False
+                    and type(row['generation']) is int and row['generation'] >= 0 and type(row['routeReachable']) is bool
                     and row['directoryDraining'] is False and row['expectedWorker'] is None
                     and type(row['held']) is bool and type(row['directoryRevision']) is int, 'changed worker route')
-            held += int(row['held'])
             actor, rev, opened = slot['actor'], slot['revision'], slot['running']
             if self.change and self.change['worker'] == name:
                 if self.change['phase'] == 'admitting' and row['admitted'] == self.change['actor']:
                     actor, rev, opened = self.change['actor'], rev + 1, True
                 elif self.change['phase'] in ('closing', 'halting') and row['admitted'] is None:
                     opened = False
-            require(row['directoryRevision'] == rev and row['directoryWorker'] == actor and
-                    [claimant, str(rev), actor, name, m['port'], False] in view['routes'], 'changed directory: ' + name)
+            require(row['directoryRevision'] == rev and row['directoryWorker'] == actor, 'changed directory: ' + name)
+            expected.append([claimant, str(rev), actor, name, m['port'], False])
             if opened:
                 # Exactly the pinned unavailable probe: both RouteChecks
                 # failed, but admission, route, directory, version and
@@ -289,8 +301,11 @@ class Capacity:
                         'unconfirmed active worker: ' + name)
             else:
                 require(row['held'] is False and row['admitted'] is None and row['action'] == 'waitClosed' and
-                        row['directoryMatches'] is False, 'gate not closed: ' + name)
-        return held, view
+                        row['directoryMatches'] is False and (row['live'] is None or
+                        (row['routeReachable'] and row['live'] == actor)), 'gate not closed: ' + name)
+        # All projected rows must match, including closed slots. This six-field
+        # projection is NOT a role-qualified journal identity.
+        require(sorted(map(canonical, routes)) == sorted(map(canonical, expected)), 'changed directory')
 
     def power(self, name, action):
         # Any exception after save leaves an intent that can only be observed.
@@ -423,7 +438,7 @@ class Capacity:
         # Deliberately shrink only after *all* work has finished. No inference
         # of death from route, SSM, queue, or missing publication evidence.
         if desired < count and not (view['pending'] or view['charged']):
-            waiting = self.io.shrink_wait()
+            waiting = self.io.shrink_wait(view['selected'])
             if waiting:
                 return decision | dict(waiting=waiting)
             self.io.operator.require_released()

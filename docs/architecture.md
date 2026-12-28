@@ -47,7 +47,7 @@ The two demo jobsets can produce the same outputs on many runs. Six receipts may
 
 ## What the platforms share
 
-The [EC2 inventory](../modules/ec2/inventory.nix) and [EKS adapter](../examples/eks-fleet/config.nix) use one [recipe-local model](../modules/hydra/grouped/default.nix). `journalSlots` names the physical pools; `mkFleet` binds the [demo](../modules/hydra/demo.nix) to endpoints for setup and reconciliation. The [pinned Hydra packages](../flake.nix) supply the services, not an installation planner or a custom observer.
+The [EC2 inventory](../modules/ec2/inventory.nix) and [EKS adapter](../examples/eks-fleet/config.nix) use one [recipe-local model](../modules/hydra/grouped/default.nix). `journalSlots` names the physical pools; `mkFleet` binds the [demo](../modules/hydra/demo.nix) to endpoints for setup and reconciliation. The [pinned Hydra packages](../flake.nix) supply the services and observer definitions. The recipes still own installation intent and independent evidence.
 
 - **EC2:** `lib.mkStaticEc2` returns the inventory and configured fleet. The [systemd units](../modules/nixos/fleet.nix) run the gateway, HiGHS planner, scheduler and A/B reconcilers on controllers, with evaluators and workers on separate hosts. A worker admission is tied to its invocation, not just the host.
 - **EKS:** `lib.eksFleet` defaults to paired routing and two slots. The [installer](../scripts/deploy-eks-fleet.sh) supplies `sharedEvaluation` and `builderPools` to the [renderer](../examples/eks-fleet/manifests.nix). Bind `deploymentUids` by worker name, not position. Use `pgSecretControl` for the control Secret and the configured renderer’s `installationFingerprint` for either routing mode. Shared routing must bind the recovery authority too.
@@ -92,7 +92,7 @@ In paired mode (`shared_evaluation = false`), A starts on A and can transfer to 
 
 ### Why PostgreSQL listeners?
 
-These examples use [Hydra’s shared PostgreSQL journal](https://github.com/ConnorBaker/hydra/blob/ce70b077bea732e5d4a6668d5edbeb52f2855bae/docs/manual/HydraDocs/Deployment/Evaluators.lean#L33-L40) so two machines can agree that an attempt has already begun. Provision a journal once. All its peers need the same protected identity, epoch, service binding, admission policy, executable, source inputs and profiles. A retry through a peer can return committed observations without launching another producer.
+These examples use [Hydra’s shared PostgreSQL journal](https://github.com/ConnorBaker/hydra/blob/bba84fb592373b26eb50b32f4ca4da512c039ebe/docs/manual/HydraDocs/Deployment/Evaluators.lean#L33-L40) so two machines can agree that an attempt has already begun. Provision a journal once. All its peers need the same protected identity, epoch, service binding, admission policy, executable, source inputs and profiles. A retry through a peer can return committed observations without launching another producer.
 
 A journal is not a checkpoint of the evaluator's stack, heap or pending I/O. A lost producer can leave an open attempt with no reports, or an already selected child with no final seal. Restarting the listener only restores access. Distinguish a listener missing *before* Start from a crash *after* durable Begin.
 

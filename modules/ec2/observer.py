@@ -4,7 +4,7 @@ from pathlib import Path
 import secrets
 import subprocess
 
-from static_operator import (ADMIN_PSQL, DATABASES, PSQL, decode, initial_progress, matches,
+from static_operator import (ADMIN_PSQL, DATABASES, PSQL, decode, empty_progress, initial_progress, matches,
                              occupied, owner_login, password, publish, read, require)
 
 
@@ -28,12 +28,11 @@ def create_login(io):
     require(result.returncode == 0, 'databases initialized but observer creation uncertain; inspect before continuing')
 
 
-def grant_file(name):
-    path = Path(__file__).with_name(f'grant-{name}.sql')
+def grant_file(path):
     require(path.is_file(), f'missing grant file: {path.name}')
     # Fail before publishing intent, even for an unreadable late file.
     path.read_text(encoding='utf-8')
-    return ['-f', str(path)]
+    return str(path)
 
 
 def unprivileged(role):
@@ -52,40 +51,44 @@ def install(io):
     require(not occupied(started), 'grant installation started; reconcile before continuing')
     password(original)
     saved, _ = op.verified(False)
-    require(matches(decode(read(op.completed)), dict(record=saved, roster=io.observe('roster')))
+    require(matches(decode(read(op.completed)), dict(record=saved, roster=io.observe('owner-roster')))
             and matches(decode(read(op.progress)), initial_progress(saved)), 'expected a fresh, finalized group')
     for name in op.controls:
         io.run(name, 'test ! -e /var/lib/hydra-fleet-install/armed')
     env = io.database_env() | {'PGOPTIONS': '-c statement_timeout=15000 -c lock_timeout=5000'}
     checks = f"""NOT pg_is_in_recovery()
-        AND to_regnamespace('fleet_evidence') IS NULL AND {unprivileged('hydra_observer')}"""
+        AND has_function_privilege('pg_catalog.pg_control_system()', 'EXECUTE')
+        AND to_regnamespace('hydra_fleet_observer') IS NULL AND {unprivileged('hydra_observer')}"""
     if io.managed:
         checks += f" AND to_regnamespace('fleet_capacity') IS NULL AND {unprivileged('hydra_capacity')}"
     # Preflight every login, view namespace and observer before the first write.
-    # grant-observer.sql checks current_database() and selects all subsequent
-    # audits in the same psql session. No Python copy of the routing rules.
-    audits = [arg for name in ('observer', 'retirement-audit', 'release-audit', 'settlement-audit')
-              for arg in grant_file(name)]
-    capacity = grant_file('capacity') if io.managed else []
+    # Hydra includes fleet-delivery.sql relative to fleet-observer.sql. Keep
+    # CONNECT and any capacity grants in that same owner transaction.
+    here = Path(__file__).parent
+    installer = grant_file(here / 'postgres/fleet-observer.sql')
+    grant_file(here / 'postgres/fleet-delivery.sql')
+    capacity = grant_file(here / 'grant-capacity.sql') if io.managed else None
+    prepare = r"""SELECT true AS target WHERE current_database() = :'fleet_database' \gset
+        GRANT CONNECT ON DATABASE :"fleet_database" TO hydra_observer;
+    """
     sessions = {}
     for db in DATABASES:
         login, pw = owner_login(inputs, db)
         args = [*PSQL, '-U', login, '-d', db]
         opts = dict(env=env | {'PGPASSWORD': pw}, text=True, timeout=45)
-        command = [*args, '-1', '-v', f'fleet_database={db}', *audits]
-        if db == 'managed':
-            command.extend(capacity)
+        command = [*args, '-1', '-v', f'fleet_database={db}', '-v', 'fleet_observer=hydra_observer',
+                   '-v', 'fleet_kind=' + db.split('_')[0], '-f', '-', '-f', installer]
+        if db == 'managed' and capacity:
+            command.extend(['-f', capacity])
         sessions[db] = command, opts
         query = f"SELECT current_user = '{login}' AND current_database() = '{db}' AND {checks}"
         result = subprocess.check_output([*args, '-c', query], **opts)
         require(result.strip() == 't', 'not a fresh observer installation: ' + db)
     publish(started, saved)
     for command, opts in sessions.values():
-        subprocess.run(command, check=True, **opts)
+        subprocess.run(command, input=prepare, check=True, **opts)
     # Switch the operator to the observer only after all seven transactions.
     os.link(original, final)
-    require(not any(io.observe('progress').values()), 'observer did not see a fresh group')
+    require(io.observe('progress') == empty_progress(), 'observer did not see a fresh group')
     op.require_released()
-    if io.managed:
-        require(matches(io.demand(), dict(pending=0, charged=0, selected=0, routes=[])), 'unexpected capacity on new group')
     print('Installed observer grants; run checkpoint and verify-settled before first registration')

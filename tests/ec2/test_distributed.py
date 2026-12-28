@@ -347,6 +347,10 @@ class ClosureTransfer(unittest.TestCase):
 class Grants(unittest.TestCase):
     def setUp(self):
         self.state = state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(observer, '__file__', str(state / 'observer.py')))
+        (state / 'postgres').mkdir()
+        for name in ('postgres/fleet-observer.sql', 'postgres/fleet-delivery.sql', 'grant-capacity.sql'):
+            (state / name).touch()
         self.io = Mock(state=state, managed=True)
         self.io.database_env.return_value = dict(PGSSLMODE='verify-full', PGHOSTADDR='127.0.0.1', PGPORT='15432')
         op = self.io.operator
@@ -388,30 +392,32 @@ class Grants(unittest.TestCase):
 
     def check_owner_sessions(self, managed):
         self.io.managed = managed
-        self.io.observe.side_effect = [self.io.observe.return_value, {'managed': []}]
-        self.io.demand.return_value = dict(pending=0, charged=0, selected=0, routes=[])
+        self.io.observe.side_effect = [self.io.observe.return_value, {db: [] for db in self.owners} | {'directory': {}}]
 
         def transaction(command, **options):
             self.assertEqual(probes.call_count, 7)
             self.assertFalse(self.final.exists())
             db = tuple(self.owners)[write.call_count - 1]
             args, expected = self.owner_session(db)
+            sql = options.pop('input')
+            self.assertIn("current_database() = :'fleet_database' " + r'\gset', sql)
+            self.assertIn('GRANT CONNECT ON DATABASE :"fleet_database" TO hydra_observer;', sql)
             self.assertEqual(options, dict(expected, check=True))
-            names = ['observer', 'retirement-audit', 'release-audit', 'settlement-audit']
+            args.extend(['-1', '-v', f'fleet_database={db}', '-v', 'fleet_observer=hydra_observer',
+                         '-v', 'fleet_kind=' + db.split('_')[0], '-f', '-',
+                         '-f', str(self.state / 'postgres/fleet-observer.sql')])
             if managed and db == 'managed':
-                names.append('capacity')
-            args.extend(['-1', '-v', f'fleet_database={db}'])
-            for name in names:
-                args.extend(['-f', str(Path(observer.__file__).with_name(f'grant-{name}.sql'))])
+                args.extend(['-f', str(self.state / 'grant-capacity.sql')])
             self.assertEqual(command, args)
 
         with patch.object(observer.subprocess, 'check_output', return_value='t') as probes, \
                 patch.object(observer.subprocess, 'run', side_effect=transaction) as write:
             observer.install(self.io)
             self.assertEqual(write.call_count, 7)
+            self.assertEqual(self.io.observe.call_args_list, [call('owner-roster'), call('progress')])
             self.assertTrue(self.final.samefile(self.state / 'observer-password'))
             self.io.operator.require_released.assert_called_once_with()
-            self.assertEqual(self.io.demand.call_count, int(managed))
+            self.io.demand.assert_not_called()
 
     def test_managed_owner_sessions(self):
         self.check_owner_sessions(True)
@@ -419,14 +425,22 @@ class Grants(unittest.TestCase):
     def test_unmanaged_owner_sessions(self):
         self.check_owner_sessions(False)
 
+    def test_partial_evidence_does_not_establish_freshness(self):
+        self.io.observe.side_effect = [self.io.observe.return_value, {'managed': []}]
+        with patch.object(observer.subprocess, 'check_output', return_value='t'), \
+                patch.object(observer.subprocess, 'run'), self.assertRaisesRegex(SystemExit, 'did not see a fresh group'):
+            observer.install(self.io)
+        self.io.operator.require_released.assert_not_called()
+
     def test_all_grants_readable_before_writes(self):
-        with patch.object(observer, '__file__', str(self.state / 'observer.py')), \
-                patch.object(observer.subprocess, 'check_output', return_value='t'), \
+        with patch.object(observer.subprocess, 'check_output', return_value='t'), \
                 patch.object(observer.subprocess, 'run') as write:
-            with self.assertRaisesRegex(SystemExit, 'missing grant file: grant-observer.sql'):
-                observer.install(self.io)
-            for name in ('observer', 'retirement-audit', 'release-audit', 'settlement-audit'):
-                (self.state / f'grant-{name}.sql').touch()
+            for name in ('fleet-observer.sql', 'fleet-delivery.sql'):
+                path = self.state / 'postgres' / name
+                path.unlink()
+                with self.assertRaisesRegex(SystemExit, 'missing grant file: ' + name):
+                    observer.install(self.io)
+                path.touch()
             (self.state / 'grant-capacity.sql').write_bytes(b'\xff')
             with self.assertRaises(UnicodeDecodeError):
                 observer.install(self.io)
@@ -442,6 +456,8 @@ class Grants(unittest.TestCase):
             for call, db in zip(probes.call_args_list, self.owners, strict=True):
                 args, options = self.owner_session(db)
                 self.assertEqual(call.args[0][:-1], [*args, '-c'])
+                self.assertIn("to_regnamespace('hydra_fleet_observer') IS NULL", call.args[0][-1])
+                self.assertIn("has_function_privilege('pg_catalog.pg_control_system()', 'EXECUTE')", call.args[0][-1])
                 self.assertEqual(call.kwargs, options)
             write.assert_not_called()
             self.assertFalse((self.state / 'grants-started.json').exists())
@@ -475,13 +491,15 @@ class Power(unittest.TestCase):
         self.io = obj = Mock(state=Path(tmp), managed=True, owner='123456789012', pins=[], control='ctl',
                              targets={'w': 'i-1'}, inventory={'warm_workers': 0})
         self.gate = dict(host='w', port=20070, claimant='19', expectedWorker=None, directoryRevision=1,
+                         generation=1, directoryHost='w', directoryPort=20070, readyForLaunch=True, blockingReasons=[],
                          drainRequested=False, directoryDraining=False, held=False, admitted=ACTOR, live=ACTOR,
                          directoryWorker=ACTOR, directoryMatches=True, routeReachable=True, action='keepServing')
         obj.checked.return_value = dict(pool='pool', history='history', wireHistory=WIRE, scope='scope',
                                         members=[dict(host='w', port=20070, claimant='19')])
-        obj.operator.inspect.return_value = dict(obj.checked(), mode='inspect', status='ok', members=[self.gate])
-        self.view = dict(pending=0, charged=0, routes=[['19', '1', ACTOR, 'w', 20070, False]])
-        obj.demand.return_value = self.view
+        self.view = dict(pending=0, charged=0, selected=1, unreserved=0, pulse=3, singleStatementSnapshot=True,
+                         routes=[['19', '1', ACTOR, 'w', 20070, False]])
+        obj.operator.inspect.return_value = dict(obj.checked(), mode='inspect', status='ok', members=[self.gate],
+                                                 demand=self.view, pulse=3, epoch=1)
         obj.instance.return_value = 'running'
         obj.connected.return_value = True
         obj.boot_id.return_value = 'old-boot'
@@ -542,7 +560,8 @@ class Power(unittest.TestCase):
                            'admitted': 'a' * 32, 'drainRequested': True, 'held': True}.items():
             with self.subTest(key=key), patch.dict(self.gate, {key: value}), self.assertRaises(SystemExit):
                 self.restart_step()
-        for key, value in {'pending': False, 'charged': 1, 'routes': []}.items():
+        for key, value in {'pending': False, 'selected': 1.0, 'unreserved': 1, 'pulse': 4, 'charged': 1,
+                           'singleStatementSnapshot': 1, 'routes': []}.items():
             with patch.dict(self.view, {key: value}), self.assertRaises(SystemExit):
                 self.ctrl.step()
         self.io.operator.require_delivery.side_effect = SystemExit('missing delivery')
@@ -555,7 +574,7 @@ class Power(unittest.TestCase):
         self.io.targets['z'] = 'i-2'
         peer = 'e' * 32
         self.io.checked.return_value['members'].append(dict(host='z', port=20070, claimant='20'))
-        cold = dict(self.gate, host='z', claimant='20', admitted=None, live=None, directoryWorker=peer,
+        cold = dict(self.gate, host='z', directoryHost='z', claimant='20', admitted=None, live=None, directoryWorker=peer,
                     directoryMatches=False, routeReachable=False, action='waitClosed')
         self.io.operator.inspect.return_value['members'].append(cold)
         self.view['routes'].append(['20', '1', peer, 'z', 20070, False])
@@ -592,7 +611,7 @@ class Power(unittest.TestCase):
         self.io.operator.inspect.side_effect = [first, second]
         self.assertEqual(self.ctrl.step()['charged'], 1)
         self.assertEqual(self.io.operator.inspect.call_count, 2)
-        self.assertEqual(self.io.demand.call_count, 2)
+        self.io.demand.assert_not_called()
         self.io.run.assert_not_called()
         self.io.provider.assert_not_called()
         self.io.operator.inspect.side_effect = [first] * 3
@@ -713,12 +732,13 @@ class Power(unittest.TestCase):
 
     def test_in_flight_evaluation_defers_drain(self):
         zero = dict(unfinished=0, held=0, unpaired=0)
-        self.io.shrink_wait.side_effect = lambda: d.Fleet.shrink_wait(self.io)
-        for rows, wait in [([zero, dict(zero, held=1)], 'in-flight-ledger_b'),
-                           ([zero, zero, zero, 1, 1, 1], 'unselected-registration')]:
-            self.io.observer_query.side_effect = rows
+        self.io.shrink_wait.side_effect = lambda n: d.Fleet.shrink_wait(self.io, n)
+        idle = dict.fromkeys(d.LEDGERS, zero)
+        for rows, wait in [([idle | {'ledger_b': dict(zero, held=1)}], 'in-flight-ledger_b'),
+                           ([idle, dict(source_a=['a'*64], source_b=['b'*64])], 'unselected-registration')]:
+            self.io.observe.side_effect = rows
             self.assertEqual(self.ctrl.step()['waiting'], wait)
-        self.io.observer_query.side_effect = [dict(zero, unpaired=1)]
+        self.io.observe.side_effect = [idle | {'managed': dict(zero, unpaired=1)}]
         with self.assertRaisesRegex(SystemExit, 'unpaired grants'):
             self.ctrl.step()
         self.io.run.assert_not_called()

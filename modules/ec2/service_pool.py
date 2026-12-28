@@ -18,7 +18,7 @@ PERIOD = 5
 MAX_AGE = 15
 COOLDOWN = 60
 
-# Same demand predicates as grant-capacity.sql, including selected but not
+# Match Hydra’s all-generation inspection, including selected but not
 # yet reserved work. The control role owns these objects on both profiles;
 # no observer grant, extra database or shared writable table is needed.
 SAMPLE = f"""

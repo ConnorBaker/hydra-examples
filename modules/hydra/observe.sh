@@ -24,25 +24,6 @@ if [[ $phase == fresh ]]; then
   exit 0
 fi
 
-# These DBA-owned, read-only views expose retained evidence digests, not
-# raw reports. Each statement takes its own snapshot, not a global cut.
-if [[ ${1:-} == progress ]]; then
-  {
-    query managed "SELECT json_build_object(
-      'managed', ARRAY(SELECT digest FROM fleet_evidence.progress ORDER BY digest),
-      'directory', COALESCE((SELECT json_object_agg(identity,json_build_array(revision,digest))
-                             FROM fleet_evidence.directory), '{}'::json))"
-    for svc in source_a source_b ledger_a ledger_b journal_a journal_b; do
-      retirements=''
-      if [[ $svc == ledger_* ]]; then
-        retirements='UNION ALL SELECT digest FROM fleet_evidence.retirements'
-      fi
-      query "$svc" "SELECT json_build_object('$svc', ARRAY(SELECT digest FROM fleet_evidence.progress $retirements ORDER BY digest))"
-    done
-  } | jq -cs 'if length == 7 then add else error("Incomplete progress witness") end'
-  exit 0
-fi
-
 # A pre-activation backup can predate the operator's DDL intent. Even a
 # partial installation on either ledger must prevent a first roster write.
 unrostered() {
