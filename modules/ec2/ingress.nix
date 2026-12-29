@@ -2,6 +2,10 @@
 { pkgs, ... }:
 let
   python = pkgs.python3.withPackages (p: [ p.aiohttp ]);
+  program = pkgs.linkFarm "hydra-ingress-python" {
+    "__main__.py" = ./ingress.py;
+    "runner.py" = ../hydra/runner.py;
+  };
 in
 {
   networking.firewall.allowedTCPPorts = [ 8082 ];
@@ -20,7 +24,7 @@ in
       ProtectSystem = "strict";
       LoadCredential = "group:/run/hydra-fleet/host-group.json";
       Restart = "on-failure";
-      ExecStart = "${python}/bin/python3 -I ${./ingress.py}";
+      ExecStart = "${python}/bin/python3 -I ${program}";
     };
   };
 }

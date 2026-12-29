@@ -48,7 +48,14 @@ def ec2_commands(install_role, case, shared):
                            'firstReceipt': None if lane == 'a' else saved['receipt_a']}
         return case['setup'][lane]
 
-    def issue(argv):
+    scopes = [dict(lane=k, scope=k * 2) for k in 'ab']
+
+    def issue(argv, **options):
+        if argv == ['hydra-fleet-observe', 'roster']:
+            assert options['env'] == dict(PATH=os.environ['PATH'], PGSERVICEFILE=str(directory / 'pg.conf'))
+            assert issued[-1] == 'install-rosters' and not (role.STATE / 'roster').exists()
+            issued.append('observe-roster')
+            return role.canonical(scopes)
         command, stage, path = argv
         assert command == 'hydra-fleet-initialize'
         if stage.startswith('journal-'):
@@ -71,7 +78,7 @@ def ec2_commands(install_role, case, shared):
         role.systemctl = lambda *args: None
         role.check_snapshot = lambda *args: None
         role.private = lambda *args, **kwargs: None  # not a root-owned host
-        role.subprocess = SimpleNamespace(check_output=issue)
+        role.subprocess = SimpleNamespace(check_output=issue, PIPE=subprocess.PIPE)
         role.public_key = lambda _: saved['bindings']['keys']['staging']['control1']
         # Each physical evaluator provisions its own journal even when both
         # jobsets initially use A. Feed the actual replies to provision().
@@ -94,8 +101,9 @@ def ec2_commands(install_role, case, shared):
         role.checkpoint(role.STATE / 'config', {**receipt, 'live.json': role.canonical(live)})
 
         def roster():
-            with patch.object(sys, 'stdin', StringIO(json.dumps(live))):
+            with patch.object(sys, 'stdin', StringIO(json.dumps(live))), redirect_stdout(StringIO()) as out:
                 role.roster(spec)
+                assert encode(json.loads(out.getvalue())) == encode(dict(record=saved, roster=scopes))
 
         # Only controllers may send roster requests, even with valid inputs.
         for host in case['hosts'].values():
@@ -135,9 +143,10 @@ def ec2_commands(install_role, case, shared):
         trace.write_bytes(before)
         # On the clean host a second call with a receipt must not repeat DDL.
         roster()
-        assert role.bundle(role.STATE / 'roster', receipt) == receipt
+        sealed = receipt | {'roster.json': role.canonical(scopes)}
+        assert role.bundle(role.STATE / 'roster', sealed) == sealed
         roster()
-        assert issued[4:] == ['install-rosters', 'install-rosters']
+        assert issued[4:] == ['install-rosters', 'install-rosters', 'observe-roster']
         assert trace.read_bytes()[len(before):].splitlines()[:2] == partial
         return [json.loads(line) for line in trace.read_text().splitlines()]
 

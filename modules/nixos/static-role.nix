@@ -120,7 +120,8 @@ let
       pkgs.systemd
       pkgs.nix
     ]
-    ++ lib.optional (!worker) packages.hydra-fleet-initialize;
+    ++ lib.optional (!worker) packages.hydra-fleet-initialize
+    ++ lib.optional control packages.hydra-fleet-observe;
     text = ''
       export NIX_CONFIG='experimental-features = nix-command'
       exec ${pkgs.python3}/bin/python3 -I ${./install_role.py} ${pkgs.writeText "hydra-${name}.json" (builtins.toJSON spec)} "$@"

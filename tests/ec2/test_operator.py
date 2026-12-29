@@ -22,6 +22,7 @@ class FakeRoles:
     def __init__(self, record, state):
         self.record = record
         self.state = state
+        self.owner = '123456789012'
         self.calls = []
         self.alive = []
         self.issued = []
@@ -33,7 +34,8 @@ class FakeRoles:
         self.diverged = False
         self.fresh = True
         self.receipt = None
-        self.scopes = ['a', 'b']
+        self.scopes = [dict(lane=k, scope=k * 2) for k in 'ab']
+        self.lose_roster = True
         self.balances = {db: {'unfinished': 0, 'held': 0, 'unpaired': 0} for db in ('managed', 'ledger_a', 'ledger_b')}
         self.delivery = {db: {'format': 7, 'invalid': 0, 'tokens': []} for db in op.DELIVERY}
         self.facts = {db: [] for db in op.DATABASES} | {'directory': {}}
@@ -82,7 +84,11 @@ class FakeRoles:
             role = self.inventory['hosts'][name]['role']
             return json.dumps(self.models.get(name, {role + '.json': {'name': name}}))
         if action == 'check-inputs':
-            assert set(payload) == {'credentials', 'config'}
+            expected = {'credentials', 'config'}
+            if self.receipt and self.inventory['hosts'][name]['role'] == 'control':
+                expected.add('roster')
+                assert payload['roster'] == self.receipt['roster']
+            assert set(payload) == expected
             return 'validated'
         if action == 'validKeys':
             return json.dumps(payload == self.record['bindings']['keys'])
@@ -109,8 +115,11 @@ class FakeRoles:
         if action == 'roster':
             if not self.state.joinpath('roster-started.json').is_file():
                 raise AssertionError('roster without intent')
-            self.receipt = self.record
-            raise TimeoutError('lost SSH reply')
+            assert not self.receipt
+            self.receipt = dict(record=self.record, roster=[row.copy() for row in self.scopes])
+            if self.lose_roster:
+                raise TimeoutError('lost SSH reply')
+            return json.dumps(self.receipt)
         if action == 'receipt':
             if not self.receipt:
                 raise SystemExit('no roster receipt')
@@ -228,6 +237,68 @@ class OperatorTests(unittest.TestCase):
         self.refuse('resume-prepare', 'changed preparation')
         self.assertEqual(self.io.calls, before)
 
+    def test_preparation_binds_original_vm_owner_through_recovery(self):
+        def refuse_changed_owner(*actions):
+            before = self.io.calls.copy()
+            with patch.object(self.io, 'owner', '000000000000'):
+                for action in actions:
+                    self.refuse(action, 'changed preparation')
+            self.assertEqual(self.io.calls, before)
+
+        self.lose_preparation('journal-a')
+        self.assertEqual(json.loads(op.read(self.operator.preparing))['owner'], self.io.owner)
+        refuse_changed_owner('resume-prepare')
+        self.operator.apply('resume-prepare')
+        refuse_changed_owner('configure', 'finalize')
+        self.assertRaises(TimeoutError, self.operator.apply, 'finalize')
+        refuse_changed_owner('finalize')
+        self.operator.apply('finalize')
+        self.assertEqual(self.io.calls.count(('c1', 'roster')), 1)
+
+    def test_completed_restore_cannot_rebind_or_lose_the_original_owner(self):
+        self.installed()
+        before = self.operator.progress.read_bytes()
+        intent = self.operator.preparing
+        original = op.decode(op.read(intent))
+        with patch.object(self.io, 'owner', '000000000000'):
+            for action in ('activate', 'checkpoint', 'verify', 'restore-controllers', 'reinstall'):
+                self.refuse(action, 'changed preparation')
+        with patch.object(self.io, 'owner', None):
+            self.refuse('verify', 'missing VM owner')
+        intent.write_text(json.dumps({k: v for k, v in original.items() if k != 'owner'}))
+        self.refuse('verify', 'changed preparation')
+        intent.unlink()
+        self.refuse('restore-services', 'missing original preparation')
+        self.assertEqual(self.operator.progress.read_bytes(), before)
+        self.assert_inspections_only()
+
+    def test_native_replacement_must_keep_original_subscription(self):
+        self.io.owner = '11111111-1111-1111-1111-111111111111'
+        self.io.inventory = dict(self.io.inventory, provider='azure', account=self.io.owner)
+        self.installed()
+        other = '22222222-2222-2222-2222-222222222222'
+        with patch.object(self.io, 'owner', other), patch.dict(self.io.inventory, account=other):
+            self.refuse('activate', 'changed preparation')
+            self.refuse('restore-controllers', 'changed preparation')
+        self.assert_inspections_only()
+        with patch.object(self.io, 'pins', [['replacement']]):
+            self.operator.apply('restore-controllers')
+        self.assertEqual(self.io.alive, ['c1', 'c2'])
+
+    def test_fixture_has_no_cloud_owner(self):
+        self.io.fixture = True
+        del self.io.owner
+        (self.inputs / 'garage').touch(mode=0o600)
+        (self.inputs / 'garage').write_text('fixture')
+        self.io.lose_roster = False
+        self.operator.apply('prepare')
+        self.assertNotIn('owner', json.loads(op.read(self.operator.preparing)))
+        self.operator.apply('finalize')
+        self.assertEqual(json.loads(op.read(self.operator.completed)), dict(record=self.record, roster=self.io.scopes))
+        self.assertNotIn(('c1', 'receipt'), self.io.calls)
+        self.operator.apply('checkpoint')
+        self.operator.apply('activate')
+
     def test_all_four_replies_lost_with_receipts(self):
         for i, stage in enumerate(self.operator.steps):
             attempt = op.Operator(self.io, self.state)
@@ -307,6 +378,47 @@ class OperatorTests(unittest.TestCase):
         self.operator.apply('reinstall')
         self.assertEqual(self.io.calls.count(('c1', 'roster')), 1)
         self.assertNotIn('w1', self.io.alive)
+
+    def test_successful_writer_reply_still_needs_independent_scopes(self):
+        self.io.lose_roster = False
+        self.operator.apply('prepare')
+        observe = self.io.observe
+
+        def changed(phase):
+            if phase == 'owner-roster':
+                self.assertIsNotNone(self.io.receipt)
+                return [self.io.scopes[0], dict(lane='b', scope='cc')]
+            return observe(phase)
+
+        with patch.object(self.io, 'observe', side_effect=changed):
+            self.refuse('finalize', 'roster checkpoint mismatch')
+        self.assertTrue(self.operator.started.exists())
+        self.assertFalse(self.operator.completed.exists())
+        self.operator.apply('finalize')
+        self.assertEqual(self.io.calls.count(('c1', 'roster')), 1)
+        self.assertEqual(self.io.calls.count(('c1', 'receipt')), 1)
+        self.assertEqual(json.loads(op.read(self.operator.completed)), self.io.receipt)
+
+    def test_lost_reply_never_adopts_new_scopes_before_or_after_completion(self):
+        self.shared_record()
+        self.pending()
+        a, b = self.io.scopes
+        before = len(self.io.calls)
+        original = self.operator.progress.read_bytes()
+        for action in ('finalize', 'checkpoint', 'verify', 'restore-controllers'):
+            if action == 'checkpoint':
+                self.operator.apply('finalize')
+                self.assertEqual(json.loads(op.read(self.operator.completed)), dict(record=self.record, roster=[a, b]))
+            for scopes in (None, [], [a], [b, a], [a, dict(b, scope='')], [dict(a, scope='cc'), b],
+                           [dict(a, scope=b['scope']), dict(b, scope=a['scope'])]):
+                with self.subTest(action=action, scopes=scopes), patch.object(self.io, 'scopes', scopes):
+                    self.refuse(action, 'invalid roster scopes|roster checkpoint mismatch')
+                    self.assertEqual(self.operator.completed.exists(), action != 'finalize')
+            self.assertEqual(self.operator.progress.read_bytes(), original)
+        self.assert_inspections_only('receipt', since=before)
+        self.assertEqual(self.io.calls.count(('c1', 'roster')), 1)
+        self.operator.apply('checkpoint')
+        self.operator.apply('verify')
 
     def test_installation_validity_does_not_imply_release(self):
         self.installed()
@@ -585,9 +697,17 @@ class OperatorTests(unittest.TestCase):
         self.pending()
         before = len(self.io.calls)
         self.refuse('configure', 'already started')
-        for receipt, reason in ((None, 'no roster receipt'), ({'other': 'history'}, 'unexpected roster result')):
+        with patch.object(self.io, 'receipt', None):
+            self.refuse('finalize', 'no roster receipt')
+        for receipt in (self.record, {'other': 'history'}, dict(record=self.record),
+                        dict(self.io.receipt, record=dict(self.record, version=True)),
+                        dict(self.io.receipt, extra=True), dict(self.io.receipt, roster=self.io.scopes[::-1])):
             with patch.object(self.io, 'receipt', receipt):
-                self.refuse('finalize', reason)
+                self.refuse('finalize', 'roster checkpoint mismatch')
+        for scopes in ([self.io.scopes[1]], self.io.scopes[::-1], [self.io.scopes[0], dict(lane='b', scope='a')]):
+            malformed = dict(self.io.receipt, roster=scopes)
+            with patch.object(self.io, 'receipt', malformed), patch.object(self.io, 'scopes', scopes):
+                self.refuse('finalize', 'invalid roster scopes')
         self.assert_inspections_only('receipt', since=before)
         self.assertEqual(self.io.calls.count(('c1', 'roster')), 1)
         self.assertFalse(self.operator.completed.exists())
@@ -607,7 +727,8 @@ class OperatorTests(unittest.TestCase):
     def admission_fixture(self):
         self.installed()
         instance = 'i-' + 'a' * 17
-        self.io.inventory = dict(region='us-east-2', endpoints={'workers': {'one': dict(host='w1', port=9999)}},
+        self.io.inventory = dict(self.io.inventory, region='us-east-2',
+                                 endpoints={'workers': {'one': dict(host='w1', port=9999)}},
                                  hosts=self.io.inventory['hosts'] | {'w1': dict(role='worker', slot='one', instance_id=instance)})
         self.operator = op.Operator(self.io, self.state)
         self.account = self.state / 'expected-account'
@@ -721,14 +842,19 @@ class OperatorTests(unittest.TestCase):
             self.inspect_admission()
 
     def test_new_provider_uses_original_registration_intents(self):
+        self.io.owner = 'my-project'
+        self.io.inventory = dict(self.io.inventory, provider='gcp', account='my-project')
         register = self.initial_fixture()
-        self.io.inventory.update(provider='gcp', account='my-project', region='us-east1',
-                                 image='projects/demo-image/global/images/nixos')
+        self.io.inventory.update(region='us-east1', image='projects/demo-image/global/images/nixos')
         worker = self.io.inventory['hosts']['w1']
         worker.update(instance_id='987654321', az='us-east1-b', ip='10.10.1.34', root_volume='disk-1', resource='vm-1')
         with self.assertRaisesRegex(SystemExit, 'wrong expected VM owner'):
             register()
         self.assertFalse(self.registrations)
+        self.account.write_text('other-project')
+        with (patch.object(self.io, 'owner', 'other-project'), patch.dict(self.io.inventory, account='other-project'),
+              self.assertRaisesRegex(SystemExit, 'changed preparation')):
+            register()
         self.account.write_text('my-project')
         self.io.instance = lambda name: 'running'
         with patch.object(self.io, 'instance', return_value='stopped'), self.assertRaisesRegex(SystemExit, 'VM unavailable'):
@@ -992,9 +1118,20 @@ class OperatorTests(unittest.TestCase):
 
     def test_restore_preflight_before_remote_writes(self):
         self.installed(without=('artifacts', 'password-worker', 'password-eval-a', 'password-eval-b'))
-        with patch.object(self.io, 'scopes', ['b', 'a']):
+        with patch.object(self.io, 'scopes', self.io.scopes[::-1]):
             self.refuse('restore-controllers', 'roster')
             self.assert_inspections_only()
+        run = self.io.run
+
+        def wrong_scope(name, command, request=None):
+            if name == 'c2' and command.endswith('check-inputs'):
+                self.assertEqual(request['roster'], self.io.scopes)
+                raise SystemExit('live roster scope mismatch: ledger_b')
+            return run(name, command, request)
+
+        with patch.object(self.io, 'run', wrong_scope):
+            self.refuse('restore-controllers', 'roster scope mismatch')
+        self.assert_inspections_only('files', 'check-inputs')
         self.operator.apply('restore-controllers')
         self.assertEqual(self.io.alive, ['c1', 'c2'])
         self.assertEqual({n for n, _ in self.io.calls}, {'c1', 'c2'})
@@ -1307,10 +1444,13 @@ class OperatorTests(unittest.TestCase):
         facts = {db: [op.fingerprint(db)] for db in op.DATABASES}
         progress = {db: dict(facts=v, directory=directory if db == 'managed' else {}) for db, v in facts.items()}
 
+        order = []
+
         def query(cmd, **kwargs):
             db, _, sql = cmd[-3:]
             self.assertEqual(cmd[-5:-3], ['hydra_observer', '-d'])
             if sql == 'SELECT evidence FROM hydra_fleet_observer.progress WHERE NOT pg_is_in_recovery()':
+                order.append(db)
                 return json.dumps(progress[db])
             self.assertEqual(sql, 'SELECT evidence FROM hydra_fleet_observer.installation WHERE NOT pg_is_in_recovery()')
             return json.dumps(rows[db])
@@ -1320,6 +1460,7 @@ class OperatorTests(unittest.TestCase):
                 lane: {kind: dict(field=f'{kind}_{lane}') for kind in ('source', 'journal', 'ledger')} for lane in 'ab'}))
             self.assertEqual(tx.observe('roster'), [dict(lane=k, scope=v) for k, v in scopes.items()])
             self.assertEqual(tx.observe('progress'), facts | dict(directory=directory))
+            self.assertEqual(order, ['managed', 'journal_a', 'journal_b', 'ledger_a', 'ledger_b', 'source_a', 'source_b'])
             progress['source_b']['directory'] = directory
             with self.assertRaisesRegex(SystemExit, 'invalid progress'):
                 tx.observe('progress')

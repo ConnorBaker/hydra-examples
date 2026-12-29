@@ -6,7 +6,7 @@ import re
 import urllib.request
 from http.client import HTTPException, HTTPResponse
 
-from runner import RejectRedirects, demo_run_id, gateway_reply, receipt_handle, unique_fields
+from runner import RejectRedirects, check_trigger, decode, demo_run_id, gateway_reply, receipt_handle
 
 LOGGER = logging.getLogger(__name__)
 MAX_RECEIPT_BYTES = 16384
@@ -46,18 +46,14 @@ class ReceiptHandler(urllib.request.HTTPSHandler, urllib.request.HTTPHandler):
 OPENER = urllib.request.build_opener(RejectRedirects(), ReceiptHandler())
 
 
-def decode(raw):
-    try:
-        return json.loads(raw, object_pairs_hook=unique_fields)
-    except AssertionError as error:
-        raise ValueError("Duplicate field in trigger") from error
-
-
-def submit(base, lane, message):
-    if not isinstance(message, dict) or set(message) != {"triggerId", "force"}:
-        raise ValueError("Expected triggerId and force")
-    if type(message["force"]) is not bool:
-        raise ValueError("Invalid force flag")
+def deliver(record, base, wire):
+    # Keep the original lane, caller ID and force intact across batch retries,
+    # manual redrive and lost acknowledgements. Never mint an ID on delivery.
+    message = decode(record.get("body"))
+    lane = message.pop("lane", None) if isinstance(message, dict) else None
+    if lane not in ("a", "b"):
+        raise ValueError("invalid lane")
+    check_trigger(message, wire)
 
     request = urllib.request.Request(
         f"{base}/{lane}/trigger", data=json.dumps(message).encode(), headers={"Content-Type": "application/json"}
@@ -91,34 +87,15 @@ def submit(base, lane, message):
         return receipt
 
 
-def batch(records, dispatch):
+def handler(event, _context):
+    base = os.environ["JOBSETS"]
+    wire = os.environ["FLEET_HISTORY"]
     failures = []
-    for record in records:
+    for record in event["Records"]:
         try:
-            dispatch(record)
+            deliver(record, base, wire)
         except (HTTPException, OSError, RecursionError, ValueError) as exc:
             status = getattr(exc, "code", None)
             LOGGER.warning("Trigger delivery failed for %s (%s, %s)", record["messageId"], type(exc).__name__, status)
             failures.append({"itemIdentifier": record["messageId"]})
     return {"batchItemFailures": failures}
-
-
-def deliver(record, base, wire):
-    # Keep the original lane, caller ID and force intact across batch retries,
-    # manual redrive and lost acknowledgements. Never mint an ID on delivery.
-    message = decode(record["body"])
-    if not isinstance(message, dict) or set(message) != {"lane", "triggerId", "force"}:
-        raise ValueError("Expected lane, triggerId and force")
-    lane = message.pop("lane")
-    if lane not in ("a", "b") or not re.fullmatch("[0-9a-f]{64}", wire):
-        raise ValueError("Wrong lane or inactive group")
-    token = message["triggerId"]
-    if not isinstance(token, str) or not re.fullmatch(f"v2-{wire}-[A-Za-z0-9_-]{{1,32}}", token):
-        raise ValueError("Wrong trigger history")
-    return submit(base, lane, message)
-
-
-def handler(event, _context):
-    base = os.environ["JOBSETS"]
-    wire = os.environ["FLEET_HISTORY"]
-    return batch(event["Records"], lambda record: deliver(record, base, wire))

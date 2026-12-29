@@ -11,11 +11,9 @@ from pathlib import Path
 
 from runner import (
     DEMO_RANGES,
+    canary_triggers,
     confirmed_reference,
-    demo_run_id,
-    durable_epoch,
     require,
-    store_name,
     unique_fields,
 )
 
@@ -38,11 +36,11 @@ def check_inputs(bundle):
     plan = read(bundle / 'profiles.json')
     intent = read(bundle / 'canary.json')
     complete = read(bundle / 'canary-complete.json')
-    wire, nonce = intent['wireHistory'], intent['nonce']
-    runs, profiles = complete['runs'], plan['profiles']
-    require(re.fullmatch('[0-9a-f]{64}', wire) and re.fullmatch('[0-9a-f]{20}', nonce)
-            and wire == complete['wireHistory'] and set(runs) == set(profiles) == {'a', 'b'},
-            'expected the completed pair from this canary')
+    require(isinstance(complete, dict), 'invalid canary result')
+    handles = {lane: read(bundle / f'canary-{lane}.json') for lane in 'ab'}
+    canary_triggers(intent, handles, complete)
+    wire, profiles = intent['wireHistory'], plan['profiles']
+    require(set(profiles) == {'a', 'b'}, 'expected both canary profiles')
     primary = profiles['a']
     if 'provider' in plan:
         provider, cache = plan['provider'], plan['cache']
@@ -54,15 +52,7 @@ def check_inputs(bundle):
         receiver = 'ec2-canary-receiver'
         require(set(primary['privateS3Cache']) == {'bucket', 'region'}, 'unexpected S3 selector')
         route = {'privateS3Cache': primary['privateS3Cache']}
-    for lane, run in runs.items():
-        handle = read(bundle / f'canary-{lane}.json')
-        require(set(handle) == {'triggerId', 'epoch', 'runId', 'force'}
-                and handle['triggerId'] == f'v2-{wire}-canary-{lane}-{nonce}' and handle['force'] is True
-                and durable_epoch(handle['epoch']) and demo_run_id(lane, handle['runId'])
-                and same(handle | {'path': run['path']}, run)
-                and store_name(run['path']) == 'hydra-fleet-' + lane,
-                f'{lane}: different trigger, historical handle or demo output')
-        profile = profiles[lane]
+    for lane, profile in profiles.items():
         queue = profile['managedWarmQueue']
         require(profile['project'] == 'demo' and profile['jobset'] == lane and profile['groupedManaged'] is True
                 and queue['wireHistory'] == wire and re.fullmatch('[0-9a-f]{64}', queue['scope'])

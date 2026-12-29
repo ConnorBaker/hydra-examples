@@ -52,7 +52,9 @@ SIGNING_KEY=$STATE_DIR/cache-key
 cache_key=$(nix key convert-secret-to-public < "$STATE_DIR/cache-key")
 staging_key=$(nix key convert-secret-to-public < "$STATE_DIR/staging-key")
 BINDINGS=$(jq -cn --argjson cache "$CACHE" --arg writer "$WRITER" \
-  --arg cacheKey "$cache_key" --arg stagingKey "$staging_key" '$ARGS.named')
+  --arg cacheKey "$cache_key" --arg stagingKey "$staging_key" \
+  --arg revision "$HYDRA_REVISION" --arg controller "$IMAGE" --arg worker "$WORKER_IMAGE" '
+  {cache:$cache,writer:$writer,cacheKey:$cacheKey,stagingKey:$stagingKey,release:{$revision,$controller,$worker}}')
 
 stage_credentials
 stage_secret hydra-staging-key "--from-file=signing-key=$STATE_DIR/staging-key"

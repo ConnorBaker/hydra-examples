@@ -32,7 +32,8 @@ if [[ $# == 5 ]]; then
         # A successful original roster command may remain after a lost
         # response. Bind it to the exact pending record, input and image.
         run retained || { cat "$dir/log" >&2; exit 1; }
-        rm "$dir/fleet-roster.started"
+        reject retained-other-uid 'Outstanding roster helper'
+        rm "$dir/fleet-roster.started" "$dir/fleet-roster.uid"
         cp "$dir/fleet-receipts.pending.json" "$dir/fleet-receipts.json"
         reject conflicting 'Missing or conflicting installation records'
         rm "$dir/fleet-receipts.pending.json"
@@ -104,7 +105,8 @@ control_install() { [[ $1 == unstarted ]]; }
   BINDINGS=$(jq -c .bindings saved)
 }
 touch writers
-if [[ $scenario == retained ]]; then
+if [[ $scenario == retained* ]]; then
+  echo original-roster >fleet-roster.uid
   digest=$(roster_sha <<< fixture)
   printf '%s\n' "$(roster_sha < fleet-receipts.pending.json)" "$digest" "$IMAGE" | roster_sha >fleet-roster.started
 fi
@@ -118,16 +120,20 @@ api() {
       if [[ $scenario == listing-failed ]]; then echo 'Failed deployment read' >&2; return 71; fi ;;
     'get pods -o json')
       if [[ $scenario == retry ]]; then echo '{"items":[]}'; return; fi
-      jq -cs --arg input "${digest:-}" --arg mode "$scenario" '
+      jq -cs --argjson guard "$(roster_guard)" --arg input "${digest:-}" --arg mode "$scenario" '
         if $mode == "other-uid" then .[0].metadata.uid = "other"
         elif $mode == "override" then .[1].spec.containers[0].command = ["/bin/true"]
         elif $mode == "restarted" then .[1].status.containerStatuses[0].restartCount = 1
-        elif $mode == "retained" then
+        elif ($mode | startswith("retained")) then
           . + [ (.[0] | .metadata.name = "hydra-fleet-roster" | .spec.containers[0].name = .metadata.name |
+            .metadata.uid=(if $mode=="retained-other-uid" then "changed" else "original-roster" end) |
+            .spec.containers[0] += $guard |
             .status.containerStatuses[0].name = .metadata.name | .spec.containers[0].args = ["install-rosters",$input] |
             .status.containerStatuses[0].state.terminated.message = ($input + ":" + $input)) ]
         elif $mode == "running-roster" or $mode == "foreign-roster" then
           . + [ (.[0] | .metadata.name = "hydra-fleet-roster" | .spec.containers[0].name = .metadata.name |
+            .metadata.uid=(if $mode=="retained-other-uid" then "changed" else "original-roster" end) |
+            .spec.containers[0] += $guard |
             .status.containerStatuses[0].name = .metadata.name |
             .status.phase = (if $mode == "running-roster" then "Running" else "Succeeded" end)) ]
         else . end | {items:.}' writers ;;

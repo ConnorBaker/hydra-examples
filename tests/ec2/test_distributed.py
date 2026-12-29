@@ -472,6 +472,7 @@ class ClosureTransfer(unittest.TestCase):
         self.switch = (f'nix-env -p /nix/var/nix/profiles/system --set {closure} && '
                        f'{closure}/bin/switch-to-configuration switch')
         self.io.run = Mock(side_effect=['', '', '', '', closure, json.dumps(descriptor)])
+        self.install_control = partial(ec2_boot.install, self.io, 'control1')
         self.sp = self.enterContext(patch.object(ec2_boot, 'subprocess'))
         self.sp.check_output.side_effect = ['ssh-ed25519 synthetic', closure, f'{self.dependency}\n{closure}\n']
         self.source = self.sp.Popen.return_value.__enter__.return_value
@@ -512,9 +513,15 @@ class ClosureTransfer(unittest.TestCase):
         self.assert_application_attempt(self.validity, ec2_boot.fresh_disk(), self.switch,
                                         'readlink -f /run/current-system', 'hydra-fleet-install describe')
 
-    def database(self):
+    def database_pins(self, pins):
         db = self.state / 'database'
         db.mkdir(mode=0o700)
+        (db / 'identity').touch(mode=0o600)
+        (db / 'known_hosts').write_text(pins)
+        (db / 'known_hosts').chmod(0o600)
+        return db
+
+    def database(self):
         self.members = ('db1', 'db2', 'db3')
         self.disks, self.hosts, reservations, nodes = {}, {}, {}, {}
         for i, name in enumerate(self.members, 2):
@@ -524,9 +531,7 @@ class ClosureTransfer(unittest.TestCase):
             host['PrivateIpAddress'] = '10.42.0.3' + str(i)
             self.disks[name], self.hosts[name], reservations[target] = disk, host, reservation
             nodes[name] = dict(instance_id=target, ip=host['PrivateIpAddress'], az='zone', root_volume=disk['VolumeId'])
-        (db / 'identity').touch(mode=0o600)
-        (db / 'known_hosts').write_text(''.join(f'{target} ssh-ed25519 pin{i}\n' for i, target in enumerate(reservations)))
-        (db / 'known_hosts').chmod(0o600)
+        self.database_pins(''.join(f'{target} ssh-ed25519 pin{i}\n' for i, target in enumerate(reservations)))
         fleet = d.Fleet(dict(self.io.inventory, profile='nixos-ha', databases=nodes), self.state)
         fleet.provider = lambda _, target: dict(Reservations=[reservations[target]])
         fleet.run = Mock(side_effect=AssertionError('unexpected application transport'))
@@ -535,14 +540,12 @@ class ClosureTransfer(unittest.TestCase):
         self.sp.check_output.side_effect = [value for closure in self.closures.values() for value in
                                             ('ssh-ed25519 synthetic', closure, f'{self.dependency}\n{closure}\n')]
         self.bundle = self.enterContext(patch.object(ec2_boot, 'database_bundle', return_value=b'bundle'))
+        self.db_switch = self.enterContext(patch.object(ec2_boot, 'switch'))
+        self.install_databases = partial(ec2_boot.install, fleet, 'databases')
         return fleet
 
     def test_native_ha_rechecks_vm_after_import(self):
-        db = self.state / 'database'
-        db.mkdir(mode=0o700)
-        (db / 'identity').touch(mode=0o600)
-        (db / 'known_hosts').write_text('10.11.0.43 ssh-ed25519 other')
-        (db / 'known_hosts').chmod(0o600)
+        db = self.database_pins('10.11.0.43 ssh-ed25519 other')
         (self.state / 'known_hosts').write_text('10.11.0.42 ssh-ed25519 pin')
         (self.state / 'expected-account').write_text(GCP['account'])
         ctl = native(GCP, 'control')
@@ -566,8 +569,7 @@ class ClosureTransfer(unittest.TestCase):
         self.assertEqual(args[-2], 'root@10.11.0.43')
         self.assertFalse(any('ProxyCommand' in arg for arg in args))
         (db / 'known_hosts').write_text('10.11.0.43 ssh-ed25519 pin')
-        with self.assertRaisesRegex(SystemExit, 'reused SSH'):
-            d.Fleet(inventory, self.state)
+        self.assertRaisesRegex(SystemExit, 'reused SSH', d.Fleet, inventory, self.state)
 
     def test_late_voter_failure_blocks_all_writes(self):
         fleet = self.database()
@@ -578,8 +580,7 @@ class ClosureTransfer(unittest.TestCase):
                 ({}, {}, 'host key mismatch'), ({}, {}, 'disk no longer fresh')):
             with self.subTest(change=change, reason=reason), patch.dict(resource, change):
                 fleet.db.run.side_effect = None if change else ['', '', SystemExit(reason)]
-                with self.assertRaisesRegex(SystemExit, reason):
-                    ec2_boot.install(fleet, 'databases')
+                self.assertRaisesRegex(SystemExit, reason, self.install_databases)
                 expected = self.members[:2] if change else self.members
                 self.assertEqual(fleet.db.run.call_args_list, [call(n, ec2_boot.fresh_disk()) for n in expected])
                 fleet.db.run.reset_mock()
@@ -587,15 +588,15 @@ class ClosureTransfer(unittest.TestCase):
                 self.sp.Popen.assert_not_called()
                 self.sp.run.assert_not_called()
                 self.bundle.assert_not_called()
+                self.db_switch.assert_not_called()
                 self.assertFalse((self.state / 'databases-started.json').exists())
 
     def test_database_cohort(self):
         import threading
         fleet = self.database()
-        with self.assertRaisesRegex(SystemExit, 'application host'):
-            ec2_boot.install(fleet, 'db1')
+        self.assertRaisesRegex(SystemExit, 'application host', ec2_boot.install, fleet, 'db1')
         with patch.dict(fleet.inventory, databases={'db1': {}}), self.assertRaisesRegex(SystemExit, 'three-member'):
-            ec2_boot.install(fleet, 'databases')
+            self.install_databases()
         quorum = threading.Barrier(3, timeout=5)
         tx = fleet.db
 
@@ -607,11 +608,11 @@ class ClosureTransfer(unittest.TestCase):
             if name == 'db3':
                 raise ValueError('lost switch reply')
 
-        with patch.object(ec2_boot, 'switch', side_effect=activate) as switch, \
-                patch.object(d, 'locked', wraps=d.locked) as lock, self.assertRaisesRegex(ValueError, 'lost switch reply'):
-            self.run_install(fleet, 'databases')
+        self.db_switch.side_effect = activate
+        with patch.object(d, 'locked', wraps=d.locked) as lock:
+            self.assertRaisesRegex(ValueError, 'lost switch reply', self.run_install, fleet, 'databases')
         lock.assert_called_once_with(self.state)
-        self.assertEqual(switch.call_count, 3)
+        self.assertEqual(self.db_switch.call_count, 3)
         self.assertEqual(self.sp.Popen.call_count, 3)
         self.bundle.assert_called_once_with(self.state)
         for i, name in enumerate(self.members):
@@ -628,85 +629,72 @@ class ClosureTransfer(unittest.TestCase):
                 raise SystemExit('invalid closure')
 
         fleet.db.run.side_effect = check
-        with patch.object(ec2_boot, 'switch') as switch, self.assertRaisesRegex(SystemExit, 'invalid closure'):
-            ec2_boot.install(fleet, 'databases')
+        self.assertRaisesRegex(SystemExit, 'invalid closure', self.install_databases)
         self.bundle.assert_not_called()
         self.assertEqual(self.sp.run.call_count, 3)
-        switch.assert_not_called()
-        with self.assertRaisesRegex(SystemExit, 'already started'):
-            ec2_boot.install(fleet, 'databases')
+        self.assertRaisesRegex(SystemExit, 'already started', self.install_databases)
         self.assertEqual(self.sp.run.call_count, 3)
+        self.db_switch.assert_not_called()
 
-    def test_first_voter_changed_during_last_import_blocks_all_secrets(self):
-        fleet = self.database()
-
+    def change_on_send(self, number, resource, **changes):
         def transfer(*args, **kwargs):
-            if self.sp.run.call_count == 3:
-                self.disks['db1']['VolumeId'] = 'vol-other'
+            if self.sp.run.call_count == number:
+                resource.update(changes)
 
         self.sp.run.side_effect = transfer
-        with self.assertRaisesRegex(SystemExit, 'unexpected EC2 host: db1'):
-            ec2_boot.install(fleet, 'databases')
+
+    def test_first_voter_changed_during_last_import_blocks_all_secrets(self):
+        self.database()
+        self.change_on_send(3, self.disks['db1'], VolumeId='vol-other')
+        self.assertRaisesRegex(SystemExit, 'unexpected EC2 host: db1', self.install_databases)
         self.bundle.assert_not_called()
+        self.db_switch.assert_not_called()
         self.assertEqual(self.sp.run.call_count, 3)
 
     def test_interrupted_bundle_never_retries_or_switches(self):
-        fleet = self.database()
+        self.database()
         self.sp.run.side_effect = [None] * 4 + [subprocess.TimeoutExpired('db2', 90)]
-        with patch.object(ec2_boot, 'switch') as switch, self.assertRaises(subprocess.TimeoutExpired):
-            ec2_boot.install(fleet, 'databases')
-        switch.assert_not_called()
-        with self.assertRaisesRegex(SystemExit, 'already started'):
-            ec2_boot.install(fleet, 'databases')
+        self.assertRaises(subprocess.TimeoutExpired, self.install_databases)
+        self.assertRaisesRegex(SystemExit, 'already started', self.install_databases)
         self.assertEqual(self.sp.run.call_count, 5)
+        self.db_switch.assert_not_called()
 
     def test_database_changed_before_activation(self):
-        fleet = self.database()
+        self.database()
+        self.change_on_send(6, self.hosts['db2']['State'], Name='stopped')
+        self.assertRaisesRegex(SystemExit, 'changed before activation', self.install_databases)
+        self.db_switch.assert_not_called()
 
-        def transfer(*args, **kwargs):
-            if self.sp.run.call_count == 6:
-                self.hosts['db2']['State']['Name'] = 'stopped'
-
-        self.sp.run.side_effect = transfer
-        with patch.object(ec2_boot, 'switch') as switch, self.assertRaisesRegex(SystemExit, 'changed before activation'):
-            ec2_boot.install(fleet, 'databases')
-        switch.assert_not_called()
+    def assert_stops_before_transfer(self, reason):
+        self.assertRaisesRegex(SystemExit, reason, self.install_control)
+        self.sp.Popen.assert_not_called()
+        self.sp.run.assert_not_called()
 
     def test_wrong_instance_stops_before_transfer(self):
         self.host['InstanceId'] = 'i-' + '2' * 17
-        with self.assertRaisesRegex(SystemExit, 'unexpected EC2 host'):
-            ec2_boot.install(self.io, 'control1')
+        self.assert_stops_before_transfer('unexpected EC2 host')
         self.io.run.assert_not_called()
-        self.sp.Popen.assert_not_called()
-        self.sp.run.assert_not_called()
 
     def test_wrong_client_key_or_untrusted_host_stops_before_transfer(self):
         self.sp.check_output.side_effect = ['ssh-ed25519 other']
-        with self.assertRaisesRegex(SystemExit, 'not be authorized'):
-            ec2_boot.install(self.io, 'control1')
+        self.assert_stops_before_transfer('not be authorized')
         self.io.run.assert_not_called()
         self.sp.check_output.side_effect = ['ssh-ed25519 synthetic', self.closure, self.closure]
         self.io.run.side_effect = SystemExit('host key mismatch')
-        with self.assertRaisesRegex(SystemExit, 'host key mismatch'):
-            ec2_boot.install(self.io, 'control1')
-        self.sp.Popen.assert_not_called()
-        self.sp.run.assert_not_called()
+        self.assert_stops_before_transfer('host key mismatch')
 
     def test_failed_import_never_retries_or_switches(self):
         self.sp.run.side_effect = subprocess.CalledProcessError(1, 'import')
-        with self.assertRaises(subprocess.CalledProcessError):
-            ec2_boot.install(self.io, 'control1')
+        self.assertRaises(subprocess.CalledProcessError, self.install_control)
         self.assert_application_attempt()
 
     def test_interrupted_import_never_retries_or_switches(self):
         self.sp.run.side_effect = subprocess.TimeoutExpired('import', 3600)
-        with self.assertRaises(subprocess.TimeoutExpired):
-            ec2_boot.install(self.io, 'control1')
+        self.assertRaises(subprocess.TimeoutExpired, self.install_control)
         self.assert_application_attempt()
 
     def assert_stops_after_transfer(self, reason, *commands):
-        with self.assertRaisesRegex(SystemExit, reason):
-            ec2_boot.install(self.io, 'control1')
+        self.assertRaisesRegex(SystemExit, reason, self.install_control)
         self.assert_application_attempt(*commands)
 
     def test_failed_export_never_retries_or_switches(self):
@@ -718,15 +706,15 @@ class ClosureTransfer(unittest.TestCase):
         self.assert_stops_after_transfer('export failed')
 
     def test_changed_volume_blocks_activation(self):
-        self.sp.run.side_effect = lambda *args, **kwargs: self.disk.update(VolumeId='vol-2')
+        self.change_on_send(1, self.disk, VolumeId='vol-2')
         self.assert_stops_after_transfer('unexpected EC2 host', self.validity)
 
     def test_changed_instance_blocks_activation(self):
-        self.sp.run.side_effect = lambda *args, **kwargs: self.host.update(InstanceId='i-' + '2' * 17)
+        self.change_on_send(1, self.host, InstanceId='i-' + '2' * 17)
         self.assert_stops_after_transfer('unexpected EC2 host', self.validity)
 
     def test_stopped_instance_blocks_activation(self):
-        self.sp.run.side_effect = lambda *args, **kwargs: self.host['State'].update(Name='stopped')
+        self.change_on_send(1, self.host['State'], Name='stopped')
         self.assert_stops_after_transfer('EC2 host changed', self.validity)
 
     def test_reoccupied_disk_blocks_activation(self):
@@ -951,6 +939,8 @@ class Power(unittest.TestCase):
         fleet.ssh = Mock(command=lambda target, cmd: (target, cmd))
         fleet.database_env = Mock(return_value={})
         fleet.operator = d.Operator(fleet, state)
+        fleet.fixture = False
+        d.publish(fleet.operator.preparing, fleet.operator.preparation({}))
         (state / 'inputs').mkdir(mode=0o700)
         d.publish(state / 'inputs/observer-password', 'independent')
         d.publish(state / 'public.json', {})
@@ -1063,7 +1053,7 @@ class Power(unittest.TestCase):
         destination = source / 'copy'
         inputs = source / 'inputs'
         inputs.mkdir(mode=0o700)
-        expected = {'identity', 'known_hosts', 'expected-account', 'completed.json', 'public.json',
+        expected = {'identity', 'known_hosts', 'expected-account', 'preparing.json', 'completed.json', 'public.json',
                     'inputs/observer-password', 'inputs/ca.pem', 'capacity-password', 'progress.json', 'capacity.json'}
         for key in (expected - {'capacity.json'}) | {'admin-password', 'inputs/artifacts', 'inputs/password-control'}:
             d.publish(source / key, {'key': key})

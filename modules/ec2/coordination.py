@@ -27,7 +27,7 @@ def seed(state, destination, inventory):
     publish(destination / 'inventory.json', inventory)
     # capacity.json last: an interrupted export cannot elect from a partial
     # bundle. This is an authenticated copy, not a new initial checkpoint.
-    for item in ('identity', 'known_hosts', 'expected-account', 'completed.json', 'public.json',
+    for item in ('identity', 'known_hosts', 'expected-account', 'preparing.json', 'completed.json', 'public.json',
                  'inputs/observer-password', 'inputs/ca.pem', 'capacity-password', 'progress.json', 'capacity.json'):
         data = read(state / item)
         with (destination / item).open('x') as dest:

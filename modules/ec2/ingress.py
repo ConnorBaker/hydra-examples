@@ -1,28 +1,18 @@
 """Small private ALB adapter for fresh demo groups. No legacy submission path."""
 import http.client
-import json
 import os
 from pathlib import Path
 import re
+
+from runner import check_trigger, check_wire, decode, gateway_status
 
 
 READ = re.compile(r'/api/v1/(?:ready|jobsets/demo/[ab]/runs(?:/[0-9]+/[1-9][0-9]*)?)')
 POST = re.compile(r'/api/v1/jobsets/demo/[ab]/trigger(?:/lookup)?')
 
 
-def fields(items):
-    result = dict(items)
-    if len(items) != len(result):
-        raise ValueError('duplicate field')
-    return result
-
-
 def trigger(raw, wire):
-    data = json.loads(raw.decode(), object_pairs_hook=fields)
-    if not (isinstance(data, dict) and set(data) == {'triggerId', 'force'} and
-            type(data['force']) is bool and isinstance(data['triggerId'], str) and
-            re.fullmatch(f'v2-{wire}-[a-zA-Z0-9_-]{{1,32}}', data['triggerId'])):
-        raise ValueError('wrong trigger')
+    check_trigger(decode(raw), wire)
     return raw
 
 
@@ -33,8 +23,7 @@ def forward(verb, path, body, port):
     try:
         conn.request(verb, path, body, {'Content-Type': 'application/json'})
         response = conn.getresponse()
-        expected = 202 if path.endswith('/trigger') else 200
-        if response.status == expected or 400 <= response.status < 600:
+        if response.status == gateway_status(path) or 400 <= response.status < 600:
             return response.status, response.read()
     except (OSError, http.client.HTTPException):
         pass
@@ -46,8 +35,7 @@ def forward(verb, path, body, port):
 def guard(wire, port=8080):
     import asyncio
     from aiohttp import web
-    if not re.fullmatch('[0-9a-f]{64}', wire):
-        raise ValueError('invalid installation')
+    check_wire(wire)
     slots = asyncio.Semaphore(8)
 
     async def handle(request):
@@ -61,7 +49,7 @@ def guard(wire, port=8080):
                 raise web.HTTPBadRequest()
             try:
                 body = trigger(await asyncio.wait_for(request.read(), 5), wire)
-            except (ValueError, TimeoutError, OSError) as exc:
+            except (ValueError, RecursionError, OSError) as exc:
                 raise web.HTTPBadRequest() from exc
         elif verb == 'GET' and READ.fullmatch(path):
             body = None
@@ -82,11 +70,8 @@ def guard(wire, port=8080):
 def installed():
     # LoadCredential copies the role's verified installed file at service start.
     # Neither the Lambda environment nor a client chooses this value.
-    policy = json.loads((Path(os.environ['CREDENTIALS_DIRECTORY']) / 'group').read_text(), object_pairs_hook=fields)
-    wire = policy['wireHistory']
-    if not re.fullmatch('[0-9a-f]{64}', wire):
-        raise ValueError('invalid installation')
-    return guard(wire)
+    policy = decode((Path(os.environ['CREDENTIALS_DIRECTORY']) / 'group').read_bytes())
+    return guard(policy['wireHistory'])
 
 
 if __name__ == '__main__':

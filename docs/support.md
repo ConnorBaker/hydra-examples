@@ -17,7 +17,7 @@ Start with distinct infrastructure and state, empty application databases, new j
 - **Changing routing, roster identity or registration history** is not a restart. Do not rebind a saved receipt to the new configuration or use a fresh setup to repair missing evidence. Stop on a mismatch. There is no automatic adoption, conversion or two-binary upgrade guarantee.
 - **Retirement** needs separate authorization. Stop submissions, retries and redrive, account for outstanding work, verify delivery, settlement and signed recovery, and preserve backups and witnesses before reviewing teardown. Follow the [EC2](ec2.md#retiring-a-grouped-deployment), [EKS](../examples/eks-fleet/README.md) or [Azure and Google Cloud](cloud-fleet.md#release-gates) procedure for that installation. A fresh checkout must not be applied to an old infrastructure state.
 
-**This is not an in-place transition from kubectl-managed service objects.** Keep previous installations on their original revision, including the exact evaluator executable and checkpoint paths. Do not use Helm ownership adoption, change the evaluator selection or rewrite role or worker pins.
+**This is not an in-place transition from kubectl-managed service objects.** Keep older state directories on their original operator release. Do not synthesize missing image bindings, Pod UIDs, VM owner or roster seals from live state. Keep previous installations on their original revision, including the exact evaluator executable and checkpoint paths. Do not use Helm ownership adoption, change the evaluator selection or rewrite role or worker pins.
 
 ## If you already operate a fleet
 

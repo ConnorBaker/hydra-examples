@@ -26,6 +26,30 @@ def unique_fields(pairs):
     return obj
 
 
+def decode(raw):
+    """External input is UTF-8 JSON; reject duplicate keys before routing."""
+    if not isinstance(raw, (str, bytes, bytearray)):
+        raise ValueError("expected JSON text")
+    try:
+        return json.loads(raw if isinstance(raw, str) else raw.decode(), object_pairs_hook=unique_fields)
+    except AssertionError as error:
+        raise ValueError("duplicate JSON field") from error
+
+
+def check_wire(wire):
+    if not isinstance(wire, str) or not re.fullmatch("[0-9a-f]{64}", wire):
+        raise ValueError("invalid installation")
+
+
+def check_trigger(message, wire):
+    """The lane belongs to the HTTP route or queue envelope, never the trigger."""
+    check_wire(wire)
+    if not (isinstance(message, dict) and set(message) == {"triggerId", "force"}
+            and type(message["force"]) is bool and isinstance(message["triggerId"], str)
+            and re.fullmatch(f"v2-{wire}-[A-Za-z0-9_-]{{1,32}}", message["triggerId"])):
+        raise ValueError("invalid trigger or wrong history")
+
+
 def store_name(path):
     """Return the name of an exact Nix store root, not a selector or subpath."""
     if not isinstance(path, str):
@@ -88,8 +112,35 @@ def demo_run_id(lane, value):
     return type(value) is int and bounds["first"] <= value <= bounds["last"]
 
 
+def canary_triggers(intent, handles, complete=None):
+    """Validate the VM canary's write-once evidence in publication order."""
+    require(isinstance(intent, dict) and set(intent) == {"wireHistory", "nonce"}
+            and isinstance(intent["wireHistory"], str) and re.fullmatch("[0-9a-f]{64}", intent["wireHistory"])
+            and isinstance(intent["nonce"], str) and re.fullmatch("[0-9a-f]{20}", intent["nonce"]),
+            "invalid canary intent")
+    wire = intent["wireHistory"]
+    triggers = {lane: f"v2-{wire}-canary-{lane}-{intent['nonce']}" for lane in "ab"}
+    require(handles.keys() in (set(), {"a"}, triggers.keys()), "missing earlier canary witness")
+    if complete is not None:
+        require(isinstance(complete, dict) and set(complete) == {"wireHistory", "runs"}
+                and complete["wireHistory"] == wire and isinstance(complete["runs"], dict)
+                and complete["runs"].keys() == handles.keys() == triggers.keys(),
+                "expected the completed pair from this canary")
+    for lane, handle in handles.items():
+        error = f"{lane}: different trigger, historical handle or demo output"
+        require(isinstance(handle, dict) and set(handle) == {"triggerId", "epoch", "runId", "force"}
+                and handle["triggerId"] == triggers[lane] and handle["force"] is True
+                and durable_epoch(handle["epoch"]) and demo_run_id(lane, handle["runId"]), error)
+        if complete is not None:
+            run = complete["runs"][lane]
+            require(isinstance(run, dict) and store_name(run.get("path")) == "hydra-fleet-" + lane
+                    and demo_run_id(lane, run.get("runId")) and run.get("force") is True
+                    and run == dict(handle, path=run["path"]), error)
+    return triggers
+
+
 def receipt_handle(reply, *, replay):
-    """Both POST routes return a durable handle; only the first canary can be either fresh or replayed."""
+    """Both POST routes return a durable handle; queue deliveries can be fresh or replayed."""
     require(isinstance(reply, dict) and set(reply) == {"accepted", "durable", "replayed", "runId", "epoch"}
             and reply["accepted"] is True and reply["durable"] is True
             and type(reply["replayed"]) is bool and (replay is None or reply["replayed"] is replay)
@@ -100,17 +151,19 @@ def receipt_handle(reply, *, replay):
 
 
 class DemoRun:
-    def __init__(self, request, lane, trigger_id, force=False, *, expect_replay=False):
+    def __init__(self, request, lane, trigger_id, force=False, *, expect_replay=False, lookup_only=False):
         require(isinstance(lane, str) and lane in DEMO_RANGES and isinstance(trigger_id, str) and trigger_id.strip()
-                and type(force) is bool and type(expect_replay) is bool, "invalid demo trigger")
+                and type(force) is bool and type(expect_replay) is bool and type(lookup_only) is bool,
+                "invalid demo trigger")
         self.request = request
         self.lane = lane
         self.trigger_id = trigger_id
         self._force = force
         self.base = f"/api/v1/jobsets/demo/{lane}"
-        self.epoch, self.run_id = self._submit(expect_replay)
+        self.epoch, self.run_id = self._lookup() if lookup_only else self._submit(expect_replay)
         require(demo_run_id(lane, self.run_id), f"{trigger_id}: run outside demo/{lane} allocation")
-        self._check_lookup()
+        if not lookup_only:
+            self.check_lookup()
         self.output = None
 
     @property
@@ -122,9 +175,11 @@ class DemoRun:
         reply = self.request(self.base + "/trigger", self.payload)
         return receipt_handle(reply, replay=replay)
 
-    def _check_lookup(self):
-        retained = self.request(self.base + "/trigger/lookup", self.payload)
-        require(receipt_handle(retained, replay=True) == (self.epoch, self.run_id),
+    def _lookup(self):
+        return receipt_handle(self.request(self.base + "/trigger/lookup", self.payload), replay=True)
+
+    def check_lookup(self):
+        require(self._lookup() == (self.epoch, self.run_id),
                 f"{self.trigger_id}: lookup changed run identity")
 
     def _check_lane(self, body):
@@ -134,7 +189,7 @@ class DemoRun:
     def replay(self):
         require(self._submit(True) == (self.epoch, self.run_id),
                 f"{self.trigger_id}: replay changed run identity")
-        self._check_lookup()
+        self.check_lookup()
 
     def read(self):
         record = self.request(f"{self.base}/runs/{self.epoch}/{self.run_id}", None)

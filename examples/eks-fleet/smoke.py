@@ -99,7 +99,11 @@ def submission_inputs(state, settings, public_key):
     started, done = (state / ("fleet-roster." + part) for part in ("started", "complete"))
     require(all(p.is_file() and not p.is_symlink() for p in (started, done)), "missing completed roster witnesses")
     intent = started.read_text().removesuffix("\n")
-    prefix = hashlib.sha256(raw).hexdigest() + ":" + intent + ":"
+    uid = state / "fleet-roster.uid"
+    require(uid.is_file() and not uid.is_symlink(), "missing original roster Pod UID")
+    writer = uid.read_text().removesuffix("\n")
+    require(re.fullmatch("[a-zA-Z0-9-]+", writer), "invalid roster Pod UID")
+    prefix = hashlib.sha256(raw).hexdigest() + ":" + intent + ":" + writer + ":"
     require(re.fullmatch("[0-9a-f]{64}", intent)
             and re.fullmatch(prefix + "[0-9a-f]{64}", done.read_text().removesuffix("\n")),
             "mismatched roster witnesses")
@@ -116,6 +120,12 @@ def submission_inputs(state, settings, public_key):
         require(record.get("successors") == {"a": "b", "b": "b"},
                 "expected both jobsets to use the installed recovery journal")
         receipts["authorities"] = record["authorities"]
+    else:
+        authorities = [receipts[k]["managedWarmQueue"]["rule"]["authority"] for k in "ab"]
+        require(record.get("successors") == {"a": "b", "b": "a"} and record.get("authorities") == authorities
+                and len(set(authorities)) == 2
+                and all(re.fullmatch("hydra-journal-v1:[0-9a-f]{64}", a) for a in authorities),
+                "wrong paired journal bindings")
     return receipts | {"fingerprint": fingerprint}
 
 

@@ -194,7 +194,9 @@ def observation(query, phase='live'):
         return {db: query(db, sql) for db in LEDGERS}
     if phase == 'progress':
         facts = {}
-        for db in DATABASES:
+        # Read consequences before their prerequisites. During a canary,
+        # concurrent append-only work cannot orphan a child in this order.
+        for db in ('managed', 'journal_a', 'journal_b', 'ledger_a', 'ledger_b', 'source_a', 'source_b'):
             row = query(db, 'SELECT evidence FROM hydra_fleet_observer.progress WHERE NOT pg_is_in_recovery()')
             require(isinstance(row, dict) and set(row) == {'facts', 'directory'} and
                     (db == 'managed' or row['directory'] == {}), 'invalid progress: ' + db)
@@ -423,12 +425,14 @@ class Operator:
             roles[name] = files
         return keys, roles
 
-    def check_inputs(self, roles, config=None):
+    def check_inputs(self, roles, config=None, roster=None):
         # An observer login cannot vouch for application passwords or for
         # existing host checkpoints. Send only each host's own inputs over
         # pinned SSH. Never accept an empty or interrupted response as proof.
         for name, files in roles.items():
             probe = dict(credentials=files, config=config)
+            if roster is not None and name in self.controls:
+                probe['roster'] = roster
             require(self.io.run(name, 'hydra-fleet-install check-inputs', probe) == 'validated',
                     f'{name}: invalid host input check')
 
@@ -440,7 +444,27 @@ class Operator:
 
     def preparation(self, keys):
         # Preparation through roster completion is bound to the original hosts.
-        return dict(format=1, registration=REGISTRATION, keys=keys, hosts=self.io.pins, inventory=self.io.inventory)
+        request = dict(format=1, registration=REGISTRATION, keys=keys, hosts=self.io.pins, inventory=self.io.inventory)
+        if not self.io.fixture:
+            # The EC2 inventory alone does not identify the account.
+            require(isinstance(getattr(self.io, 'owner', None), str) and self.io.owner, 'missing VM owner')
+            request['owner'] = expected_account(self.io.owner, self.io.inventory)
+        return request
+
+    def check_owner(self, keys):
+        # Completed restores may replace hosts and SSH pins, not the cloud
+        # owner. Keep the original authenticated preparation with the backup.
+        if self.io.fixture:
+            return
+        require(self.preparing.is_file(), 'missing original preparation')
+        original = decode(read(self.preparing))
+        current = self.preparation(keys)
+        inventory = original.get('inventory')
+        require(isinstance(inventory, dict) and isinstance(original.get('hosts'), list) and
+                inventory.get('provider') == self.io.inventory.get('provider') and
+                inventory.get('account') == self.io.inventory.get('account') and
+                matches(original, dict(current, inventory=inventory, hosts=original['hosts'])),
+                'changed preparation; restore the original VM owner')
 
     def prepare(self, *, resuming=False):
         self.require_new(resuming=resuming)
@@ -537,11 +561,24 @@ class Operator:
             publish(self.progress, old, advance=True)
         return completed, old['binding']
 
+    def check_roster(self, receipt, saved, phase):
+        # At first seal both the direct reply and the recovered receipt must
+        # match a fresh, ordered observation. Thereafter the observer view
+        # must reproduce the same witness, not just another valid roster.
+        scopes = self.io.observe(phase)
+        if phase == 'owner-roster':
+            require(isinstance(scopes, list) and len(scopes) == 2 and all(
+                isinstance(row, dict) and set(row) == {'lane', 'scope'} and row['lane'] == lane
+                and isinstance(row['scope'], str) and re.fullmatch('(?:[0-9a-f]{2})+', row['scope'])
+                for lane, row in zip('ab', scopes)), 'invalid roster scopes')
+        require(matches(receipt, dict(record=saved, roster=scopes)), 'roster checkpoint mismatch')
+
     def verified(self, completed, *, advance=False, renderer=None):
         self._verified_progress = None
         data = decode(read(self.completed if completed else self.pending))
         saved = data['record'] if completed else data
         keys = decode(read(self.state / 'public.json'))
+        self.check_owner(keys)
         # Before first roster intent, even a valid pending receipt must still
         # refer to two unused lanes. After intent, recover only from evidence.
         phase = 'live' if completed else ('owner-live' if occupied(self.started) else 'setup-b')
@@ -549,7 +586,7 @@ class Operator:
         checked = self.plan(renderer or self.primary, 'installation', dict(saved=saved, live=live, keys=keys))
         require(matches(checked, saved), 'record differs from live installation')
         if completed:
-            require(matches(data, {'record': saved, 'roster': self.io.observe('roster')}), 'roster checkpoint mismatch')
+            self.check_roster(data, saved, 'roster')
             self._verified_progress = self.check_progress(data, advance=advance)
         return saved, live
 
@@ -740,7 +777,7 @@ class Operator:
                     require(matches(decode(reply), saved['receipt_' + lane]), f'wrong setup receipt: {lane}')
             self.projections(names, payload)
             config = {'record.json': json.dumps(saved), 'live.json': json.dumps(payload['live'])}
-            self.check_inputs(roles, config)
+            self.check_inputs(roles, config, self._verified_progress[0]['roster'] if configured else None)
             for name in names:
                 self.io.run(name, 'hydra-fleet-install receive credentials', roles[name])
                 self.io.run(name, 'hydra-fleet-install receive config', config)
@@ -752,8 +789,9 @@ class Operator:
                 result = self.io.run(self.primary, 'hydra-fleet-install roster', payload['live'])
         if not configured:
             if action == 'finalize':
-                require(matches(decode(result), saved), 'unexpected roster result')
-                publish(self.completed, {'record': saved, 'roster': self.io.observe('owner-roster')})
+                receipt = decode(result)
+                self.check_roster(receipt, saved, 'owner-roster')
+                publish(self.completed, receipt)
             # The observer views depend on the roster tables. Do not open
             # ingress while a DBA is granting access and before the first
             # verified progress floor is durable.
@@ -780,6 +818,7 @@ class Operator:
         require(not self.io.fixture and worker in self.hosts and self.hosts[worker]['role'] == 'worker',
                 'select an EC2 worker for admission or registration')
         account = expected_account(read(self.state / 'expected-account'), self.io.inventory)
+        require(account == self.io.owner, 'changed VM owner')
         payload = self.verify_hosts([renderer, worker], renderer=renderer)
         expected = self.plan(renderer, 'expected', dict(names=[worker], **payload))
         files = self.plan(worker, 'files', payload)

@@ -92,10 +92,12 @@ class TriggerTests(unittest.TestCase):
             body[:-1] + f',"triggerId":"v2-{WIRE}-second"}}',
             body[:-1] + ',"force":true}',
             body[:-1] + ',"lane":"b"}',
+            body[:-1] + r',"fo\u0072ce":false}',
+            None, b"\xff", body.encode("utf-16"),
             '[' * 5000 + ']' * 5000,
         ]
         messages = [{"messageId": str(i), "body": body} for i, body in enumerate(ambiguous)]
-        self.assert_rejected(messages)
+        self.assert_rejected([*messages, {"messageId": "absent-body"}])
         send.assert_not_called()
 
     @patch.object(grouped.OPENER, "open")

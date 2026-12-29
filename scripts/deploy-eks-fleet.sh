@@ -136,6 +136,36 @@ render_workers() {
     }'
 }
 
+# Reuse the same render as installation, including the pinned sidecar and
+# template defaults. Omitting --image still means no *recovery* after smoke.
+verify_submission() {
+  local pair
+  pair=$(jq -ce --arg rev "$HYDRA_REVISION" --arg image "$IMAGE" --arg repo "$REPO" '
+    .bindings.release | select(.revision==$rev and (.controller==$image or $image=="") and
+      .worker != .controller and all((.worker,.controller); startswith($repo+"@") and
+        (ltrimstr($repo+"@") | test("^sha256:[a-f0-9]{64}\\z"))))' "$RECEIPTS") || {
+      echo 'Missing or changed original Hydra revision or image pair.' >&2; exit 1; }
+  local IMAGE WORKER_IMAGE HYDRA_RECORD HYDRA_WARM HYDRA_STAGING ROSTER_START ROSTER_DONE
+  IMAGE=$(jq -r .controller <<< "$pair")
+  WORKER_IMAGE=$(jq -r .worker <<< "$pair")
+  HYDRA_RECORD=$RECEIPTS
+  HYDRA_WARM=$(jq -c .baseline <<< "$INVENTORY")
+  HYDRA_STAGING=$(jq -ce .bindings.staging "$RECEIPTS")
+  export IMAGE WORKER_IMAGE HYDRA_RECORD HYDRA_WARM HYDRA_STAGING
+  # Do not feed a valid-looking partial List to verification on render failure.
+  local workers evaluators controls foundation
+  foundation=$(render_foundation)
+  workers=$(render_workers)
+  evaluators=$(render_evaluators)
+  controls=$(render_controls "$EXPECTED_UIDS")
+  printf '%s\n' "$foundation" "$workers" "$evaluators" "$controls" | jq -ces '
+    select(length==4 and all(.[]; .kind=="List" and (.items|type=="array"))) |
+    {kind:"List",items:map(.items)|add}' | control_install verify
+  ROSTER_START=$STATE_DIR/fleet-roster.started
+  ROSTER_DONE=$STATE_DIR/fleet-roster.complete
+  roster_preflight deployed
+}
+
 install_chart() {
   local release=$1 url=$2 digest=$3 defaults=$4 overrides=$5
   local chart="$tmp/$release.tgz"
@@ -528,9 +558,10 @@ case "$CMD" in
 
     # Pin the profile and node groups, not the tunable CPU targets.
     # Omit the binding entirely for pre-existing fixed-size fleets.
-    BINDINGS=$(jq -ce --arg cacheKey "$CACHE_PUB" --arg stagingKey "$STAGING_PUB" \
+    BINDINGS=$(jq -ce --arg revision "$HYDRA_REVISION" --arg controller "$IMAGE" --arg worker "$WORKER_IMAGE" \
+      --arg cacheKey "$CACHE_PUB" --arg stagingKey "$STAGING_PUB" \
       --arg url "$STAGING_URL" --argjson netrc "$INPUT_SECRET" --argjson ca "$INPUT_CA_SECRET" '
-      {cluster,endpoint,region,writer,cache_bucket,cacheKey:$cacheKey,
+      {cluster,endpoint,region,writer,cache_bucket,cacheKey:$cacheKey,release:{$revision,$controller,$worker},
        staging:{key:$stagingKey,url:$url,netrc:$netrc,ca:$ca}} +
       (if .cache != null then {nativeCache:.cache,account,repository} else {} end) +
       (if .control_cpu_targets == null then {} else
@@ -603,6 +634,7 @@ case "$CMD" in
       any(.items[]; .metadata.deletionTimestamp == null and
         any(.status.conditions[]?; .type == "Ready" and .status == "True"))' >/dev/null || {
           echo 'Expected ready registration-v2 gateways before submitting a burst.' >&2; exit 1; }
+    verify_submission
     runs=$(python3 "$SMOKE_CLIENT" burst "$BASE_URL")
     echo "$runs" | jq .
     mapfile -t OUTPUTS < <(jq -er '.[].path' <<< "$runs")

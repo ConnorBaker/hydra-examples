@@ -129,7 +129,7 @@ prepare_install() {
 install_rosters() {
   local secret
   apply_builders preflight
-  EVALUATORS_JSON=$(render_services 'f.mkEvaluators { inherit image; inherit (r) authorities sources; inherit (cfg) zones; }')
+  EVALUATORS_JSON=$(render_evaluators)
   control_install preflight <<< "$EVALUATORS_JSON"
   check_namespace
   for secret in "${pending_secrets[@]}"; do
@@ -138,19 +138,24 @@ install_rosters() {
   complete_fleet
 }
 
+render_foundation() {
+  render_services 'f.mkFoundation {
+    inherit image albVpcCidr; nativeCache = cfg.cache; includeBuiltInStaging = (json "HYDRA_STAGING").url == "";
+  }'
+}
+
 install_foundation() {
   local foundation
-  foundation=$(render_services 'f.mkFoundation {
-    inherit image albVpcCidr; nativeCache = cfg.cache; includeBuiltInStaging = (json "HYDRA_STAGING").url == "";
-  }')
+  foundation=$(render_foundation)
   control_install apply <<< "$foundation"
 }
 
-activate_fleet() {
-  local controls
-  control_install apply <<< "$EVALUATORS_JSON"
-  apply_builders
-  controls=$(HYDRA_RECORD=$RECEIPTS HYDRA_UIDS="$DEPLOYMENT_UIDS" render_services '
+render_evaluators() {
+  render_services 'f.mkEvaluators { inherit image; inherit (r) authorities sources; inherit (cfg) zones; }'
+}
+
+render_controls() {
+  HYDRA_RECORD=$RECEIPTS HYDRA_UIDS="$1" render_services '
     f.mkControlPlane {
       inherit image warmWorkers albVpcCidr;
       receiptA = r.receipt_a;
@@ -159,6 +164,13 @@ activate_fleet() {
       deploymentUids = json "HYDRA_UIDS";
       hostname = optional cfg.hostname;
       certificateArn = optional cfg.certificate_arn;
-    }')
+    }'
+}
+
+activate_fleet() {
+  local controls
+  control_install apply <<< "$EVALUATORS_JSON"
+  apply_builders
+  controls=$(render_controls "$DEPLOYMENT_UIDS")
   control_install apply <<< "$controls"
 }

@@ -107,9 +107,11 @@ def public_key(key):
     return result.stdout.decode().strip()
 
 
-def check_login(spec, data, live=None):
+def check_login(spec, data, live=None, roster=None):
     # Probe exactly the files about to be installed. Never put a password on
     # argv or require a live DB at boot. Only read this host's own databases.
+    scopes = {} if roster is None else {'ledger_' + row['lane']: row['scope'] for row in roster}
+    require(scopes.keys() <= set(spec['databases']), 'missing controller ledger login')
     with tempfile.TemporaryDirectory(dir=RUN) as tmp:
         ca = Path(tmp) / 'ca.pem'
         ca.write_bytes(data['ca.pem'])
@@ -119,9 +121,10 @@ def check_login(spec, data, live=None):
         for database in spec['databases']:
             kind, _, slot = database.partition('_')
             login = 'eval_' + slot if kind == 'journal' else spec['role']
+            check = 'roster' if database in scopes else 'binding'
             probe = ['-c', 'SELECT 1'] if live is None else [
                 '-v', f'fleet_login=hydra_{login}', '-v', f'fleet_database={database}', '-v', f'fleet_kind={kind}',
-                '-v', 'fleet_check=binding', '-f', spec['inspect']]
+                '-v', f'fleet_check={check}', '-f', spec['inspect']]
             actual = subprocess.check_output(
                 [spec['psql'], '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-d', f'service={database}', *probe],
                 env={'PGSERVICEFILE': str(conf), 'PGCONNECT_TIMEOUT': '5',
@@ -135,6 +138,11 @@ def check_login(spec, data, live=None):
             # database's entire binding through the role login instead.
             row = decode(actual)
             expected = live['managed'] if database == 'managed' else live['lanes'][slot][kind]
+            if database in scopes:
+                # The public roster read returns the entire binding plus scope.
+                # Compare both in one read through this controller's own route.
+                require(isinstance(row, dict) and row.pop('scope', None) == scopes[database],
+                        f'live roster scope mismatch: {database}')
             require(isinstance(row, dict) and canonical(row) == canonical(expected) and valid_pin(kind, row),
                     f'live database pin mismatch: {database}')
 
@@ -294,13 +302,22 @@ def provision(spec, lane, *, readonly=False):
     print(json.dumps(first if lane == 'a' else setup('b', first)))
 
 
+def check_scopes(scopes):
+    require(isinstance(scopes, list) and len(scopes) == 2 and all(
+        isinstance(row, dict) and set(row) == {'lane', 'scope'} and row['lane'] == lane
+        and isinstance(row['scope'], str) and re.fullmatch('(?:[0-9a-f]{2})+', row['scope'])
+        for lane, row in zip('ab', scopes)), 'invalid roster scopes')
+
+
 def roster_receipt(spec):
-    data = bundle(STATE / 'roster', ['identity', 'record.json'])
-    require(data['identity'] == spec['identity'].encode(), 'foreign roster receipt')
+    data = bundle(STATE / 'roster', ['identity', 'record.json', 'roster.json'])
+    scopes = decode(data.pop('roster.json'))
+    check_scopes(scopes)
+    require(spec['role'] == 'control' and data['identity'] == spec['identity'].encode(), 'foreign roster receipt')
     intent = STATE / 'roster-started'
-    if intent.exists() or intent.is_symlink():
-        require(not intent.is_symlink() and bundle(intent, data) == data, 'conflicting roster intent')
-    return data
+    require(intent.is_dir() and not intent.is_symlink() and bundle(intent, data) == data,
+            'missing or conflicting roster intent')
+    return dict(record=decode(data['record.json']), roster=scopes)
 
 
 def roster(spec):
@@ -313,10 +330,7 @@ def roster(spec):
     files = {name: content for name, content, _ in configuration(spec, data)}
     check_snapshot(spec, data)
     done = STATE / 'roster'
-    receipt = {'identity': data['identity'], 'record.json': data['record.json']}
-    if done.exists() or done.is_symlink():
-        require(roster_receipt(spec) == receipt, 'incompatible roster receipt')
-    else:
+    if not (done.exists() or done.is_symlink()):
         require(not (STATE / 'armed').exists(), 'do not reinstall the roster on an active controller')
         intent = STATE / 'roster-started'
         require(not (intent.exists() or intent.is_symlink()), 'uncertain roster; recover the original receipt')
@@ -324,13 +338,22 @@ def roster(spec):
         systemctl('start', 'hydra-fleet-config.service')
         configs = {lane: decode(files[f'reconcile-{lane}.json']) for lane in 'ab'}
         require(all(isinstance(cfg, dict) for cfg in configs.values()), 'invalid roster configuration')
-        checkpoint(intent, receipt)
+        request = {'identity': data['identity'], 'record.json': data['record.json']}
+        checkpoint(intent, request)
         with tempfile.NamedTemporaryFile(dir=RUN) as f:
             f.write(canonical(configs))
             f.flush()
             subprocess.check_output(['hydra-fleet-initialize', 'install-rosters', f.name])
-        checkpoint(done, receipt)
-    print(data['record.json'].decode())
+        # Seal the writer's own observation immediately. A later receipt
+        # lookup must never fill in a missing scope from the current DB.
+        scopes = decode(subprocess.check_output(
+            ['hydra-fleet-observe', 'roster'], stderr=subprocess.PIPE, timeout=60,
+            env={'PATH': os.environ['PATH'], 'PGSERVICEFILE': str(RUN / 'pg.conf')}))
+        check_scopes(scopes)
+        checkpoint(done, {**request, 'roster.json': canonical(scopes)})
+    reply = roster_receipt(spec)
+    require(canonical(reply['record']) == data['record.json'], 'incompatible roster receipt')
+    print(json.dumps(reply))
 
 
 def check_lock(path):
@@ -357,7 +380,7 @@ def check_setup(spec, record):
         match_checkpoint('setup-' + lane, {'receipt': canonical(record['receipt_' + lane])})
 
 
-def check_provisioning(spec, present, config):
+def check_provisioning(spec, present, config, roster):
     # A replacement needs no bootstrap state. If it survived, never mix
     # another installation's receipts with a new set of role checkpoints.
     retained = present - {'.lock', 'credentials', 'config', 'armed'}
@@ -376,13 +399,15 @@ def check_provisioning(spec, present, config):
         match_checkpoint('journal', {'receipt': canonical(authority)})
         return
     setup = {'setup-a-started', 'setup-a', 'setup-b-started', 'setup-b'}
-    require(spec['role'] == 'control' and retained in (setup, setup | {'roster'}, setup | {'roster', 'roster-started'}),
-            'incomplete or unexpected setup checkpoints')
-    check_setup(spec, decode(config['record.json']))
-    if 'roster' in retained:
+    if roster is not None:
+        setup.update({'roster', 'roster-started'})
+    require(spec['role'] == 'control' and retained == setup, 'incomplete or unexpected setup checkpoints')
+    record = decode(config['record.json'])
+    check_setup(spec, record)
+    if roster is not None:
         require('config' in present, 'roster without configuration checkpoint')
-        for name in retained - setup:
-            match_checkpoint(name, {'identity': identity, 'record.json': config['record.json']})
+        expected = dict(record=record, roster=roster)
+        require(canonical(roster_receipt(spec)) == canonical(expected), 'incompatible roster receipt')
 
 
 def check_inputs(spec, request):
@@ -390,7 +415,10 @@ def check_inputs(spec, request):
     # provisioning, all role projections. Check the exact proposed login
     # through this host's own route and compare local checkpoints. Do not
     # create STATE or start a service, even on a completely blank machine.
-    require(isinstance(request, dict) and set(request) == {'credentials', 'config'}, 'invalid input probe')
+    require(isinstance(request, dict) and set(request) - {'roster'} == {'credentials', 'config'}, 'invalid input probe')
+    if 'roster' in request:
+        require(spec['role'] == 'control' and request['config'] is not None, 'unexpected roster probe')
+        check_scopes(request['roster'])
     shared = shared_evaluation(spec)
     data = text_bundle(spec['credentials'], request['credentials'])
     list(credentials(spec, data))
@@ -426,8 +454,8 @@ def check_inputs(spec, request):
         if 'armed' in present:
             require(spec['role'] != 'worker' and 'config' in present and
                     bundle(STATE / 'armed', ['host']) == {'host': identity}, 'incompatible activation checkpoint')
-        check_provisioning(spec, present, config)
-    check_login(spec, data, live)
+        check_provisioning(spec, present, config, request.get('roster'))
+    check_login(spec, data, live, request.get('roster'))
 
 
 def main(spec, action='', *args):
@@ -451,7 +479,7 @@ def main(spec, action='', *args):
         return provision(spec, args[0], readonly=True)
     if action == 'receipt' and not args:
         # No mutation, including when the operator has lost an SSH reply.
-        print(roster_receipt(spec)['record.json'].decode())
+        print(json.dumps(roster_receipt(spec)))
         return
     require(action not in ('credentials', 'config'), 'use receive with validated stdin')
     data = None

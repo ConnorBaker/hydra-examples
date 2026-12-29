@@ -54,6 +54,7 @@ let
     "--source-path=${eksFiles}"
   ];
   eksBindings = ''
+    readonly HYDRA_REVISION=${lib.escapeShellArg (lib.importJSON ../flake.lock).nodes.hydra.locked.rev}
     readonly FLEET_OBJECT=${lib.escapeShellArg "${groupedJSON}"}
     readonly EKS_FILES=${lib.escapeShellArg "${eksFiles}"}
     readonly EKS_RENDERER=${lib.escapeShellArg renderer}

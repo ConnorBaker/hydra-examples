@@ -24,6 +24,7 @@ class Checkpoints(unittest.TestCase):
         self.authorities = {k: 'hydra-journal-v1:' + k * 64 for k in 'ab'}
         self.controller = {'role': 'control', 'identity': 'control1'}
         self.calls = []
+        self.scopes = [dict(lane=k, scope=k * 2) for k in 'ab']
         self.evaluator = {'role': 'evaluator', 'identity': 'evaluator1', 'databases': ['journal_a']}
         self.journal_config = root / 'journal.json'
         self.journal_config.write_text('{"target":"a"}')
@@ -225,9 +226,9 @@ class Checkpoints(unittest.TestCase):
         with patch.object(role, 'check_login') as check:
             role.check_inputs(spec, dict(request, config=None))
             data = {k: v.encode() for k, v in values.items()}
-            check.assert_called_once_with(spec, data, None)
+            check.assert_called_once_with(spec, data, None, None)
             role.check_inputs(spec, request)
-            check.assert_called_with(spec, data, obs)
+            check.assert_called_with(spec, data, obs, None)
             check.side_effect = SystemExit('stale login')
             with self.assertRaisesRegex(SystemExit, 'stale login'):
                 role.check_inputs(spec, request)
@@ -298,6 +299,7 @@ class Checkpoints(unittest.TestCase):
         # they must not contradict the authenticated installation.
         with patch.object(role, 'check_login') as login:
             role.check_inputs(spec, request)
+            role.check_inputs(spec, dict(request, roster=self.scopes))  # blank controller after completion
             role.checkpoint(self.state / 'credentials', dict(identity=identity,
                             **{k: v.encode() for k, v in creds.items()}))
             with patch.object(role.subprocess, 'check_output', self.setup_call):
@@ -307,7 +309,16 @@ class Checkpoints(unittest.TestCase):
             role.checkpoint(self.state / 'config', dict(identity=identity,
                             **{k: role.canonical(json.loads(v)) for k, v in cfg.items()}))
             evidence = {'identity': identity, 'record.json': role.canonical(record)}
-            role.checkpoint(self.state / 'roster', evidence)
+            with self.assertRaisesRegex(SystemExit, 'incomplete'):
+                role.check_inputs(spec, dict(request, roster=self.scopes))
+            role.checkpoint(self.state / 'roster-started', evidence)
+            with self.assertRaises(SystemExit):  # intent only
+                role.check_inputs(spec, request)
+            sealed = evidence | {'roster.json': role.canonical(self.scopes)}
+            role.checkpoint(self.state / 'roster', sealed)
+            with self.assertRaisesRegex(SystemExit, 'unexpected setup'):
+                role.check_inputs(spec, request)
+            request['roster'] = self.scopes
             role.check_inputs(spec, request)
             login.reset_mock()
             role.systemctl.reset_mock()
@@ -325,37 +336,50 @@ class Checkpoints(unittest.TestCase):
                         path.write_bytes(old)
 
             for name in ('setup-a/receipt', 'setup-b/receipt', 'setup-b-started/lanes',
-                         'setup-a-started/request', 'roster/record.json', 'roster/identity'):
+                         'setup-a-started/request', 'roster/record.json', 'roster/identity', 'roster/roster.json',
+                         'roster-started/record.json', 'roster-started/identity'):
                 reject_changed(name)
-            # An intent without a receipt cannot authorize a restore.
-            (self.state / 'roster').rename(self.state / 'roster-started')
+            with self.assertRaisesRegex(SystemExit, 'incompatible roster'):
+                role.check_inputs(spec, dict(request, roster=[self.scopes[0], dict(lane='b', scope='cc')]))
+            (self.state / 'roster-started').rename(self.state.parent / 'saved')
             with self.assertRaises(SystemExit):
                 role.check_inputs(spec, request)
-            login.assert_not_called()
-            role.checkpoint(self.state / 'roster', evidence)
-            role.check_inputs(spec, request)
-            login.reset_mock()
-            for name in ('roster-started/record.json', 'roster-started/identity'):
-                reject_changed(name)
             self.assertEqual(self.calls, ['a', 'b'])
             login.assert_not_called()
             role.systemctl.assert_not_called()
 
     def test_lost_roster_reply_checks_original_intent_on_both_read_paths(self):
-        receipt = {'identity': b'control1', 'record.json': b'{}'}
+        self.addCleanup(role.os.umask, role.os.umask(0o077))
         spec = dict(self.controller, config=['live.json', 'record.json'])
-        role.checkpoint(self.state / 'config', dict(receipt, **{'live.json': b'{}'}))
-        role.checkpoint(self.state / 'roster', receipt)
+        request = {'identity': b'control1', 'record.json': b'{}'}
+        role.checkpoint(self.state / 'config', request | {'live.json': b'{}'})
+        files = [(f'reconcile-{lane}.json', b'{}', True) for lane in 'ab']
+        with patch.object(role, 'configuration', return_value=files), patch.object(role, 'check_setup'), \
+                patch.object(role, 'check_snapshot'), patch('sys.stdin', StringIO('{}')), \
+                patch.object(role.subprocess, 'check_output', side_effect=[b'', role.canonical(self.scopes)]) as run, \
+                redirect_stdout(StringIO()) as reply:
+            role.roster(spec)
+            self.assertEqual(json.loads(reply.getvalue()), dict(record={}, roster=self.scopes))
+            self.assertEqual(run.call_count, 2)
+        role.systemctl.reset_mock()
         intent = self.state / 'roster-started'
-        role.checkpoint(intent, receipt)
+        self.assertEqual(role.bundle(intent, request), request)
         with patch.object(role.os, 'geteuid', return_value=0), patch.object(role, 'configuration', return_value=[]), \
                 patch.object(role, 'check_snapshot'), patch.object(role.subprocess, 'check_output') as write:
-            for mutation in ('none', 'different', 'symlink'):
+            for mutation in ('none', 'legacy', 'missing', 'different', 'symlink'):
+                seal = self.state / 'roster/roster.json'
+                if mutation == 'legacy':
+                    seal.unlink()
+                if mutation == 'missing':
+                    seal.write_bytes(role.canonical(self.scopes))
+                    intent.rename(self.state / 'original')
                 if mutation == 'different':
+                    (self.state / 'original').rename(intent)
                     (intent / 'identity').write_bytes(b'control2')
                 if mutation == 'symlink':
+                    (intent / 'identity').write_bytes(request['identity'])
                     intent.rename(self.state / 'original')
-                    intent.symlink_to(self.state / 'roster', target_is_directory=True)
+                    intent.symlink_to(self.state / 'original', target_is_directory=True)
                 for action in ('receipt', 'roster'):
                     with self.subTest(action=action, mutation=mutation), patch('sys.stdin', StringIO('{}')), \
                             redirect_stdout(StringIO()) as output:
@@ -366,13 +390,42 @@ class Checkpoints(unittest.TestCase):
                                 role.roster(spec)
                         if mutation == 'none':
                             read()
-                            self.assertEqual(output.getvalue(), '{}\n')
+                            self.assertEqual(json.loads(output.getvalue()), dict(record={}, roster=self.scopes))
                         else:
-                            with self.assertRaisesRegex(SystemExit, 'conflicting roster intent'):
+                            with self.assertRaisesRegex(SystemExit, 'file set|conflicting roster intent'):
                                 read()
                             self.assertFalse(output.getvalue())
             write.assert_not_called()
             role.systemctl.assert_not_called()
+            self.assertFalse((self.state / '.lock').exists())
+
+    def test_roster_observation_failure_never_replays_or_backfills(self):
+        spec = dict(self.controller, config=['live.json', 'record.json'])
+        config = {'identity': b'control1', 'record.json': b'{}', 'live.json': b'{}'}
+        files = [(f'reconcile-{lane}.json', b'{}', True) for lane in 'ab']
+        self.enterContext(patch.object(role, 'configuration', return_value=files))
+        self.enterContext(patch.object(role, 'check_snapshot'))
+        self.enterContext(patch.object(role, 'check_setup'))
+        self.enterContext(patch.dict(role.os.environ, PGHOSTADDR='foreign', PGSERVICEFILE='/other'))
+        bad = [self.scopes[:1], self.scopes[::-1], [self.scopes[0], dict(lane='b', scope='a')]]
+        for i, response in enumerate([TimeoutError(), b'{}', b'[{"lane":"a","lane":"b"}]', *map(role.canonical, bad)]):
+            state = self.state / str(i)
+            state.mkdir()
+            with self.subTest(response=response), patch.object(role, 'STATE', state), \
+                    patch.object(role.subprocess, 'check_output', side_effect=[b'', response]) as calls:
+                role.checkpoint(state / 'config', config)
+                with patch('sys.stdin', StringIO('{}')), self.assertRaises((TimeoutError, SystemExit, ValueError)):
+                    role.roster(spec)
+                self.assertTrue((state / 'roster-started').exists())
+                self.assertFalse((state / 'roster').exists())
+                with patch('sys.stdin', StringIO('{}')), self.assertRaisesRegex(SystemExit, 'uncertain roster'):
+                    role.roster(spec)
+                with self.assertRaises(FileNotFoundError):
+                    role.roster_receipt(spec)
+                self.assertEqual([c.args[0][:2] for c in calls.call_args_list],
+                                 [['hydra-fleet-initialize', 'install-rosters'], ['hydra-fleet-observe', 'roster']])
+                self.assertEqual(calls.call_args.kwargs['env'],
+                                 dict(PATH=role.os.environ['PATH'], PGSERVICEFILE=str(role.RUN / 'pg.conf')))
 
     def test_restore_compares_optional_local_journal_before_login(self):
         creds = {'password': 'fixture', 'ca.pem': '-----BEGIN CERTIFICATE-----'}
@@ -429,6 +482,42 @@ class Checkpoints(unittest.TestCase):
             with self.assertRaises(type(error)):
                 role.check_login(spec, creds, live)
             login.assert_called_once()
+
+    def test_blank_controller_checks_both_complete_ledger_bindings_through_its_own_login(self):
+        self.state.rmdir()
+        creds = {'password': 'proposed', 'ca.pem': '-----BEGIN CERTIFICATE-----'}
+        bindings = {k: {'lineage': k * 32, 'policy': [k]} for k in 'ab'}
+        live = {'lanes': {k: {'ledger': row} for k, row in bindings.items()},
+                'managed': {'ledgerHistory': 'c' * 32, 'scope': 'group'}}
+        cfg = {'record.json': '{}', 'live.json': json.dumps(live)}
+        spec = dict(self.controller, credentials=list(creds), pg='password=@PASSWORD@', config=list(cfg),
+                    databases=['ledger_b', 'managed', 'ledger_a'], psql='/psql', inspect='/trusted/fleet-inspect.sql')
+        request = dict(credentials=creds, config=cfg, roster=self.scopes)
+        replies = {k: dict(row, scope=k * 2) for k, row in bindings.items()}
+
+        def inspect(command, *, env, **kwargs):
+            self.assertEqual(Path(env['PGSERVICEFILE']).read_text(), 'password=proposed')
+            self.assertIn('fleet_login=hydra_control', command)
+            if 'service=managed' in command:
+                self.assertIn('fleet_check=binding', command)
+                return json.dumps(live['managed'])
+            self.assertIn('fleet_check=roster', command)
+            lane = command[command.index('-d') + 1][-1]
+            self.assertIn('fleet_database=ledger_' + lane, command)
+            return json.dumps(replies[lane])
+
+        with patch.object(role.subprocess, 'check_output', side_effect=inspect) as login:
+            role.check_inputs(spec, request)
+            self.assertEqual(login.call_count, 3)
+            for lane in 'ab':
+                for wrong in (bindings[lane], dict(replies[lane], scope='cc'), dict(replies[lane], policy=[])):
+                    with (self.subTest(lane=lane, wrong=wrong), patch.dict(replies, {lane: wrong}),
+                          self.assertRaisesRegex(SystemExit, 'ledger_' + lane)):
+                        role.check_inputs(spec, request)
+            with patch.dict(spec, databases=['ledger_a']), self.assertRaisesRegex(SystemExit, 'missing controller'):
+                role.check_inputs(spec, request)
+        self.assertFalse(self.state.exists())
+        role.systemctl.assert_not_called()
 
     def test_worker_probes_only_proposed_managed_service_and_ca(self):
         for name in ('ca.pem', 'pg.conf'):

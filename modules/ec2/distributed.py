@@ -14,9 +14,9 @@ import time
 import cloud_vm
 import coordination
 from host_identity import member, checked_route, check_lost_route, machine, capacity_demand
-from static_operator import (LEDGERS, Operator, Transport, canonical, check_worker, decode, digest, expected_account,
-                             fingerprint, locked, matches, one_shot, password, private, publish, read, require,
-                             require_native_vm)
+from static_operator import (LEDGERS, Operator, Transport, canonical, check_worker, decode, digest, empty_progress,
+                             expected_account, fingerprint, locked, matches, occupied, one_shot, password, private,
+                             publish, read, require, require_native_vm)
 
 
 class Fleet(Transport):
@@ -513,16 +513,51 @@ class Capacity:
 
 def canary(io):
     """Submit one pair before opening traffic. Resume the exact pair after interruption."""
-    from runner import CURL_STATUS, DemoRun, curl_reply, receipt_handle
-    controls = io.operator.controls
-    intent = io.state / 'canary.json'
+    from runner import CURL_STATUS, DemoRun, canary_triggers, curl_reply, store_name
     wire = io.checked()['wireHistory']
     require(digest(wire), 'invalid installation')
-    if not intent.exists():
+    intent = io.state / 'canary.json'
+    receipt = io.state / 'canary-complete.json'
+    witnesses = {lane: io.state / f'canary-{lane}.json' for lane in 'ab'}
+    handles = {lane: decode(read(path)) for lane, path in witnesses.items() if occupied(path)}
+    complete = None
+    if occupied(receipt):
+        complete = decode(read(receipt))
+        require(isinstance(complete, dict), 'invalid canary result')
+    fresh = not occupied(intent)
+    require(not fresh or (not handles and complete is None), 'missing canary intent; restore the latest backup')
+    if fresh:
+        progress = io.observe('progress')
+        require(isinstance(progress, dict) and isinstance(progress.get('directory'), dict)
+                and progress == empty_progress() | {'directory': progress['directory']},
+                'not a fresh fleet; restore the original canary')
         require(io.admissions()['wireHistory'] == wire, 'wrong admission history')
         publish(intent, dict(wireHistory=wire, nonce=secrets.token_hex(10)))
     data = decode(read(intent))
-    require(data['wireHistory'] == wire and re.fullmatch('[0-9a-f]{20}', data['nonce']), 'foreign canary')
+    triggers = canary_triggers(data, handles, complete)
+    require(data['wireHistory'] == wire, 'foreign canary')
+
+    accepted = set(handles)
+    if not fresh and len(handles) < 2:
+        # Only source A, witness A, source B, witness B (in that order).
+        # Once both witnesses exist, unrelated traffic need not be absent.
+        progress = io.observe('progress')
+        error = 'inconsistent canary progress'
+        require(isinstance(progress, dict) and progress.keys() == empty_progress().keys()
+                and isinstance(progress['directory'], dict), error)
+        for lane in 'ab':
+            source = progress['source_' + lane]
+            require(isinstance(source, list) and len(source) <= 1 and all(map(digest, source)), error)
+            if source:
+                require(lane == 'a' or 'a' in handles, error)
+                accepted.add(lane)
+            else:
+                require(lane not in handles and progress['ledger_' + lane] == [], error)
+        # Either journal, including a successor, and managed work can serve
+        # either lane. Directory advertisements need no source registration.
+        journal = progress['journal_a'] or progress['journal_b']
+        require(not progress['managed'] or journal, error)
+        require(not journal or any(progress['ledger_' + k] for k in accepted), error)
 
     def request(path, payload):
         cmd = f"curl -q --noproxy '*' -fsS --max-time 12 {CURL_STATUS} "
@@ -533,33 +568,58 @@ def canary(io):
         return curl_reply(path, reply)
 
     controller = io.control
+
+    def check_controllers(run):
+        nonlocal controller
+        # DemoRun already checked the primary. Never make a peer create a
+        # registration in the course of testing exact replay.
+        for controller in io.operator.controls:
+            if controller != io.control:
+                run.check_lookup()
+            if complete is not None:
+                require(run.wait(0) == complete['runs'][run.lane]['path'], 'changed canary result')
+        controller = io.control
+
+    # A lost acknowledgement can leave a source registration without its
+    # local witness. Confirm it by exact lookup, never by replaying a guess.
     runs = {}
-    for lane in 'ab':
-        trigger = f"v2-{wire}-canary-{lane}-{data['nonce']}"
-        # A crash can leave a durable registration without its reply. Asking
-        # twice with the same body is safe; the second MUST be a replay.
-        path = f'/api/v1/jobsets/demo/{lane}/trigger'
-        first = receipt_handle(request(path, dict(triggerId=trigger, force=True)), replay=None)
-        run = DemoRun(request, lane, trigger, force=True, expect_replay=True)
-        require((run.epoch, run.run_id) == first, 'changed canary receipt')
-        witness = io.state / f'canary-{lane}.json'
-        handle = dict(triggerId=trigger, force=True, epoch=run.epoch, runId=run.run_id)
-        if not witness.exists():
-            publish(witness, handle)
-        require(matches(decode(read(witness)), handle), 'changed canary identity')
-        runs[lane] = (run, handle)
+    for lane, trigger in triggers.items():
+        if lane not in accepted:
+            continue
+        run = DemoRun(request, lane, trigger, force=True, lookup_only=True)
+        if lane in handles:
+            require((run.epoch, run.run_id) == (handles[lane]['epoch'], handles[lane]['runId']),
+                    'changed canary identity')
+        check_controllers(run)
+        runs[lane] = run
+
+    # No submissions or witness writes until the entire retained pair agrees.
+    for lane, trigger in triggers.items():
+        if lane in runs:
+            runs[lane].replay()
+        else:
+            runs[lane] = DemoRun(request, lane, trigger, force=True)
+            check_controllers(runs[lane])
+        if lane not in handles:
+            run = runs[lane]
+            handles[lane] = dict(run.payload, epoch=run.epoch, runId=run.run_id)
+            publish(witnesses[lane], handles[lane])
+        require(matches(decode(read(witnesses[lane])), handles[lane]), 'changed canary identity')
     results = {}
-    for lane, (run, handle) in runs.items():
+    for lane in 'ab':
+        controller = io.control
+        run = runs[lane]
         output = run.wait(300)
-        for controller in controls:
+        require(store_name(output) == 'hydra-fleet-' + lane, 'unexpected canary output')
+        for controller in io.operator.controls:
             run.replay()
             require(run.wait(30) == output, 'controller result disagreement')
-        results[lane] = dict(handle, path=output)
+        results[lane] = dict(handles[lane], path=output)
+    result = dict(wireHistory=wire, runs=results)
+    require(complete is None or matches(complete, result), 'changed canary result')
     io.operator.apply('checkpoint', renderer=io.control)
     io.operator.apply('verify-settled', renderer=io.control)
-    result = dict(wireHistory=wire, runs=results)
-    receipt = io.state / 'canary-complete.json'
-    if not receipt.exists():
+    if complete is None:
         publish(receipt, result)
     require(matches(decode(read(receipt)), result), 'changed canary result')
     return result

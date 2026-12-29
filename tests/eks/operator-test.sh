@@ -580,7 +580,7 @@ done
 # pool a node stays up without a Pod. In the other the warm Pod drives the
 # autoscaler above min_size. Do not let the fixture contact a real cluster.
 tofu -chdir=examples/eks-fleet output -json eks_fleet | jq '
-  .builder_pools = {
+  .zones = ["us-east-2a", "us-east-2b"] | .builder_pools = {
     steady:{id:7,capacity_type:"ON_DEMAND",worker_slots:2,min_nodes:1,max_nodes:2,warm_workers:0},
     burst:{id:3,capacity_type:"SPOT",worker_slots:1,min_nodes:0,max_nodes:1,warm_workers:1}} |
   .worker_capacity = (.builder_pools | map_values({capacity_type,worker_slots,warm_workers,min_size:.min_nodes,max_size:.max_nodes}))' >settings.json
@@ -596,6 +596,9 @@ kubectl() {
       jq -n '{items:[("steady", "burst") | {metadata:{labels:{"hydra.io/builder":.}}}]}' ;;
     '-n hydra-fleet get deployments -o json') cat deployments.json ;;
     '-n hydra-fleet get pods -o json') cat writers.json ;;
+    '-n hydra-fleet exec deployment/coordinator -c scheduler -- /bin/hydra-fleet observe-fleet roster')
+      jq -c "${SCOPE_FILTER:-.}" scopes
+      return "${SCOPE_EXIT:-0}" ;;
     '-n hydra-fleet get deployments,pods -o wide'|'-n hydra-fleet get pods -l hydra.io/autoscale=true '*) ;;
     '-n hydra-fleet delete pod hydra-cache-recover --ignore-not-found') ;;
     '-n hydra-fleet run hydra-cache-recover --rm -i --quiet '*)
@@ -665,6 +668,16 @@ curl() {
 }
 python3() {
   if [[ $1 == */replan.py || ( $1 == */smoke.py && $2 != burst ) ]]; then command python3 "$@"; return; fi
+  if [[ ${2:-} == */control-install.py && $3 == verify ]]; then
+    # The standalone control tests exercise the verifier. Here follow the
+    # operator's original record + image pair all the way to its workload List.
+    jq -e --arg c "$IMAGE" --arg w "$WORKER_IMAGE" '
+      [.items[] | select(.kind=="Deployment") | .spec.template.spec.containers[]] |
+      any(.[]; .name=="planner") and any(.[]; .name=="staging") and ([.[]|select(.name=="worker").image]==[$w,$w,$w]) and
+      ([.[]|select(.name=="evaluator").image]==[$c,$c])' >/dev/null || return 1
+    if [[ -n ${DRIFT:-} ]]; then echo 'Live template drift' >&2; return 1; fi
+    return 0
+  fi
   [[ $1 == */smoke.py && $2 == burst && $3 == https://example.invalid ]] || return 1
   printf '%s\n' "$1" >submitted
   jq -nc 'def run($l;$t): {lane:$l,triggerId:$t,epoch:"21",runId:(if $l=="a" then 1 else 1001 end),path:("/nix/store/"+("0"*32)+"-"+$l)};
@@ -847,15 +860,34 @@ jq -n 'def dep($name;$pool;$claimant;$n):
      template:{metadata:{labels:$labels},spec:{nodeSelector:{"hydra.io/builder":$pool}}}},status:{readyReplicas:$n}};
   {items:[dep("worker-steady-1";"steady";"1701";0),dep("worker-steady-2";"steady";"1702";0),
           dep("worker-burst-1";"burst";"1301";1)]}' > deployments.json
-jq -n --arg pub "$pub" --slurpfile cfg settings.json --slurpfile workers deployments.json 'def target($s): {service:$s,serviceFile:"/run/hydra/postgres/pg_service.conf"};
-  def db($source;$ledger;$id): {registry:target($source),ledger:target($ledger),ledgerHistory:($id*32),
-  evaluationOrigin:("1"*64),realizationOrigin:("2"*64),pool:"fixture",resourceLimits:[{name:"cpu",maximum:1}]};
-  def lane($l): {project:"demo", jobset:$l, groupedManaged:true, managedWarmQueue:{wireHistory:("a"*64),scope:("b"*64),
-    destination:db("managed";"managed";"c"),evaluator:(db("source_"+$l;"ledger_"+$l;$l) + {invocationRange:{owner:("lane-"+$l)}}),
-    evaluationPlacement:{worker:"eval"},rule:{profile:("lane-"+$l),
-      placements:($workers[0].items|map({id:.metadata.name,claimant:.metadata.labels["hydra.io/claimant"]}))}}};
-  {version:2,bindings:($cfg[0] | {cluster,endpoint,region,writer,cache_bucket,cacheKey:$pub}),
-   receipt_a:lane("a"),receipt_b:lane("b")}' >fixture-record
+# Build a complete pooled record for the actual workload renderer. Keep
+# the registered histories independent from the placements in the site plan.
+fixture_render() (
+  # shellcheck source=scripts/deploy-eks-fleet.sh
+  source "$installer"
+  # shellcheck source=examples/eks-fleet/deploy.sh
+  source "$EKS_FILES/deploy.sh"
+  export HYDRA_RENDER IMAGE=$image
+  HYDRA_RENDER=$(jq -c '.shared_evaluation //= false' settings.json)
+  if [[ $1 == intent ]]; then
+    roster_request "$PWD/fleet-receipts.json"
+    printf '%s\n' "$ROSTER_ID"
+  else
+    nix_eval 'f.setupAConfig { authorityA = "hydra-journal-v1:${builtins.concatStringsSep "" (builtins.genList (_: "a") 64)}"; }' |
+      jq --arg revision "$HYDRA_REVISION" --arg controller "$image" --arg worker "$worker_image" \
+        '. + {release:{$revision,$controller,$worker}}'
+  fi
+)
+fixture_render setup > setup.json
+jq --arg pub "$pub" --slurpfile cfg settings.json --slurpfile setup setup.json '
+  (.receiptA,.receiptB).managedWarmQueue |= (.wireHistory=("a"*64) |
+    .rule.placements=$setup[0].rule.placements | .destination.resourceLimits=$setup[0].realizationResourceLimits) |
+  .receiptB.managedWarmQueue.evaluator |= (.evaluationOrigin=("5"*64) | .realizationOrigin=("6"*64)) |
+  {version:2,bindings:($cfg[0] | {cluster,endpoint,region,writer,cache_bucket,cacheKey:$pub,
+     release:$setup[0].release,staging:{key:$pub,url:"",netrc:null,ca:null}}),
+   authorities:[.receiptA,.receiptB | .managedWarmQueue.rule.authority],successors:{a:"b",b:"a"},
+   sources:{a:{source:"/nix/store/source/a.nix"},b:{source:"/nix/store/source/b.nix"}},
+   receipt_a:.receiptA,receipt_b:.receiptB}' "$TEST_RECEIPTS" >fixture-record
 fingerprint=$(HYDRA_DRAFT=$(<fixture-record) nix_eval '
   let r = builtins.fromJSON (builtins.getEnv "HYDRA_DRAFT"); in cfg.installationFingerprint {
     receiptA = r.receipt_a; receiptB = r.receipt_b;
@@ -871,8 +903,10 @@ witness() {
   done
   proof=$(bootstrap_proof fleet-receipts.json "$writers")
   jq -cn --argjson writers "$writers" --arg proof "$proof" '{writers:$writers,proof:$proof}' >fleet-bootstrap.complete
-  printf '%064d\n' 1 >fleet-roster.started
-  printf '%s:%s:%064d\n' "$(roster_sha <fleet-receipts.json)" "$(<fleet-roster.started)" 2 >fleet-roster.complete
+  fixture_render intent >fleet-roster.started
+  echo original >fleet-roster.uid
+  echo '[{"lane":"a","scope":"aa"},{"lane":"b","scope":"bb"}]' >scopes
+  printf '%s:%s:original:%s\n' "$(roster_sha <fleet-receipts.json)" "$(<fleet-roster.started)" "$(roster_sha < scopes)" >fleet-roster.complete
 }
 witness
 echo '{"items":[]}' > writers.json
@@ -999,6 +1033,27 @@ refuse_submission() {
   refuse "$1" "${pair[@]}"
   [[ ! -e submitted && ! -e recovered ]]
 }
+for bad in '.authorities |= reverse' '.successors.a="a"'; do
+  jq "$bad" good-record >fleet-receipts.json
+  witness
+  refuse_submission 'wrong paired journal bindings'
+done
+cp good-record fleet-receipts.json
+witness
+DRIFT=1 refuse_submission 'Live template drift'
+SCOPE_FILTER=reverse refuse_submission 'Roster checkpoint|scope'
+SCOPE_FILTER='.[1].scope="ef"' refuse_submission 'Roster checkpoint'
+SCOPE_EXIT=72 refuse_submission 'Could not observe'
+mv fleet-roster.uid withheld
+refuse_submission 'missing original roster Pod UID'
+echo replacement >fleet-roster.uid
+refuse_submission 'mismatched roster witnesses'
+mv withheld fleet-roster.uid
+jq '.bindings.release.revision=("0"*40)' good-record >fleet-receipts.json
+witness
+refuse_submission 'original Hydra revision'
+cp good-record fleet-receipts.json
+witness
 echo not-a-key >signing-key
 refuse_submission 'error:'
 cp different-key signing-key
@@ -1009,7 +1064,7 @@ for field in cluster endpoint region writer cache_bucket cacheKey; do
   witness
   refuse_submission 'installation or signing key'
 done
-jq '.receipt_b.managedWarmQueue.evaluator.ledgerHistory=("d"*32)' good-record >fleet-receipts.json
+jq '.receipt_b.managedWarmQueue.evaluator.ledgerHistory=("f"*32)' good-record >fleet-receipts.json
 witness
 refuse_submission 'fingerprint mismatch'
 cp good-record fleet-receipts.json
@@ -1040,7 +1095,7 @@ refuse_submission 'Incomplete deployment listing'
 cp good-workers deployments.json
 # Unlike a new submission, historical recovery must not require the
 # signer, roster witnesses, live worker identities or new credentials.
-rm signing-key fleet-roster.started fleet-roster.complete fleet-bootstrap.complete
+rm signing-key fleet-roster.started fleet-roster.complete fleet-roster.uid fleet-bootstrap.complete
 mv worker-deployments.json pins
 "${recover_cmd[@]}" | jq -e --argjson r "$receipt" '. == $r' >/dev/null
 [[ $(<recovered) == first && ! -e submitted ]]
@@ -1074,7 +1129,7 @@ for name in hydra-fleet-bootstrap-a hydra-fleet-roster; do
   jq -nc --arg name "$name" --arg image "$image" '{items:[{metadata:{name:$name,uid:"changed"},
     spec:{restartPolicy:"Never",containers:[{name:$name,image:$image,args:["bootstrap-fleet-a-v1",("a"*64)]}]},
     status:{phase:"Succeeded",containerStatuses:[{name:$name,restartCount:0,state:{terminated:{exitCode:0}}}]}}]}' >writers.json
-  refuse_submission 'Conflicting bootstrap Pods|Outstanding roster helper'
+  refuse_submission 'Conflicting bootstrap Pods|Outstanding roster helper|Unconfirmed bootstrap writer'
   jq '.items[0].status.phase="Failed"' writers.json >failed
   mv failed writers.json
   refuse_submission 'Unconfirmed bootstrap writer'
@@ -1087,7 +1142,7 @@ echo 'Refused malformed signer, mixed deployment and roster, changed worker and 
 cp settings.json paired-settings
 jq '.shared_evaluation = true' paired-settings >settings.json
 jq '.authorities = [("a", "b") | "hydra-journal-v1:" + (. * 64)] |
-    .evaluationRouting = "shared-v1" | .successors = {a:"b",b:"b"} |
+    .receipt_b.host=.receipt_a.host | .evaluationRouting = "shared-v1" | .successors = {a:"b",b:"b"} |
     (.receipt_a, .receipt_b).managedWarmQueue.rule.authority = .authorities[0] |
     (.receipt_a, .receipt_b).managedWarmQueue.evaluator.resourceLimits = [{name:"cpu",maximum:4}] |
     (.receipt_a, .receipt_b).managedWarmQueue.evaluator.invocationRange.ranges =
