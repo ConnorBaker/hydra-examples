@@ -177,7 +177,7 @@ assert lib.all (hosts: rejected (inventory hosts)) [
 ];
 assert import ./shared-routing.nix (fixture // { inherit groupedPostgres; });
 assert import ./pools.nix fixture;
-# The unversioned record format must remain verifiable for explicit adoption.
+# Keep the paired installation fingerprint stable across renderer changes.
 assert
   eksFleet.installationFingerprint { inherit receiptA receiptB; }
   == "f1f378adb2924a70bc04349aa11f468d2cc6778a216cdb16633afbf0860d535e";
@@ -293,7 +293,17 @@ assert lib.all badSpec [
   { slots.worker-a.operation = "18446744073709551616"; }
   { lanes.b.first = 1000; }
   { lanes.a.successor = "a"; }
-  ((demand 2) // { lanes.b.evaluationLimits = spec.lanes.b.legacyEvaluationLimits; })
+  (
+    (demand 2)
+    // {
+      lanes.b.evaluationLimits = [
+        {
+          name = "cpu";
+          maximum = 1;
+        }
+      ];
+    }
+  )
   (demand 5)
   {
     placementOrder = [

@@ -17,13 +17,10 @@ let
   # Use the same allowlisted renderer as deploy-eks-fleet, not a flake lookup.
   inherit (import ../../nix/eks-renderer.nix { inherit lib; }) renderer;
   demo = import ../../modules/hydra/demo.nix;
-  profiles =
-    evaluationArgs:
-    lib.genAttrs [ "a" "b" ] (lane: {
-      source = "/run/hydra-fleet/sources/${lane}.nix";
-      inherit evaluationArgs;
-    });
-  sources = profiles demo.evaluationArgs;
+  sources = lib.genAttrs [ "a" "b" ] (lane: {
+    source = "/run/hydra-fleet/sources/${lane}.nix";
+    inherit (demo) evaluationArgs;
+  });
   rejected = value: !(builtins.tryEval (builtins.deepSeq value true)).success;
   logins =
     pg:
@@ -170,11 +167,7 @@ let
           maximum = 1;
         }
       ];
-      legacy = install {
-        inherit boot live;
-        sources = profiles demo.legacyEvaluationArgs;
-      };
-      old = lib.recursiveUpdate legacy {
+      old = lib.recursiveUpdate saved {
         receipt_b.managedWarmQueue.evaluator.resourceLimits = oldLimits;
       };
       oldLive = lib.recursiveUpdate live {
@@ -182,15 +175,6 @@ let
           "evaluation"
           oldLimits
         ];
-      };
-      adopt = {
-        inherit live;
-        saved = removeAttrs saved [
-          "version"
-          "bindings"
-          "successors"
-        ];
-        adoptLegacy = true;
       };
       receiptA = saved.receipt_a;
       receiptB = saved.receipt_b;
@@ -266,19 +250,30 @@ let
             inherit (old) receipt_b;
           };
         });
-        legacyWithoutConsent = rejected (install (removeAttrs adopt [ "adoptLegacy" ]));
-        changedSource = rejected (install {
+        oldLimitsAtReplay = rejected (install {
+          live = oldLive;
+          saved = old;
+        });
+        missingBindings = rejected (install {
           inherit live;
-          saved = legacy;
-          sources = sources // {
-            a = sources.a // {
-              source = "other.nix";
-            };
+          saved = removeAttrs saved [
+            "version"
+            "bindings"
+            "successors"
+          ];
+        });
+        changedArgs = rejected (install {
+          inherit live;
+          saved = saved // {
+            sources = lib.mapAttrs (_: s: s // { evaluationArgs = lib.take 6 s.evaluationArgs; }) sources;
           };
+        });
+        changedSource = rejected (install {
+          inherit live saved;
+          sources = lib.recursiveUpdate sources { a.source = "other.nix"; };
         });
       }
       // lib.optionalAttrs (!ec2 && shared) {
-        legacyAdoption = rejected (install adopt);
         peerEndpoint = invalid { boot.receipt_b.host = "eval-b.hydra-fleet.svc.cluster.local"; };
         missingRecovery = rejected (eks.fleetConfigs (removeAttrs args [ "authorities" ]));
         aliasedRecovery = rejected (
@@ -344,13 +339,6 @@ let
               }
             ))
           ];
-        }
-        // lib.optionalAttrs (!shared) {
-          adopted = install adopt;
-          legacy = install {
-            saved = old;
-            live = oldLive;
-          };
         }
     );
   pair = shared: {

@@ -98,7 +98,8 @@ bootstrap_writers() {
         if has($lane) or ($pod | (
           (.metadata.uid | type == "string" and length > 0) and .metadata.deletionTimestamp == null and
           .spec.restartPolicy == "Never" and .status.phase == "Succeeded" and
-          (.spec.containers | length == 1 and .[0].name == $name) and
+          (.spec.containers | length == 1 and .[0].name == $name and
+            (.[0].command == null or .[0].command == [])) and
           (.status.containerStatuses | length == 1 and (.[0] | .name == $name and
             .restartCount == 0 and .state.terminated.exitCode == 0))) | not)
         then error("Unconfirmed bootstrap writer; do not repeat setup")
@@ -112,13 +113,17 @@ bootstrap_writers() {
 # original intent. Confirm live scopes separately in roster_preflight.
 retained_roster() {
   local start=$STATE_DIR/fleet-roster.started done=$STATE_DIR/fleet-roster.complete
-  local record input expected scope
+  local record input expected scope image
   [[ -f $start && ! -L $start ]] || return 1
   record=$(roster_sha < "$1") || return 1
-  input=$(jq -er --arg image "$IMAGE" '.roster | select(.image == $image and
+  # Smoke without a recovery image still binds the surviving writer's
+  # image to the saved intent, rather than trusting the Pod name alone.
+  image=$(jq -er '.roster.image | select(type == "string" and length > 0)' <<< "$2") || return 1
+  [[ -z $IMAGE || $image == "$IMAGE" ]] || return 1
+  input=$(jq -er '.roster | select(
     (.args | length == 2 and .[0] == "install-rosters" and (.[1] | test("^[0-9a-f]{64}\\z")))) |
     .args[1]' <<< "$2") || return 1
-  expected=$(printf '%s\n' "$record" "$input" "$IMAGE" | roster_sha) || return 1
+  expected=$(printf '%s\n' "$record" "$input" "$image" | roster_sha) || return 1
   [[ $(<"$start") == "$expected" ]] || return 1
   scope=$(jq -er --arg prefix "$input:" '.roster.message | select(startswith($prefix)) |
     ltrimstr($prefix) | select(test("^[0-9a-f]{64}\\z"))' <<< "$2") || return 1
@@ -132,56 +137,62 @@ retained_roster() {
 bootstrap_proof() {
   jq -cSes --argjson writers "$2" --slurpfile a "$STATE_DIR/fleet-bootstrap-a.started" \
     --slurpfile b "$STATE_DIR/fleet-bootstrap-b.started" '
-    if all(($a,$b,.); length == 1 and (.[0] | type == "object")) and .[0].version == 2
+    def digest: type == "string" and test("^[0-9a-f]{64}\\z");
+    def writer($lane; $intent):
+      $writers[$lane] as $w |
+      ($w.uid | type == "string" and length > 0) and
+      ($w.image | type == "string" and length > 0) and
+      ($w.args | type == "array" and length == 2 and .[0] == ("bootstrap-fleet-"+$lane+"-v1") and (.[1] | digest)) and
+      ($intent.context | digest) and ($intent | del(.context)) == ($w | del(.uid));
+    if all(($a,$b,.); length == 1 and (.[0] | type == "object")) and .[0].version == 2 and
+       writer("a"; $a[0]) and writer("b"; $b[0]) and
+       $writers.a.uid != $writers.b.uid and $writers.a.image == $writers.b.image
     then [$a[0],$b[0],$writers,.[0]] else error("Incomplete bootstrap evidence") end' \
     "$1" | roster_sha
+}
+
+# Kubernetes may have collected both writer Pods. That does not replace
+# the original two intents or their completion proof.
+verify_bootstrap() {
+  local record=$1 pods path writers proof done=$STATE_DIR/fleet-bootstrap.complete
+  pods=$(bootstrap_writers saved) || return 1
+  if jq -e 'has("roster")' <<< "$pods" >/dev/null; then
+    retained_roster "$record" "$pods" || {
+      echo 'Outstanding roster helper; restore its original intent and evidence.' >&2; return 1; }
+    pods=$(jq -c 'del(.roster)' <<< "$pods") || return 1
+  fi
+  for path in "$record" "$STATE_DIR"/fleet-bootstrap-{a,b}.started "$done"; do
+    if [[ ! -f $path || -L $path ]] || ! fleet_object <"$path" >/dev/null; then
+      echo 'Unconfirmed bootstrap. Restore all original evidence; do not retry setup.' >&2; return 1
+    fi
+  done
+  if ! writers=$(jq -ce --argjson pods "$pods" '
+        .writers | select(keys == ["a","b"] and . + $pods == .)' "$done") ||
+      ! proof=$(bootstrap_proof "$record" "$writers") ||
+      ! jq -e --arg proof "$proof" '.proof == $proof' "$done" >/dev/null; then
+    echo 'Unconfirmed bootstrap. Conflicting bootstrap Pods or evidence.' >&2; return 1
+  fi
 }
 
 # Call before creating the temporary Secret: even a newly restored, empty
 # database must not let an old Pod acquire credentials and run alongside us.
 # Requires one trusted state directory and a fenced namespace throughout.
 bootstrap_preflight() {
-  local record='' mode=fresh pods writers proof path staged=false
-  local done=$STATE_DIR/fleet-bootstrap.complete
+  local record='' pods path
   BOOTSTRAP_READY=
   for path in "$STATE_DIR/fleet-receipts.json" "$STATE_DIR/fleet-receipts.pending.json"; do
     if [[ -e $path || -L $path ]]; then
-      if [[ -n $record || ! -f $path || -L $path ]] ||
-          ! fleet_object <"$path" >/dev/null; then
+      if [[ -n $record ]]; then
         echo 'Missing or conflicting installation records.' >&2; return 1
       fi
-      record=$path; mode=saved
+      record=$path
     fi
   done
-  pods=$(bootstrap_writers "$mode") || return 1
-  if jq -e 'has("roster")' <<< "$pods" >/dev/null; then
-    retained_roster "$record" "$pods" || {
-      echo 'Outstanding roster helper; restore its original intent and evidence.' >&2; return 1; }
-    pods=$(jq -c 'del(.roster)' <<< "$pods") || return 1
-  fi
-  for path in "$STATE_DIR"/fleet-bootstrap-{a,b}.started "$done"; do
-    if [[ -e $path || -L $path ]]; then
-      [[ -f $path && ! -L $path && -s $path ]] || {
-        echo 'Damaged bootstrap evidence; reconcile before proceeding.' >&2; return 1; }
-      fleet_object <"$path" >/dev/null || return 1
-      staged=true
-    fi
-  done
-  if [[ $staged == true || $pods != '{}' ]]; then
-    # Completed Pods may eventually be garbage-collected. Any still present
-    # must be the original successful UIDs and commands, not replacements.
-    if [[ $mode != saved ]] ||
-        ! writers=$(jq -ces --argjson pods "$pods" '
-          if length == 1 and (.[0].writers | keys == ["a","b"] and . + $pods == .)
-          then .[0].writers else error("Conflicting bootstrap Pods") end' "$done") ||
-        ! proof=$(bootstrap_proof "$record" "$writers") ||
-        ! jq -e --arg proof "$proof" '.proof == $proof' "$done" >/dev/null; then
-      echo 'Unconfirmed bootstrap. Preserve the Pods and restore all original evidence; do not retry setup.' >&2
-      return 1
-    fi
-  fi
-  [[ $mode == fresh ]] || return 0
-  for path in "$STATE_DIR"/{fleet-receipts.legacy.json,fleet-roster.started,fleet-roster.complete,worker-deployments.json,.fleet-record.*,.roster.*,.worker-deployments.*}; do
+  if [[ -n $record ]]; then verify_bootstrap "$record"; return; fi
+  pods=$(bootstrap_writers fresh) || return 1
+  [[ $pods == '{}' ]] || { echo 'Unconfirmed bootstrap. Do not retry setup.' >&2; return 1; }
+  for path in "$STATE_DIR"/fleet-bootstrap-{a.started,b.started,complete} \
+      "$STATE_DIR"/{fleet-receipts.legacy.json,fleet-roster.started,fleet-roster.complete,worker-deployments.json,.fleet-record.*,.roster.*,.worker-deployments.*}; do
     if [[ -e $path || -L $path ]]; then
       echo 'Operator state exists without an installation record; reconcile before proceeding.' >&2; return 1
     fi
@@ -284,6 +295,7 @@ prepare_fleet() {
   ROSTER_POD=hydra-fleet-roster
   ROSTER_START=$STATE_DIR/fleet-roster.started
   ROSTER_DONE=$STATE_DIR/fleet-roster.complete
+  if [[ -L $ROSTER_START || -L $ROSTER_DONE ]]; then echo 'Invalid roster witness.' >&2; return 1; fi
   if [[ -e $ROSTER_START || -e $ROSTER_DONE ]]; then
     [[ -e $ROSTER_START && ( -e $RECEIPTS || -e $PENDING ) ]] || {
       echo 'Restore the original roster and installation records together.' >&2; return 1; }
@@ -301,26 +313,25 @@ prepare_fleet() {
     bootstrap_fresh || return
     mode=boot; input=$tmp/boot.json; phase=setup-b
   fi
-  jq -es 'length == 1 and (.[0] | type == "object")' "$input" >/dev/null || return 1
+  jq -es --arg mode "$mode" 'length == 1 and (.[0] | type == "object" and
+    ($mode == "boot" or .version == 2))' "$input" >/dev/null || {
+      echo 'Expected the original version 2 fleet record.' >&2; return 1; }
   live=$(fleet_observation "$phase") || return 1
-  # EKS v2 adds an obligation to retain both roster checkpoints. Do not
-  # infer the older format from the absence of these files. The shared
-  # receipt, sources and bindings are otherwise identical to v1.
+  # The shared model uses v1; the Kubernetes envelope always requires v2 witnesses.
   next=$(mktemp "$STATE_DIR/.fleet-record.XXXXXXXX") || return 1
   HYDRA_LIVE="$live" HYDRA_MODE="$mode" HYDRA_INPUT="$input" HYDRA_BINDINGS="$BINDINGS" \
     HYDRA_SOURCES="$SOURCES" nix_eval '
     let json = name: builtins.fromJSON (builtins.getEnv name);
         input = builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_INPUT"));
         fresh = builtins.getEnv "HYDRA_MODE" == "boot";
-        witnessed = (input.version or null) == 2;
         record = f.installation {
           boot = if fresh then input else null;
-          saved = if fresh then null else if witnessed then input // { version = 1; } else input;
+          saved = if fresh then null else input // { version = 1; };
           sources = json "HYDRA_SOURCES";
           bindings = json "HYDRA_BINDINGS";
           live = json "HYDRA_LIVE";
         };
-    in if fresh || witnessed then record // { version = 2; } else record' > "$next" || { rm -f "$next"; return 1; }
+    in record // { version = 2; }' > "$next" || { rm -f "$next"; return 1; }
   jq -es 'length == 1 and (.[0] | type == "object")' "$next" >/dev/null || { rm -f "$next"; return 1; }
   if [[ $mode == boot ]]; then
     jq -e --slurpfile boot "$input" --argjson sources "$SOURCES" --argjson bindings "$BINDINGS" '
@@ -381,7 +392,7 @@ roster_confirm() {
       .metadata.name == $name and .metadata.deletionTimestamp == null and
       .spec.restartPolicy == "Never" and .status.phase == "Succeeded" and
       (.spec.containers | length == 1 and (.[0] | .name == $name and .image == $image and
-        .args == ["install-rosters",$input])) and
+        (.command == null or .command == []) and .args == ["install-rosters",$input])) and
       (.status.containerStatuses | length == 1 and (.[0] | .name == $name and .restartCount == 0 and
         (.state.terminated | .exitCode == 0 and .message == $receipt))))
     ' >/dev/null || { echo 'Missing or conflicting helper receipt. Do not repeat roster DDL.' >&2; return 1; }
@@ -390,36 +401,20 @@ roster_confirm() {
 
 roster_preflight() {
   if [[ -e $RECEIPTS ]]; then
-    # Existing installations predate this extra witness. Still require a
-    # structurally complete roster. Do not mint a retrospective receipt.
-    if [[ ! -e $ROSTER_START ]]; then
-      jq -e '.version == 1' "$RECEIPTS" >/dev/null || {
-        echo 'Missing required roster witnesses. Restore the original checkpoints.' >&2; return 1; }
-      roster_live hydra-postgres-bootstrap >/dev/null
-      return
-    fi
-    [[ -e $ROSTER_DONE ]] || { echo 'Missing completed roster checkpoint.' >&2; return 1; }
+    [[ -s $ROSTER_START && -s $ROSTER_DONE ]] || {
+      echo 'Missing required roster witnesses. Restore the original checkpoints.' >&2; return 1; }
     ROSTER_RECORD=$(roster_sha < "$RECEIPTS")
     ROSTER_ID=$(<"$ROSTER_START")
     roster_confirm hydra-postgres-bootstrap
     return
   fi
   if [[ ! -e $ROSTER_START ]]; then
-    local writer next
+    local writer
     # setup-b already checked both ledgers. Also exclude a still running
     # writer that has not committed any DDL yet.
     writer=$("${KCTL[@]}" get pod "$ROSTER_POD" --ignore-not-found -o name) || return 1
     [[ -z $writer ]] || { echo 'Outstanding roster helper; restore its original intent.' >&2; return 1; }
-    if jq -e '.version == 1' "$PENDING" >/dev/null; then
-      # Unstarted v1 pending record, not a completed installation. Use
-      # the same JSON renderer as bootstrap (including large IDs).
-      next=$(mktemp "$STATE_DIR/.fleet-record.XXXXXXXX")
-      HYDRA_PENDING="$PENDING" nix_eval '
-        (builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_PENDING"))) // { version = 2; }' > "$next"
-      mv -T "$next" "$PENDING"
-    fi
   fi
-  jq -e '.version == 2' "$PENDING" >/dev/null || { echo 'Unrecognized pending roster record.' >&2; return 1; }
   ROSTER_JSON=$(HYDRA_PENDING="$PENDING" nix_eval '
     let r = builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_PENDING"));
         c = f.fleetConfigs { receiptA = r.receipt_a; receiptB = r.receipt_b; inherit (r) sources authorities; };

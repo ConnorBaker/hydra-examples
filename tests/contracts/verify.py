@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from actions import ec2_commands, eks_commands
-from expected import (AUTH, DEST, DNS, GROUP, LEGACY, LIMITS, POLICY, SLOTS, SOURCES,
+from expected import (AUTH, DEST, DNS, GROUP, LIMITS, POLICY, SLOTS, SOURCES,
                       as_ec2, digest, encode, evaluator, expected, pg, pod_access)
 
 
@@ -174,9 +174,9 @@ def verify(case, shared):
             check('A-only prefix', candidate['prepared'], True)
             refusals += ['firstHost', 'firstPort', 'firstAuthority', 'firstGroup', 'firstHistory',
                          'firstPolicy', 'firstJournal', 'secondReceipt', 'secondHistory',
-                         'oldLimitsAtBootstrap', 'legacyWithoutConsent', 'changedSource']
+                         'oldLimitsAtBootstrap', 'oldLimitsAtReplay', 'missingBindings', 'changedArgs', 'changedSource']
             if shared:
-                refusals += ['legacyAdoption', 'peerEndpoint', 'missingRecovery', 'aliasedRecovery']
+                refusals += ['peerEndpoint', 'missingRecovery', 'aliasedRecovery']
         check('receipt refusals', candidate['refused'], dict.fromkeys(refusals, True))
         record = candidate['saved']
         check('replay', candidate['replay'], record)
@@ -188,13 +188,6 @@ def verify(case, shared):
         check('routing', [record['evaluationRouting']] if 'evaluationRouting' in record else [],
               ['shared-v1'] if shared else [])
     eks = case['eks']
-    if not shared:
-        check('legacy adoption', eks['adopted'], eks['saved'])
-        old = deepcopy(eks['saved'])
-        for s in old['sources'].values():
-            s['evaluationArgs'] = LEGACY
-        old['receipt_b']['managedWarmQueue']['evaluator']['resourceLimits'] = [{'name': 'cpu', 'maximum': 1}]
-        check('legacy replay', eks['legacy'], old)
     check('wire configs', eks['configs'], configs)
     files = case['ec2']['files']
     check('fixed control agreement', files['control1'], files['control2'])

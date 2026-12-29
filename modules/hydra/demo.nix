@@ -9,22 +9,19 @@ let
       maximum = 4;
     }
   ];
+in
+{
   # Iets' process pool adds volatile wallMs to each report. The pinned
   # successor checks the original JSON lines byte-for-byte. Use the
   # single-process path for these small, fixed demo sources. This disables
   # the worker recycling threshold, not a container memory limit.
-  legacyEvaluationArgs = [
+  evaluationArgs = [
     "--impure"
     "--workers"
     "1"
     "--force-recurse"
     "--eval-store"
     "daemon"
-  ];
-in
-{
-  inherit legacyEvaluationArgs;
-  evaluationArgs = legacyEvaluationArgs ++ [
     "--max-memory-size"
     "0"
   ];
@@ -45,14 +42,6 @@ in
       last = 2000;
       successor = "a";
       inherit evaluationLimits;
-      # Original --attach-group omitted evaluationResourceLimits. This
-      # binding is read-only compatibility for a verified saved record.
-      legacyEvaluationLimits = [
-        {
-          name = "cpu";
-          maximum = 1;
-        }
-      ];
     };
   };
   selection = {

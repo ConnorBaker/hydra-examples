@@ -6,7 +6,7 @@ if [[ $# == 2 ]]; then
   d=$(mktemp -d)
   trap 'rm -rf "$d"' EXIT
   run() { bash "$0" "$1" "$d" "$2"; }
-  for scenario in lost missing failed receipt repeated image changed error mixed partial absent existing race; do
+  for scenario in lost missing failed override receipt repeated image changed error mixed partial absent existing race; do
     rc=0
     run "$1" "$scenario" >"$d/log" 2>&1 || rc=$?
     case $scenario in
@@ -37,7 +37,8 @@ if [[ $# == 2 ]]; then
   if run "$1" missing-files >"$d/log" 2>&1; then exit 1; fi
   grep -q 'Missing required roster witnesses' "$d/log"
   echo '{"version":1}' >"$d/fleet-receipts.json"
-  run "$1" old-install
+  if run "$1" old-install >"$d/log" 2>&1; then exit 1; fi
+  grep -q 'Expected the original version 2 fleet record' "$d/log"
   [[ $(wc -l < "$d/writers") == 1 ]]
   # Command substitution disables implicit errexit: check exit, not just
   # the JSON prefix, with the packaged helper itself.
@@ -68,7 +69,7 @@ if [[ $# == 2 ]]; then
     out=$(run_helper probe image '' nonroot nostdin pg observe-fleet roster) || rc=$?
     if [[ $failure == none ]]; then [[ $rc == 0 && $out == '{"scope":"aa"}' ]]; else [[ $rc != 0 ]]; fi
   done
-  echo 'Roster: 1 uncertain write, 12 refusals, recovery, compatible upgrade, 3 restore refusals, legacy and transport controls'
+  echo 'Roster: 1 uncertain write, 13 refusals, recovery, compatible upgrade, 3 restore refusals, legacy refusal and transport controls'
   exit 0
 fi
 
@@ -128,9 +129,10 @@ api() {
   if [[ $scenario == failed ]]; then phase=Failed; fi
   if [[ $scenario == receipt ]]; then message="${message}0"; fi
   if [[ $scenario == repeated ]]; then echo '{}'; fi
-  jq -n --arg phase "$phase" --arg receipt "$message" --arg name "$name" --arg input "$input" '
+  jq -n --arg scenario "$scenario" --arg phase "$phase" --arg receipt "$message" --arg name "$name" --arg input "$input" '
     {metadata:{name:$name},spec:{restartPolicy:"Never",containers:[{name:$name,image:"pinned",args:["install-rosters",$input]}]},
-     status:{phase:$phase,containerStatuses:[{name:$name,restartCount:0,state:{terminated:{exitCode:0,message:$receipt}}}]}}'
+     status:{phase:$phase,containerStatuses:[{name:$name,restartCount:0,state:{terminated:{exitCode:0,message:$receipt}}}]}} |
+    if $scenario == "override" then .spec.containers[0].command = ["/bin/true"] else . end'
 }
 prepare_fleet
 complete_fleet

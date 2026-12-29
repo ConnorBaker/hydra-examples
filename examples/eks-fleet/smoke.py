@@ -85,7 +85,7 @@ def submission_inputs(state, settings, public_key):
     record = json.loads(raw, object_pairs_hook=unique_fields)
     receipts = checked_receipts(record)
     version = record.get("version")
-    require(type(version) is int and version in (1, 2), "expected a versioned installation record")
+    require(type(version) is int and version == 2, "expected a version 2 installation record")
     pending = state / "fleet-receipts.pending.json"
     require(not pending.exists() and not pending.is_symlink(), "conflicting pending installation")
     expected = {k: settings[k] for k in ("cluster", "endpoint", "region", "writer", "cache_bucket")}
@@ -97,13 +97,12 @@ def submission_inputs(state, settings, public_key):
                                                for k, v in expected.items()),
             "installation or signing key does not match the saved deployment")
     started, done = (state / ("fleet-roster." + part) for part in ("started", "complete"))
-    if version == 2 or any(p.exists() or p.is_symlink() for p in (started, done)):
-        require(started.is_file() and done.is_file(), "missing completed roster witnesses")
-        intent = started.read_text().removesuffix("\n")
-        prefix = hashlib.sha256(raw).hexdigest() + ":" + intent + ":"
-        require(re.fullmatch("[0-9a-f]{64}", intent)
-                and re.fullmatch(prefix + "[0-9a-f]{64}", done.read_text().removesuffix("\n")),
-                "mismatched roster witnesses")
+    require(all(p.is_file() and not p.is_symlink() for p in (started, done)), "missing completed roster witnesses")
+    intent = started.read_text().removesuffix("\n")
+    prefix = hashlib.sha256(raw).hexdigest() + ":" + intent + ":"
+    require(re.fullmatch("[0-9a-f]{64}", intent)
+            and re.fullmatch(prefix + "[0-9a-f]{64}", done.read_text().removesuffix("\n")),
+            "mismatched roster witnesses")
     pins = json.loads((state / "worker-deployments.json").read_bytes(), object_pairs_hook=unique_fields)
     require(isinstance(pins, dict) and pins and all(isinstance(uid, str) and uid for uid in pins.values())
             and len(set(pins.values())) == len(pins), "missing or duplicate worker identities")
@@ -117,7 +116,7 @@ def submission_inputs(state, settings, public_key):
             (record.get("evaluationRouting") == "shared-v1" if shared else "evaluationRouting" not in record),
             "different evaluator routing; restore the original installation")
     if shared:
-        require(version == 2 and record.get("successors") == {"a": "b", "b": "b"},
+        require(record.get("successors") == {"a": "b", "b": "b"},
                 "expected both jobsets to use the installed recovery journal")
         receipts["authorities"] = record["authorities"]
     return receipts | {"pins": pins, "fingerprint": fingerprint}

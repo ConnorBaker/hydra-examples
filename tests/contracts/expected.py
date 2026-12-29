@@ -6,9 +6,8 @@ import json
 DNS = '.hydra-fleet.svc.cluster.local'
 SERVICE = '/run/hydra/postgres/pg_service.conf'
 AUTH = {lane: 'hydra-journal-v1:' + lane * 64 for lane in 'ab'}
-LEGACY = ['--impure', '--workers', '1', '--force-recurse', '--eval-store', 'daemon']
-SOURCES = {lane: {'source': f'/run/hydra-fleet/sources/{lane}.nix',
-                  'evaluationArgs': LEGACY + ['--max-memory-size', '0']} for lane in 'ab'}
+ARGS = ['--impure', '--workers', '1', '--force-recurse', '--eval-store', 'daemon', '--max-memory-size', '0']
+SOURCES = {lane: {'source': f'/run/hydra-fleet/sources/{lane}.nix', 'evaluationArgs': ARGS} for lane in 'ab'}
 SLOTS = [('worker-a', '19', '81'), ('worker-b', '20', '82')]
 LIMITS = [{'name': 'worker-a', 'maximum': 1}, {'name': 'worker-b', 'maximum': 1}]
 ALLOCATION = [{'authority': 'lane-a', 'first': 1, 'last': 1000},

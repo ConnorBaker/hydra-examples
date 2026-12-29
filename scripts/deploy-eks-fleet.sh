@@ -699,6 +699,7 @@ case "$CMD" in
     # before either trigger, even if no cold recovery has been requested.
     PUB=$(nix --extra-experimental-features nix-command key convert-secret-to-public < "$SIGNING_KEY")
     RECOVERY_INPUTS=$(python3 "$SMOKE_CLIENT" submission-inputs "$STATE_DIR" "$PUB" <<< "$SETTINGS")
+    verify_bootstrap "$STATE_DIR/fleet-receipts.json"
     HYDRA_RECEIPTS="$RECOVERY_INPUTS" nix_eval '
       let r = json "HYDRA_RECEIPTS";
       in if r.fingerprint == f.installationFingerprint {

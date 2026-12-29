@@ -551,6 +551,7 @@ kubectl() {
     'get nodes -l hydra.io/builder -o json')
       jq -n '{items:[("steady", "burst") | {metadata:{labels:{"hydra.io/builder":.}}}]}' ;;
     '-n hydra-fleet get deployments -l hydra.io/autoscale=true -o json') cat deployments.json ;;
+    '-n hydra-fleet get pods -o json') cat writers.json ;;
     '-n hydra-fleet get deployments,pods -o wide'|'-n hydra-fleet get pods -l hydra.io/autoscale=true '*) ;;
     '-n hydra-fleet delete pod hydra-cache-recover --ignore-not-found') ;;
     '-n hydra-fleet run hydra-cache-recover --rm -i --quiet '*)
@@ -814,10 +815,20 @@ fingerprint=$(HYDRA_DRAFT=$(<fixture-record) nix_eval '
   }')
 jq --argjson fp "$fingerprint" '.safety_fingerprint=$fp' fixture-record >fleet-receipts.json
 witness() {
+  local writers lane proof
+  writers=$(jq -cn --arg image "$image" 'def writer($l):
+    {uid:("original-"+$l),image:$image,args:[("bootstrap-fleet-"+$l+"-v1"),($l*64)]};
+    {a:writer("a"),b:writer("b")}')
+  for lane in a b; do
+    jq -c --arg l "$lane" '.[$l] | del(.uid) + {context:("c"*64)}' <<< "$writers" > "fleet-bootstrap-$lane.started"
+  done
+  proof=$(bootstrap_proof fleet-receipts.json "$writers")
+  jq -cn --argjson writers "$writers" --arg proof "$proof" '{writers:$writers,proof:$proof}' >fleet-bootstrap.complete
   printf '%064d\n' 1 >fleet-roster.started
   printf '%s:%s:%064d\n' "$(roster_sha <fleet-receipts.json)" "$(<fleet-roster.started)" 2 >fleet-roster.complete
 }
 witness
+echo '{"items":[]}' > writers.json
 jq '.items | map({key:.metadata.name,value:.metadata.uid}) | from_entries' deployments.json >worker-deployments.json
 smoke=("${op[@]}" smoke --url https://example.invalid --signing-key signing-key)
 for lane in a b; do
@@ -977,20 +988,46 @@ refuse_submission 'Incomplete deployment listing'
 cp good-workers deployments.json
 # Unlike a new submission, historical recovery must not require the
 # signer, roster witnesses, live worker identities or new credentials.
-rm signing-key fleet-roster.started fleet-roster.complete
+rm signing-key fleet-roster.started fleet-roster.complete fleet-bootstrap.complete
 mv worker-deployments.json pins
 "${recover_cmd[@]}" | jq -e --argjson r "$receipt" '. == $r' >/dev/null
 [[ $(<recovered) == first && ! -e submitted ]]
 rm recovered
 cp real-key signing-key
 mv pins worker-deployments.json
-# Completed v1 files are an older EKS record format, not a v1 stream.
+# An older receipt can identify an output, never authorize new work.
 jq '.version=1' good-record >fleet-receipts.json
-"${pair[@]}" >response
-grep -q 'Builds succeeded' response
-rm submitted recovered
+refuse_submission 'expected a version 2 installation record'
+"${recover_cmd[@]}" | jq -e --argjson r "$receipt" '. == $r' >/dev/null
+[[ $(<recovered) == first && ! -e submitted ]]
+rm recovered
 cp good-record fleet-receipts.json
 witness
+mv fleet-bootstrap.complete withheld
+refuse_submission 'Unconfirmed bootstrap'
+mv withheld fleet-bootstrap.complete
+# A matching checksum over incomplete or crossed commands is still not evidence.
+for bad in 'del(.context)' '.args[0]="bootstrap-fleet-a-v1"' '.image="foreign"'; do
+  jq "$bad" fleet-bootstrap-b.started >bad-intent
+  mv bad-intent fleet-bootstrap-b.started
+  proof=$(jq -cSn --slurpfile a fleet-bootstrap-a.started --slurpfile b fleet-bootstrap-b.started \
+      --slurpfile w fleet-bootstrap.complete --slurpfile r fleet-receipts.json \
+      '[$a[0],$b[0],$w[0].writers,$r[0]]' | roster_sha)
+  jq --arg proof "$proof" '.proof=$proof' fleet-bootstrap.complete >changed-proof
+  mv changed-proof fleet-bootstrap.complete
+  refuse_submission 'Unconfirmed bootstrap'
+  witness
+done
+for name in hydra-fleet-bootstrap-a hydra-fleet-roster; do
+  jq -nc --arg name "$name" --arg image "$image" '{items:[{metadata:{name:$name,uid:"changed"},
+    spec:{restartPolicy:"Never",containers:[{name:$name,image:$image,args:["bootstrap-fleet-a-v1",("a"*64)]}]},
+    status:{phase:"Succeeded",containerStatuses:[{name:$name,restartCount:0,state:{terminated:{exitCode:0}}}]}}]}' >writers.json
+  refuse_submission 'Conflicting bootstrap Pods|Outstanding roster helper'
+  jq '.items[0].status.phase="Failed"' writers.json >failed
+  mv failed writers.json
+  refuse_submission 'Unconfirmed bootstrap writer'
+done
+echo '{"items":[]}' > writers.json
 echo 'Refused malformed signer, mixed deployment and roster, changed worker and history before either smoke mode'
 
 # The recovery identity isn't a setup rule in shared mode. Changing just

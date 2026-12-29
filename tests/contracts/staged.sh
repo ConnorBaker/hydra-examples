@@ -35,6 +35,7 @@ if [[ $# == 5 ]]; then
         run saved || { cat "$dir/log" >&2; exit 1; }
         reject other-uid 'Conflicting bootstrap Pods'
         reject restarted 'Unconfirmed bootstrap writer'
+        reject override 'Unconfirmed bootstrap writer'
         reject running-roster 'Unconfirmed bootstrap writer'
         reject foreign-roster 'Outstanding roster helper'
         reject listing-failed 'Failed deployment read'
@@ -45,27 +46,23 @@ if [[ $# == 5 ]]; then
         reject downgrade 'Unconfirmed bootstrap'
         mv "$dir/current" "$dir/fleet-receipts.json"
         # After successful publication Kubernetes may collect both Pods.
-        # Original evidence is still required if any of it survives.
+        # The original evidence must still match.
         : >"$dir/writers"
         run saved || { cat "$dir/log" >&2; exit 1; }
         mv "$dir/fleet-bootstrap.complete" "$dir/withheld"
         reject missing-proof 'Unconfirmed bootstrap'
         [[ $(wc -l <"$dir/trace") == 4 && $(wc -l <"$dir/accepted") == 5 ]]
-        # Separate historical fixtures: no staged writers or sidecars. A
-        # v1 pending record must upgrade before the first roster command;
-        # an installed v1 retains structural-only verification.
-        for kind in pending saved; do
-          legacy=$(mktemp -d)
-          cp "$dir/saved" "$legacy/saved"
-          file=$legacy/fleet-receipts.json
-          [[ $kind != pending ]] || file=$legacy/fleet-receipts.pending.json
-          jq '.version=1' "$legacy/saved" >"$file"
-          bash "$0" "$legacy" legacy-"$kind" >"$legacy/log" 2>&1 || { cat "$legacy/log" >&2; exit 1; }
-          version=1; if [[ $kind == pending ]]; then version=2; fi
-          jq -e --argjson v "$version" --slurpfile want "$legacy/saved" '. == ($want[0] + {version:$v})' "$file" >/dev/null
-          [[ ! -e $legacy/trace && ! -e $legacy/fleet-roster.started ]]
-          rm -r "$legacy"
+        # Removing all the evidence must not bypass the check, for either
+        # filename or format. No writer may be invoked to replace it.
+        rm "$dir"/fleet-bootstrap-{a,b}.started "$dir/fleet-receipts.json"
+        for file in fleet-receipts.json fleet-receipts.pending.json; do
+          for v in 1 2; do
+            jq --argjson v "$v" '.version=$v' "$dir/saved" >"$dir/$file"
+            reject no-proof 'Unconfirmed bootstrap'
+          done
+          rm "$dir/$file"
         done
+        [[ $(wc -l <"$dir/trace") == 4 && ! -e $dir/fleet-roster.started ]]
       else
         if run "$scenario"; then echo "Accepted $scenario" >&2; exit 1; fi
         if [[ $scenario == repeated-* ]]; then grep -q 'Repeated fleet field' "$dir/log"; fi
@@ -111,11 +108,11 @@ api() {
       if [[ $scenario == paged ]]; then echo '{"metadata":{"continue":"more"},"items":[]}'; return; fi
       echo '{"items":[]}'
       if [[ $scenario == listing-failed ]]; then echo 'Failed deployment read' >&2; return 71; fi ;;
-    'get pod hydra-fleet-roster --ignore-not-found -o name') [[ $scenario == legacy-pending ]] ;;
     'get pods -o json')
       if [[ $scenario == retry ]]; then echo '{"items":[]}'; return; fi
       jq -cs --arg input "${digest:-}" --arg mode "$scenario" '
         if $mode == "other-uid" then .[0].metadata.uid = "other"
+        elif $mode == "override" then .[1].spec.containers[0].command = ["/bin/true"]
         elif $mode == "restarted" then .[1].status.containerStatuses[0].restartCount = 1
         elif $mode == "retained" then
           . + [ (.[0] | .metadata.name = "hydra-fleet-roster" | .spec.containers[0].name = .metadata.name |
@@ -138,13 +135,12 @@ run_helper() {
   local result
   case $7 in
     sources-v2)
-      [[ $scenario != saved && $scenario != pending && $scenario != retained && $scenario != legacy-* ]] || return 1
+      [[ $scenario != saved && $scenario != pending && $scenario != retained ]] || return 1
       [[ $5 == nostdin && -z $6 && $8 == bootstrap-staged-v1 ]] || return 1
       bash "${0%/*}/commands.sh" "$ENTRY" "$7" "$8" ;;
     observe-fleet)
       case ${8:-live} in
         fresh) : ;;
-        roster) [[ $scenario == legacy-saved ]] || return 1; echo '[{"lane":"a","scope":"aa"},{"lane":"b","scope":"bb"}]' ;;
         setup-a)
           jq -c '.live | del(.lanes.b.source, .lanes.b.ledger)' case.json
           case $scenario in duplicate) echo '{}' ;; transport) return 71 ;; esac ;;
@@ -178,14 +174,12 @@ run_helper() {
 }
 # Stop at the actual, validated handoff to roster admission. Its own
 # interrupted apply and upgrade cases are exercised by roster-test.sh.
-if [[ $scenario != legacy-* ]]; then
-  roster_preflight() {
-    case $scenario in good|saved|pending|retained) ;; *) touch unexpected-handoff; return 1 ;; esac
-    local record=$PENDING
-    if [[ -e $RECEIPTS ]]; then record=$RECEIPTS; fi
-    jq -es --slurpfile want saved 'length == 1 and .[0] == ($want[0] + {version:2})' "$record" >/dev/null
-    echo "$scenario" >>accepted
-  }
-fi
+roster_preflight() {
+  case $scenario in good|saved|pending|retained) ;; *) touch unexpected-handoff; return 1 ;; esac
+  local record=$PENDING
+  if [[ -e $RECEIPTS ]]; then record=$RECEIPTS; fi
+  jq -es --slurpfile want saved 'length == 1 and .[0] == ($want[0] + {version:2})' "$record" >/dev/null
+  echo "$scenario" >>accepted
+}
 bootstrap_preflight
 prepare_fleet

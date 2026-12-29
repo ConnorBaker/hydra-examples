@@ -1,6 +1,4 @@
-# Check the two-lane installation against *independent* observations. The
-# previous safety fingerprint is retained for legacy adoption, not used as
-# proof that a database belongs to this deployment.
+# Check both lanes against independent observations, not just the saved fingerprint.
 {
   lib,
   spec,
@@ -19,7 +17,6 @@
   bindings,
   boot ? null,
   saved ? null,
-  adoptLegacy ? false,
 }:
 let
   inherit (topology) profiles claimants realizationLimits;
@@ -86,23 +83,8 @@ let
       inherit (live.lanes.${routing.primary lane}) journal;
       receipt = input."receipt_${lane}";
       # Do not silently upgrade existing ledgers or allow a fresh setup
-      # with an old implicit limit. A saved legacy receipt and the separately
-      # observed binding must agree exactly, along with the full policy.
-      oldLimits = spec.lanes.${lane}.legacyEvaluationLimits or null;
-      limits =
-        if
-          !routing.shared
-          && saved != null
-          && oldLimits != null
-          &&
-            ledger.binding == [
-              "evaluation"
-              oldLimits
-            ]
-        then
-          oldLimits
-        else
-          topology.evaluationLimits.${lane};
+      # from a different configuration, even with an internally consistent receipt.
+      limits = topology.evaluationLimits.${lane};
       desired = setup {
         inherit lane;
         inherit (journal) authority;
@@ -201,11 +183,6 @@ let
     };
     inherit (routing) successors;
   };
-  legacy = removeAttrs record [
-    "version"
-    "bindings"
-    "successors"
-  ];
 in
 assert lib.assertMsg (
   (boot == null) != (saved == null)
@@ -227,16 +204,15 @@ assert lib.assertMsg (lib.all validJournal routing.slots) "Unexpected journal ta
 assert lib.assertMsg (lib.all checkLane (
   if firstOnly then [ "a" ] else profiles
 )) "Desired configuration, histories or setup receipts disagree";
-assert lib.assertMsg (!routing.shared || !adoptLegacy) "No legacy adoption into shared evaluation";
 if firstOnly then
   # The attachment gate must not treat an existing B source or ledger as a
   # fresh prefix just because its receipt is missing.
   saved == null
-  && !adoptLegacy
   && topology.exact [ "authorities" "receipt_a" ] boot
   && topology.exact profiles live.lanes
   && topology.exact [ "journal" ] live.lanes.b
 else
-  assert lib.assertMsg (if adoptLegacy then saved == legacy else saved == null || saved == record)
-    "Unsupported or changed installation record; restore original bindings or explicitly adopt a verified legacy record";
+  assert lib.assertMsg (
+    saved == null || saved == record
+  ) "Unsupported or changed installation record; restore original bindings";
   record

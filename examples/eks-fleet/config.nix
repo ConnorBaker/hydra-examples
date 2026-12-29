@@ -82,26 +82,12 @@ let
     fleetDatabases
     slots
     installationFingerprint
+    installation
     evaluatorConfig
     bootstrapConfig
     ;
   validWarm = names: fleet.validWarm names && (builderPools == null || names == inventory.baseline);
   inherit (fleet.postgres pgCaPath) pgServiceConf roleServiceConf;
-  # A new image may run the original Iets profile, but must not change the
-  # meaning of an installed source. Recognise only this exact pair of profiles
-  # (including both paths); keep using the saved arguments on both lanes.
-  installation =
-    args:
-    let
-      withArgs = evaluationArgs: lib.mapAttrs (_: s: s // { inherit evaluationArgs; }) args.sources;
-      legacy = withArgs spec.legacyEvaluationArgs;
-      keepLegacy =
-        !sharedEvaluation
-        && (args.saved or null) != null
-        && args.sources == withArgs spec.evaluationArgs
-        && args.saved.sources == legacy;
-    in
-    fleet.installation (args // lib.optionalAttrs keepLegacy { sources = legacy; });
   setupAConfig =
     { authorityA }:
     fleet.setup {
