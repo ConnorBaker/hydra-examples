@@ -195,30 +195,16 @@ HYDRA_RENDER=$(jq -ce '
 export HYDRA_CONTROL HYDRA_RENDER
 
 STATE_DIR=$(realpath -m -- "$STATE_DIR")
-KCTL=(kubectl --context "$CONTEXT" -n "$NS")
-CONTEXT_SERVER=$(kubectl --context "$CONTEXT" config view --minify -o jsonpath='{.clusters[0].cluster.server}') \
+KUBE=(kubectl --context "$CONTEXT")
+KCTL=("${KUBE[@]}" -n "$NS")
+source "$EKS_FILES/deploy.sh"
+CONTEXT_SERVER=$("${KUBE[@]}" config view --minify -o jsonpath='{.clusters[0].cluster.server}') \
   || { echo "Cannot read Kubernetes context endpoint." >&2; exit 1; }
 # AKS kubeconfig can spell the same private HTTPS origin with port 443.
 # Neither side may introduce a path, credentials or a non-default port.
 [[ $ENDPOINT =~ ^https://[a-zA-Z0-9.-]+(:443)?$ &&
    ( $CONTEXT_SERVER == "${ENDPOINT%:443}" || $CONTEXT_SERVER == "${ENDPOINT%:443}:443" ) ]] \
   || { echo "Kubernetes context does not match Terraform cluster endpoint." >&2; exit 1; }
-
-nix_eval() {
-  nix --extra-experimental-features 'nix-command' eval --store dummy:// --impure --json \
-    --expr "let
-      inherit (builtins) fromJSON getEnv readFile;
-      json = name: fromJSON (getEnv name);
-      cfg = json \"HYDRA_RENDER\";
-      f = import $EKS_RENDERER { installer = true; lib = import $NIX_LIB;
-        portable = cfg.cache != null; builderPools = cfg.builder_pools; sharedEvaluation = cfg.shared_evaluation; };
-      r = fromJSON (readFile (getEnv \"HYDRA_RECORD\"));
-      warmWorkers = json \"HYDRA_WARM\";
-      image = getEnv \"IMAGE\";
-      optional = value: if value == \"\" then null else value;
-      albVpcCidr = if cfg.hostname != \"\" && cfg.certificate_arn != \"\" then cfg.vpc_cidr else null;
-    in $1"
-}
 
 # Check the native identity before any Secret, database or Pod write. An
 # existing installation cannot move to another registry, cache or cluster.
@@ -243,17 +229,6 @@ if [[ -n $CLOUD ]]; then
   fi
 fi
 mkdir -p "$STATE_DIR"
-
-# Only service bundles get the scaling overlay, never workers.
-render_services() {
-  nix_eval "let overlay = import $EKS_FILES/control-scaling.nix {
-    lib = import $NIX_LIB;
-    settings = json \"HYDRA_CONTROL\";
-  }; in overlay ($1)"
-}
-control_install() {
-  python3 "$EKS_FILES/control-install.py" "$1" "$EKS_FILES/control-capacity.json" "${KCTL[@]}"
-}
 
 # Terraform addresses physical groups, Hydra addresses logical slots.
 # Only the original two-worker output used one min_size per worker.
@@ -316,38 +291,6 @@ ensure_ca() {
     [[ -z $CLOUD ]] || { echo 'Missing database CA.' >&2; return 1; }
     curl -fsS "$RDS_CA_URL" -o "$STATE_DIR/ca.pem.new"
     mv "$STATE_DIR/ca.pem.new" "$STATE_DIR/ca.pem"
-  fi
-}
-
-delete_owned() {
-  # A name is not proof of ownership. Check the UID on the DELETE itself.
-  local options
-  options=$(jq -cen --arg uid "$3" 'select($uid != "") |
-    {apiVersion:"v1",kind:"DeleteOptions",preconditions:{uid:$uid}}') || return 1
-  "${KCTL[@]}" delete --raw="/api/v1/namespaces/$NS/$1/$2" -f - <<< "$options" >/dev/null
-}
-
-source "$EKS_FILES/db-credentials.sh"
-source "$EKS_FILES/helper.sh"
-readonly FLEET_OBJECT="$EKS_FILES/fleet-object.jq"
-source "$EKS_FILES/installation.sh"
-
-# Namespace names and writer endpoints can be reused. Capture the UID from
-# CREATE, never from a later GET. Exclude concurrent namespace administration:
-# a GET cannot fence replacement after the check.
-namespace_binding() {
-  jq -ces --arg ns "$NS" --arg writer "$WRITER" --arg cluster "$CLUSTER" --arg endpoint "$ENDPOINT" '
-    select(length == 1) | .[0] |
-    select(.kind == "Namespace" and .metadata.name == $ns and .metadata.deletionTimestamp == null and
-      .status.phase == "Active" and (.metadata.uid | type == "string" and test("^[a-zA-Z0-9-]+$"))) |
-    {writer:$writer,cluster:$cluster,endpoint:$endpoint,namespace:$ns,uid:.metadata.uid}'
-}
-
-check_namespace() {
-  local live
-  if ! live=$(kubectl --context "$CONTEXT" get namespace "$NS" -o json | namespace_binding) ||
-      [[ $live != "$DB_BINDING" ]]; then
-    echo 'Missing, terminating or changed fleet namespace.' >&2; return 1
   fi
 }
 
@@ -448,15 +391,7 @@ case "$CMD" in
         echo 'Existing application credentials; do not repeat database bootstrap.' >&2; exit 1
       fi
     done
-    # A new namespace excludes existing workloads (including dormant Pods
-    # waiting for our Secret). Never apply over a restored namespace.
-    DB_BINDING=$(kubectl --context "$CONTEXT" create namespace "$NS" -o json | namespace_binding)
-    roster_publish "$STATE_DIR/database.started" "$DB_BINDING"
-    # The namespace controller creates the account asynchronously. Admission
-    # requires it even for Pods which never mount an API token.
-    "${KCTL[@]}" wait --for=create serviceaccount/default --timeout=60s >/dev/null || {
-      echo 'Default ServiceAccount unavailable. Preserve the namespace and bootstrap intent.' >&2; exit 1; }
-    check_namespace
+    create_namespace
     check_portable_image
     prepare_db_passwords bootstrap
     ensure_ca
@@ -480,13 +415,13 @@ case "$CMD" in
     unset ADMIN_PW
     # The Pod cannot start without the mounted Secret. Make it the owner
     # first, so even a lost Secret-create reply permits garbage collection.
-    created=$(bootstrap_pod "$EKS_FILES/bootstrap-login.sh" |
+    created=$(bootstrap_pod "$EKS_FILES/bootstrap-login.sh" "$db_pod" |
       "${KCTL[@]}" create -f - -o jsonpath='{.metadata.uid}') || {
       echo 'Bootstrap Pod creation unconfirmed. Reconcile before proceeding.' >&2; exit 1; }
     [[ $created =~ ^[a-zA-Z0-9-]+$ ]] || { echo 'Missing bootstrap Pod UID.' >&2; exit 1; }
     pod_uid=$created
     check_namespace
-    created=$(bootstrap_secret |
+    created=$(bootstrap_secret "$db_pod" "$pod_uid" |
       "${KCTL[@]}" create -f - -o jsonpath='{.metadata.uid}' 2>/dev/null) || {
       echo 'Bootstrap Secret creation unconfirmed. Revoke access and reconcile.' >&2; exit 1; }
     [[ $created =~ ^[a-zA-Z0-9-]+$ ]] || { echo 'Missing bootstrap Secret UID.' >&2; exit 1; }
@@ -532,14 +467,7 @@ case "$CMD" in
     [[ -r "$SIGNING_KEY" ]] || { echo "Missing readable --signing-key" >&2; exit 1; }
     prepare_db_passwords install
     check_portable_image
-    # Both sides must opt in. The helper gets no database credentials.
-    # A fresh v1 bootstrap would otherwise create incompatible journals
-    # before the v2 installation check could reject the ledger policy.
-    if ! SOURCES=$(run_helper hydra-fleet-sources "$IMAGE" "" nonroot nostdin "" sources-v2 |
-      python3 "$EKS_FILES/sources.py" "$EVALUATION_ARGS"); then
-      echo 'Expected a registration-v2 control image before bootstrap.' >&2
-      exit 1
-    fi
+    check_sources
     ensure_ca
 
     HOSTNAME=$(jq -r '.hostname // ""' <<< "$SETTINGS")
@@ -548,23 +476,9 @@ case "$CMD" in
 
     # rds-bootstrap owns namespace creation. Never update workloads,
     # install charts or publish permanent Secrets until admission passes.
-    tmp=$(mktemp -d)
-    bootstrap_uid=''
-    cleanup_install() {
-      rm -rf "$tmp"
-      if [[ -n $bootstrap_uid ]]; then
-        delete_owned secrets hydra-postgres-bootstrap "$bootstrap_uid" || echo 'Reconcile the temporary bootstrap Secret before retrying.' >&2
-      fi
-    }
-    trap cleanup_install EXIT
-    pending_secrets=()
-    render_db_services
-    for role in "${db_roles[@]}"; do
-      name=hydra-postgres-$role
-      stage_secret "$name" "--from-file=pg_service.conf=$tmp/pg-$role.conf" "--from-file=ca.pem=$STATE_DIR/ca.pem"
-    done
+    TLS_CA=$STATE_DIR/ca.pem
+    stage_credentials
     CACHE_PUB=$(nix --extra-experimental-features nix-command key convert-secret-to-public < "$SIGNING_KEY")
-    stage_secret hydra-cache-key "--from-file=signing-key=$SIGNING_KEY"
     INPUT_SECRET="null"; INPUT_CA_SECRET="null"
     if [[ -n "$STAGING_URL" ]]; then
       if [[ -n "$STAGING_NETRC" ]]; then
@@ -596,24 +510,7 @@ case "$CMD" in
       (if .cache != null then {nativeCache:.cache,account,repository} else {} end) +
       (if .control_cpu_targets == null then {} else
          {controlScaling:{profile:(if .listener_cpu_targets == null then "cpu-v1" else "grow-listeners-v1" end),groups:.service_groups}} end)' <<< "$SETTINGS")
-    bootstrap_preflight
-    # Check the original worker bindings before granting temporary access,
-    # then sample again inside prepare_fleet. Neither read is a lock.
-    RECEIPTS=$STATE_DIR/fleet-receipts.json
-    check_worker_set
-    cat "$tmp/pg-control.conf" "$tmp/pg-eval-a.conf" "$tmp/pg-eval-b.conf" > "$tmp/pg-bootstrap.conf"
-    check_namespace
-    created=$("${KCTL[@]}" create secret generic hydra-postgres-bootstrap \
-      "--from-file=pg_service.conf=$tmp/pg-bootstrap.conf" "--from-file=ca.pem=$STATE_DIR/ca.pem" \
-      -o jsonpath='{.metadata.uid}' 2>/dev/null) || {
-      echo 'Unconfirmed bootstrap Secret. Reconcile before retrying.' >&2; exit 1; }
-    [[ $created =~ ^[a-zA-Z0-9-]+$ ]] || { echo 'Missing bootstrap Secret UID.' >&2; exit 1; }
-    bootstrap_uid=$created
-    prepare_fleet
-    delete_owned secrets hydra-postgres-bootstrap "$bootstrap_uid"
-    bootstrap_uid=''
-    HYDRA_RECORD=$RECEIPTS
-    if [[ -e $PENDING ]]; then HYDRA_RECORD=$PENDING; fi
+    prepare_install
     HYDRA_WARM=$(jq -c .baseline <<< "$INVENTORY")
     HYDRA_STAGING=$(jq -ce .staging <<< "$BINDINGS")
     export HYDRA_RECORD HYDRA_WARM HYDRA_STAGING IMAGE WORKER_IMAGE
@@ -631,47 +528,17 @@ case "$CMD" in
         inputCacheSecret = staging.netrc;
         inputCacheCaSecret = staging.ca;
       }')
-    apply_builders preflight
-    EVALUATORS_JSON=$(render_services 'f.mkEvaluators { inherit image; inherit (r) authorities sources; inherit (cfg) zones; }')
-    control_install preflight <<< "$EVALUATORS_JSON"
-    check_namespace
-    for secret in "${pending_secrets[@]}"; do
-      "${KCTL[@]}" create -f "$secret" >/dev/null
-    done
-    complete_fleet
+    install_rosters
     if [[ $STOP_AFTER_ROSTER == true ]]; then
       confirm_staged_fleet
       echo 'Rosters witnessed. No workloads started. Keep ingress fenced and independently verify the unused history.'
       exit 0
     fi
 
-    render_services 'f.mkFoundation {
-      inherit image albVpcCidr; nativeCache = cfg.cache; includeBuiltInStaging = (json "HYDRA_STAGING").url == "";
-    }' | control_install apply
+    install_foundation
     if [[ -z $CLOUD ]]; then install_addons; fi
 
-    "${KCTL[@]}" rollout status deployment/highs --timeout=600s
-    if [[ -z $STAGING_URL ]]; then "${KCTL[@]}" rollout status deployment/staging-cache --timeout=600s; fi
-
-    control_install apply <<< "$EVALUATORS_JSON"
-    "${KCTL[@]}" rollout status deployment/eval-a --timeout=600s
-    "${KCTL[@]}" rollout status deployment/eval-b --timeout=600s
-
-    apply_builders
-    HYDRA_RECORD=$RECEIPTS HYDRA_UIDS="$DEPLOYMENT_UIDS" render_services '
-      f.mkControlPlane {
-        inherit image warmWorkers albVpcCidr;
-        receiptA = r.receipt_a;
-        receiptB = r.receipt_b;
-        inherit (r) authorities sources;
-        deploymentUids = json "HYDRA_UIDS";
-        hostname = optional cfg.hostname;
-        certificateArn = optional cfg.certificate_arn;
-      }' | control_install apply
-
-    for dep in scaler coordinator gateway; do
-      "${KCTL[@]}" rollout status "deployment/$dep" --timeout=600s
-    done
+    activate_fleet
 
     if [[ -z $CLOUD && ( -n "$HOSTNAME" || -n "$CERT_ARN" || -n "$ZONE_ID" ) ]]; then
       DNS_INPUTS=$("$BASH" "$EKS_FILES/dns/observe.sh" "$CONTEXT" <<< "$SETTINGS")

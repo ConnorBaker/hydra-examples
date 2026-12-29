@@ -6,7 +6,7 @@
 # kubectl normally combines pages. Reject a partial list, even when the
 # returned page is empty and the command reports success.
 fleet_list() {
-  local kind=deployment
+  local kind=${1%s}
   if [[ $1 == pods ]]; then kind=Pod; fi
   "${KCTL[@]}" get "$@" -o json | jq -ces --arg kind "$kind" '
     if length == 1 and (.[0].items | type) == "array" and (.[0].metadata.continue // "") == ""
@@ -37,17 +37,30 @@ check_worker_set() {
   local deployments workers cm pin=$STATE_DIR/worker-deployments.json
   EXPECTED_UIDS='{}'
   if [[ ! -e $RECEIPTS ]]; then
-    require_unstarted_fleet 'Deployment state exists; restore the original installation record.'
-    return
+    require_unstarted_fleet 'Deployment state exists; restore the original installation record.' || return 1
+    deployments='{"items":[]}'
+  else
+    deployments=$(fleet_list deployments) || return 1
   fi
-  deployments=$(fleet_list deployments) || return 1
+  # Before first activation only the foundation and listeners can exist.
+  # A retained scaler map or worker replica also rules out an empty start.
+  if [[ ! -e $pin && ! -L $pin ]]; then
+    if ! jq -e 'all(.items[].metadata; (.name | IN("highs","staging-cache","eval-a","eval-b")) and
+        .labels["hydra.io/autoscale"] != "true")' <<< "$deployments" >/dev/null ||
+       ! fleet_list configmaps | jq -e 'all(.items[]; .data["scaler.json"] == null)' >/dev/null ||
+       ! fleet_list replicasets,pods -l hydra.io/autoscale=true | jq -e '.items == []' >/dev/null; then
+      echo 'Missing worker UID record or unconfirmed first activation. Restore the original identities.' >&2; return 1
+    fi
+    return 0
+  fi
+  [[ -f $pin && ! -L $pin ]] || { echo 'Invalid worker UID record.' >&2; return 1; }
   workers=$(jq -ce --slurpfile record "$RECEIPTS" '
     $record[0].receipt_a.managedWarmQueue as $q |
     ($q.rule.placements | map({key:.id,value:.claimant}) | from_entries) as $slots |
     [.items[] | .metadata as $m | $m.name as $id |
       select($slots[$id] or $m.labels["hydra.io/autoscale"] == "true") |
       {name:$id, uid:$m.uid, claimant:$slots[$id]} as $row |
-      if ($row.claimant != null and $row.uid != null and $m.deletionTimestamp == null and
+      if ($row.claimant != null and ($row.uid | type == "string" and length > 0) and $m.deletionTimestamp == null and
           $m.annotations["hydra.io/history"] == $q.wireHistory and
           $m.annotations["hydra.io/scope"] == $q.scope and
           .spec.strategy.type == "Recreate" and (.spec.replicas | IN(0,1)) and
@@ -55,26 +68,15 @@ check_worker_set() {
           ([$m.labels,.spec.selector.matchLabels,.spec.template.metadata.labels] | all(
              .["hydra.io/autoscale"] == "true" and .["hydra.io/worker"] == $id and
              .["hydra.io/claimant"] == $row.claimant)))
-      then $row else error("Mismatched worker Deployment: " + $id) end] | sort_by(.name)' <<< "$deployments") || return 1
+      then $row else error("Mismatched worker Deployment: " + $id) end] | sort_by(.name) |
+      if map(.name) == ($slots | keys) and (map(.uid) | unique | length) == length then .
+      else error("Installed worker roster is incomplete or ambiguous.") end' <<< "$deployments") || return 1
   EXPECTED_UIDS=$(jq -c 'map({key:.name,value:.uid}) | from_entries' <<< "$workers") || return 1
+  jq -es --argjson now "$EXPECTED_UIDS" 'length == 1 and .[0] == $now' "$pin" >/dev/null || {
+    echo 'Worker Deployments differ from the saved UIDs. Restore the original identities.' >&2; return 1; }
   cm=$(jq -er '[.items[] | select(.metadata.name == "scaler")] |
     if length == 0 then "" else .[0].spec.template.spec.volumes[] | select(.name == "scaler") |
       .projected.sources[0].configMap.name | select(type == "string" and length > 0) end' <<< "$deployments") || return 1
-  # The scaler is itself replaceable. Once installed, its ConfigMap is not
-  # an independent witness if the scaler and a worker both disappeared.
-  if [[ -e $pin ]]; then
-    jq -es --argjson now "$EXPECTED_UIDS" 'length == 1 and .[0] == $now' "$pin" >/dev/null || {
-      echo 'Worker Deployments differ from the saved UIDs. Restore the original identities.' >&2; return 1; }
-  elif [[ -z $cm ]] && jq -e 'any(.items[]; .metadata.name | IN("gateway", "coordinator"))' <<< "$deployments" >/dev/null; then
-    echo 'Missing both the worker UID record and the installed scaler.' >&2; return 1
-  fi
-  if [[ -n $cm || -e $pin || $workers != '[]' ]]; then
-    jq -e --argjson workers "$workers" '
-      (.receipt_a.managedWarmQueue.rule.placements | map(.id) | sort) == ($workers | map(.name))
-    ' "$RECEIPTS" >/dev/null || { echo 'Installed worker roster is incomplete.' >&2; return 1; }
-    [[ -n $cm || -e $pin ]] || {
-      echo 'Cannot establish worker identities without the UID record or installed scaler.' >&2; return 1; }
-  fi
   if [[ -n $cm ]]; then
     "${KCTL[@]}" get configmap "$cm" -o json | jq -e --argjson expected "$workers" '
       (.data["scaler.json"] | fromjson | .workers | map({name,uid,claimant}) | sort_by(.name)) == $expected

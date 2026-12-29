@@ -79,8 +79,7 @@ in
     grep -Fq 'a221ea52eecf64f9a9006b608c029fc8c263c2a289af035d267a9c57a116aa79' ${lib.getExe appsPkg.deployEksFleet}
     grep -Fq '53a7e45c346626b9d0ff026f3aca9835b67f5abf95afbb9ef1318027ed528779' ${lib.getExe appsPkg.deployEksFleet}
     grep -Fq 'readonly EKS_FILES=${appsPkg.deployEksFleet.eksFiles}' ${lib.getExe appsPkg.deployEksFleet}
-    grep -Fq 'source "$EKS_FILES/helper.sh"' ${lib.getExe appsPkg.deployEksFleet}
-    grep -Fq 'name=hydra-postgres-$role' ${lib.getExe appsPkg.deployEksFleet}
+    bash -n ${appsPkg.deployEksFleet.eksFiles}/deploy.sh
     touch "$out"
   '';
 }

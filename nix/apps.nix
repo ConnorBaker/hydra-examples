@@ -32,13 +32,25 @@ let
       ../examples/eks-fleet/control-install.py
       ../examples/eks-fleet/control-scaling.nix
       ../examples/eks-fleet/db-credentials.sh
+      ../examples/eks-fleet/deploy.sh
       ../examples/eks-fleet/fleet-object.jq
       ../examples/eks-fleet/helper.sh
       ../examples/eks-fleet/installation.sh
       ../examples/eks-fleet/replan.py
-      ../examples/eks-fleet/sources.py
     ];
   };
+  extraShellCheckFlags = [
+    "--external-sources"
+    "--check-sourced"
+    "--source-path=${eksFiles}"
+  ];
+  eksBindings = ''
+    readonly EKS_FILES=${lib.escapeShellArg "${eksFiles}"}
+    readonly EKS_RENDERER=${lib.escapeShellArg renderer}
+    readonly NIX_LIB=${lib.escapeShellArg "${pkgs.path}/lib"}
+    readonly PG_PRIVATE=${lib.escapeShellArg (builtins.toJSON (import ../examples/eks-fleet/private-postgres.nix))}
+    readonly EVALUATION_ARGS=${lib.escapeShellArg (builtins.toJSON (import ../modules/hydra/demo.nix).evaluationArgs)}
+  '';
   deployEksFleet = pkgs.writeShellApplication {
     name = "hydra-deploy-eks-fleet";
     runtimeInputs = with pkgs; [
@@ -54,24 +66,17 @@ let
       python3
     ];
     passthru = {
-      inherit eksFiles;
+      inherit eksFiles eksBindings extraShellCheckFlags;
       inherit (fleetOperator) bootstrap;
     };
-    extraShellCheckFlags = [
-      "--external-sources"
-      "--check-sourced"
-      "--source-path=${eksFiles}"
-    ];
-    text = ''
-      readonly EKS_FILES=${lib.escapeShellArg "${eksFiles}"}
-      readonly EKS_RENDERER=${lib.escapeShellArg renderer}
-      readonly NIX_LIB=${lib.escapeShellArg "${pkgs.path}/lib"}
-      readonly PG_PRIVATE=${lib.escapeShellArg (builtins.toJSON (import ../examples/eks-fleet/private-postgres.nix))}
-      readonly EVALUATION_ARGS=${lib.escapeShellArg (builtins.toJSON (import ../modules/hydra/demo.nix).evaluationArgs)}
-      readonly BOOTSTRAP_SQL=${lib.escapeShellArg "${fleetOperator.bootstrap}"}
-      readonly SMOKE_CLIENT=${lib.escapeShellArg "${smoke}/smoke.py"}
-    ''
-    + builtins.readFile ../scripts/deploy-eks-fleet.sh;
+    inherit extraShellCheckFlags;
+    text =
+      eksBindings
+      + ''
+        readonly BOOTSTRAP_SQL=${lib.escapeShellArg "${fleetOperator.bootstrap}"}
+        readonly SMOKE_CLIENT=${lib.escapeShellArg "${smoke}/smoke.py"}
+      ''
+      + builtins.readFile ../scripts/deploy-eks-fleet.sh;
   };
 
   deployEc2 = pkgs.writeShellApplication {

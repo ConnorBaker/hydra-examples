@@ -48,9 +48,7 @@ def start_k3s(data, nodes):
         f'--dry-run=client -o json) && {dns} apply -f - <<< "$config"',
         f"{dns} rollout restart deployment/coredns",
         f"{dns} rollout status deployment/coredns --timeout=120s",
-        "k3s kubectl create namespace hydra-fleet",
     )
-    server.wait_until_succeeds(f"{K} get serviceaccount default")
 
 
 def install(server, passwords, publisher, receiver):

@@ -38,7 +38,9 @@ def services(*names, limits=LIMITS):
                 items[-1]['spec']['behavior'] = {'scaleDown': {'selectPolicy': 'Disabled'}}
             dep['spec']['minReadySeconds'] = 15
         else:
-            dep['spec']['replicas'] = 2
+            dep['spec']['replicas'] = 1 if not limits and name.startswith('eval-') else 2
+        if not limits:
+            del dep['metadata']['labels']
     return {'kind': 'List', 'items': items}
 
 
@@ -47,6 +49,7 @@ class Cluster:
         self.deps, self.hpas = {}, {}
         self.orphans = []
         self.writes = []
+        self.rollouts = []
         self.pause = False
 
     def __call__(self, *args, obj=None):
@@ -60,7 +63,8 @@ class Cluster:
         if args == ('create', '-f', '-'):
             assert isinstance(obj, dict)
             name = obj['metadata']['name']
-            assert obj['kind'] == 'Deployment' and name not in self.deps and obj['spec']['replicas'] == 2
+            assert obj['kind'] == 'Deployment' and name not in self.deps
+            assert obj['spec']['replicas'] == (1 if name.startswith('eval-') and 'labels' not in obj['metadata'] else 2)
             dep = self.deps[name] = deepcopy(obj)
             dep['metadata']['uid'] = f'uid-{name}'
             dep['spec']['template']['defaulted'] = True
@@ -68,7 +72,7 @@ class Cluster:
         elif args[:2] == ('patch', 'deployment'):
             name = args[2]
             dep = self.deps[name]
-            guard, patch = json.loads(args[5])
+            guard, patch, *scale = json.loads(args[5])
             assert args[3:5] == ('--type=json', '-p')
             assert guard == {'op': 'test', 'path': '/metadata/uid', 'value': dep['metadata']['uid']}
             assert patch['op'] == 'replace' and patch['path'] == '/spec/template'
@@ -76,6 +80,11 @@ class Cluster:
             if args[6:] == ('--dry-run=server', '-o', 'json'):
                 return {'spec': {'template': template}}
             assert not name.startswith('eval-')
+            if scale:
+                assert 'hydra.io/control-scaling' not in dep['metadata'].get('labels', {})
+                assert scale == [{'op': 'test', 'path': '/spec/replicas', 'value': dep['spec']['replicas']},
+                                 {'op': 'replace', 'path': '/spec/replicas', 'value': 2}]
+                dep['spec']['replicas'] = 2
             dep['spec']['template'] = template
             self.writes.append(('template', name))
         elif args == ('apply', '-f', '-'):
@@ -89,7 +98,9 @@ class Cluster:
             name = obj['metadata']['name']
             self.hpas[name] = deepcopy(obj)
             self.writes.append(('hpa', name))
-        elif args[:2] not in (('rollout', 'status'), ('wait', '--for=condition=ScalingActive')):
+        elif args[:2] == ('rollout', 'status'):
+            self.rollouts.append(args[2])
+        elif args[:2] != ('wait', '--for=condition=ScalingActive'):
             raise AssertionError(args)
 
 
@@ -249,11 +260,39 @@ class Installer(unittest.TestCase):
             install(self.k, bundle, limits, True)
         self.assertFalse(self.k.writes)
 
+    def test_scaling_active_does_not_prove_rollout(self):
+        def scaling(*args, obj=None):
+            if args[0] == 'wait':
+                self.k.deps['gateway']['spec']['replicas'] = 3
+            if args[0] == 'rollout' and self.k.deps['gateway']['spec']['replicas'] == 3:
+                raise TimeoutError('only two available')
+            return self.k(*args, obj=obj)
+
+        with self.assertRaisesRegex(TimeoutError, 'only two available'):
+            install(scaling, services('gateway', 'highs'), LIMITS, False)
+        self.assertNotIn('highs', self.k.deps)
+
     def test_static_control(self):
-        fixed = {'kind': 'List', 'items': [{'kind': 'Deployment', 'spec': {'replicas': 1}}]}
+        fixed = services('eval-a', 'eval-b', limits={})
         install(self.k, fixed, {}, True)
+        self.assertFalse(self.k.writes)
         install(self.k, fixed, {}, False)
-        self.assertEqual(self.k.writes, [('list', fixed)])
+        self.assertEqual(self.k.rollouts, ['deployment/eval-a', 'deployment/eval-b'])
+        self.k.writes.clear()
+        install(self.k, fixed, {}, False)
+        self.k.deps['eval-b']['spec']['template']['spec']['containers'][0]['image'] = 'changed'
+        for preflight in (True, False):
+            with self.assertRaisesRegex(ValueError, 'fenced evaluator'):
+                install(self.k, fixed, {}, preflight)
+        self.assertFalse(self.k.writes)
+        install(self.k, services('gateway', 'scaler', limits={}), {}, False)
+        self.assertEqual(self.k.rollouts[-2:], ['deployment/gateway', 'deployment/scaler'])
+        self.k.deps['gateway']['spec']['replicas'] = 1
+        install(self.k, services('gateway', limits={}), {}, False)
+        self.assertEqual(self.k.deps['gateway']['spec']['replicas'], 2)
+        self.k.deps['eval-a']['spec']['replicas'] = 0
+        with self.assertRaisesRegex(ValueError, 'ownership or scale'):
+            install(self.k, fixed, {}, True)
 
 
 if __name__ == '__main__':

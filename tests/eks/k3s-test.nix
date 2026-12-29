@@ -17,8 +17,6 @@ let
     writer
     passwords
     ;
-  inherit (import ../../nix/eks-renderer.nix { inherit lib; }) renderer;
-  inherit (deployEksFleet) eksFiles;
   capacity = (lib.importJSON ../../examples/eks-fleet/service-capacity.json).node;
   imageRef = image: "docker.io/library/${image.imageName}:${image.imageTag}";
   workerRef = imageRef eksFleetWorkerImage;
@@ -41,29 +39,28 @@ let
       nix
       python3
     ];
-    extraShellCheckFlags = [
-      "--external-sources"
-      "--check-sourced"
-      "--source-path=${eksFiles}"
-    ];
+    inherit (deployEksFleet) extraShellCheckFlags;
     runtimeEnv = {
-      EKS_FILES = "${eksFiles}";
-      EKS_RENDERER = renderer;
-      NIX_LIB = "${pkgs.path}/lib";
       IMAGE = fleetRef;
       WORKER_IMAGE = workerRef;
-      PG_PRIVATE = builtins.toJSON (import ../../examples/eks-fleet/private-postgres.nix);
-      EVALUATION_ARGS = builtins.toJSON (import ../../modules/hydra/demo.nix).evaluationArgs;
       WRITER = writer;
       TLS_CA = "${tlsCerts}/ca.pem";
-      CACHE = builtins.toJSON {
-        cacheBucket = garageBucket;
-        region = garageRegion;
-        cacheEndpoint = "http://infra:${toString garagePort}";
-        compression = "none";
-      };
     };
-    text = builtins.readFile ./install-probe.sh;
+    text =
+      deployEksFleet.eksBindings
+      + ''
+        readonly CACHE=${
+          lib.escapeShellArg (
+            builtins.toJSON {
+              cacheBucket = garageBucket;
+              region = garageRegion;
+              cacheEndpoint = "http://infra:${toString garagePort}";
+              compression = "none";
+            }
+          )
+        }
+      ''
+      + builtins.readFile ./install-probe.sh;
   };
 
   tokenFile = pkgs.writeText "hydra-k3s-token" "hydra-eks-fleet-k3s-test-token";

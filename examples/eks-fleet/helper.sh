@@ -21,7 +21,8 @@ helper_overrides() {
           volumeMounts: [{ name: "tmp", mountPath: "/tmp" }]
         }],
         volumes: [{ name: "tmp", emptyDir: {} }]
-      } + (if $sa != "" then { serviceAccountName: $sa } else {} end)) }
+      } + (if $sa != "" then { serviceAccountName: $sa } else {} end)
+        + (if $si then {} else { activeDeadlineSeconds: 300 } end)) }
     | if $args[0] == "sources-v2" then . else
         ($sec.runAsUser == 0) as $root
         | .spec.volumes += [{name: "postgres", secret: {secretName: $pgsec, defaultMode: (if $root then 256 else 288 end)}}]
@@ -54,26 +55,14 @@ run_helper() {
   fi
   "${KCTL[@]}" delete pod "$name" --ignore-not-found >/dev/null 2>&1 || true
   if [[ "$mode" == "nostdin" ]]; then
-    "${KCTL[@]}" run "$name" --restart=Never "--image=$image" "--overrides=$ov" >/dev/null || return 1
-    local phase=""
-    for _ in $(seq 1 300); do
-      phase=$("${KCTL[@]}" get pod "$name" -o jsonpath='{.status.phase}' 2>/dev/null) || phase=""
-      if [[ "$phase" == "Succeeded" || "$phase" == "Failed" ]]; then break; fi
-      sleep 1
-    done
-    if [[ "$phase" != "Succeeded" && "$phase" != "Failed" ]]; then
-      "${KCTL[@]}" describe pod "$name" >&2 || true
-      "${KCTL[@]}" logs "$name" >&2 || true
-      "${KCTL[@]}" delete pod "$name" --ignore-not-found >/dev/null 2>&1 || true
-      echo "Helper pod $name timed out in phase: ${phase:-unknown}" >&2
-      return 1
-    fi
-    # In command substitutions, errexit is normally off. In particular a
-    # valid prefix followed by a log transport failure is not a response.
-    local log_status=0
-    "${KCTL[@]}" logs "$name" || log_status=$?
+    # An attach can miss early output. Use the exit status (restart=Never),
+    # then consume the entire completed log, not the attached stream.
+    local rc=0
+    "${KCTL[@]}" run "$name" --restart=Never "--image=$image" "--overrides=$ov" \
+      --attach --quiet --pod-running-timeout=5m >/dev/null || rc=$?
+    if ((rc == 0)); then "${KCTL[@]}" logs "$name" || rc=$?; fi
     "${KCTL[@]}" delete pod "$name" --ignore-not-found >/dev/null 2>&1 || true
-    [[ "$phase" == "Succeeded" && $log_status == 0 ]]
+    return "$rc"
   else
     "${KCTL[@]}" run "$name" --rm -i --quiet --restart=Never "--image=$image" "--overrides=$ov" "${timeout_args[@]}"
   fi

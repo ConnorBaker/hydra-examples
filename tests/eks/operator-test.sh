@@ -196,7 +196,6 @@ kubectl() {
       jq -e '[.spec.volumes[] | select(.secret)] == [] and (.spec.initContainers == null) and
         (.spec.containers[0].args == ["sources-v2"])' \
         <<< "${5#--overrides=}" > /dev/null ;;
-    'get pod hydra-fleet-sources '*) echo Succeeded ;;
     'logs hydra-fleet-sources')
       # Use independently specified source paths and evaluator arguments.
       local probe
@@ -229,7 +228,6 @@ kubectl() {
       jq -e '[.spec.volumes[] | select(.secret)] == [] and .spec.initContainers == null and
         .spec.containers[0].args == ["sources-v2","bootstrap-staged-v1"]' \
         <<< "${5#--overrides=}" >/dev/null ;;
-    'get pod hydra-fleet-capability '*) echo Succeeded ;;
     'logs hydra-fleet-capability')
       case ${CAPABILITY:-} in
         legacy) kubectl --context fixture -n hydra-fleet logs hydra-fleet-sources ;;
@@ -238,13 +236,13 @@ kubectl() {
         lost) echo '{"bootstrap":"staged-v1"}'; return 19 ;;
         *) echo '{"bootstrap":"staged-v1"}' ;;
       esac ;;
+    'get configmaps -o json'|'get replicasets,pods -l hydra.io/autoscale=true -o json') echo '{"items":[]}' ;;
     'get deployments -o json')
       if [[ ${CAPABILITY:-} == paged ]]; then echo '{"metadata":{"continue":"more"},"items":[]}'
       elif [[ -n ${BOOTSTRAP_CASE:-} ]]; then echo '{"items":[]}'; else echo '{"items":[{}]}'; fi ;;
     'delete pod hydra-fleet-fresh '*|'logs hydra-fleet-fresh') ;;
     'run hydra-fleet-fresh '*)
       jq -e '.spec.containers[0].args == ["observe-fleet","fresh"]' <<< "${5#--overrides=}" >/dev/null ;;
-    'get pod hydra-fleet-fresh '*) echo Succeeded ;;
     'run hydra-fleet-bootstrap-a -i --quiet --restart=Never '*)
       jq -cer '.spec.containers[0].args' <<< "${7#--overrides=}" > bootstrap-command || return 1
       cat > bootstrap-request
@@ -323,7 +321,6 @@ done
       'run hydra-fleet-portable '*)
         jq -e '(.spec.volumes | all(has("secret") | not)) and
           .spec.containers[0].args == ["sources-v2","cloud-store-v1"]' <<< "${5#--overrides=}" >/dev/null ;;
-      'get pod hydra-fleet-portable '*) echo Succeeded ;;
       'logs hydra-fleet-portable')
         echo capability >>actions
         if [[ $dbcase == wrong-image ]]; then echo '{"registration":"registration-v2"}'

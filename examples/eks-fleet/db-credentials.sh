@@ -26,7 +26,7 @@ prepare_db_passwords() {
 }
 
 bootstrap_secret() {
-  local role
+  local db_pod=${1:?} pod_uid=${2:?} role
   local args=()
   for role in "${db_roles[@]}"; do
     args+=("--from-file=$role-pw=$STATE_DIR/db-password-$role")
@@ -65,6 +65,7 @@ stage_secret() {
 }
 
 bootstrap_pod() {
+  local db_pod=${2:?}
   jq -n --arg pod "$db_pod" --arg img "$IMAGE" --arg host "$WRITER" --arg sec "$TMP_SECRET" \
     --rawfile login "$1" '
     { apiVersion:"v1", kind:"Pod", metadata:{name:$pod}, spec: {

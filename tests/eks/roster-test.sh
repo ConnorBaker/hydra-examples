@@ -53,18 +53,17 @@ if [[ $# == 2 ]]; then
         # override to the mock transport with errexit disabled.
         jq -e '.spec.initContainers[0].name == "prepare-postgres" and
           .spec.containers[0].volumeMounts[1].name == "pg-private"' <<< "${5#--overrides=}" >/dev/null || return 1
-        [[ $failure != create ]] ;;
-      get)
-        if [[ $failure != get ]]; then echo Succeeded; return; fi
-        if [[ ! -e $d/seen ]]; then touch "$d/seen"; echo Succeeded; return 19; fi
-        echo Failed ;;
+        [[ ${6-} == --attach && $failure != create ]] || return 1
+        # The attach stream may contain plausible but incomplete output.
+        echo '{"scope":"other"}'
+        [[ $failure != failed ]] ;;
       logs) echo '{"scope":"aa"}'; [[ $failure != logs ]] ;;
       delete) : ;;
       *) return 1 ;;
     esac
   }
   KCTL=(transport)
-  for failure in logs create get none; do
+  for failure in logs create failed none; do
     rc=0
     out=$(run_helper probe image '' nonroot nostdin pg observe-fleet roster) || rc=$?
     if [[ $failure == none ]]; then [[ $rc == 0 && $out == '{"scope":"aa"}' ]]; else [[ $rc != 0 ]]; fi

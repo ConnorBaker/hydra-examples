@@ -104,6 +104,7 @@ fi
 if [[ $scenario == repeated-receipt ]]; then touch duplicate-receipt; fi
 api() {
   case "$*" in
+    'get configmaps -o json'|'get replicasets,pods -l hydra.io/autoscale=true -o json') echo '{"items":[]}' ;;
     'get deployments -o json')
       if [[ $scenario == paged ]]; then echo '{"metadata":{"continue":"more"},"items":[]}'; return; fi
       echo '{"items":[]}'

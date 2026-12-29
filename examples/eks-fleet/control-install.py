@@ -1,4 +1,4 @@
-"""Install the optional EKS control overlay. One trusted installer per namespace.
+"""Install fixed or elastic service Deployments. One trusted installer per namespace.
 
 Do not apply a previous fixed-size Deployment with spec.replicas removed:
 three-way apply can reset it to the API default of one. Seed on CREATE only,
@@ -19,7 +19,11 @@ from urllib.parse import urlsplit
 LABEL = 'hydra.io/control-scaling'
 PROFILE = 'cpu-v1'
 LISTENERS = {'eval-a', 'eval-b'}
-FIXED = LISTENERS | {'scaler', 'staging-cache'}
+SERVICES = LISTENERS | {'scaler', 'staging-cache', 'highs', 'coordinator', 'gateway'}
+
+
+def floor(name, limits):
+    return 1 if name in LISTENERS and not limits else 2
 
 
 def require(ok, message):
@@ -89,33 +93,34 @@ def inventory(kube, limits):
     for name, dep in deployments.items():
         if not limits:
             require(LABEL not in dep['metadata'].get('labels', {}), 'Cannot revert an elastic fleet')
-        elif name in FIXED or name in limits:
+        if name in SERVICES:
             spec = dep['spec']
-            require(owned(dep) and not spec.get('paused') and 2 <= spec['replicas'] <= limits.get(name, 2),
+            minimum = floor(name, limits)
+            repairable = not limits and name not in LISTENERS
+            require((not limits or owned(dep)) and not dep['metadata'].get('deletionTimestamp') and
+                    not spec.get('paused') and
+                    (repairable or minimum <= spec['replicas'] <= limits.get(name, minimum)),
                     f'Unexpected ownership or scale for {name}; do not convert a running fleet')
     return deployments
 
 
-def template_patch(name, live, want):
+def template_patch(name, live, want, limits):
     spec, target = live['spec'], want['spec']
     require(spec['selector'] == target['selector'] and spec['strategy'] == target['strategy'] and
             spec.get('minReadySeconds', 0) == target.get('minReadySeconds', 0),
             f'Unexpected deployment policy for {name}')
     # A concurrent HPA scale changes resourceVersion, not UID. Do not
     # reassert the old replica count, even on the first interrupted install.
-    return json.dumps([
-        {'op': 'test', 'path': '/metadata/uid', 'value': live['metadata']['uid']},
-        {'op': 'replace', 'path': '/spec/template', 'value': target['template']},
-    ])
+    patch = [{'op': 'test', 'path': '/metadata/uid', 'value': live['metadata']['uid']},
+             {'op': 'replace', 'path': '/spec/template', 'value': target['template']}]
+    if not limits and name not in LISTENERS and spec['replicas'] != target['replicas']:
+        patch.extend([{'op': 'test', 'path': '/spec/replicas', 'value': spec['replicas']},
+                      {'op': 'replace', 'path': '/spec/replicas', 'value': target['replicas']}])
+    return json.dumps(patch)
 
 
 def install(kube, bundle, limits, preflight):
-    if not limits and not preflight:
-        kube('apply', '-f', '-', obj=bundle)
-        return
     live = inventory(kube, limits)
-    if not limits:
-        return
 
     items = bundle['items']
     deps = indexed([d for d in items if d['kind'] == 'Deployment'], 'Deployment')
@@ -127,19 +132,19 @@ def install(kube, bundle, limits, preflight):
         require(deps.keys() == LISTENERS, 'Expected both evaluator deployments')
     patches = {}
     for name, dep in deps.items():
-        require(owned(dep) and (name in limits or name in FIXED), f'Not a service: {name}')
+        require(name in SERVICES and (not limits or owned(dep)), f'Not a service: {name}')
         if name in limits:
             check_hpa(name, hpas[name], limits)
             require('replicas' not in dep['spec'], f'Conflicting scale owner for {name}')
         else:
-            require(dep['spec']['replicas'] == 2, f'Wrong fixed replica count for {name}')
+            require(dep['spec']['replicas'] == floor(name, limits), f'Wrong fixed replica count for {name}')
         if name in LISTENERS and name not in live:
             # A replacement Deployment could adopt an orphaned ReplicaSet
             # and have Recreate terminate its producers to install this one.
             matching = listing(kube, 'replicasets,pods', '-l', f'app.kubernetes.io/name={name}')
             require(not matching, f'Refusing to adopt orphaned resources for {name}')
         if name in live:
-            patch = template_patch(name, live[name], dep)
+            patch = template_patch(name, live[name], dep, limits)
             if name in LISTENERS:
                 # Compare after API defaulting. No live write on either
                 # mismatch or agreement, including during reinstallation.
@@ -157,14 +162,17 @@ def install(kube, bundle, limits, preflight):
         kube('apply', '-f', '-', obj={**bundle, 'items': other})
     for name, dep in deps.items():
         if name not in live:
-            seed = hpas[name]['spec']['minReplicas'] if name in limits else dep['spec']['replicas']
-            kube('create', '-f', '-', obj={**dep, 'spec': {**dep['spec'], 'replicas': seed}})
+            spec = dict(dep['spec'], replicas=floor(name, limits))
+            kube('create', '-f', '-', obj={**dep, 'spec': spec})
         elif name in patches:
             kube('patch', 'deployment', name, '--type=json', '-p', patches[name])
-        kube('rollout', 'status', f'deployment/{name}', '--timeout=600s')
+        rollout = ('rollout', 'status', f'deployment/{name}', '--timeout=600s')
+        kube(*rollout)
         if name in limits:
             kube('apply', '-f', '-', obj=hpas[name])
             kube('wait', '--for=condition=ScalingActive', f'hpa/{name}', '--timeout=300s')
+            # The HPA can already have requested more replicas than are ready.
+            kube(*rollout)
 
 
 def main():

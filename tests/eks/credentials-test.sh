@@ -60,8 +60,8 @@ reject_passwords
 mv original db-password-worker
 
 # The installer uses the guarded SQL from the Pod's immutable Secret.
-bootstrap_pod "${BOOTSTRAP_LOGIN}" > pod.json
-bootstrap_secret > secret.json
+bootstrap_pod "${BOOTSTRAP_LOGIN}" "$db_pod" > pod.json
+bootstrap_secret "$db_pod" "$pod_uid" > secret.json
 python3 -I "${CREDENTIAL_POD}"
 sha256sum -c expected
 prepare_db_passwords install
