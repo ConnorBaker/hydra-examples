@@ -20,7 +20,8 @@ let
   inventory =
     hosts: import ../../modules/nixos/fleet-inventory.nix { inherit lib groupedPostgres hosts; };
   inherit (inventory staticHosts) settings;
-  inherit (settings) spec endpoints;
+  inherit (settings) endpoints;
+  inherit (endpoints) workers;
   swappedHosts = lib.recursiveUpdate staticHosts {
     worker1.slot = "worker-b";
     worker2.slot = "worker-a";
@@ -38,8 +39,8 @@ let
     receipt = fixed;
     drain = [ "worker-b" ];
   };
-  badSpec = diff: rejected (mk (lib.recursiveUpdate settings { spec = diff; })).workerPlacements;
-  badEndpoints =
+  badSpec = spec: rejected (mk (lib.recursiveUpdate settings { inherit spec; })).workerPlacements;
+  badRoute =
     workers:
     let
       routes = endpoints // {
@@ -47,9 +48,7 @@ let
       };
     in
     rejected (mk (settings // { endpoints = routes; })).workerPlacements;
-  swap = mk (
-    lib.recursiveUpdate settings { spec.placementOrder = lib.reverseList spec.placementOrder; }
-  );
+  duplicate = lib.replicate 2 "worker-a";
 
   scaler =
     deploymentUids: warmWorkers: eksFleet.scalerConfig { inherit receiptA deploymentUids warmWorkers; };
@@ -57,17 +56,16 @@ let
     worker-b = "uid-b";
     worker-a = "uid-a";
   };
-  # Check the site's setup requests against the independent receipts.
+  # fleet-contracts checks the actual setup/attach requests. Also exercise
+  # the public setup helpers against the historical managed pool.
+  q = receiptA.managedWarmQueue;
   matchesSetup =
-    setup: receipt:
-    let
-      q = receipt.managedWarmQueue;
-    in
-    setup.rule == q.rule
-    && setup.evaluationPlacement == q.evaluationPlacement
-    && setup.invocationRange == q.evaluator.invocationRange
-    && setup.evaluationResourceLimits == q.evaluator.resourceLimits;
-  setupA = eksFleet.setupAConfig { authorityA = receiptA.managedWarmQueue.rule.authority; };
+    setup: queue:
+    setup.rule == queue.rule
+    && setup.evaluationPlacement == queue.evaluationPlacement
+    && setup.invocationRange == queue.evaluator.invocationRange
+    && setup.evaluationResourceLimits == queue.evaluator.resourceLimits;
+  setupA = eksFleet.setupAConfig { authorityA = q.rule.authority; };
   setupB = eksFleet.setupBConfig {
     inherit receiptA;
     authorityB = receiptB.managedWarmQueue.rule.authority;
@@ -79,11 +77,16 @@ let
   fixture = {
     inherit
       lib
-      groupedPostgres
-      groupedKubernetes
+      renderer
       receiptA
       receiptB
+      rejected
       ;
+  };
+  cache = {
+    cacheBucket = "bucket";
+    region = "region";
+    cacheUrl = "http://unapproved.invalid/cache";
   };
 in
 assert (inventory swappedHosts).endpoints.workers.worker-a.host == "worker2";
@@ -99,15 +102,6 @@ assert lib.all (patch: rejected (inventory (lib.recursiveUpdate staticHosts patc
 ];
 assert import ./shared-routing.nix fixture;
 assert import ./pools.nix fixture;
-# Keep the paired installation fingerprint stable across renderer changes.
-assert
-  eksFleet.installationFingerprint { inherit receiptA receiptB; }
-  == "f1f378adb2924a70bc04349aa11f468d2cc6778a216cdb16633afbf0860d535e";
-assert
-  (fleet.setup {
-    lane = "a";
-    authority = fixed.managedWarmQueue.rule.authority;
-  }).scalerElection;
 assert !drain.allowReopen && drain.allowDrain && drain.quietMs > 0;
 assert
   map (m: m.drainRequested) drain.members == [
@@ -124,55 +118,28 @@ assert
   (fleet.hostGroupConfig { receipt = removeAttrs receiptA [ "reserveWhileCold" ]; }).members
   == (fleet.hostGroupConfig { receipt = fixed; }).members;
 assert rejected (unelected.hostGroupConfig { receipt = fixed; });
+assert lib.all (receipt: rejected (fleet.hostGroupConfig { inherit receipt; })) [
+  receiptA
+  (fixed // { reserveWhileCold = true; })
+  (fixed // { scalerElection = false; })
+  (removeAttrs fixed [ "groupedManaged" ])
+];
 assert lib.all (args: rejected (fleet.hostGroupConfig ({ receipt = fixed; } // args))) [
-  { receipt = receiptA; }
-  {
-    receipt = fixed // {
-      reserveWhileCold = true;
-    };
-  }
-  {
-    receipt = fixed // {
-      scalerElection = false;
-    };
-  }
-  { receipt = removeAttrs fixed [ "groupedManaged" ]; }
   { drain = [ "missing" ]; }
-  {
-    drain = [
-      "worker-a"
-      "worker-a"
-    ];
-  }
+  { drain = duplicate; }
   { quietMs = 0; }
   { allowReopen = "true"; }
 ];
-assert matchesSetup setupA receiptA && matchesSetup setupB receiptB;
-assert setupA.realizationResourceLimits == receiptA.managedWarmQueue.destination.resourceLimits;
+assert matchesSetup setupA q && matchesSetup setupB receiptB.managedWarmQueue;
+assert setupA.realizationResourceLimits == q.destination.resourceLimits;
 assert
-  setupA.evaluationResourceLimits == [
-    {
-      name = "cpu";
-      maximum = 4;
-    }
-  ];
-assert setupB.evaluationResourceLimits == setupA.evaluationResourceLimits;
-assert
-  setupB.existingManaged == (
-    let
-      q = receiptA.managedWarmQueue;
-    in
-    {
-      inherit (q) wireHistory scope;
-      inherit (q.destination)
-        evaluationOrigin
-        realizationOrigin
-        ledgerHistory
-        pool
-        resourceLimits
-        ;
-    }
-  );
+  setupB.existingManaged == removeAttrs q.destination [
+    "registry"
+    "ledger"
+  ]
+  // {
+    inherit (q) wireHistory scope;
+  };
 assert
   (scaler uids [ "worker-a" ]).workers == [
     {
@@ -188,61 +155,36 @@ assert
       baseline = false;
     }
   ];
-assert fleet.workerPlacements == lib.reverseList swap.workerPlacements;
-assert fleet.realizationLimits == swap.realizationLimits;
-# The sites assign slot identities and worker routes, not lane policy.
+# The site assigns slot identities and routes. Hydra's model check covers
+# non-lexical placement order and canonical realization limits.
 assert lib.all badSpec [
   { slots.worker-b.claimant = "19"; }
   { slots.worker-a.claimant = "4"; }
   { slots.worker-a.operation = "82"; }
-  {
-    placementOrder = [
-      "worker-a"
-      "worker-a"
-    ];
-  }
+  { placementOrder = duplicate; }
 ];
-assert badEndpoints (removeAttrs endpoints.workers [ "worker-a" ]);
-assert badEndpoints (endpoints.workers // { worker-b = endpoints.workers.worker-a; });
+assert badRoute (removeAttrs workers [ "worker-a" ]);
+assert badRoute (workers // { worker-b = workers.worker-a; });
 assert rejected (scaler [ "uid-a" "uid-b" ] [ ]);
 assert rejected (scaler { worker-a = "uid-a"; } [ ]);
 assert rejected (scaler (uids // { worker-b = "uid-a"; }) [ ]);
 assert rejected (scaler uids [ "worker-c" ]);
+assert rejected (scaler uids duplicate);
+# Unlike the generic model, this site permits HTTP only via the sidecar.
 assert rejected (
-  scaler uids [
-    "worker-a"
-    "worker-a"
-  ]
+  eksFleet.workerConfig {
+    inherit (cache) cacheBucket region cacheUrl;
+    inherit receiptA;
+    claimant = "19";
+  }
 );
-# Resolve the roster through Hydra's public model. Only the example
-# configuration and cloud adapter belong in the local renderer source.
-assert (import groupedPostgres).rosterPlan.lanes == fleet.profiles;
-assert
-  let
-    bad = {
-      cacheBucket = "bucket";
-      region = "region";
-      cacheUrl = "http://unapproved.invalid/cache";
-    };
-  in
-  rejected (
-    eksFleet.workerConfig (
-      bad
-      // {
-        inherit receiptA;
-        claimant = "19";
-      }
-    )
-  )
-  && rejected (
-    eksFleet.recoveryConfig (
-      bad
-      // {
-        receipt = receiptA;
-        trustedPublicKey = "key";
-      }
-    )
-  );
+assert rejected (
+  eksFleet.recoveryConfig {
+    inherit (cache) cacheBucket region cacheUrl;
+    receipt = receiptA;
+    trustedPublicKey = "key";
+  }
+);
 assert
   builtins.attrNames (builtins.readDir "${source}/modules/hydra") == [
     "cache-gateway.nix"
@@ -257,9 +199,6 @@ pkgs.runCommand "hydra-fleet-contract"
   ''
     test ! -e ${source}/.aws-local
     test ! -e ${source}/flake.nix
-    test ! -e ${source}/modules/hydra/demo-job.nix
-    test ! -e ${source}/modules/hydra/demo.nix
-    test ! -e ${source}/modules/hydra/runner.py
     test -f ${renderer}
     FLEET_OBJECT=${hydra.lib.groupedJSON} bash ${./worker-identity.sh} ${../../examples/eks-fleet/installation.sh} ${receiptFile} ${objectFile}
     export PYTHONPATH=${smoke}

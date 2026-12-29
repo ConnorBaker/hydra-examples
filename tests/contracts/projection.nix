@@ -1,4 +1,8 @@
-{ lib, hydra }:
+{
+  lib,
+  hydra,
+  renderer,
+}:
 let
   writer = "writer.invalid";
   cache = {
@@ -14,15 +18,10 @@ let
       control2 = key "c";
     };
   };
-  # Use the same allowlisted renderer as deploy-eks-fleet, not a flake lookup.
-  inherit (hydra.lib) groupedPostgres groupedKubernetes;
-  inherit (import ../../nix/eks-renderer.nix { inherit lib groupedPostgres groupedKubernetes; })
-    renderer
-    ;
-  demo = (import groupedPostgres).exampleSpec;
+  inherit (hydra.lib) groupedPostgres;
   sources = lib.genAttrs [ "a" "b" ] (lane: {
     source = "/run/hydra-fleet/sources/${lane}.nix";
-    inherit (demo) evaluationArgs;
+    inherit (hydra.lib.groupedSpec) evaluationArgs;
   });
   rejected = value: !(builtins.tryEval (builtins.deepSeq value true)).success;
   logins =
@@ -94,8 +93,8 @@ let
         psql = "/bin/psql";
         iets = "/bin/iets";
       };
-      # Read the raw module's installer input and /etc journal without a
-      # NixOS evaluation. Capture writeText at the packaging boundary only.
+      # Inspect the actual module’s installer input and /etc journal without
+      # parsing generated shell or building a NixOS machine.
       role =
         name:
         let
@@ -119,18 +118,16 @@ let
                   postgresql = "";
                   python3 = "";
                   writeShellApplication = lib.id;
-                  writeText = _: text: "@@${text}@@";
+                  writeText = _: builtins.hashString "sha256";
                 };
               };
           installer = builtins.head module.environment.systemPackages;
-          spec = builtins.fromJSON (
-            builtins.elemAt (lib.splitString "@@" (builtins.unsafeDiscardStringContext installer.text)) 1
-          );
+          inherit (installer.passthru) spec;
           journal = module.environment.etc."hydra-fleet/journal.json".text or null;
         in
         assert installer.name == "hydra-fleet-install";
-        assert
-          spec.inspect == builtins.unsafeDiscardStringContext "${hydra.lib.fleetObserver}/fleet-inspect.sql";
+        assert lib.hasInfix (builtins.hashString "sha256" (builtins.toJSON spec)) installer.text;
+        assert spec.inspect == "${hydra.lib.fleetObserver}/fleet-inspect.sql";
         spec // lib.optionalAttrs (journal != null) { journal = builtins.fromJSON journal; };
       eks = import renderer {
         inherit lib;
@@ -159,12 +156,9 @@ let
       preparing = if ec2 then args: plan.preparing { inherit (args) boot live; } else eks.preparing;
       invalidPrefix = patch: !(builtins.tryEval (preparing (lib.recursiveUpdate prefix patch))).value;
       invalid = patch: rejected (install (lib.recursiveUpdate fresh patch));
-      invalidRecord =
-        record:
-        rejected (install {
-          inherit live;
-          saved = record;
-        });
+      reopen = { inherit saved live; };
+      invalidReplay = patch: rejected (install (lib.recursiveUpdate reopen patch));
+      invalidRecord = record: rejected (install (reopen // { saved = record; }));
       qa = boot.receipt_a.managedWarmQueue;
       receipt = patch: invalid { boot.receipt_b.managedWarmQueue = patch; };
       oldLimits = [
@@ -174,11 +168,9 @@ let
         }
       ];
       # Exercise agreement on obsolete limits, not just mismatched receipts.
-      old = lib.recursiveUpdate saved {
-        receipt_b.managedWarmQueue.evaluator.resourceLimits = oldLimits;
-      };
-      oldLive = lib.recursiveUpdate live {
-        lanes.b.ledger.binding = [
+      obsolete = input: {
+        ${input}.receipt_b.managedWarmQueue.evaluator.resourceLimits = oldLimits;
+        live.lanes.b.ledger.binding = [
           "evaluation"
           oldLimits
         ];
@@ -192,8 +184,10 @@ let
     in
     {
       inherit saved live;
+      # Child services answer from the synthetic inputs, not the saved record.
+      replies = boot;
       prepared = preparing prefix;
-      replay = install { inherit saved live; };
+      replay = install reopen;
       pg = logins (if ec2 then grouped.fleet.postgres "/run/hydra-fleet/ca.pem" else eks);
       refused = {
         # Check both receipts after the A-only bootstrap gate. A different
@@ -201,8 +195,8 @@ let
         bootstrapPort = invalid { boot.receipt_a.port = 1; };
         nonIntegerPort = invalid { boot.receipt_b.port = 20060.0; };
         bootstrapHost = invalid { boot.receipt_b.host = "other.invalid"; };
-        replayHost = invalidRecord (lib.recursiveUpdate saved { receipt_a.host = "other.invalid"; });
-        replayPort = invalidRecord (lib.recursiveUpdate saved { receipt_b.port = 1; });
+        replayHost = invalidReplay { saved.receipt_a.host = "other.invalid"; };
+        replayPort = invalidReplay { saved.receipt_b.port = 1; };
         group = receipt { scope = "foreign"; };
         wire = receipt { wireHistory = "foreign"; };
         election = invalid { boot.receipt_b.scalerElection = false; };
@@ -232,16 +226,8 @@ let
         secondHistory = invalidPrefix { inherit live; };
       }
       // lib.optionalAttrs (!ec2) {
-        oldLimitsAtBootstrap = rejected (install {
-          live = oldLive;
-          boot = boot // {
-            inherit (old) receipt_b;
-          };
-        });
-        oldLimitsAtReplay = rejected (install {
-          live = oldLive;
-          saved = old;
-        });
+        oldLimitsAtBootstrap = invalid (obsolete "boot");
+        oldLimitsAtReplay = invalidReplay (obsolete "saved");
         missingBindings = invalidRecord (
           removeAttrs saved [
             "version"
@@ -250,10 +236,9 @@ let
           ]
         );
         changedArgs = invalidRecord (saved // { sources = shortArgs; });
-        changedSource = rejected (install {
-          inherit live saved;
+        changedSource = invalidReplay {
           sources = lib.recursiveUpdate sources { a.source = "other.nix"; };
-        });
+        };
       }
       // lib.optionalAttrs (!ec2 && shared) {
         peerEndpoint = invalid { boot.receipt_b.host = "eval-b.hydra-fleet.svc.cluster.local"; };

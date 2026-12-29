@@ -13,7 +13,7 @@ let
     renderer
     ;
   fixture = pkgs.writeText "fleet-contract.json" (
-    builtins.toJSON (import ./projection.nix { inherit lib hydra; })
+    builtins.toJSON (import ./projection.nix { inherit lib hydra renderer; })
   );
   entry = pkgs.writeText "fleet-image-entrypoint" (import ./entrypoint.nix { inherit lib hydra; });
 in

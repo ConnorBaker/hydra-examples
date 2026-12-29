@@ -37,12 +37,12 @@ class Canary(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, 'wrong receiver ' + key):
                     recover.check_instance(plan | {key: 'other'})
             response.status = 302
-            with self.assertRaisesRegex(AssertionError, 'invalid metadata'):
-                recover.check_instance(plan)
+            self.assertRaisesRegex(AssertionError, 'invalid metadata', recover.check_instance, plan)
 
     def fleet(self, wire='b' * 64):
         state = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        io = Mock(state=state, control='ctl')
+        io = Mock(state=state, control='ctl', intent=state / 'canary.json', complete=state / 'canary-complete.json')
+        io.witness = {k: state / f'canary-{k}.json' for k in 'ab'}
         io.checked.return_value = io.admissions.return_value = dict(wireHistory=wire)
         io.operator.controls = ['ctl', 'peer']
         # Directory advertisements are not work. Source progress survives
@@ -54,12 +54,14 @@ class Canary(unittest.TestCase):
         io.fault, io.override = None, {}
 
         def run(controller, cmd, payload):
-            self.assertIn('127.0.0.1:8082/api/v1/jobsets/demo/', cmd)
-            lane, path = cmd.split('/demo/')[1].split('/', 1)
+            url = cmd.split()[-1]
+            base = 'http://127.0.0.1:8082/api/v1/jobsets/demo/'
+            self.assertTrue(url.startswith(base), url)
+            lane, path = url.removeprefix(base).split('/', 1)
             rid, epoch = {'a': (1, '21'), 'b': (1001, '23')}[lane]
             if payload is not None:
                 self.assertIn(path, ('trigger', 'trigger/lookup'))
-                nonce = recover.read(state / 'canary.json')['nonce']
+                nonce = recover.read(io.intent)['nonce']
                 self.assertEqual(payload, dict(triggerId=f'v2-{wire}-canary-{lane}-{nonce}', force=True))
                 self.assertIs(payload['force'], True)
                 registry = io.registrations[controller]
@@ -95,59 +97,60 @@ class Canary(unittest.TestCase):
         io.run.side_effect = run
         return io
 
+    def interrupt(self, io, lane, stage):
+        with patch.object(io, 'fault', (lane, stage)):
+            self.assertRaises(TimeoutError, d.canary, io)
+        self.assertEqual(lane in io.triggers, stage == 'after')
+        self.assertFalse(io.witness[lane].exists())
+        self.assertEqual(io.witness['a'].exists(), lane == 'b')
+
     def exercise(self, wire, profile=None, fault=('a', 'after')):
         io = self.fleet(wire)
-        state, io.fault = io.state, fault
-        with self.assertRaises(TimeoutError):
-            d.canary(io)
-        original = recover.read(state / 'canary.json')
-        lane, stage = fault
-        self.assertEqual(lane in io.triggers, stage == 'after')
-        self.assertFalse((state / f'canary-{lane}.json').exists())
-        self.assertEqual((state / 'canary-a.json').exists(), lane == 'b')
-        io.fault = None
+        self.interrupt(io, *fault)
+        original = recover.read(io.intent)
         io.lookups.clear()
         accepted, attempted = list(io.triggers), io.posts.copy()
         result = d.canary(io)
         self.assertEqual([(ctl, k) for ctl, k, n in io.lookups if n == len(attempted)],
                          [(ctl, k) for k in accepted for ctl in io.operator.controls])
-        self.assertEqual(original, recover.read(state / 'canary.json'))
+        self.assertEqual(original, recover.read(io.intent))
         self.assertEqual(io.posts[len(attempted):2 * len(attempted)], attempted)
         self.assertEqual(io.operator.apply.call_args_list, [call('checkpoint', renderer='ctl'),
                                                             call('verify-settled', renderer='ctl')])
         io.lookups.clear()
         count = len(io.posts)
         self.assertEqual(result, d.canary(io))
-        self.assertEqual(io.lookups[:4], [(ctl, k, count) for k in 'ab' for ctl in io.operator.controls])
-        self.assertEqual(io.reads, {(ctl, k) for k in 'ab' for ctl in io.operator.controls})
+        pairs = [(ctl, k) for k in 'ab' for ctl in io.operator.controls]
+        self.assertEqual(io.lookups[:4], [(ctl, k, count) for ctl, k in pairs])
+        self.assertEqual(io.reads, set(pairs))
         self.assertEqual({(ctl, k) for ctl, k, _ in io.posts[count:]}, io.reads)
         self.assertEqual(set(io.triggers), set('ab'))
         io.admissions.assert_called_once()
         if profile is not None:
             # These are the files the real operator just wrote. No root or issuer.
-            (state / 'profiles.json').write_text(json.dumps(profile))
-            self.assertEqual(recover.check_inputs(state), (profile, result))
+            profiles = io.state / 'profiles.json'
+            profiles.write_text(json.dumps(profile))
+            self.assertEqual(recover.check_inputs(io.state), (profile, result))
             foreign = {lane: p | {'cache': 'http://other.invalid/cache'} for lane, p in profile['profiles'].items()}
-            (state / 'profiles.json').write_text(json.dumps(profile | {'profiles': foreign}))
-            with self.assertRaisesRegex(AssertionError, 'foreign profile'):
-                recover.check_inputs(state)
+            profiles.write_text(json.dumps(profile | {'profiles': foreign}))
+            self.assertRaisesRegex(AssertionError, 'foreign profile', recover.check_inputs, io.state)
 
     def test_interrupted_pair(self):
         for fault in [('a', 'before'), ('b', 'before'), ('b', 'after')]:
             with self.subTest(fault=fault):
                 self.exercise('c' * 64, fault=fault)
 
-    def refuse(self, io, error, posts=0):
+    def refuse(self, io, error, posts=''):
         io.posts.clear()
         io.lookups.clear()
         io.operator.apply.reset_mock()
         io.admissions.reset_mock()
-        with patch.object(d, 'publish') as write, self.assertRaisesRegex((AssertionError, SystemExit, TimeoutError), error):
-            d.canary(io)
+        with patch.object(d, 'publish') as write:
+            self.assertRaisesRegex((AssertionError, SystemExit, TimeoutError), error, d.canary, io)
         write.assert_not_called()
         io.operator.apply.assert_not_called()
         io.admissions.assert_not_called()
-        self.assertEqual(len(io.posts), posts)
+        self.assertEqual([(ctl, k) for ctl, k, _ in io.posts], [('ctl', k) for k in posts])
 
     def test_lost_intent(self):
         io = self.fleet()
@@ -159,25 +162,23 @@ class Canary(unittest.TestCase):
             io.observe.return_value = d.empty_progress() | {db: ['c' * 64]}
             self.refuse(io, 'fresh fleet')
         io.observe.return_value = d.empty_progress()
-        for suffix in ('a', 'b', 'complete'):
-            path = io.state / f'canary-{suffix}.json'
+        for path in (*io.witness.values(), io.complete):
             d.publish(path, {})
             self.refuse(io, 'missing canary intent')
             path.unlink()
-        (io.state / 'canary.json').symlink_to('missing')
+        io.intent.symlink_to('missing')
         self.refuse(io, 'private operator')
 
     def test_malformed_local_evidence(self):
         io = self.fleet()
         result = d.canary(io)
-        a, b, complete = [io.state / f'canary-{suffix}.json' for suffix in ('a', 'b', 'complete')]
+        a, b, complete = io.witness['a'], io.witness['b'], io.complete
         original = recover.read(b)
-        intent = io.state / 'canary.json'
-        saved = recover.read(intent)
+        saved = recover.read(io.intent)
         for change, error in [(dict(wireHistory='d' * 64), 'completed pair'), (dict(nonce='!'), 'invalid canary')]:
-            intent.write_text(json.dumps(saved | change))
+            io.intent.write_text(json.dumps(saved | change))
             self.refuse(io, error)
-        intent.write_text(json.dumps(saved))
+        io.intent.write_text(json.dumps(saved))
         for change in [dict(epoch='200'), dict(runId=1), dict(runId=1001.0), dict(force=1), dict(force=False),
                        dict(triggerId=original['triggerId'][:-1]), dict(triggerId=recover.read(a)['triggerId']),
                        dict(extra=True)]:
@@ -209,9 +210,8 @@ class Canary(unittest.TestCase):
         d.canary(io)
         for lane in 'ab':
             for fault, error in [('missing', 'unexpected status 404'), ('timeout', '^$')]:
-                io.fault = lane, fault
-                self.refuse(io, error)
-            io.fault = None
+                with patch.object(io, 'fault', (lane, fault)):
+                    self.refuse(io, error)
             for change, error in [(dict(epoch='24'), 'changed canary identity'),
                                   (dict(replayed=False), 'unexpected receipt')]:
                 io.override = {('ctl', lane, 'trigger/lookup'): change}
@@ -219,53 +219,46 @@ class Canary(unittest.TestCase):
             # Even if the lookup agreed, a fresh acceptance under that same
             # handle must fail on the first POST, not after a second replay.
             io.override = {('ctl', lane, 'trigger'): dict(replayed=False)}
-            self.refuse(io, 'unexpected receipt', 1 if lane == 'a' else 2)
-            io.override.clear()
+            self.refuse(io, 'unexpected receipt', posts='a' if lane == 'a' else 'ab')
+            self.assertFalse(io.override)
+
+    def missing_b(self, io):
+        self.refuse(io, 'unexpected status 404')
+        self.assertEqual(io.lookups, [('ctl', 'a', 0), ('peer', 'a', 0), ('ctl', 'b', 0)])
 
     def test_failed_lookup_after_lost_b(self):
         io = self.fleet()
-        io.fault = 'b', 'after'
-        with self.assertRaises(TimeoutError):
-            d.canary(io)
-        io.fault = 'b', 'missing'
-        self.refuse(io, 'unexpected status 404')
-        self.assertEqual(io.lookups, [('ctl', 'a', 0), ('peer', 'a', 0), ('ctl', 'b', 0)])
-        io.fault = None
+        self.interrupt(io, 'b', 'after')
+        with patch.object(io, 'fault', ('b', 'missing')):
+            self.missing_b(io)
         io.override = {('ctl', 'b', 'trigger'): dict(replayed=False)}
-        self.refuse(io, 'unexpected receipt', 2)
+        self.refuse(io, 'unexpected receipt', posts='ab')
 
     def test_unrelated_registration_is_not_a_replay_target(self):
         io = self.fleet()
-        io.fault = 'b', 'before'
-        with self.assertRaises(TimeoutError):
-            d.canary(io)
-        io.fault = None
+        self.interrupt(io, 'b', 'before')
         io.observe.return_value['source_b'].append('c' * 64)
-        self.refuse(io, 'unexpected status 404')
-        self.assertEqual(io.lookups, [('ctl', 'a', 0), ('peer', 'a', 0), ('ctl', 'b', 0)])
+        self.missing_b(io)
 
     def test_impossible_registration_prefix(self):
         io = self.fleet()
-        io.fault = 'a', 'before'
-        with self.assertRaises(TimeoutError):
-            d.canary(io)
-        io.fault = None
+        self.interrupt(io, 'a', 'before')
         progress = io.observe.return_value
-        for db in ('ledger_a', 'ledger_b', 'managed', 'journal_a', 'journal_b', 'source_b'):
-            with self.subTest(db=db), patch.dict(progress, {db: ['b' * 64]}):
+
+        def inconsistent(**changes):
+            with self.subTest(progress=changes), patch.dict(progress, changes):
                 self.refuse(io, 'inconsistent canary progress')
                 self.assertFalse(io.lookups)
-        with patch.dict(progress, source_a=['a' * 64], source_b=['b' * 64]):
-            self.refuse(io, 'inconsistent canary progress')  # no A witness before B
-        io.fault = 'b', 'before'
-        with self.assertRaises(TimeoutError):
-            d.canary(io)
-        io.fault = None
-        for bad in (dict(source_a=[]), dict(source_a=['a' * 64, 'b' * 64]), dict(ledger_b=['c' * 64]),
-                    dict(managed=['c' * 64]), dict(journal_b=['c' * 64]),
-                    dict(ledger_a=['a' * 64], managed=['c' * 64])):
-            with patch.dict(progress, bad):
-                self.refuse(io, 'inconsistent canary progress')
+
+        for db in ('ledger_a', 'ledger_b', 'managed', 'journal_a', 'journal_b', 'source_b'):
+            inconsistent(**{db: ['b' * 64]})
+        inconsistent(source_a=['a' * 64], source_b=['b' * 64])  # no A witness before B
+        self.interrupt(io, 'b', 'before')
+        inconsistent(source_a=[])
+        inconsistent(source_a=['a' * 64, 'b' * 64])
+        for db in ('ledger_b', 'managed', 'journal_b'):
+            inconsistent(**{db: ['c' * 64]})
+        inconsistent(ledger_a=['a' * 64], managed=['c' * 64])
         # A alone can occupy both physical journals and shared execution.
         progress.update(ledger_a=['a' * 64], journal_a=['b' * 64], journal_b=['c' * 64], managed=['d' * 64])
         result = d.canary(io)
@@ -283,18 +276,17 @@ class Canary(unittest.TestCase):
         io.override = {('peer', 'b', 'build'): dict(reportedPath='/nix/store/' + '1' * 32 + '-hydra-fleet-b')}
         self.refuse(io, 'changed canary result')
         # Same barrier when B's durable original reply was lost.
-        (io.state / 'canary-complete.json').unlink()
-        (io.state / 'canary-b.json').unlink()
+        io.complete.unlink()
+        io.witness['b'].unlink()
         io.override = {('peer', 'b', 'trigger/lookup'): dict(runId=1002)}
         self.refuse(io, 'lookup changed')
 
     def test_new_acceptance_requires_peer_lookup_before_replay(self):
         io = self.fleet()
         io.override = {('peer', 'a', 'trigger/lookup'): dict(epoch='24')}
-        with self.assertRaisesRegex(AssertionError, 'lookup changed'):
-            d.canary(io)
+        self.assertRaisesRegex(AssertionError, 'lookup changed', d.canary, io)
         self.assertEqual([(ctl, k) for ctl, k, _ in io.posts], [('ctl', 'a')])
-        self.assertFalse((io.state / 'canary-a.json').exists())
+        self.assertFalse(io.witness['a'].exists())
         self.assertEqual(set(d.canary(io)['runs']), {'a', 'b'})
 
     def check_plan(self, plan):

@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from actions import ec2_commands, eks_commands
-from expected import (AUTH, CLAIMANTS, DEST, DNS, GROUP, LIMITS, POLICY, SLOTS, SOURCES,
+from expected import (AUTH, CLAIMANTS, DNS, GROUP, IDENTITY, LIMITS, POLICY, SLOTS, SOURCES,
                       as_ec2, digest, encode, evaluator, expected, pg, pod_access)
 
 
@@ -137,9 +137,9 @@ def manifests(eks):
 
 
 def hosts(files, maps):
-    pool = dict(GROUP, postgres=pg('managed'), history=DEST['ledgerHistory'], pool='warm', resourceLimits=LIMITS)
+    pool = dict(GROUP, postgres=pg('managed'), history='c' * 32, pool='warm', resourceLimits=LIMITS)
     members, workers = [], []
-    for i, (name, claimant, _) in enumerate(SLOTS, start=1):
+    for i, (name, claimant) in enumerate(SLOTS, start=1):
         lane = name[-1]
         listener = {'evaluator.json': dict(evaluator(lane), prelaunchAuthority=AUTH[lane])}
         check('listener slot', maps['eval-' + lane], listener)
@@ -162,7 +162,9 @@ def hosts(files, maps):
 
 
 def verify(case, shared):
-    configs, actions, identity = expected(shared)
+    eks = case['eks']
+    boot = eks['replies']  # independent synthetic input from observations.nix
+    configs, actions = expected(shared, boot)
     privileges(case)
     for platform in ('ec2', 'eks'):
         candidate = case[platform]
@@ -180,14 +182,15 @@ def verify(case, shared):
         check('receipt refusals', candidate['refused'], dict.fromkeys(refusals, True))
         record = candidate['saved']
         check('replay', candidate['replay'], record)
-        check('installation fingerprint', record['safety_fingerprint'], identity)
+        check('installation fingerprint', record['safety_fingerprint'], IDENTITY[shared])
+        check('bootstrap handoff', {k: record[k] for k in boot}, candidate['replies'])
         check('sources', record['sources'], SOURCES)
         check('physical journals', record['authorities'], list(AUTH.values()))
         check('successors', record['successors'], {'a': 'b', 'b': 'b' if shared else 'a'})
         check('record version', record['version'], 1)
         check('routing', [record['evaluationRouting']] if 'evaluationRouting' in record else [],
               ['shared-v1'] if shared else [])
-    eks = case['eks']
+    check('bootstrap parity', case['ec2']['replies'], as_ec2(boot))
     check('wire configs', eks['configs'], configs)
     files = case['ec2']['files']
     check('fixed control agreement', files['control1'], files['control2'])

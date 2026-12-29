@@ -100,11 +100,9 @@ run "static_small" {
   variables {
     name              = "hydra-preview"
     shared_evaluation = true
-    static_fleet = {
-      control   = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
-      evaluator = { count = 4, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = 2, instance_type = "c7i.2xlarge", disk_gib = 200 }
-    }
+    static_fleet = merge(jsondecode(file("example.tfvars.json")).static_fleet, {
+      control = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
+    })
   }
   assert {
     condition = (
@@ -158,11 +156,9 @@ run "static_large" {
   command = plan
   variables {
     name = "hydra-preview"
-    static_fleet = {
-      control   = { count = 3, instance_type = "m7i.large", disk_gib = 40 }
-      evaluator = { count = 4, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = 12, instance_type = "c7i.2xlarge", disk_gib = 200 }
-    }
+    static_fleet = merge(jsondecode(file("example.tfvars.json")).static_fleet, {
+      worker = { count = 12, instance_type = "c7i.2xlarge", disk_gib = 200 }
+    })
   }
   assert {
     condition = (
@@ -189,11 +185,9 @@ run "activated_group" {
   variables {
     fleet_history = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     name          = "hydra-preview"
-    static_fleet = {
-      control   = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
-      evaluator = { count = 4, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = 2, instance_type = "c7i.2xlarge", disk_gib = 200 }
-    }
+    static_fleet = merge(jsondecode(file("example.tfvars.json")).static_fleet, {
+      control = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
+    })
   }
   assert {
     condition = (

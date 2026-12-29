@@ -5,13 +5,9 @@
   eksFleet,
   appsPkg,
 }:
-
 let
   inherit (import ../baseline/paired.nix { inherit lib eksFleet; })
     image
-    sources
-    authA
-    authB
     receiptA
     receiptB
     resources
@@ -32,95 +28,48 @@ let
     includeBuiltInStaging = false;
   };
   servicePods = foundation: foundation.items ++ evals.items ++ cp.items;
-  findBy = kind: name: lib.findFirst (o: o.kind == kind && o.metadata.name == name) null;
-  stagingDep = findBy "Deployment" "staging-cache" found.items;
-  evalADep = findBy "Deployment" "eval-a" evals.items;
-  evalBDep = findBy "Deployment" "eval-b" evals.items;
-  workerADep = findBy "Deployment" "worker-a" blds.items;
-  workerACm = lib.findFirst (
-    o: o.kind == "ConfigMap" && lib.hasPrefix "worker-a-" o.metadata.name
-  ) null blds.items;
-  workerACfg = builtins.fromJSON workerACm.data."worker.json";
-  scalerDep = findBy "Deployment" "scaler" cp.items;
-  gwDep = findBy "Deployment" "gateway" cp.items;
-  gwCm = lib.findFirst (
-    o: o.kind == "ConfigMap" && lib.hasPrefix "gateway-" o.metadata.name
-  ) null cp.items;
-  gwCfg = builtins.fromJSON gwCm.data."gateway.json";
-  gwIngress = findBy "Ingress" "gateway" cp.items;
-  coordDep = findBy "Deployment" "coordinator" cp.items;
-  pgVolSecret =
-    dep:
-    (lib.findFirst (v: v.name == "postgres") null dep.spec.template.spec.volumes).secret.secretName;
-in
-assert lib.all
-  (
+  find =
+    bundle: kind: name:
+    lib.findSingle (o: o.kind == kind && o.metadata.name == name) null null bundle.items;
+  evaluator = (find evals "Deployment" "eval-a").spec.template.spec;
+  worker = (find blds "Deployment" "worker-a").spec;
+  ingress = find cp "Ingress" "gateway";
+  coordinator = find cp "Deployment" "coordinator";
+  matchesSite =
     r:
+    let
+      inherit (r.managedWarmQueue) evaluator destination;
+      usesServiceFile = db: db.serviceFile == eksFleet.pgServiceFile;
+    in
     r.host == eksFleet.dnsHost "eval-${r.jobset}"
     && r.port == eksFleet.evalPort
-    && lib.all (db: db.serviceFile == eksFleet.pgServiceFile) (
-      lib.concatMap
-        (q: [
-          q.registry
-          q.ledger
-        ])
-        (
-          with r.managedWarmQueue;
-          [
-            evaluator
-            destination
-          ]
-        )
-    )
-  )
-  [
-    receiptA
-    receiptB
-  ];
+    && lib.all (q: usesServiceFile q.registry && usesServiceFile q.ledger) [
+      evaluator
+      destination
+    ];
+in
+assert matchesSite receiptA && matchesSite receiptB;
 assert lib.hasInfix "password=a\\b'c\n" pgConf;
 assert lib.hasInfix "sslmode=verify-full\n" pgConf;
 assert
   !(builtins.any (o: o.kind == "PersistentVolumeClaim" || o.kind == "StorageClass") found.items);
-assert import ./control-scaling-test.nix {
-  inherit
-    lib
-    found
-    external
-    evals
-    cp
-    blds
-    ;
-};
+assert import ./control-scaling-test.nix (resources // { inherit lib capacity external; });
 assert capacity.fits (servicePods found);
 assert capacity.fits (servicePods external);
-assert !(capacity.fits (servicePods found ++ [ coordDep ]));
-assert stagingDep.spec.replicas == 2;
-assert findBy "PodDisruptionBudget" "staging-cache" found.items != null;
-assert !(evalADep.spec.template.spec ? nodeSelector) && (evalADep.spec.template.spec ? affinity);
-assert workerADep.spec.replicas == 0;
-assert workerADep.spec.template.spec.serviceAccountName == "hydra-cache-writer";
-assert !(workerADep.spec.template.spec ? securityContext);
-assert !(builtins.any (v: v ? hostPath) workerADep.spec.template.spec.volumes);
-assert workerACfg.publicationCache.privateS3Cache.bucket == "hydra-bucket";
-assert workerACfg.advertisedDerivationCaches.builder == eksFleet.stagingUrl;
-assert gwDep.spec.replicas == 2;
-assert gwIngress.spec.ingressClassName == "alb";
-assert
-  gwIngress.metadata.annotations."alb.ingress.kubernetes.io/healthcheck-path" == "/api/v1/ready";
-assert gwIngress.metadata.annotations."alb.ingress.kubernetes.io/inbound-cidrs" == "10.42.0.0/16";
-assert !(coordDep.spec.template.spec ? serviceAccountName);
-assert builtins.length coordDep.spec.template.spec.containers == 4;
-assert pgVolSecret evalADep == "hydra-postgres-eval-a";
-assert pgVolSecret evalBDep == "hydra-postgres-eval-b";
-assert pgVolSecret workerADep == "hydra-postgres-worker";
-assert pgVolSecret scalerDep == "hydra-postgres-worker";
-assert pgVolSecret coordDep == "hydra-postgres-control";
-assert pgVolSecret gwDep == "hydra-postgres-control";
-assert (builtins.elemAt gwCfg.jobsets 0).evaluationArgs == sources.a.evaluationArgs;
-assert workerACfg.importAdvertisedSignatures == true;
+assert !(capacity.fits (servicePods found ++ [ coordinator ]));
+assert (find found "Deployment" "staging-cache").spec.replicas == 2;
+assert find found "PodDisruptionBudget" "staging-cache" != null;
+assert !(evaluator ? nodeSelector) && evaluator ? affinity;
+assert worker.replicas == 0;
+assert (find cp "Deployment" "gateway").spec.replicas == 2;
+assert ingress.spec.ingressClassName == "alb";
+assert ingress.metadata.annotations."alb.ingress.kubernetes.io/healthcheck-path" == "/api/v1/ready";
+assert ingress.metadata.annotations."alb.ingress.kubernetes.io/inbound-cidrs" == "10.42.0.0/16";
+# fleet-contracts checks every credential consumer, worker cache configuration
+# and gateway route. Signature import must not be a second shell operation.
 assert
   !(lib.hasInfix "store copy-sigs" (
-    builtins.elemAt (builtins.elemAt workerADep.spec.template.spec.containers 0).command 2
+    builtins.elemAt (lib.head worker.template.spec.containers).command 2
   ));
 assert
   !(
@@ -132,8 +81,6 @@ assert
     })
       ? importAdvertisedSignatures
   );
-assert (builtins.elemAt gwCfg.remote.managedWarmQueues 0).managedSuccessor.authority == authB;
-assert (builtins.elemAt gwCfg.remote.managedWarmQueues 1).managedSuccessor.authority == authA;
 assert
   eksFleet.installationFingerprint { inherit receiptA receiptB; } == eksFleet.installationFingerprint
     {

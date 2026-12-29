@@ -1,7 +1,6 @@
 """One elected capacity pass; no timeout-based replay of external actions."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import copy
-import hashlib
 import os
 from pathlib import Path
 import socket
@@ -9,7 +8,8 @@ import subprocess
 import tempfile
 import time
 
-from static_operator import canonical, decode, digest, matches, password, private, publish, read, require
+from static_operator import (canonical, decode, digest, fingerprint, load, matches, occupied, password,
+                             private, publish, read, require, sync_directory)
 
 
 # Session locks, not transaction locks: intent must commit *before* the call.
@@ -36,11 +36,7 @@ def seed(state, destination, inventory):
             dest.flush()
             os.fsync(dest.fileno())
     for path in (destination / 'inputs', destination, destination.parent):
-        fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        sync_directory(path)
 
 
 @contextmanager
@@ -115,8 +111,7 @@ class Journal:
         self.cursor.execute('SELECT pg_advisory_lock(%s)', (GATE,))
 
     def witness(self, document):
-        return dict(version=self.version, binding=document['binding'],
-                    digest=hashlib.sha256(canonical(document).encode()).hexdigest())
+        return dict(version=self.version, binding=document['binding'], digest=fingerprint(document))
 
     def load(self):
         self.cursor.execute('SELECT version, document::text FROM fleet_capacity.current WHERE singleton')
@@ -124,8 +119,8 @@ class Journal:
         require(row is not None, 'capacity not tracked; do not reconstruct missing state')
         self.version, raw = row
         document = decode(raw)
-        require(self.path.exists() or self.path.is_symlink(), 'missing local capacity witness; use a verified replica')
-        old = decode(read(self.path))
+        require(occupied(self.path), 'missing local capacity witness; use a verified replica')
+        old = load(self.path)
         require(isinstance(old, dict) and old.keys() == {'version', 'digest', 'binding'}
                 and digest(old['digest']) and digest(old['binding'])
                 and type(old['version']) is int and 0 < old['version'] <= self.version
@@ -135,12 +130,12 @@ class Journal:
         # Never let the standby overwrite a newer progress floor with its
         # stale backup. Independently validate BOTH against live evidence.
         op = self.io.operator
-        if not matches(document['progress'], decode(read(op.progress))):
+        if not matches(document['progress'], load(op.progress)):
             with tempfile.TemporaryDirectory(dir=self.io.state) as tmp:
                 remote = copy(op)
                 remote.progress = Path(tmp) / 'progress.json'
                 publish(remote.progress, document['progress'])
-                completed = decode(read(op.completed))
+                completed = load(op.completed)
                 remote.check_progress(completed)
                 op.check_progress(completed, advance=True)
         if old['version'] < self.version:
@@ -150,10 +145,10 @@ class Journal:
     def save(self, state, *, initial=False):
         # Session loss is fatal: never acquire a new connection to complete a
         # previously elected pass. A lost commit reply cannot dispatch an RPC.
-        document = dict(state, progress=decode(read(self.io.operator.progress)))
+        document = dict(state, progress=load(self.io.operator.progress))
         encoded = canonical(document)
         if initial:
-            require(not (self.path.exists() or self.path.is_symlink()), 'already tracking worker capacity')
+            require(not occupied(self.path), 'already tracking worker capacity')
             self.cursor.execute('''INSERT INTO fleet_capacity.current (singleton, version, document)
                                  VALUES (true, 1, %s::jsonb) ON CONFLICT DO NOTHING RETURNING version''', (encoded,))
         else:
@@ -175,12 +170,9 @@ class Journal:
 
 @contextmanager
 def elected(io):
-    with forward(io):
-        db = connect(io)
-        try:
-            db.autocommit = True
-            with db.cursor() as cur:
-                journal = Journal(io, cur)
-                yield journal if journal.elect() else None
-        finally:
-            db.close()  # releases both advisory locks, even after an exception
+    # Closing the session releases both advisory locks, even after an exception.
+    with forward(io), closing(connect(io)) as db:
+        db.autocommit = True
+        with db.cursor() as cur:
+            journal = Journal(io, cur)
+            yield journal if journal.elect() else None

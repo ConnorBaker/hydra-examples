@@ -15,7 +15,7 @@ import cloud_vm
 import coordination
 from host_identity import member, checked_route, check_lost_route, machine, capacity_demand
 from static_operator import (LEDGERS, Operator, Transport, canonical, check_worker, decode, digest, empty_progress,
-                             expected_account, fingerprint, locked, matches, occupied, one_shot, password, private,
+                             expected_account, fingerprint, load, locked, matches, occupied, one_shot, password, private,
                              publish, read, require, require_native_vm)
 
 
@@ -34,8 +34,7 @@ class Fleet(Transport):
             self.db = db
         self.managed = inventory['profile'] == ('managed' if direct else 'managed-ec2')
         self.operator = Operator(self, state)
-        self.control = self.operator.primary
-        self.controls = self.operator.controls
+        self.control, self.controls = self.operator.primary, self.operator.controls
         self.port = '15432'
 
     def select(self):
@@ -178,8 +177,7 @@ class Fleet(Transport):
         # a changed systemd InvocationID is NEVER automatically registered.
         require(self.instance(name) == 'running', 'worker is not running')
         _, model, _ = self.operator.worker_context(name, self.control)
-        report = self.operator.inspect(self.control)
-        worker = checked_route(self.inventory, name, model, report)
+        worker = checked_route(self.inventory, name, model, self.operator.inspect(self.control))
         require(worker['held'] is False and worker['admitted'] is None and worker['action'] == 'waitClosed',
                 'worker gate not closed and idle')
         if not recovering:
@@ -207,7 +205,7 @@ class Fleet(Transport):
             intent = self.state / f"register-{m['claimant']}.json"
             if intent.exists():
                 require(self.instance(name) == 'running', 'previous worker unavailable')
-                actors[name] = decode(read(intent))['invocation']
+                actors[name] = load(intent)['invocation']
             else:
                 actors[name] = self.listener(name)
         require(len(set(actors.values())) == len(actors), 'duplicate worker identity')
@@ -262,8 +260,7 @@ class Capacity:
     """One elected step. Persist an exclusive intent before each external effect."""
     def __init__(self, io, journal):
         require(io.managed, 'power scaling is for managed-ec2 only')
-        self.io = io
-        self.journal = journal
+        self.io, self.journal = io, journal
         self.policy = io.checked()
         self.workers = {m['host']: m for m in self.policy['members']}
         self.floor = io.inventory['warm_workers']
@@ -282,7 +279,7 @@ class Capacity:
             proof = result['admissions'][name]
             actor = proof['invocation']
             row = member(proof['admission'], m['claimant'])
-            intent = decode(read(self.io.state / ('register-' + m['claimant'] + '.json')))
+            intent = load(self.io.state / ('register-' + m['claimant'] + '.json'))
             require(intent['invocation'] == actor and intent['worker'] == name and row['directoryRevision'] == 1,
                     'missing original first admission')
             self.slots[name] = dict(actor=actor, revision=1, running=True)
@@ -327,15 +324,15 @@ class Capacity:
             slot = self.slots[name]
             require(type(slot['running']) is bool and type(slot['revision']) is int and slot['revision'] > 0
                     and re.fullmatch('[a-f0-9]{32}', slot['actor']), 'invalid worker checkpoint')
-            row = member(report, claimant)
-            self.members[name] = row
+            row = self.members[name] = member(report, claimant)
             require(row['host'] == row['directoryHost'] == name and type(row['port']) is type(row['directoryPort']) is int
                     and row['port'] == row['directoryPort'] == m['port'] and row['drainRequested'] is False
                     and type(row['generation']) is int and row['generation'] >= 0 and type(row['routeReachable']) is bool
                     and row['directoryDraining'] is False and row['expectedWorker'] is None
                     and type(row['held']) is bool and type(row['directoryRevision']) is int, 'changed worker route')
             actor, rev, opened = slot['actor'], slot['revision'], slot['running']
-            if self.change and self.change['worker'] == name:
+            changing = self.change and self.change['worker'] == name
+            if changing:
                 if self.change['phase'] == 'admitting' and row['admitted'] == self.change['actor']:
                     actor, rev, opened = self.change['actor'], rev + 1, True
                 elif self.change['phase'] in ('closing', 'halting') and row['admitted'] is None:
@@ -350,7 +347,7 @@ class Capacity:
                 # pending change on that slot without the original checks.
                 if (row['routeReachable'] is False and row['live'] is None and
                         row['directoryMatches'] is True and row['admitted'] == actor and
-                        row['action'] == 'keepHeld' and not (self.change and self.change['worker'] == name)):
+                        row['action'] == 'keepHeld' and not changing):
                     self.unreachable.append(name)
                     continue
                 require(row['admitted'] == row['live'] == actor and row['directoryMatches'] is True and
@@ -382,8 +379,7 @@ class Capacity:
         return self.change
 
     def close(self, name):
-        slot = self.slots[name]
-        actor = slot['actor']
+        actor = self.slots[name]['actor']
         require(self.io.instance(name) == 'running' and self.io.operator.actor(name) == actor,
                 'worker changed before drain')
         self.journal.interlock()
@@ -519,21 +515,21 @@ def canary(io):
     intent = io.state / 'canary.json'
     receipt = io.state / 'canary-complete.json'
     witnesses = {lane: io.state / f'canary-{lane}.json' for lane in 'ab'}
-    handles = {lane: decode(read(path)) for lane, path in witnesses.items() if occupied(path)}
+    handles = {lane: load(path) for lane, path in witnesses.items() if occupied(path)}
     complete = None
     if occupied(receipt):
-        complete = decode(read(receipt))
+        complete = load(receipt)
         require(isinstance(complete, dict), 'invalid canary result')
     fresh = not occupied(intent)
-    require(not fresh or (not handles and complete is None), 'missing canary intent; restore the latest backup')
     if fresh:
+        require(not handles and complete is None, 'missing canary intent; restore the latest backup')
         progress = io.observe('progress')
         require(isinstance(progress, dict) and isinstance(progress.get('directory'), dict)
                 and progress == empty_progress() | {'directory': progress['directory']},
                 'not a fresh fleet; restore the original canary')
         require(io.admissions()['wireHistory'] == wire, 'wrong admission history')
         publish(intent, dict(wireHistory=wire, nonce=secrets.token_hex(10)))
-    data = decode(read(intent))
+    data = load(intent)
     triggers = canary_triggers(data, handles, complete)
     require(data['wireHistory'] == wire, 'foreign canary')
 
@@ -569,42 +565,36 @@ def canary(io):
 
     controller = io.control
 
-    def check_controllers(run):
+    def confirm(lane, *, lookup_only):
         nonlocal controller
+        run = DemoRun(request, lane, triggers[lane], force=True, lookup_only=lookup_only)
+        if lane in handles:
+            require((run.epoch, run.run_id) == (handles[lane]['epoch'], handles[lane]['runId']),
+                    'changed canary identity')
         # DemoRun already checked the primary. Never make a peer create a
         # registration in the course of testing exact replay.
         for controller in io.operator.controls:
             if controller != io.control:
                 run.check_lookup()
             if complete is not None:
-                require(run.wait(0) == complete['runs'][run.lane]['path'], 'changed canary result')
+                require(run.wait(0) == complete['runs'][lane]['path'], 'changed canary result')
         controller = io.control
+        return run
 
     # A lost acknowledgement can leave a source registration without its
     # local witness. Confirm it by exact lookup, never by replaying a guess.
-    runs = {}
-    for lane, trigger in triggers.items():
-        if lane not in accepted:
-            continue
-        run = DemoRun(request, lane, trigger, force=True, lookup_only=True)
-        if lane in handles:
-            require((run.epoch, run.run_id) == (handles[lane]['epoch'], handles[lane]['runId']),
-                    'changed canary identity')
-        check_controllers(run)
-        runs[lane] = run
-
+    runs = {lane: confirm(lane, lookup_only=True) for lane in triggers if lane in accepted}
     # No submissions or witness writes until the entire retained pair agrees.
-    for lane, trigger in triggers.items():
+    for lane in triggers:
         if lane in runs:
             runs[lane].replay()
         else:
-            runs[lane] = DemoRun(request, lane, trigger, force=True)
-            check_controllers(runs[lane])
+            runs[lane] = confirm(lane, lookup_only=False)
         if lane not in handles:
             run = runs[lane]
             handles[lane] = dict(run.payload, epoch=run.epoch, runId=run.run_id)
             publish(witnesses[lane], handles[lane])
-        require(matches(decode(read(witnesses[lane])), handles[lane]), 'changed canary identity')
+        require(matches(load(witnesses[lane]), handles[lane]), 'changed canary identity')
     results = {}
     for lane in 'ab':
         controller = io.control
@@ -621,7 +611,7 @@ def canary(io):
     io.operator.apply('verify-settled', renderer=io.control)
     if complete is None:
         publish(receipt, result)
-    require(matches(decode(read(receipt)), result), 'changed canary result')
+    require(matches(load(receipt), result), 'changed canary result')
     return result
 
 
@@ -664,42 +654,41 @@ def main():
     private(args.state, directory=True)
     state = args.state.resolve()
     inventory = decode(sys.stdin.read())
-    if args.action == 'forward':
+    action = args.action
+    if action == 'forward':
         return Fleet(inventory, state).forward(args.controller)
     with locked(state):
         if args.transport == 'fixture':
             # Disposable guests have a direct TLS route and no cloud identities.
             io = Transport(inventory, state, True)
-            return Operator(io, state).apply(args.action, renderer=getattr(args, 'controller', None))
-        if args.action == 'credentials':
+            return Operator(io, state).apply(action, renderer=getattr(args, 'controller', None))
+        if action == 'credentials':
             from ec2_boot import credentials
             if 'provider' in inventory:
                 cloud_vm.validate(inventory)
             return credentials(inventory, state)
         io = Fleet(inventory, state)
-        if args.action == 'watch':
+        if action == 'watch':
             return watch(io)
-        if args.action == 'grants':
+        if action == 'grants':
             from observer import install
             io.check_initial_hosts()
             return install(io)
-        if args.action == 'install':
+        if action == 'install':
             from ec2_boot import install
             return install(io, args.host)
-        if args.action == 'first-start':
+        if action == 'first-start':
             result = io.start()
-        elif args.action == 'check-loss':
-            result = io.check_loss(decode(read(args.binding)), decode(read(args.evidence)))
-        elif args.action == 'admissions':
+        elif action == 'check-loss':
+            result = io.check_loss(load(args.binding), load(args.evidence))
+        elif action == 'admissions':
             result = io.admissions()
-        elif args.action == 'canary':
+        elif action == 'canary':
             result = canary(io)
-        elif args.action == 'replica':
-            result = capacity_round(io, args.action, destination=args.destination)
-        elif args.action in ('track', 'capacity', 'audit', 'scale'):
-            result = capacity_round(io, args.action)
+        elif action in ('track', 'capacity', 'audit', 'scale', 'replica'):
+            result = capacity_round(io, action, destination=args.destination if action == 'replica' else None)
         else:
-            result = io.operator.apply(args.action)
+            result = io.operator.apply(action)
         if result is not None:
             print(json.dumps(result, sort_keys=True))
 

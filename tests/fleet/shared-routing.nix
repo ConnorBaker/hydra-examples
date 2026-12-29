@@ -1,32 +1,21 @@
-# Exercise the API using the independent, pre-sharing receipt fixtures. A
-# compatibility renderer cannot consume a shared record, or vice versa.
+# Use the packaged site and historical pool names. The frozen projection
+# pins the full paired/shared renders; contracts check the fresh wire requests.
 {
   lib,
-  groupedPostgres,
-  groupedKubernetes,
+  renderer,
+  rejected,
   receiptA,
   receiptB,
 }:
 let
-  renderer =
-    sharedEvaluation:
-    import ../../examples/eks-fleet/manifests.nix {
-      inherit
-        lib
-        groupedPostgres
-        groupedKubernetes
-        sharedEvaluation
-        ;
-    };
-  shared = renderer true;
-  paired = renderer false;
-  rejected = v: !(builtins.tryEval (builtins.deepSeq v true)).success;
+  paired = import renderer { inherit lib; };
+  shared = import renderer {
+    inherit lib;
+    sharedEvaluation = true;
+  };
   primary = receiptA.managedWarmQueue.rule.authority;
   backup = receiptB.managedWarmQueue.rule.authority;
-  other = "hydra-journal-v1:${lib.concatStrings (lib.replicate 64 "c")}";
   endpoint = r: { inherit (r) host port; };
-  # Apply just the observed listener and distinct origins to the historical
-  # receipts. Their original pool names are not the fresh installation's.
   observed =
     (import ../contracts/observations.nix {
       inherit lib;
@@ -53,17 +42,8 @@ let
   args = inputs // {
     inherit sources;
   };
-  boot = shared.bootstrapConfig { inherit sources; };
-  fleet = shared.fleetConfigs args;
-  members = fleet."gateway.json".remote.managedWarmQueues;
-  successor = endpoint receiptB // {
-    authority = backup;
-    maxConcurrent = 2;
-  };
-  pairedArgs = { inherit sources receiptA receiptB; };
-  original = paired.fleetConfigs pairedArgs;
-  # Check the installed two-worker schedule in each mode. Even two mutually
-  # consistent receipts cannot authorize a different placement or capacity.
+  # Even mutually consistent receipts cannot authorize a different placement
+  # or capacity. Check the direct fleetConfigs API, not just installation.
   checkSchedule =
     site: valid:
     let
@@ -88,85 +68,63 @@ let
       }
       { receiptB.managedWarmQueue.scope = "foreign"; }
     ];
+  original = { inherit sources receiptA receiptB; };
+  originalB = (paired.fleetConfigs original)."reconcile-b.json";
+  fleet = shared.fleetConfigs args;
+  members = fleet."gateway.json".remote.managedWarmQueues;
+  successor = endpoint receiptB // {
+    authority = backup;
+    maxConcurrent = 2;
+  };
+  bad = patch: rejected (shared.fleetConfigs (lib.recursiveUpdate args patch));
+  inherit (receiptA.managedWarmQueue) evaluator;
 in
-assert checkSchedule paired pairedArgs && checkSchedule shared args;
-assert boot.evaluationRouting == "shared-v1";
-assert endpoint boot.setup_a == endpoint boot.setup_b && endpoint boot.setup_a == endpoint receiptA;
-assert boot.setup_a.rule.profile != boot.setup_b.rule.profile;
-assert boot.eval_a.profiles == boot.eval_b.profiles && lib.length boot.eval_a.profiles == 2;
+assert checkSchedule paired original && checkSchedule shared args;
+assert !(shared ? safetyFingerprint) && !(paired ? safetyFingerprint) && !(paired ? pgSecret);
+assert endpoint originalB == endpoint receiptB && originalB.managedSuccessor.authority == primary;
 assert
-  boot.eval_a.postgresJournal.service == "journal_a"
-  && boot.eval_b.postgresJournal.service == "journal_b";
+  map (m: m.jobset) members == [
+    "a"
+    "b"
+  ];
+assert lib.all (
+  m:
+  let
+    reconcile = fleet."reconcile-${m.jobset}.json";
+  in
+  m.remote.evaluator.authority == primary
+  && endpoint m.remote.evaluator == endpoint receiptA
+  && m.managedSuccessor == successor
+  && endpoint reconcile == endpoint receiptA
+  && reconcile.managedSuccessor == successor
+) members;
 assert
   shared.installationFingerprint inputs != shared.installationFingerprint (
     inputs
     // {
       authorities = [
         primary
-        other
+        "hydra-journal-v1:${lib.concatStrings (lib.replicate 64 "c")}"
       ];
     }
   );
 assert rejected (shared.installationFingerprint (removeAttrs inputs [ "authorities" ]));
-assert !(shared ? safetyFingerprint) && !(paired ? safetyFingerprint) && !(paired ? pgSecret);
-assert original."reconcile-b.json".managedSuccessor.authority == primary;
-assert endpoint original."reconcile-b.json" == endpoint receiptB;
 assert rejected (paired.fleetConfigs args);
-assert
-  lib.length members == 2
-  && lib.all (
-    member:
-    let
-      route = member.remote.evaluator;
-      recConfig = fleet."reconcile-${member.jobset}.json";
-    in
-    endpoint route == endpoint receiptA
-    && route.authority == primary
-    && endpoint recConfig == endpoint receiptA
-    && member.managedSuccessor == successor
-    && recConfig.managedSuccessor == successor
-    &&
-      member.remote.profiles == [
-        {
-          project = "demo";
-          inherit (member) jobset;
-          profile = "lane-${member.jobset}";
-        }
-      ]
-  ) members;
-assert lib.all (bad: rejected (shared.fleetConfigs (lib.recursiveUpdate args bad))) [
-  { inherit receiptB; }
-  { authorities = null; }
-  {
-    authorities = [
-      primary
-      primary
-    ];
-  }
-  {
-    authorities = [
-      backup
-      primary
-    ];
-  }
-  {
-    authorities = [
-      primary
-      ""
-    ];
-  }
-  { receiptB.host = receiptB.host; }
-  {
-    receiptB.managedWarmQueue.evaluator.realizationOrigin =
-      receiptA.managedWarmQueue.evaluator.evaluationOrigin;
-  }
-  { receiptB.managedWarmQueue.rule.profile = "lane-a"; }
-  { receiptB.managedWarmQueue.evaluator.invocationRange.owner = "lane-a"; }
-  { receiptB.managedWarmQueue.evaluator.invocationRange.ranges = [ ]; }
-  {
-    receiptB.managedWarmQueue.evaluator.ledgerHistory =
-      receiptA.managedWarmQueue.evaluator.ledgerHistory;
-  }
-  { receiptB.managedWarmQueue.evaluator.ledger.service = "ledger_a"; }
+assert lib.all (authorities: bad { inherit authorities; }) [
+  null
+  (lib.replicate 2 primary)
+  (lib.reverseList inputs.authorities)
+  [
+    primary
+    ""
+  ]
 ];
-true
+assert bad { inherit receiptB; } && bad { receiptB.host = receiptB.host; };
+lib.all (patch: bad { receiptB.managedWarmQueue = patch; }) [
+  { evaluator.realizationOrigin = evaluator.evaluationOrigin; }
+  { rule.profile = "lane-a"; }
+  { evaluator.invocationRange.owner = "lane-a"; }
+  { evaluator.invocationRange.ranges = [ ]; }
+  { evaluator.ledgerHistory = evaluator.ledgerHistory; }
+  { evaluator.ledger.service = "ledger_a"; }
+]

@@ -1,5 +1,5 @@
 # Shared declaration file, not a child module: resource addresses stay in
-# the selected root. See main.tf for the database, host pool and deployment output.
+# the selected root. See main.tf for the database and site-specific outputs.
 provider "aws" {
   region = var.region
   default_tags {
@@ -87,6 +87,22 @@ module "binary_cache" {
   route_table_ids = module.network.private_route_table_ids
 }
 
+module "hosts" {
+  source                = "../../modules/terraform/nixos-ec2"
+  name                  = var.name
+  vpc_id                = module.network.vpc_id
+  private_subnet_ids    = module.network.private_subnet_ids
+  ssh_public_key        = var.ssh_public_key
+  nixos_ami_id          = var.nixos_ami_id
+  nixos_ami_name        = var.nixos_ami_name
+  service_instance_type = local.database_instance_type
+  cache_writer_policy   = module.binary_cache.writer_policy
+  profile               = local.profile
+  zones                 = module.network.zones
+  vpc_cidr              = module.network.vpc_cidr
+  static_fleet          = var.static_fleet
+}
+
 module "https_ingress" {
   source             = "../../modules/terraform/https-ingress"
   name               = var.name
@@ -98,6 +114,19 @@ module "https_ingress" {
   targets            = var.fleet_history == null ? {} : module.hosts.control_instance_ids
   gateway_port       = 8082
   health_path        = "/api/v1/ready"
+}
+
+locals {
+  application = merge({
+    name           = var.name
+    profile        = local.profile
+    region         = var.region
+    cache_bucket   = module.binary_cache.bucket
+    ssh_public_key = trimspace(var.ssh_public_key)
+    nodes          = module.hosts.nodes
+    ami            = module.hosts.ami
+    static_fleet   = var.static_fleet
+  }, var.shared_evaluation ? { shared_evaluation = true } : {})
 }
 
 output "alb_dns_name" {

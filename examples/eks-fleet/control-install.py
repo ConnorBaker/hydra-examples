@@ -63,9 +63,13 @@ def listing(kube, *args):
     return result['items']
 
 
-def indexed(items, kind):
-    result = {obj['metadata']['name']: obj for obj in items}
-    require(len(items) == len(result) and all(obj['kind'] == kind for obj in items), f'Ambiguous {kind} inventory')
+def objects(items, kind=None):
+    if kind:
+        require(all(obj['kind'] == kind for obj in items), f'Ambiguous {kind} inventory')
+        result = {o['metadata']['name']: o for o in items}
+    else:
+        result = {(o['kind'], o['metadata']['name']): o for o in items}
+    require(len(result) == len(items), f'Ambiguous {kind or "resource"} inventory')
     return result
 
 
@@ -106,10 +110,10 @@ def owner(obj, component):
 def inventory(kube, limits):
     # Check the *whole* dedicated namespace: even a differently named HPA
     # can compete for the same Deployment, including a worker or listener.
-    deployments = indexed(listing(kube, 'deployments'), 'Deployment')
+    deployments = objects(listing(kube, 'deployments'), 'Deployment')
     if LISTENERS & limits.keys():
         require('staging-cache' not in deployments, 'Listener growth requires external staging')
-    hpas = indexed(listing(kube, 'hpa'), 'HorizontalPodAutoscaler')
+    hpas = objects(listing(kube, 'hpa'), 'HorizontalPodAutoscaler')
     for name, obj in hpas.items():
         check_hpa(name, obj, limits)
         require(name in deployments, f'Orphaned autoscaler {name}')
@@ -152,20 +156,17 @@ def check_template(kube, name, live, want):
             else f'Unexpected live template for {name}')
 
 
-def objects(items):
-    by_key = {(o['kind'], o['metadata']['name']): o for o in items}
-    require(len(by_key) == len(items), 'Ambiguous resource inventory')
-    return by_key
+def by_kind(items, kind):
+    return {name: obj for (k, name), obj in items.items() if k == kind}
 
 
 def components(items, deps, live, limits):
     # The checked chart validates the complete role-specific object sets.
     # Never pass even an unused Secret or a worker to Helm: values persist.
     values = {name: {'component': name, 'resources': []} for name in deps}
-    for name in deps:
-        if name in limits or name in LISTENERS:
-            values[name]['externalScale'] = True
-    for (kind, name), obj in objects(items).items():
+    for name in values.keys() & (limits.keys() | LISTENERS):
+        values[name]['externalScale'] = True
+    for (kind, name), obj in items.items():
         if kind == 'Namespace':
             require(obj == {'apiVersion': 'v1', 'kind': kind, 'metadata': {'name': NS}}, 'Unexpected Namespace')
             continue
@@ -221,6 +222,8 @@ def recorded(helm, values, revision, *, after=False):
     name = 'hydra-' + component
     message = f'Unconfirmed Helm release {name} revision {revision}; stop and reconcile'
     history(helm, name, revision)
+    if not revision:
+        return {}  # history confirmed absence
     meta = helm('get', 'metadata', name, '-o', 'json')
     require(meta['name'] == name and meta['namespace'] == NS and meta['chart'] == CHART and
             meta['version'] == VERSION and meta['status'] == 'deployed' and
@@ -246,9 +249,21 @@ def mounted_config(dep, role):
     return source['configMap']['name']
 
 
-def scaler_binding(docs):
+def worker_pins(live, message):
+    checkpoint = Path(os.environ['HYDRA_RECORD']).with_name('worker-deployments.json')
+    require(not checkpoint.is_symlink() and checkpoint.is_file(), message)
+    pins = json.loads(checkpoint.read_text())
+    actual = {name: uid(dep) for name, dep in live.items()
+              if dep['metadata'].get('labels', {}).get('hydra.io/autoscale') == 'true'}
+    require(pins == actual and len(pins) >= 2 and len(set(pins.values())) == len(pins), message)
+    return pins
+
+
+def scaler_binding(docs, *, repair=False):
     name = mounted_config(docs['Deployment', 'scaler'], 'scaler')
     config = json.loads(docs['ConfigMap', name]['data']['scaler.json'])
+    if not repair:
+        return config
     for setting in ('intervalMs', 'graceMs', 'electionQuietMs', 'parallelism'):
         config.pop(setting, None)
     for worker in config['workers']:
@@ -260,16 +275,12 @@ def scaler_repair(previous, desired, live):
     # The shell checked this original checkpoint against the receipt and
     # rendered the new scaler from the verified worker UIDs. Recheck them
     # against both the lost scaler's retained projection and this inventory.
-    pin = Path(os.environ['HYDRA_RECORD']).with_name('worker-deployments.json')
     message = 'Lost scaler requires original worker pins and matching release configuration'
-    require(not pin.is_symlink() and pin.is_file(), message)
-    original = scaler_binding(previous)
+    pins = worker_pins(live, message)
+    original = scaler_binding(previous, repair=True)
     workers = original['workers']
-    pins = {w['name']: w['uid'] for w in workers}
-    actual = {n: uid(d) for n, d in live.items()
-              if d['metadata'].get('labels', {}).get('hydra.io/autoscale') == 'true'}
-    require(len(workers) >= 2 and len(pins) == len(workers) == len(set(pins.values())) and
-            pins == json.loads(pin.read_text()) == actual and original == scaler_binding(desired) and
+    require(len(workers) == len(pins) and {w['name']: w['uid'] for w in workers} == pins and
+            original == scaler_binding(desired, repair=True) and
             all(live[w['name']]['metadata']['labels']['hydra.io/claimant'] == w['claimant'] for w in workers), message)
 
 
@@ -290,14 +301,12 @@ def observed(kube, component, desired, previous, *, repair=None, after=False):
     for key in keys:
         kind, name = key
         message = f'Unexpected release membership or contents for {kind}/{name}'
-        if key not in previous:
-            if key not in current:
-                continue
-            require(previous and kind == 'ConfigMap', message)  # retained from this same release
-        if key == repair:
-            require(key not in current, message)
+        if key not in current:
+            require(key not in previous or key == repair, message)
             continue
-        require(key in current, message)
+        require(key != repair, message)
+        if key not in previous:
+            require(previous and kind == 'ConfigMap', message)  # retained from this same release
         obj = current[key]
         owner(obj, component)
         identity = uid(obj)
@@ -344,22 +353,18 @@ def releases(kube, helm, values, live, hpas, limits, preflight):
         revision = revisions.get('hydra-' + component, 0)
         repair = None
         desired = objects(config['resources'])
-        if revision:
-            previous[component] = recorded(helm, config, revision)
-            if component in SERVICES and component not in live:
-                require(component == 'scaler', f'Missing deployment membership for {component}')
-                scaler_repair(previous[component], desired, live)
-                repair = ('Deployment', 'scaler')
-            elif component.endswith('-scale'):
-                target = component.removesuffix('-scale')
-                key = ('HorizontalPodAutoscaler', target)
-                check_hpa(target, previous[component][key], limits)
-                if target not in hpas:
-                    repair = key
-        else:
-            history(helm, 'hydra-' + component, 0)
-            previous[component] = {}
-        before[component] = observed(kube, component, desired, previous[component], repair=repair)
+        docs = previous[component] = recorded(helm, config, revision)
+        if docs and component in SERVICES and component not in live:
+            require(component == 'scaler', f'Missing deployment membership for {component}')
+            scaler_repair(docs, desired, live)
+            repair = ('Deployment', 'scaler')
+        elif docs and component.endswith('-scale'):
+            target = component.removesuffix('-scale')
+            key = ('HorizontalPodAutoscaler', target)
+            check_hpa(target, docs[key], limits)
+            if target not in hpas:
+                repair = key
+        before[component] = observed(kube, component, desired, docs, repair=repair)
 
     def release(component):
         name = 'hydra-' + component
@@ -394,9 +399,9 @@ def rollout(kube, dep, identity, limits, autoscaler=None):
 def install(kube, bundle, limits, preflight, helm):
     live, autoscalers = inventory(kube, limits)
 
-    items = bundle['items']
-    deps = indexed([d for d in items if d['kind'] == 'Deployment'], 'Deployment')
-    hpas = indexed([h for h in items if h['kind'] == 'HorizontalPodAutoscaler'], 'HorizontalPodAutoscaler')
+    items = objects(bundle['items'])
+    deps = by_kind(items, 'Deployment')
+    hpas = by_kind(items, 'HorizontalPodAutoscaler')
     if LISTENERS & limits.keys():
         require('staging-cache' not in deps, 'Listener growth requires external staging')
     require(hpas.keys() == deps.keys() & limits.keys(), 'Missing or extra autoscaler')
@@ -455,8 +460,11 @@ def install(kube, bundle, limits, preflight, helm):
 
 
 def worker_template(live, want):
-    # Like apply_builders, retain the scaler's marker even on a cold worker.
+    owner(live, None)
     meta = live['metadata']
+    require(all(want['metadata'][field].items() <= meta[field].items() for field in ('annotations', 'labels')),
+            f"Unexpected worker identity for {meta['name']}")
+    # Like apply_builders, retain the scaler's marker even on a cold worker.
     labels = meta['labels']
     marker = labels.get('hydra.io/activation')
     require(marker == live['spec']['template']['metadata']['labels'].get('hydra.io/activation') and
@@ -471,20 +479,13 @@ def worker_template(live, want):
 
 def verify_workers(wanted, deps, live, services):
     record = Path(os.environ['HYDRA_RECORD'])
-    checkpoint = record.with_name('worker-deployments.json')
-    require(all(path.is_file() and not path.is_symlink() for path in (record, checkpoint)),
-            'Missing installation record or worker pins')
+    require(record.is_file() and not record.is_symlink(), 'Missing installation record or worker pins')
     saved = json.loads(record.read_text())
-    pins = json.loads(checkpoint.read_text())
-    require(type(saved['version']) is int and saved['version'] == 2 and isinstance(pins, dict) and len(pins) >= 2 and
-            len(set(pins.values())) == len(pins) and not SERVICES.intersection(pins) and
+    pins = worker_pins(live, 'Missing or changed worker Deployment UIDs or worker pins')
+    require(type(saved['version']) is int and saved['version'] == 2 and not SERVICES.intersection(pins) and
             deps.keys() == services | pins.keys(), 'Unexpected workload inventory')
-    actual = {name: uid(dep) for name, dep in live.items()
-              if dep['metadata'].get('labels', {}).get('hydra.io/autoscale') == 'true'}
-    require(actual == pins, 'Missing or changed worker Deployment UIDs')
     queue = saved['receipt_a']['managedWarmQueue']
-    scaler_name = mounted_config(deps['scaler'], 'scaler')
-    scaler = json.loads(wanted['ConfigMap', scaler_name]['data']['scaler.json'])
+    scaler = scaler_binding(wanted)
     workers = [{'name': row['id'], 'uid': pins[row['id']], 'claimant': row['claimant'],
                 'baseline': deps[row['id']]['spec']['replicas'] == 1} for row in queue['rule']['placements']]
     require(len(workers) == len(pins) and {w['name'] for w in workers} == pins.keys() and
@@ -499,11 +500,8 @@ def role_bindings(dep):
     # executable roles and their actual credential/configuration sources
     # directly, ignoring only API defaults for these fields.
     pod = dep['spec']['template']['spec']
-    volumes = []
-    for v in pod.get('volumes', []):
-        for source in ('configMap', 'secret', 'projected'):
-            if source in v:
-                volumes.append((v['name'], source, {'defaultMode': 420, **v[source]}))
+    volumes = [(v['name'], source, {'defaultMode': 420, **v[source]}) for v in pod.get('volumes', [])
+               for source in ('configMap', 'secret', 'projected') if source in v]
     containers = [(role, c['name'], c['image'], c.get('command'), c.get('args'),
                    [{'readOnly': False, **m} for m in c.get('volumeMounts', [])])
                   for role in ('containers', 'initContainers') for c in pod.get(role, [])]
@@ -513,7 +511,7 @@ def role_bindings(dep):
 def verify_routes(kube, wanted, live, deps):
     # kubectl exec also selects by labels; neither coordinator nor scaler
     # has a Service to expose a competing Deployment in the usual check.
-    routes = indexed(listing(kube, 'service'), 'Service')
+    routes = objects(listing(kube, 'service'), 'Service')
     for name, dep in deps.items():
         selector = dep['spec']['selector']['matchLabels']
         selected = {n for n, d in live.items()
@@ -533,19 +531,18 @@ def verify(kube, bundle, limits, helm):
     # install. No missing resource is repairable on the way to submission.
     require(bundle['kind'] == 'List' and isinstance(bundle['items'], list), 'Expected one workload List')
     wanted = objects(bundle['items'])
-    deps = {name: obj for (kind, name), obj in wanted.items() if kind == 'Deployment'}
+    deps = by_kind(wanted, 'Deployment')
     services = SERVICES if 'staging-cache' in deps else SERVICES - {'staging-cache'}
     live, hpas = inventory(kube, limits)
     pins = verify_workers(wanted, deps, live, services)
-    scaled = {name for kind, name in wanted if kind == 'HorizontalPodAutoscaler'}
-    require(deps.keys() <= live.keys() and scaled == services & hpas.keys() == services & limits.keys(),
+    scaled = by_kind(wanted, 'HorizontalPodAutoscaler')
+    require(deps.keys() <= live.keys() and scaled.keys() == services & hpas.keys() == services & limits.keys(),
             'Missing Deployment or autoscaler')
-    configs = indexed(listing(kube, 'configmaps'), 'ConfigMap')
+    configs = objects(listing(kube, 'configmaps'), 'ConfigMap')
     verify_routes(kube, wanted, live, deps)
-    for name in scaled:
-        require(hpas[name]['spec']['metrics'] == wanted['HorizontalPodAutoscaler', name]['spec']['metrics'],
+    for name, hpa in scaled.items():
+        require(hpas[name]['spec']['metrics'] == hpa['spec']['metrics'],
                 f'Unexpected autoscaling metrics for {name}')
-    worker_items = set()
     for name, dep in deps.items():
         if name not in ('highs', 'staging-cache'):
             role = 'worker' if name in pins else 'scaler' if name == 'scaler' else 'config'
@@ -557,6 +554,9 @@ def verify(kube, bundle, limits, helm):
             owner(cm, name if name in services else None)
             uid(cm)
             check_config(cm, wanted[key], f'Unexpected live ConfigMap/{ref}', helm=name in services)
+            if name in pins:
+                # Exclude both installer-owned objects from Helm membership.
+                del wanted[key], wanted['Deployment', name]
 
         current = live[name]
         spec, status = current['spec'], current['status']
@@ -568,18 +568,10 @@ def verify(kube, bundle, limits, helm):
                     ('replicas', 'updatedReplicas', 'readyReplicas', 'availableReplicas')),
                 f'Stale or unexpected Deployment scale for {name}')
         require(role_bindings(current) == role_bindings(dep), f'Unexpected image roles or mounts for {name}')
-        if name in pins:
-            owner(current, None)
-            for field in ('annotations', 'labels'):
-                require(dep['metadata'][field].items() <= current['metadata'][field].items(),
-                        f'Unexpected worker identity for {name}')
-            worker_items.update({key, ('Deployment', name)})
-            dep = worker_template(current, dep)
-        check_template(kube, name, current, dep)
+        check_template(kube, name, current, worker_template(current, dep) if name in pins else dep)
 
     revisions = release_revisions(helm, live, hpas, limits)
-    service_items = [obj for key, obj in wanted.items() if key not in worker_items]
-    values = components(service_items, sorted(services), live, limits)
+    values = components(wanted, sorted(services), live, limits)
     for component, config in values.items():
         docs = recorded(helm, config, revisions['hydra-' + component])
         message = f'Unexpected recorded manifest for hydra-{component}'
@@ -648,9 +640,10 @@ def main():
                 'Listener growth requires elastic controls and both pools')
         limits = limits | resources['listenerMax']
 
+    bundle = json.load(sys.stdin)
     if action == 'verify':
-        return verify(kube, json.load(sys.stdin), limits, helm)
-    install(kube, json.load(sys.stdin), limits, action == 'preflight', helm)
+        return verify(kube, bundle, limits, helm)
+    install(kube, bundle, limits, action == 'preflight', helm)
 
 
 if __name__ == '__main__':

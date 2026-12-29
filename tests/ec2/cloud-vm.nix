@@ -4,7 +4,8 @@
 let
   inherit (repo.inputs.nixpkgs) lib;
   inherit (repo.lib) mkCloudFleet mkCloudReceiver;
-  azure = plan.provider == "azure";
+  inherit (plan) provider cache;
+  azure = provider == "azure";
   arm = "/subscriptions/${plan.account}/resourceGroups/mock/providers/Microsoft.Compute";
   nodes = lib.mapAttrs (
     name: node:
@@ -34,15 +35,56 @@ let
     inherit nodes;
   };
   group = mkCloudFleet deployment;
+  inherit (group) summary;
   all = group.applicationSystems // group.databaseSystems;
   controller = all.control1.config;
   worker = all.worker1.config;
   fails = v: !(builtins.tryEval (builtins.deepSeq v true)).success;
+  # Apply identity counterexamples to the same public constructor as the
+  # positive plan. Force the summary, without evaluating extra NixOS hosts.
+  rejected = patch: fails (mkCloudFleet (lib.recursiveUpdate deployment patch)).summary;
+  physical =
+    _: node:
+    removeAttrs node [
+      "slot"
+      "lane"
+    ];
+  collision = field: { nodes.worker1.${field} = nodes.worker2.${field}; };
 in
-assert import ./cloud-inventory.nix {
-  inherit lib deployment;
-  inherit (repo.inputs.hydra.lib) groupedPostgres;
-};
+assert summary.provider == provider && summary.cache == cache && !(summary ? ami);
+assert lib.mapAttrs physical (summary.hosts // summary.databases) == nodes;
+assert summary.hosts.worker1.slot == "worker-a";
+assert summary.hosts.evaluator2.lane == "b";
+assert summary.databases == lib.filterAttrs (_: n: n.role == "database") nodes;
+assert !(builtins.hasAttr deployment.receiver_ipv4 summary.hostMap);
+assert lib.all rejected (
+  [
+    { profile = "managed-ec2"; }
+    { provider = if provider == "azure" then "gcp" else "azure"; }
+    { image = "ami-0123456789abcdef0"; }
+    { writer = "bad\nuser=admin"; }
+    { warm_workers = 33; }
+    { ssh_public_key = deployment.ssh_public_key + "\nextra"; }
+    { receiver_ipv4 = nodes.control1.ip; }
+    { cache.reader = cache.writer; }
+    { cache.password = "invalid"; }
+    { nodes.control1.ip = "192.0.2.34"; }
+    { nodes.evaluator1.lane = "b"; }
+    { nodes.evaluator1.az = nodes.evaluator2.az; }
+    { nodes.worker1.role = "control"; }
+    (collision "root_volume")
+    (collision "resource")
+    (collision "instance_id")
+    (collision "ip")
+    { nodes.worker1.instance_id = "i-0123456789abcdef0"; }
+    { nodes.worker1.disk_gib = 2; }
+    { nodes.worker1.disk_id = nodes.control1.disk_id; }
+    { nodes.worker1.disk_id = 123; }
+    { nodes.worker1.disk_id = "18446744073709551616"; }
+    { nodes.worker1.source_image_id = "123"; }
+  ]
+  ++ lib.optional (deployment.profile == "nixos-ha") { nodes.db1.az = nodes.db3.az; }
+);
 assert fails (repo.lib.mkStaticEc2 deployment).summary;
 assert
   controller.systemd.services.hydra-cloud-tls.unitConfig.ConditionPathExists
@@ -53,8 +95,7 @@ assert lib.all (m: m.config.services.openssh.enable && !m.config.services.amazon
   builtins.attrValues all
 );
 {
-  inherit deployment;
-  inherit (group) summary;
+  inherit deployment summary;
   systems = builtins.mapAttrs (_: m: m.config.system.build.toplevel.drvPath) all;
   receivers = import ./receiver.nix {
     mkStaticEc2 = mkCloudFleet;

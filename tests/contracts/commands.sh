@@ -10,7 +10,7 @@ hydra-evaluator-worker() {
   [[ $# == 2 && $1 == --provision-journal ]] || return 1
   record "$1" "$2"
   jq -er --slurpfile cfg "$2" '
-    if $cfg[0].postgresJournal.service == "journal_a" then .authorities[0] else .authorities[1] end' saved
+    if $cfg[0].postgresJournal.service == "journal_a" then .authorities[0] else .authorities[1] end' replies
 }
 hydra-managed-warm-setup-postgres() {
   case $1 in
@@ -22,14 +22,14 @@ hydra-managed-warm-setup-postgres() {
     record setup "$1"
     if [[ -e duplicate-receipt ]]; then
       printf '{"host":"other",'
-      jq -c .receipt_a saved | cut -c2-
+      jq -c .receipt_a replies | cut -c2-
     else
-      jq -c .receipt_a saved
+      jq -c .receipt_a replies
     fi
   else
     [[ $# == 2 && $1 == --attach-group ]] || return 1
     record "$1" "$2"
-    jq -c .receipt_b saved
+    jq -c .receipt_b replies
   fi
 }
 hydra-evaluation-reconciler-postgres() {

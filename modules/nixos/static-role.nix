@@ -115,6 +115,7 @@ let
   planLib = import ./static-plan.nix (settings // { inherit lib groupedPostgres; });
   installer = pkgs.writeShellApplication {
     name = "hydra-fleet-install";
+    passthru = { inherit spec; };
     runtimeInputs = [
       plan
       pkgs.systemd

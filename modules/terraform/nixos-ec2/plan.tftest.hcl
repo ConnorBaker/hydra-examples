@@ -63,11 +63,9 @@ run "reject_extra_field" {
 run "direct_listeners" {
   command = plan
   variables {
-    static_fleet = {
-      control   = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
-      evaluator = { count = 2, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = 2, instance_type = "m7i.large", disk_gib = 64 }
-    }
+    static_fleet = merge(jsondecode(file("listeners.json")), {
+      worker = { count = 2, instance_type = "m7i.large", disk_gib = 64 }
+    })
   }
   assert {
     condition = (
@@ -173,14 +171,13 @@ run "maximum" {
   }
 }
 
+# Change exactly one role from the valid direct-listener layout.
 run "one_control" {
   command = plan
   variables {
-    static_fleet = {
-      control   = { count = 1, instance_type = "m7i.large", disk_gib = 40 }
-      evaluator = { count = 2, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = 3, instance_type = "m7i.large", disk_gib = 64 }
-    }
+    static_fleet = merge(jsondecode(file("listeners.json")), {
+      control = { count = 1, instance_type = "m7i.large", disk_gib = 40 }
+    })
   }
   expect_failures = [var.static_fleet]
 }
@@ -188,11 +185,9 @@ run "one_control" {
 run "missing_successor" {
   command = plan
   variables {
-    static_fleet = {
-      control   = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
+    static_fleet = merge(jsondecode(file("listeners.json")), {
       evaluator = { count = 1, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = 3, instance_type = "m7i.large", disk_gib = 64 }
-    }
+    })
   }
   expect_failures = [var.static_fleet]
 }
@@ -200,11 +195,9 @@ run "missing_successor" {
 run "unpaired_listener" {
   command = plan
   variables {
-    static_fleet = {
-      control   = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
+    static_fleet = merge(jsondecode(file("listeners.json")), {
       evaluator = { count = 3, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = 3, instance_type = "m7i.large", disk_gib = 64 }
-    }
+    })
   }
   expect_failures = [var.static_fleet]
 }
@@ -212,11 +205,9 @@ run "unpaired_listener" {
 run "too_many_listeners" {
   command = plan
   variables {
-    static_fleet = {
-      control   = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
+    static_fleet = merge(jsondecode(file("listeners.json")), {
       evaluator = { count = 10, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = 3, instance_type = "m7i.large", disk_gib = 64 }
-    }
+    })
   }
   expect_failures = [var.static_fleet]
 }
@@ -224,11 +215,9 @@ run "too_many_listeners" {
 run "oversize" {
   command = plan
   variables {
-    static_fleet = {
-      control   = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
-      evaluator = { count = 2, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = 33, instance_type = "m7i.large", disk_gib = 64 }
-    }
+    static_fleet = merge(jsondecode(file("listeners.json")), {
+      worker = { count = 33, instance_type = "m7i.large", disk_gib = 64 }
+    })
   }
   expect_failures = [var.static_fleet]
 }
@@ -236,11 +225,9 @@ run "oversize" {
 run "fractional" {
   command = plan
   variables {
-    static_fleet = {
-      control   = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
-      evaluator = { count = 2, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = 2.5, instance_type = "m7i.large", disk_gib = 64 }
-    }
+    static_fleet = merge(jsondecode(file("listeners.json")), {
+      worker = { count = 2.5, instance_type = "m7i.large", disk_gib = 64 }
+    })
   }
   expect_failures = [var.static_fleet]
 }
@@ -248,11 +235,9 @@ run "fractional" {
 run "unsupported_type" {
   command = plan
   variables {
-    static_fleet = {
-      control   = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
-      evaluator = { count = 2, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = 3, instance_type = "t4g.small", disk_gib = 64 }
-    }
+    static_fleet = merge(jsondecode(file("listeners.json")), {
+      worker = { count = 3, instance_type = "t4g.small", disk_gib = 64 }
+    })
   }
   expect_failures = [var.static_fleet]
 }
@@ -260,11 +245,9 @@ run "unsupported_type" {
 run "short_disk" {
   command = plan
   variables {
-    static_fleet = {
-      control   = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
-      evaluator = { count = 2, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = 3, instance_type = "m7i.xlarge", disk_gib = 16 }
-    }
+    static_fleet = merge(jsondecode(file("listeners.json")), {
+      worker = { count = 3, instance_type = "m7i.xlarge", disk_gib = 16 }
+    })
   }
   expect_failures = [var.static_fleet]
 }
@@ -272,11 +255,9 @@ run "short_disk" {
 run "one_worker" {
   command = plan
   variables {
-    static_fleet = {
-      control   = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
-      evaluator = { count = 2, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = 1, instance_type = "m7i.large", disk_gib = 64 }
-    }
+    static_fleet = merge(jsondecode(file("listeners.json")), {
+      worker = { count = 1, instance_type = "m7i.large", disk_gib = 64 }
+    })
   }
   expect_failures = [var.static_fleet]
 }

@@ -15,6 +15,7 @@ if [[ $# == 5 ]]; then
       bash "$COMMANDS" --prepare "$dir"
       run() { bash "$0" "$dir" "$1" >"$dir/log" 2>&1; }
       if [[ $scenario == good ]]; then
+        accept() { run "$1" || { cat "$dir/log" >&2; exit 1; }; }
         reject() {
           if run "$1"; then echo "Accepted $1" >&2; exit 1; fi
           [[ ! -e $dir/unexpected-handoff ]] || { echo "Reached roster: $1" >&2; exit 1; }
@@ -25,19 +26,19 @@ if [[ $# == 5 ]]; then
         mv "$dir/fleet-receipts.json" "$dir/fleet-receipts.legacy.json"
         reject orphan 'Operator state exists without an installation record'
         rm "$dir/fleet-receipts.legacy.json"
-        run good || { cat "$dir/log" >&2; exit 1; }
+        accept good
         reject pending-image 'original bootstrap image'
         reject pending-work 'Work appeared before roster'
-        run pending || { cat "$dir/log" >&2; exit 1; }
+        accept pending
         # A successful original roster command may remain after a lost
         # response. Bind it to the exact pending record, input and image.
-        run retained || { cat "$dir/log" >&2; exit 1; }
+        accept retained
         reject retained-other-uid 'Outstanding roster helper'
         rm "$dir/fleet-roster.started" "$dir/fleet-roster.uid"
         cp "$dir/fleet-receipts.pending.json" "$dir/fleet-receipts.json"
         reject conflicting 'Missing or conflicting installation records'
         rm "$dir/fleet-receipts.pending.json"
-        run saved || { cat "$dir/log" >&2; exit 1; }
+        accept saved
         reject other-uid 'Conflicting bootstrap Pods'
         reject restarted 'Unconfirmed bootstrap writer'
         reject override 'Unconfirmed bootstrap writer'
@@ -53,7 +54,7 @@ if [[ $# == 5 ]]; then
         # After successful publication Kubernetes may collect both Pods.
         # The original evidence must still match.
         : >"$dir/writers"
-        run saved || { cat "$dir/log" >&2; exit 1; }
+        accept saved
         mv "$dir/fleet-bootstrap.complete" "$dir/withheld"
         reject missing-proof 'Unconfirmed bootstrap'
         [[ $(wc -l <"$dir/trace") == 4 && $(wc -l <"$dir/accepted") == 5 ]]
@@ -100,6 +101,7 @@ control_install() { [[ $1 == unstarted ]]; }
   if [[ $scenario == pending-image ]]; then IMAGE=other; fi
   KCTL=(api)
   jq -c --argjson shared "$shared" 'if $shared then .shared.eks else .paired.eks end' "$FIXTURE" >case.json
+  jq -c .replies case.json >replies
   jq -c .saved case.json >saved
   SOURCES=$(jq -c .sources saved)
   BINDINGS=$(jq -c .bindings saved)
@@ -124,18 +126,15 @@ api() {
         if $mode == "other-uid" then .[0].metadata.uid = "other"
         elif $mode == "override" then .[1].spec.containers[0].command = ["/bin/true"]
         elif $mode == "restarted" then .[1].status.containerStatuses[0].restartCount = 1
-        elif ($mode | startswith("retained")) then
+        elif ($mode | startswith("retained")) or $mode == "running-roster" or $mode == "foreign-roster" then
           . + [ (.[0] | .metadata.name = "hydra-fleet-roster" | .spec.containers[0].name = .metadata.name |
             .metadata.uid=(if $mode=="retained-other-uid" then "changed" else "original-roster" end) |
-            .spec.containers[0] += $guard |
-            .status.containerStatuses[0].name = .metadata.name | .spec.containers[0].args = ["install-rosters",$input] |
-            .status.containerStatuses[0].state.terminated.message = ($input + ":" + $input)) ]
-        elif $mode == "running-roster" or $mode == "foreign-roster" then
-          . + [ (.[0] | .metadata.name = "hydra-fleet-roster" | .spec.containers[0].name = .metadata.name |
-            .metadata.uid=(if $mode=="retained-other-uid" then "changed" else "original-roster" end) |
-            .spec.containers[0] += $guard |
-            .status.containerStatuses[0].name = .metadata.name |
-            .status.phase = (if $mode == "running-roster" then "Running" else "Succeeded" end)) ]
+            .spec.containers[0] += $guard | .status.containerStatuses[0].name = .metadata.name |
+            if ($mode | startswith("retained")) then
+              .spec.containers[0].args = ["install-rosters",$input] |
+              .status.containerStatuses[0].state.terminated.message = ($input + ":" + $input)
+            elif $mode == "running-roster" then .status.phase = "Running"
+            else .status.phase = "Succeeded" end) ]
         else . end | {items:.}' writers ;;
     *) echo "Unexpected API call $*" >&2; return 1 ;;
   esac

@@ -2,17 +2,13 @@
 # the larger example. The physical bounds and baseline must not affect history.
 {
   lib,
-  groupedPostgres,
-  groupedKubernetes,
+  renderer,
+  rejected,
   receiptA,
   receiptB,
 }:
 let
-  inherit (import ../../nix/eks-renderer.nix { inherit lib groupedPostgres groupedKubernetes; })
-    renderer
-    ;
-  load =
-    (builtins.fromJSON (builtins.readFile ../../examples/eks-fleet/load.tfvars.json)).builder_pools;
+  load = (import ./builder-pools.nix { inherit lib; }).loadPools;
   render = builderPools: import renderer { inherit lib builderPools; };
   tuned = lib.recursiveUpdate load {
     steady = {
@@ -20,15 +16,12 @@ let
       min_nodes = 2;
       max_nodes = 3;
     };
-    burst = {
-      warm_workers = 1;
-    };
+    burst.warm_workers = 1;
   };
   fixture = render load;
   changed = render tuned;
   setup = f: f.setupAConfig { authorityA = receiptA.managedWarmQueue.rule.authority; };
-  reject = x: !(builtins.tryEval (builtins.deepSeq x true)).success;
-  bad = overrides: reject (render (lib.recursiveUpdate load overrides)).slots;
+  bad = overrides: rejected (render (lib.recursiveUpdate load overrides)).slots;
   maxName = lib.concatStrings (lib.replicate 31 "z");
   upper = render {
     ${maxName} = load.steady // {
@@ -50,43 +43,38 @@ let
           };
         };
       image = "example.invalid/ci@sha256:" + lib.concatStrings (lib.replicate 64 "a");
-      common.receiptA = withRoster receiptA;
       uids = lib.genAttrs f.workerNames (name: "uid-${name}");
       builders =
-        (f.mkBuilders (
-          common
-          // {
-            workerImage = image;
-            cacheBucket = "fixture";
-            region = "us-east-2";
-          }
-        )).items;
+        (f.mkBuilders {
+          receiptA = withRoster receiptA;
+          workerImage = image;
+          cacheBucket = "fixture";
+          region = "us-east-2";
+        }).items;
       foundation = (f.mkFoundation { inherit image; }).items;
       control =
-        (f.mkControlPlane (
-          common
-          // {
-            inherit image;
-            receiptB = withRoster receiptB;
-            sources = {
-              a.source = "a.nix";
-              b.source = "b.nix";
-            };
-            deploymentUids = uids;
-          }
-        )).items;
-      find = kind: name: lib.findFirst (o: o.kind == kind && o.metadata.name == name) null;
+        (f.mkControlPlane {
+          inherit image;
+          receiptA = withRoster receiptA;
+          receiptB = withRoster receiptB;
+          sources.a.source = "a.nix";
+          sources.b.source = "b.nix";
+          deploymentUids = uids;
+        }).items;
+      find = kind: name: lib.findSingle (o: o.kind == kind && o.metadata.name == name) null null;
       config =
         file:
-        builtins.fromJSON
-          (lib.findFirst (o: o.data ? ${file}) null (builtins.filter (o: o.kind == "ConfigMap") control))
-          .data.${file};
+        let
+          cm = lib.findSingle (o: o.kind == "ConfigMap" && o.data ? ${file}) null null control;
+        in
+        builtins.fromJSON cm.data.${file};
       scaler = config "scaler.json";
       schedule = config "shared-schedule.json";
       role = find "Role" "hydra-scaler" foundation;
       check =
-        name:
+        worker:
         let
+          inherit (worker) name;
           d = find "Deployment" name builders;
           p = d.spec.template.spec;
           svc = find "Service" name foundation;
@@ -116,31 +104,29 @@ let
               labelSelector.matchLabels."hydra.io/autoscale" = "true";
             }
           ]
-        && builtins.elem {
-          inherit name claimant;
-          baseline = warm;
-          uid = uids.${name};
-        } scaler.workers;
+        &&
+          worker == {
+            inherit name claimant;
+            baseline = warm;
+            uid = uids.${name};
+          };
     in
     # Also guard kubectl's 256 KiB last-applied annotation ceiling.
     lib.all (o: builtins.stringLength (builtins.toJSON o) < 250000) (control ++ builders ++ foundation)
+    # Placement is in pool-ID order; resource limits stay canonical by name.
+    && map (p: p.id) s.rule.placements == f.workerNames
+    &&
+      s.realizationResourceLimits == map (name: {
+        inherit name;
+        maximum = 1;
+      }) (builtins.attrNames f.slots)
     && map (w: w.name) scaler.workers == f.workerNames
     && map (r: r.host) schedule.routes == map f.dnsHost f.workerNames
     && map (r: r.claimant) schedule.routes == f.claimants
     && (builtins.head role.rules).resourceNames == f.workerNames
-    && lib.all check f.workerNames;
+    && lib.all check scaler.workers;
 in
-assert
-  fixture.claimants == [
-    "1101"
-    "1102"
-    "1103"
-    "1104"
-    "1201"
-    "1202"
-    "1203"
-    "1204"
-  ];
+assert fixture.claimants == map toString (lib.range 1101 1104 ++ lib.range 1201 1204);
 assert fixture.slots == changed.slots && setup fixture == setup changed;
 assert
   fixture.baseline == [ ]
@@ -155,7 +141,7 @@ assert
     claimant = "100932";
     operation = "1099932";
   };
-assert reject (render { }).slots;
+assert rejected (render { }).slots;
 assert verify (render {
   steady = load.steady // {
     worker_slots = 1;
@@ -181,7 +167,7 @@ assert lib.all bad [
     };
   }
 ];
-assert reject (
+assert rejected (
   fixture.scalerConfig {
     inherit receiptA;
     deploymentUids = lib.genAttrs fixture.workerNames lib.id;

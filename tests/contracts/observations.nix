@@ -52,13 +52,12 @@ let
     "19"
     "20"
   ];
-  binding = [
-    "managed-warm"
-    [
-      "warm"
-      target.resourceLimits
-    ]
+  # The observer reports nested pairs, not a flat sequence of fields.
+  pair = left: right: [
+    left
+    right
   ];
+  binding = pair "managed-warm" (pair "warm" target.resourceLimits);
   registration = e: evaluations: {
     inherit (e) pool evaluationOrigin realizationOrigin;
     inherit evaluations;
@@ -71,57 +70,30 @@ let
       "18446744073709551615"
     ];
   };
+  destination = pair (registration target [ ]) (pair q.wireHistory q.scope);
   lane =
     j: first: last: authority:
     let
       data = boot."receipt_${j}".managedWarmQueue;
       e = data.evaluator;
+      report = registration e [ (builtins.toJSON (pair "demo" j)) ];
     in
     {
       journal = {
         inherit authority;
-        target = [
-          "journal_${j}"
-          serviceFile
-        ];
+        target = pair "journal_${j}" serviceFile;
         epoch = 0;
       };
       source = {
         inherit first last;
         inherit (e) ledgerHistory evaluationOrigin realizationOrigin;
-        allocation = [
-          e.invocationRange.owner
-          e.invocationRange.ranges
-        ];
+        allocation = pair e.invocationRange.owner e.invocationRange.ranges;
       };
       ledger = {
         inherit (e) pool;
         lineage = e.ledgerHistory;
-        binding = [
-          "evaluation"
-          e.resourceLimits
-        ];
-        policy = [
-          "managed-first-report-group-v2"
-          [
-            (registration e [
-              (builtins.toJSON [
-                "demo"
-                j
-              ])
-            ])
-            [
-              [
-                (registration target [ ])
-                [
-                  q.wireHistory
-                  q.scope
-                ]
-              ]
-              data.rule
-            ]
-          ]
-        ];
+        binding = pair "evaluation" e.resourceLimits;
+        policy = pair "managed-first-report-group-v2" (pair report (pair destination data.rule));
       };
     };
 in

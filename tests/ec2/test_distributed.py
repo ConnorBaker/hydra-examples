@@ -24,6 +24,11 @@ TRIGGER = 'v2-' + WIRE + '-build_1'
 BASE = '/api/v1/jobsets/demo'
 
 
+def private_file(path, text):
+    path.touch(mode=0o600)
+    path.write_text(text)
+
+
 class Ingress(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from aiohttp.test_utils import TestClient, TestServer
@@ -31,9 +36,8 @@ class Ingress(unittest.IsolatedAsyncioTestCase):
         self.post = BASE + '/a/trigger'
         self.lookup = self.post + '/lookup'
         self.message = dict(triggerId=TRIGGER, force=False)
-        self.conn = Mock()
-        self.conn.getresponse.return_value.status = 200
-        self.conn.getresponse.return_value.read.return_value = b'{"ok":true}'
+        self.response = Mock(status=200, read=Mock(return_value=b'{"ok":true}'))
+        self.conn = Mock(getresponse=Mock(return_value=self.response))
         self.client = self.enterContext(patch.object(ingress.http.client, 'HTTPConnection', return_value=self.conn))
 
     async def request(self, path, body, status=400, verb='POST', **changes):
@@ -73,11 +77,11 @@ class Ingress(unittest.IsolatedAsyncioTestCase):
         for path in [self.post + '/restart', self.lookup + '/lookup', BASE + '/a/runs', '/api/v1/ready']:
             await self.request(path, good, 404)
         self.client.assert_not_called()
-        self.conn.getresponse.return_value.status = 202
+        self.response.status = 202
         await self.request(self.post, good, 202)
         self.client.assert_called_once_with('127.0.0.1', 8080, timeout=7)
         self.conn.request.assert_called_once_with('POST', self.post, good, {'Content-Type': 'application/json'})
-        self.conn.getresponse.return_value.status = 200
+        self.response.status = 200
         for lane in 'ab':
             path = BASE + '/' + lane + '/trigger/lookup'
             body = json.dumps(dict(self.message, force=lane == 'b'), separators=(',', ':')).encode()
@@ -88,23 +92,22 @@ class Ingress(unittest.IsolatedAsyncioTestCase):
 
     async def test_refusals_and_ambiguous_replies_never_retried(self):
         good = json.dumps(self.message).encode()
-        response = self.conn.getresponse.return_value
+
+        async def once(path, expected):
+            self.conn.request.reset_mock()
+            await self.request(path, good, expected)
+            self.conn.request.assert_called_once()
+
         for path, wrong in [(self.post, 200), (self.lookup, 202)]:
             for status in (wrong, 307, 400, 404, 409, 503):
-                self.conn.request.reset_mock()
-                response.status = status
-                await self.request(path, good, status if status >= 400 else 502)
-                self.conn.request.assert_called_once()
-        response.status = 200
+                self.response.status = status
+                await once(path, status if status >= 400 else 502)
+        self.response.status = 200
         for error in (TimeoutError(), ingress.http.client.IncompleteRead(b'{"ok":true}')):
-            self.conn.request.reset_mock()
-            response.read.side_effect = error
-            await self.request(self.lookup, good, 502)
-            self.conn.request.assert_called_once()
-        self.conn.request.reset_mock()
+            self.response.read.side_effect = error
+            await once(self.lookup, 502)
         self.conn.request.side_effect = TimeoutError()
-        await self.request(self.post, good, 502)
-        self.conn.request.assert_called_once()
+        await once(self.post, 502)
 
 
 class Delivery(unittest.TestCase):
@@ -141,8 +144,7 @@ class Delivery(unittest.TestCase):
             request = delivery.args[0]
             self.assertEqual(request.full_url, 'https://demo.invalid' + BASE + '/' + lane + '/trigger')
             self.assertEqual(json.loads(request.data), self.message)
-        with self.assertRaises(ValueError):
-            grouped.deliver(record('off'), BASE, 'inactive')
+        self.assertRaises(ValueError, grouped.deliver, record('off'), BASE, 'inactive')
 
 
 class Installer(unittest.TestCase):
@@ -217,6 +219,10 @@ class Native(unittest.TestCase):
         self.cli.reset_mock()
         self.cli.side_effect = list(map(json.dumps, resources))
 
+    def assert_instance(self, fleet, resources, expected, host='ctl'):
+        self.observe(resources)
+        self.assertEqual(fleet.instance(host), expected)
+
     def assert_refused(self, resources, request, write, errors=SystemExit):
         self.observe(resources)
         self.assertRaises(errors, request)
@@ -231,11 +237,9 @@ class Native(unittest.TestCase):
                 self.assert_refused(resources, partial(fleet.describe, 'ctl'), remote, (SystemExit, ValueError, KeyError))
 
     def check_worker(self, provider, resources, alterations):
-        from host_identity import machine
         fleet = self.fleet(provider, worker=True)
-        self.observe(resources)
-        self.assertEqual(fleet.instance('worker'), 'running')
-        pins = machine(fleet.inventory, 'worker', fleet.owner)
+        self.assert_instance(fleet, resources, 'running', 'worker')
+        pins = d.machine(fleet.inventory, 'worker', fleet.owner)
         self.assertEqual(pins['disk_id'], native(provider)['disk_id'])
         self.assertEqual(pins['cache_writer'], provider['cache']['writer'])
         if provider == GCP:
@@ -295,22 +299,22 @@ class Native(unittest.TestCase):
 
     def test_azure_identity_uses_arm_model_and_nic(self):
         fleet = self.fleet(AZURE)
-        resource = native(AZURE)['resource']
+        node = native(AZURE)
+        resource = node['resource']
         nic_id = GROUP + 'Microsoft.Network/networkInterfaces/site-nic'
         disk = dict(name='site-disk', createOption='FromImage', managedDisk=dict(id=GROUP + 'Microsoft.Compute/disks/site-disk'))
         storage = dict(osDisk=disk, imageReference=dict(id=AZURE['image']))
-        vm = dict(vmId=native(AZURE)['instance_id'], provisioningState='Succeeded',
+        vm = dict(vmId=node['instance_id'], provisioningState='Succeeded',
                   networkProfile=dict(networkInterfaces=[dict(id=nic_id)]),
                   storageProfile=storage, instanceView=dict(statuses=[dict(code='PowerState/running')]))
         model = dict(id=resource, properties=vm, location='eastus2', zones=['2'])
         ip = dict(privateIPAddress='10.11.0.42', privateIPAllocationMethod='Static')
         nic = dict(id=nic_id, properties=dict(virtualMachine=dict(id=resource), ipConfigurations=[dict(properties=ip)]))
-        managed = dict(id=disk['managedDisk']['id'], managedBy=resource, properties=dict(uniqueId=native(AZURE)['disk_id']))
+        managed = dict(id=disk['managedDisk']['id'], managedBy=resource, properties=dict(uniqueId=node['disk_id']))
         resources = [model, managed, nic]
         writer = dict(clientId=AZURE['cache']['writer'])
         identity = dict(type='UserAssigned', userAssignedIdentities={'writer': writer})
-        self.observe(resources)
-        self.assertEqual(fleet.instance('ctl'), 'running')
+        self.assert_instance(fleet, resources, 'running')
         for req, path in zip(self.cli.call_args_list, [resource + '?api-version=2024-11-01&$expand=instanceView',
                                                        managed['id'] + '?api-version=2024-03-02',
                                                        nic_id + '?api-version=2024-05-01'], strict=True):
@@ -330,8 +334,7 @@ class Native(unittest.TestCase):
             (vm, dict(instanceView=dict(statuses=[dict(code='PowerState/running')] * 2)))])
         for state, expected in [('stopped', 'allocated'), ('deallocating', 'stopping'), ('deallocated', 'stopped')]:
             vm['instanceView']['statuses'] = [dict(code='PowerState/' + state)]
-            self.observe(resources)
-            self.assertEqual(fleet.instance('ctl'), expected)
+            self.assert_instance(fleet, resources, expected)
         vm['instanceView']['statuses'] = [dict(code='PowerState/running')]
         model['identity'] = identity
         self.check_worker(AZURE, resources, [
@@ -343,16 +346,16 @@ class Native(unittest.TestCase):
     def test_gcp_identity_includes_actual_boot_disk(self):
         fleet = self.fleet(GCP)
         self.assertTrue(fleet.managed)
+        node = native(GCP)
         nic = dict(networkIP='10.11.0.42')
         boot = dict(boot=True, type='PERSISTENT', mode='READ_WRITE', source=ZONE + '/disks/site-disk')
-        model = dict(id=native(GCP)['instance_id'], name='site-1', selfLink=ZONE + '/instances/site-1', zone=ZONE,
+        model = dict(id=node['instance_id'], name='site-1', selfLink=ZONE + '/instances/site-1', zone=ZONE,
                      status='TERMINATED', networkInterfaces=[nic], disks=[boot])
         disk = dict(name='site-disk', status='READY', selfLink=boot['source'], users=[model['selfLink']],
-                    sourceImage=GCE + GCP['image'], id=native(GCP)['disk_id'], sourceImageId=native(GCP)['source_image_id'])
+                    sourceImage=GCE + GCP['image'], id=node['disk_id'], sourceImageId=node['source_image_id'])
         resources = [model, disk]
         account = dict(email=GCP['cache']['writer'])
-        self.observe(resources)
-        self.assertEqual(fleet.instance('ctl'), 'stopped')
+        self.assert_instance(fleet, resources, 'stopped')
         for req, kind, name in zip(self.cli.call_args_list, ['instances', 'disks'], ['site-1', 'site-disk'], strict=True):
             self.assertEqual(req.args[0], ['gcloud', 'compute', kind, 'describe', name, '--zone', 'us-central1-a',
                                           '--project', 'test-project', '--quiet', '--format=json'])
@@ -365,8 +368,7 @@ class Native(unittest.TestCase):
             (nic, dict(networkIP='10.11.0.43')), (nic, dict(accessConfigs=[{}])), (model, dict(disks=[boot] * 2)),
             (boot, dict(source=boot['source'] + '-other')), (boot, dict(type='SCRATCH')), (boot, dict(mode='READ_ONLY')),
             (disk, dict(users=['other'])), (disk, dict(sourceImage=GCE + GCP['image'] + '-other'))])
-        self.observe(resources)
-        self.assertEqual(fleet.instance('ctl'), 'running')
+        self.assert_instance(fleet, resources, 'running')
         model['serviceAccounts'] = [account]
         self.check_worker(GCP, resources, [
             (model, dict(serviceAccounts=[])), (model, dict(serviceAccounts=[account, account])),
@@ -411,8 +413,8 @@ class Native(unittest.TestCase):
     def test_no_automatic_power_outside_managed_workers(self):
         for provider in (GCP, AZURE):
             for profile, role in [('nixos-ha', 'worker'), ('managed', 'control'), ('managed', 'database')]:
-                with self.assertRaisesRegex(SystemExit, 'invalid power request'):
-                    d.cloud_vm.power(dict(provider, profile=profile), native(provider, role), 'stop')
+                self.assertRaisesRegex(SystemExit, 'invalid power request', d.cloud_vm.power,
+                                       dict(provider, profile=profile), native(provider, role), 'stop')
         self.cli.assert_not_called()
 
     def test_native_bootstrap_checks_controller_before_admin_login(self):
@@ -461,10 +463,9 @@ class ClosureTransfer(unittest.TestCase):
                          ami='ami-1', endpoints={}, writer='writer.test', cache={}, staging={})
         for name, data in [('identity', 'fixture'), ('expected-account', '123456789012'),
                            ('known_hosts', f'{target} ssh-ed25519 pin')]:
-            (state / name).write_text(data)
-            (state / name).chmod(0o600)
+            private_file(state / name, data)
         self.io = d.Fleet(inventory, state)
-        self.disk, self.host, reservation = instance_description(target, self.io.owner, 'zone')
+        self.disk, self.host, reservation = instance_description(target, '123456789012', 'zone')
         self.io.provider = Mock(return_value=dict(Reservations=[reservation]))
         descriptor = dict(name='control1', registration='registration-v2', host=node, endpoints={},
                           writer='writer.test', cache={}, staging={})
@@ -474,12 +475,20 @@ class ClosureTransfer(unittest.TestCase):
         self.io.run = Mock(side_effect=['', '', '', '', closure, json.dumps(descriptor)])
         self.install_control = partial(ec2_boot.install, self.io, 'control1')
         self.sp = self.enterContext(patch.object(ec2_boot, 'subprocess'))
-        self.sp.check_output.side_effect = ['ssh-ed25519 synthetic', closure, f'{self.dependency}\n{closure}\n']
+        self.builds([closure])
         self.source = self.sp.Popen.return_value.__enter__.return_value
         self.source.returncode = 0
         self.enterContext(patch('sys.stdout', io.StringIO()))
 
-    def assert_stream(self, tx, name, closure, index=0):
+    def builds(self, closures):
+        self.sp.check_output.side_effect = [reply for c in closures for reply in
+                                            ('ssh-ed25519 synthetic', c, f'{self.dependency}\n{c}\n')]
+
+    def assert_stream(self, tx, name, closure, index=None):
+        if index is None:
+            self.sp.Popen.assert_called_once()
+            self.sp.run.assert_called_once()
+            index = 0
         self.assertEqual(self.sp.Popen.call_args_list[index],
                          call(['nix-store', '--export', self.dependency, closure], stdout=self.sp.PIPE))
         args = tx.ssh.command(tx.targets[name], 'nix-store --import >/dev/null', transfer=True)
@@ -490,9 +499,7 @@ class ClosureTransfer(unittest.TestCase):
         self.assertEqual(build.kwargs['env']['HYDRA_HOST'], name)
 
     def assert_application_attempt(self, *commands):
-        self.sp.Popen.assert_called_once()
         self.assert_stream(self.io, 'control1', self.closure)
-        self.sp.run.assert_called_once()
         self.assertEqual(self.io.run.call_args_list,
                          [call('control1', cmd) for cmd in (ec2_boot.fresh_disk(), *commands)])
 
@@ -517,8 +524,7 @@ class ClosureTransfer(unittest.TestCase):
         db = self.state / 'database'
         db.mkdir(mode=0o700)
         (db / 'identity').touch(mode=0o600)
-        (db / 'known_hosts').write_text(pins)
-        (db / 'known_hosts').chmod(0o600)
+        private_file(db / 'known_hosts', pins)
         return db
 
     def database(self):
@@ -537,8 +543,7 @@ class ClosureTransfer(unittest.TestCase):
         fleet.run = Mock(side_effect=AssertionError('unexpected application transport'))
         fleet.db.run = Mock(return_value='')
         self.closures = {name: self.closure.replace('control1', name) for name in self.members}
-        self.sp.check_output.side_effect = [value for closure in self.closures.values() for value in
-                                            ('ssh-ed25519 synthetic', closure, f'{self.dependency}\n{closure}\n')]
+        self.builds(self.closures.values())
         self.bundle = self.enterContext(patch.object(ec2_boot, 'database_bundle', return_value=b'bundle'))
         self.db_switch = self.enterContext(patch.object(ec2_boot, 'switch'))
         self.install_databases = partial(ec2_boot.install, fleet, 'databases')
@@ -562,8 +567,6 @@ class ClosureTransfer(unittest.TestCase):
             ec2_boot.stage(fleet, 'db1')
         self.assertEqual(observe.call_args_list, [call(inventory, node)] * 2)
         self.assertEqual(command.call_args_list, [call('db1', ec2_boot.fresh_disk()), call('db1', self.validity)])
-        self.sp.Popen.assert_called_once()
-        self.sp.run.assert_called_once()
         self.assert_stream(fleet.db, 'db1', self.closure)
         args = self.sp.run.call_args.args[0]
         self.assertEqual(args[-2], 'root@10.11.0.43')
@@ -584,11 +587,8 @@ class ClosureTransfer(unittest.TestCase):
                 expected = self.members[:2] if change else self.members
                 self.assertEqual(fleet.db.run.call_args_list, [call(n, ec2_boot.fresh_disk()) for n in expected])
                 fleet.db.run.reset_mock()
-                self.sp.check_output.assert_not_called()
-                self.sp.Popen.assert_not_called()
-                self.sp.run.assert_not_called()
-                self.bundle.assert_not_called()
-                self.db_switch.assert_not_called()
+                for operation in (self.sp.check_output, self.sp.Popen, self.sp.run, self.bundle, self.db_switch):
+                    operation.assert_not_called()
                 self.assertFalse((self.state / 'databases-started.json').exists())
 
     def test_database_cohort(self):
@@ -621,6 +621,12 @@ class ClosureTransfer(unittest.TestCase):
             self.assertEqual(send.args[0][-2], 'root@' + tx.targets[name])
             self.assertEqual(send.kwargs, dict(cwd=tx.state, input=b'bundle', check=True, timeout=90))
 
+    def assert_no_switch_or_retry(self, transfers):
+        self.assertEqual(self.sp.run.call_count, transfers)
+        self.assertRaisesRegex(SystemExit, 'already started', self.install_databases)
+        self.assertEqual(self.sp.run.call_count, transfers)
+        self.db_switch.assert_not_called()
+
     def test_late_invalid_closure_blocks_all_bundles_and_switches(self):
         fleet = self.database()
 
@@ -631,10 +637,7 @@ class ClosureTransfer(unittest.TestCase):
         fleet.db.run.side_effect = check
         self.assertRaisesRegex(SystemExit, 'invalid closure', self.install_databases)
         self.bundle.assert_not_called()
-        self.assertEqual(self.sp.run.call_count, 3)
-        self.assertRaisesRegex(SystemExit, 'already started', self.install_databases)
-        self.assertEqual(self.sp.run.call_count, 3)
-        self.db_switch.assert_not_called()
+        self.assert_no_switch_or_retry(3)
 
     def change_on_send(self, number, resource, **changes):
         def transfer(*args, **kwargs):
@@ -648,22 +651,19 @@ class ClosureTransfer(unittest.TestCase):
         self.change_on_send(3, self.disks['db1'], VolumeId='vol-other')
         self.assertRaisesRegex(SystemExit, 'unexpected EC2 host: db1', self.install_databases)
         self.bundle.assert_not_called()
-        self.db_switch.assert_not_called()
-        self.assertEqual(self.sp.run.call_count, 3)
+        self.assert_no_switch_or_retry(3)
 
     def test_interrupted_bundle_never_retries_or_switches(self):
         self.database()
         self.sp.run.side_effect = [None] * 4 + [subprocess.TimeoutExpired('db2', 90)]
         self.assertRaises(subprocess.TimeoutExpired, self.install_databases)
-        self.assertRaisesRegex(SystemExit, 'already started', self.install_databases)
-        self.assertEqual(self.sp.run.call_count, 5)
-        self.db_switch.assert_not_called()
+        self.assert_no_switch_or_retry(5)
 
     def test_database_changed_before_activation(self):
         self.database()
         self.change_on_send(6, self.hosts['db2']['State'], Name='stopped')
         self.assertRaisesRegex(SystemExit, 'changed before activation', self.install_databases)
-        self.db_switch.assert_not_called()
+        self.assert_no_switch_or_retry(6)
 
     def assert_stops_before_transfer(self, reason):
         self.assertRaisesRegex(SystemExit, reason, self.install_control)
@@ -739,22 +739,18 @@ class Grants(unittest.TestCase):
         (state / 'grant-capacity.sql').touch()
         self.probe = self.enterContext(patch.object(subprocess, 'check_output', return_value='t'))
         self.write = self.enterContext(patch.object(subprocess, 'run'))
-        self.io = Mock(state=state, managed=True)
-        self.io.database_env.return_value = dict(PGSSLMODE='verify-full', PGHOSTADDR='127.0.0.1', PGPORT='15432')
-        op = self.io.operator
-        op.controls = ['ctl1', 'ctl2']
-        op.completed, op.progress = state / 'completed.json', state / 'progress.json'
+        self.env = dict(PGSSLMODE='verify-full', PGHOSTADDR='127.0.0.1', PGPORT='15432')
         saved = dict(group=WIRE)
-        op.verified.return_value = (saved, {})
-        self.io.observe.return_value = {'roster': 'original'}
+        op = Mock(controls=['ctl1', 'ctl2'], completed=state / 'completed.json', progress=state / 'progress.json',
+                  verified=Mock(return_value=(saved, {})))
+        self.io = Mock(state=state, managed=True, operator=op, database_env=Mock(return_value=self.env.copy()),
+                       observe=Mock(return_value={'roster': 'original'}))
         d.publish(op.completed, dict(record=saved, roster=self.io.observe.return_value))
         d.publish(op.progress, observer.initial_progress(saved))
         (state / 'inputs').mkdir(mode=0o700)
         self.final = state / 'inputs/observer-password'
         for name in ['observer-password', *(f'inputs/password-{role}' for role in ['eval-a', 'eval-b', 'control'])]:
-            file = state / name
-            file.write_text(name)
-            file.chmod(0o600)
+            private_file(state / name, name)
 
     owners = dict(managed='hydra_control', source_a='hydra_control', source_b='hydra_control', ledger_a='hydra_control',
                   ledger_b='hydra_control', journal_a='hydra_eval_a', journal_b='hydra_eval_b')
@@ -762,8 +758,8 @@ class Grants(unittest.TestCase):
     def owner_session(self, db):
         login = self.owners[db]
         args = ['psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-U', login, '-d', db]
-        env = self.io.database_env() | {'PGPASSWORD': 'inputs/password-' + login[6:].replace('_', '-'),
-                                        'PGOPTIONS': '-c statement_timeout=15000 -c lock_timeout=5000'}
+        env = self.env | {'PGPASSWORD': 'inputs/password-' + login[6:].replace('_', '-'),
+                          'PGOPTIONS': '-c statement_timeout=15000 -c lock_timeout=5000'}
         return args, dict(env=env, text=True, timeout=45)
 
     def test_observer_query_never_uses_owner_credentials(self):
@@ -772,8 +768,8 @@ class Grants(unittest.TestCase):
         self.probe.assert_not_called()
         self.final.hardlink_to(self.state / 'observer-password')
         self.assertEqual(d.Fleet.observer_query(self.io, 'managed', 'SELECT 1'), {})
-        env = self.io.database_env() | {'PGPASSWORD': 'observer-password',
-                                        'PGOPTIONS': '-c default_transaction_read_only=on -c statement_timeout=10000'}
+        env = self.env | {'PGPASSWORD': 'observer-password',
+                          'PGOPTIONS': '-c default_transaction_read_only=on -c statement_timeout=10000'}
         self.probe.assert_called_once_with(['psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-U', 'hydra_observer',
                                             '-d', 'managed', '-c', 'SELECT 1'], env=env, text=True, timeout=30)
 
@@ -864,8 +860,7 @@ class TestJournal:
 class Power(unittest.TestCase):
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
-        self.io = Mock(state=Path(tmp), managed=True, owner='123456789012', pins=[], control='ctl',
-                       targets={'w': 'i-1'}, inventory={'warm_workers': 0})
+        self.journal = TestJournal(Path(tmp))
         self.gate = dict(host='w', port=20070, claimant='19', expectedWorker=None, directoryRevision=1,
                          generation=1, directoryHost='w', directoryPort=20070, readyForLaunch=True, blockingReasons=[],
                          drainRequested=False, directoryDraining=False, held=False, admitted=ACTOR, live=ACTOR,
@@ -876,15 +871,12 @@ class Power(unittest.TestCase):
                          routes=[['19', '1', ACTOR, 'w', 20070, False]])
         self.report = dict(self.policy, mode='inspect', status='ok', members=[self.gate],
                            demand=self.view, pulse=3, epoch=1)
-        self.journal = TestJournal(self.io.state)
-        self.io.checked.return_value = self.policy
-        self.io.operator.inspect.return_value = self.report
-        self.io.operator.actor.return_value = ACTOR
-        self.io.instance.return_value = 'running'
-        self.io.connected.return_value = True
-        self.io.boot_id.return_value = 'old-boot'
-        self.io.shrink_wait.return_value = None
-        self.io.coordinate.side_effect = lambda **kw: nullcontext(self.journal)
+        self.io = Mock(state=Path(tmp), managed=True, owner='123456789012', pins=[], control='ctl',
+                       targets={'w': 'i-1'}, inventory={'warm_workers': 0}, checked=Mock(return_value=self.policy),
+                       operator=Mock(inspect=Mock(return_value=self.report), actor=Mock(return_value=ACTOR)),
+                       instance=Mock(return_value='running'), connected=Mock(return_value=True),
+                       boot_id=Mock(return_value='old-boot'), shrink_wait=Mock(return_value=None),
+                       coordinate=Mock(side_effect=lambda **kw: nullcontext(self.journal)))
         self.ctrl = d.Capacity(self.io, self.journal)
         self.ctrl.slots = {'w': dict(running=True, revision=1, actor=ACTOR)}
         self.ctrl.save(initial=True)
@@ -899,12 +891,21 @@ class Power(unittest.TestCase):
         for state in states:
             self.assertEqual(self.restart_step(state)['observed'], state)
 
+    def assert_waiting_for_transport(self, transport):
+        self.io.connected.return_value = False
+        self.assertEqual(self.restart_step('running')['waiting'], transport)
+        self.io.listener.assert_not_called()
+
+    def assert_intent(self, phase, **identity):
+        self.assertEqual(self.journal.load()['change'], dict(worker='w', phase=phase, **identity))
+
     def assert_no_remote_calls(self):
         self.io.run.assert_not_called()
         self.io.provider.assert_not_called()
 
-    def commands(self):
-        return [request.args[1] for request in self.io.run.call_args_list]
+    def assert_command_count(self, fragment, count):
+        commands = [request.args[1] for request in self.io.run.call_args_list]
+        self.assertEqual(sum(fragment in cmd for cmd in commands), count, commands)
 
     def test_slow_tracking_proves_one_session_and_one_roster(self):
         state = self.io.state
@@ -927,8 +928,7 @@ class Power(unittest.TestCase):
             models[name] = dict(pool='pool', history='history', scope='scope', wireHistory=WIRE,
                                 claimant=who, claimants=claimants, port=20070)
             d.publish(state / f'register-{who}.json', dict(worker=name, invocation=actor))
-        (state / 'expected-account').touch(mode=0o600)
-        (state / 'expected-account').write_text(SUBSCRIPTION)
+        private_file(state / 'expected-account', SUBSCRIPTION)
         fleet = d.Fleet.__new__(d.Fleet)
         fleet.inventory = dict(AZURE, hosts=hosts | {'ctl': native(AZURE, 'control')}, databases={},
                                endpoints=dict(workers=endpoints), warm_workers=1)
@@ -1076,22 +1076,20 @@ class Power(unittest.TestCase):
         self.io.run.side_effect = run
         self.assertRaisesRegex(SystemExit, 'lost gate reply', self.ctrl.step)
         self.journal.interlock.assert_called_once_with()
-        self.assertFalse(any('hydra-host-group.timer' in cmd for cmd in self.commands()))
-        self.assertFalse(any('stop hydra-host-group.service' in cmd for cmd in self.commands()))
+        self.assert_command_count('hydra-host-group.timer', 0)
+        self.assert_command_count('stop hydra-host-group.service', 0)
         self.assertRaisesRegex(SystemExit, 'cannot confirm idle drain', self.restart_step)
-        self.assertEqual(sum('hydra-scheduler-postgres' in cmd for cmd in self.commands()), 1)
+        self.assert_command_count('hydra-scheduler-postgres', 1)
         self.io.provider.assert_not_called()
 
     def test_no_provider_request_on_drift(self):
-        for key, value in {'directoryWorker': None, 'host': 'other', 'live': None, 'port': 1,
-                           'routeReachable': False, 'directoryMatches': False, 'directoryRevision': True,
-                           'admitted': 'a' * 32, 'drainRequested': True, 'held': True}.items():
-            with self.subTest(key=key), patch.dict(self.gate, {key: value}), self.assertRaises(SystemExit):
-                self.restart_step()
-        for key, value in {'pending': False, 'selected': 1.0, 'unreserved': 1, 'pulse': 4, 'charged': 1,
-                           'singleStatementSnapshot': 1, 'routes': []}.items():
-            with patch.dict(self.view, {key: value}), self.assertRaises(SystemExit):
-                self.ctrl.step()
+        gate = dict(directoryWorker=None, host='other', live=None, port=1, routeReachable=False,
+                    directoryMatches=False, directoryRevision=True, admitted='a' * 32, drainRequested=True, held=True)
+        demand = dict(pending=False, selected=1.0, unreserved=1, pulse=4, charged=1, singleStatementSnapshot=1, routes=[])
+        for row, changes, step in [(self.gate, gate, self.restart_step), (self.view, demand, self.ctrl.step)]:
+            for key, value in changes.items():
+                with self.subTest(key=key), patch.dict(row, {key: value}):
+                    self.assertRaises(SystemExit, step)
         self.io.operator.require_delivery.side_effect = SystemExit('missing delivery')
         self.assertRaisesRegex(SystemExit, 'missing delivery', self.ctrl.step)
         self.assert_no_remote_calls()
@@ -1164,73 +1162,73 @@ class Power(unittest.TestCase):
         self.view.update(pending=1)
         self.ctrl.save()
 
-    def test_native_power_uses_exact_target_and_never_infers_completion(self):
+    @patch.object(subprocess, 'check_output', return_value='')
+    def test_native_power_uses_exact_target_and_never_infers_completion(self, cli):
         self.native_worker(AZURE)
         self.io.instance.return_value = 'running'
-        with patch.object(subprocess, 'check_output', return_value='') as cli:
-            self.assertEqual(self.ctrl.power('w', 'stop'), dict(worker='w', phase='stopping'))
-            self.assertEqual(cli.call_args.args[0], ['az', 'rest', '--method', 'post', '--url',
-                ARM + native(AZURE)['resource'] + '/deallocate?api-version=2024-11-01',
-                '--subscription', SUBSCRIPTION, '--output', 'json', '--only-show-errors'])
-            self.assert_observed('running', 'allocated', 'stopping')
-            self.assertEqual(self.restart_step('stopped')['phase'], 'stopped')
-            self.assertEqual(self.restart_step()['phase'], 'starting')
-            self.assertIn(ARM + native(AZURE)['resource'] + '/start?api-version=2024-11-01', cli.call_args.args[0])
-            self.assertEqual(cli.call_count, 2)
+        resource = ARM + native(AZURE)['resource']
+        self.assertEqual(self.ctrl.power('w', 'stop'), dict(worker='w', phase='stopping'))
+        self.assertEqual(cli.call_args.args[0], ['az', 'rest', '--method', 'post', '--url',
+                         resource + '/deallocate?api-version=2024-11-01', '--subscription', SUBSCRIPTION,
+                         '--output', 'json', '--only-show-errors'])
+        self.assert_observed('running', 'allocated', 'stopping')
+        self.assertEqual(self.restart_step('stopped')['phase'], 'stopped')
+        self.assertEqual(self.restart_step()['phase'], 'starting')
+        self.assertIn(resource + '/start?api-version=2024-11-01', cli.call_args.args[0])
+        self.assertEqual(cli.call_count, 2)
         self.io.provider.assert_not_called()
 
     def test_gce_power_checks_the_async_operation_not_the_requested_name_alone(self):
         self.native_worker(GCP)
         operation = dict(targetLink=ZONE + '/instances/site-1', targetId=native(GCP)['instance_id'],
                          operationType='start', status='DONE')
+
+        def response(**change):
+            self.ctrl.save()
+            return patch.object(subprocess, 'check_output', return_value=json.dumps([operation | change]))
+
         for change in [dict(targetId='42'), dict(targetLink=ZONE + '/instances/site-2'), dict(operationType='stop'),
                        dict(error={'errors': ['failed']})]:
-            self.ctrl.save()
-            with patch.object(subprocess, 'check_output', return_value=json.dumps([operation | change])) as cli:
+            with self.subTest(change=change), response(**change) as cli:
                 self.assertRaisesRegex(SystemExit, 'observe only', self.restart_step)
                 self.assertEqual(self.restart_step()['observed'], 'stopped')
                 cli.assert_called_once()
-        self.ctrl.save()
-        with patch.object(subprocess, 'check_output', return_value=json.dumps([operation])) as cli:
+        with response() as cli:
             self.assertEqual(self.restart_step()['phase'], 'starting')
             self.assertEqual(cli.call_args.args[0], ['gcloud', 'compute', 'instances', 'start', 'site-1', '--async',
-                                                  '--zone', 'us-central1-a', '--project', 'test-project', '--quiet', '--format=json'])
+                             '--zone', 'us-central1-a', '--project', 'test-project', '--quiet', '--format=json'])
             self.assertEqual(self.restart_step()['observed'], 'stopped')
-            self.io.connected.return_value = False
-            self.assertEqual(self.restart_step('running')['waiting'], 'ssh')
-            self.io.listener.assert_not_called()
+            self.assert_waiting_for_transport('ssh')
             cli.assert_called_once()
-
-        self.ctrl.save()
-        operation.update(operationType='stop', status='PENDING')
-        with patch.object(subprocess, 'check_output', return_value=json.dumps([operation])) as cli:
+        with response(operationType='stop', status='PENDING') as cli:
             self.assertEqual(self.ctrl.power('w', 'stop')['phase'], 'stopping')
             self.assertEqual(cli.call_args.args[0][2:6], ['instances', 'stop', 'site-1', '--async'])
             self.assertEqual(self.restart_step()['observed'], 'running')
             cli.assert_called_once()
 
-    def test_native_lost_reply_preserves_intent_and_never_replays(self):
+    @patch.object(subprocess, 'check_output')
+    def test_native_lost_reply_preserves_intent_and_never_replays(self, cli):
         def dispatch(*args, **kwargs):
-            self.assertEqual(self.journal.load()['change'], dict(worker='w', phase='starting'))
+            self.assert_intent('starting')
             self.assertEqual(kwargs['timeout'], 45)
             raise TimeoutError()
 
+        cli.side_effect = dispatch
         for provider in (AZURE, GCP):
+            cli.reset_mock()
             self.native_worker(provider)
-            with patch.object(subprocess, 'check_output', side_effect=dispatch) as cli:
-                before = self.journal.path.read_bytes()
-                with patch.object(self.io, 'instance', side_effect=SystemExit('VM changed')), \
-                        self.assertRaisesRegex(SystemExit, 'VM changed'):
-                    self.restart_step()
-                self.assertEqual(self.journal.path.read_bytes(), before)
-                cli.assert_not_called()
-                self.assertRaises(TimeoutError, self.restart_step)
-                saved = self.journal.path.read_bytes()
-                self.assert_observed('stopped', 'pending')
-                self.assertRaisesRegex(SystemExit, 'no new boot', self.restart_step, 'running')
-                self.assertEqual(self.journal.path.read_bytes(), saved)
-                cli.assert_called_once()
-                self.io.listener.assert_not_called()
+            before = self.journal.path.read_bytes()
+            with patch.object(self.io, 'instance', side_effect=SystemExit('VM changed')):
+                self.assertRaisesRegex(SystemExit, 'VM changed', self.restart_step)
+            self.assertEqual(self.journal.path.read_bytes(), before)
+            cli.assert_not_called()
+            self.assertRaises(TimeoutError, self.restart_step)
+            saved = self.journal.path.read_bytes()
+            self.assert_observed('stopped', 'pending')
+            self.assertRaisesRegex(SystemExit, 'no new boot', self.restart_step, 'running')
+            self.assertEqual(self.journal.path.read_bytes(), saved)
+            cli.assert_called_once()
+            self.io.listener.assert_not_called()
 
     def test_ambiguous_power_effect_is_only_observed(self):
         def drain(*args):
@@ -1247,9 +1245,7 @@ class Power(unittest.TestCase):
         self.view['pending'] = 1
         self.assertRaises(TimeoutError, self.restart_step)
         self.assertEqual(self.restart_step()['observed'], 'stopped')
-        self.io.connected.return_value = False
-        self.assertEqual(self.restart_step('running')['waiting'], 'ssm')
-        self.io.listener.assert_not_called()
+        self.assert_waiting_for_transport('ssm')
         self.io.connected.return_value = True
         self.io.listener.return_value = ACTOR
         # Stale EC2 state across a session loss is not a new boot. A delayed
@@ -1273,14 +1269,14 @@ class Power(unittest.TestCase):
         context = self.io.operator.worker_context
         context.side_effect = TimeoutError()
         self.assertRaises(TimeoutError, self.ctrl.step)
-        self.assertEqual(self.journal.load()['change']['phase'], 'starting')
+        self.assert_intent('starting')
         self.io.run.assert_not_called()
         context.side_effect = None
         context.return_value = (None, {'test': 1}, None)
 
         def run(name, command, *_args):
             if 'systemctl start' in command:
-                self.assertEqual(self.journal.load()['change']['phase'], 'listening')
+                self.assert_intent('listening', boot='old-boot')
                 raise TimeoutError()
             if 'timeout 45' in command and self.io.run.call_count == 2:
                 raise SystemExit('not yet listening')
@@ -1289,13 +1285,13 @@ class Power(unittest.TestCase):
         with patch.object(d, 'checked_route', return_value=self.gate):
             self.assertRaises(TimeoutError, self.ctrl.step)
             self.assertRaisesRegex(SystemExit, 'not yet listening', self.restart_step)
-            self.assertEqual(self.journal.load()['change']['phase'], 'listening')
+            self.assert_intent('listening', boot='old-boot')
             self.io.operator.actor.return_value = 'd' * 32
             with patch.object(d, 'one_shot', side_effect=TimeoutError()), self.assertRaises(TimeoutError):
                 self.restart_step()
-        self.assertEqual(self.journal.load()['change']['phase'], 'admitting')
-        self.assertEqual(sum('systemctl start' in cmd for cmd in self.commands()), 1)
-        self.assertEqual(sum('timeout 45' in cmd for cmd in self.commands()), 2)
+        self.assert_intent('admitting', boot='old-boot', actor='d' * 32)
+        self.assert_command_count('systemctl start', 1)
+        self.assert_command_count('timeout 45', 2)
         self.io.provider.assert_not_called()
 
     def test_watch_restarts_from_intent_without_retrying_a_lost_start(self):
@@ -1318,7 +1314,7 @@ class Power(unittest.TestCase):
         steps = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual([r['observed'] for r in steps], ['stopped', 'pending', 'running'])
         self.assertEqual(steps[-1]['waiting'], 'ssm')
-        self.assertEqual([c.args for c in pause.call_args_list], [(15,)] * 3)
+        self.assertEqual(pause.call_args_list, [call(15)] * 3)
         self.assertEqual(self.journal.path.read_bytes(), saved)
         self.io.provider.assert_called_once_with('start-instances', 'i-1')
         self.io.listener.assert_not_called()
@@ -1336,15 +1332,15 @@ class Power(unittest.TestCase):
         self.assert_no_remote_calls()
         self.io.operator.apply.assert_not_called()
 
-    def test_ssm_readiness_binds_target(self):
+    @patch.object(subprocess, 'check_output')
+    def test_ssm_readiness_binds_target(self, cli):
         self.io.inventory['region'] = 'us-east-2'
-        with patch.object(subprocess, 'check_output') as cli:
-            for status, expected in [('notconnected', False), ('connected', True)]:
-                cli.return_value = json.dumps(dict(Target='i-1', Status=status))
-                self.assertIs(d.Fleet.connected(self.io, 'w'), expected)
-            for target, status in [('i-2', 'connected'), ('i-1', 'other')]:
-                cli.return_value = json.dumps(dict(Target=target, Status=status))
-                self.assertRaisesRegex(SystemExit, 'invalid SSM readiness', d.Fleet.connected, self.io, 'w')
+        for status, expected in [('notconnected', False), ('connected', True)]:
+            cli.return_value = json.dumps(dict(Target='i-1', Status=status))
+            self.assertIs(d.Fleet.connected(self.io, 'w'), expected)
+        for target, status in [('i-2', 'connected'), ('i-1', 'other')]:
+            cli.return_value = json.dumps(dict(Target=target, Status=status))
+            self.assertRaisesRegex(SystemExit, 'invalid SSM readiness', d.Fleet.connected, self.io, 'w')
 
     def test_each_controller_can_be_lost_but_not_both(self):
         self.io.operator.controls = ['ctl', 'peer']
@@ -1394,9 +1390,7 @@ class Power(unittest.TestCase):
         directory = self.io.state / 'pki'
         directory.mkdir(mode=0o700)
         for name in (*ec2_boot.DB_FILES, 'ca.key', 'admin-password', 'artifacts'):
-            path = directory / name
-            path.write_text('value')
-            path.chmod(0o600)
+            private_file(directory / name, 'value')
         with ec2_boot.tarfile.open(fileobj=io.BytesIO(ec2_boot.database_bundle(self.io.state))) as archive:
             self.assertEqual(set(archive.getnames()), {'admin', 'replication', 'server.crt', 'server.key'})
             self.assertTrue(all(f.mode == 0o600 for f in archive))

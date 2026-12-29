@@ -1,0 +1,11 @@
+{
+  "cluster": "fixture",
+  "region": "us-east-2",
+  "endpoint": "https://fixture.example.invalid",
+  "vpc_id": "vpc-12345678",
+  "vpc_cidr": "10.42.0.0/16",
+  "alb_role_arn": "arn:aws:iam::123456789012:role/fixture-alb",
+  "hostname": "hydra.example.internal",
+  "certificate_arn": "arn:aws:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555",
+  "route53_zone_id": "ZPRIVATE"
+}

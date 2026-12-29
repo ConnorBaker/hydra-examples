@@ -1,15 +1,5 @@
 variables {
-  fleet = {
-    cluster         = "fixture"
-    region          = "us-east-2"
-    endpoint        = "https://fixture.example.invalid"
-    vpc_id          = "vpc-12345678"
-    vpc_cidr        = "10.42.0.0/16"
-    alb_role_arn    = "arn:aws:iam::123456789012:role/fixture-alb"
-    hostname        = "hydra.example.internal"
-    certificate_arn = "arn:aws:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
-    route53_zone_id = "ZPRIVATE"
-  }
+  fleet   = jsondecode(file("fleet.json"))
   ingress = { uid = "uid-1", dns_name = "internal-fixture.us-east-2.elb.amazonaws.com" }
 }
 
@@ -66,11 +56,9 @@ run "private_gateway_alias" {
 run "disabled_ingress_is_not_a_delete_switch" {
   command = plan
   variables {
-    fleet = {
-      cluster  = "fixture", region = "us-east-2", endpoint = "https://fixture.example.invalid"
-      vpc_id   = "vpc-12345678", vpc_cidr = "10.42.0.0/16", alb_role_arn = "arn:aws:iam::123456789012:role/fixture-alb"
+    fleet = merge(jsondecode(file("fleet.json")), {
       hostname = null, certificate_arn = null, route53_zone_id = null
-    }
+    })
   }
   expect_failures = [var.fleet]
 }
@@ -78,12 +66,9 @@ run "disabled_ingress_is_not_a_delete_switch" {
 run "not_a_vpc_cidr" {
   command = plan
   variables {
-    fleet = {
-      cluster         = "fixture", region = "us-east-2", endpoint = "https://fixture.example.invalid"
-      vpc_id          = "vpc-12345678", vpc_cidr = "0.0.0.0/0", alb_role_arn = "arn:aws:iam::123456789012:role/fixture-alb"
-      hostname        = "hydra.example.internal", route53_zone_id = "ZPRIVATE"
-      certificate_arn = "arn:aws:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
-    }
+    fleet = merge(jsondecode(file("fleet.json")), {
+      vpc_cidr = "0.0.0.0/0"
+    })
   }
   expect_failures = [var.fleet]
 }
@@ -91,12 +76,9 @@ run "not_a_vpc_cidr" {
 run "malformed_certificate" {
   command = plan
   variables {
-    fleet = {
-      cluster         = "fixture", region = "us-east-2", endpoint = "https://fixture.example.invalid"
-      vpc_id          = "vpc-12345678", vpc_cidr = "10.42.0.0/16", alb_role_arn = "arn:aws:iam::123456789012:role/fixture-alb"
-      hostname        = "hydra.example.internal", route53_zone_id = "ZPRIVATE"
+    fleet = merge(jsondecode(file("fleet.json")), {
       certificate_arn = "arn:aws:acm:us-east-2:123456789012:certificate/deadbeef"
-    }
+    })
   }
   expect_failures = [var.fleet]
 }
@@ -104,12 +86,9 @@ run "malformed_certificate" {
 run "wrong_certificate_region" {
   command = plan
   variables {
-    fleet = {
-      cluster         = "fixture", region = "us-east-2", endpoint = "https://fixture.example.invalid"
-      vpc_id          = "vpc-12345678", vpc_cidr = "10.42.0.0/16", alb_role_arn = "arn:aws:iam::123456789012:role/fixture-alb"
-      hostname        = "hydra.example.internal", route53_zone_id = "ZPRIVATE"
+    fleet = merge(jsondecode(file("fleet.json")), {
       certificate_arn = "arn:aws:acm:us-west-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
-    }
+    })
   }
   expect_failures = [data.aws_eks_cluster.fleet]
 }
@@ -117,12 +96,9 @@ run "wrong_certificate_region" {
 run "wrong_certificate_account" {
   command = plan
   variables {
-    fleet = {
-      cluster         = "fixture", region = "us-east-2", endpoint = "https://fixture.example.invalid"
-      vpc_id          = "vpc-12345678", vpc_cidr = "10.42.0.0/16", alb_role_arn = "arn:aws:iam::123456789012:role/fixture-alb"
-      hostname        = "hydra.example.internal", route53_zone_id = "ZPRIVATE"
+    fleet = merge(jsondecode(file("fleet.json")), {
       certificate_arn = "arn:aws:acm:us-east-2:210987654321:certificate/11111111-2222-3333-4444-555555555555"
-    }
+    })
   }
   expect_failures = [data.aws_eks_cluster.fleet]
 }

@@ -21,6 +21,8 @@ PSQL = ['psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1']
 ADMIN_PSQL = [*PSQL, '-U', 'hydra_admin', '-d', 'postgres']
 EC2_TARGET = re.compile('i-[0-9a-f]{17}')
 REGISTRATION = 'registration-v2'
+PREPARATION = ('journal-a', 'journal-b', 'setup-a', 'setup-b')
+VERIFICATION = ('checkpoint', 'verify', 'verify-released', 'verify-settled')
 LEDGERS = ('managed', 'ledger_a', 'ledger_b')
 DELIVERY = (*LEDGERS, 'journal_a', 'journal_b', 'source_a', 'source_b')
 # hydra_control created the application tables (including managed, whose
@@ -88,6 +90,18 @@ def read(path):
     return value
 
 
+def load(path):
+    return decode(read(path))
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def publish(path, value, *, advance=False):
     """Only the independently checked progress floor can advance in place."""
     with tempfile.TemporaryDirectory(dir=path.parent) as work:
@@ -96,15 +110,9 @@ def publish(path, value, *, advance=False):
             json.dump(value, temp, sort_keys=True, allow_nan=False)
             temp.flush()
             os.fsync(temp.fileno())
-        if advance:
-            os.replace(tmp, path)
-        else:
-            os.link(tmp, path)
-    fd = os.open(path.parent, os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+        commit = os.replace if advance else os.link
+        commit(tmp, path)
+    sync_directory(path.parent)
 
 
 def initial_progress(saved):
@@ -254,9 +262,7 @@ class Transport:
     def __init__(self, inventory, state, fixture, *, direct=False):
         # Only the grouped operator validates a native-provider inventory.
         require(direct == ('provider' in inventory) and not (direct and fixture), 'unexpected transport')
-        self.state = state
-        self.inventory = inventory
-        self.fixture = fixture
+        self.state, self.inventory, self.fixture = state, inventory, fixture
         self.targets = {name: name if fixture else host['ip' if direct else 'instance_id']
                         for name, host in inventory['hosts'].items()}
         # The history and observer packages use the record checks without SSH.
@@ -321,8 +327,7 @@ class Transport:
         # owner logins. A missing or broken observer is never a fallback.
         inputs = self.state / 'inputs'
         observer = inputs / 'observer-password'
-        if phase not in ('fresh', 'journal-a', 'journal-b', 'setup-a', 'setup-b',
-                          'owner-live', 'owner-roster'):
+        if phase not in ('fresh', *PREPARATION, 'owner-live', 'owner-roster'):
             check = 'verification of installation and progress' if phase == 'live' else phase
             require(occupied(observer), f'{check} requires the independent observer')
             return observation(self.observer_query, phase)
@@ -337,8 +342,7 @@ class Transport:
             env['PGSERVICEFILE'] = services.name
             output = subprocess.check_output(['observe-static-fleet', phase.removeprefix('owner-')],
                                              text=True, env=env, timeout=120)
-        if phase != 'fresh':
-            return decode(output)
+        return None if phase == 'fresh' else decode(output)
 
     def describe(self, name):
         expected = {k: self.inventory[k] for k in ('endpoints', 'writer', 'cache', 'staging')}
@@ -374,8 +378,7 @@ class Operator:
     _verified_progress = None
 
     def __init__(self, transport, state):
-        self.io = transport
-        self.state = state
+        self.io, self.state = transport, state
         self.hosts = transport.inventory['hosts']
         self.controls = sorted(n for n, h in self.hosts.items() if h['role'] == 'control')
         # Keep the distributed operator's sorted first host as the sole
@@ -387,7 +390,7 @@ class Operator:
             self.journal_owners.setdefault(self.hosts[name]['lane'], name)
         self.primary = self.controls[0]
         self.preparing = state / 'preparing.json'
-        self.steps = {phase: state / f'{phase}-started.json' for phase in ('journal-a', 'journal-b', 'setup-a', 'setup-b')}
+        self.steps = {phase: state / f'{phase}-started.json' for phase in PREPARATION}
         self.pending = state / 'pending.json'
         self.started = state / 'roster-started.json'
         self.completed = state / 'completed.json'
@@ -401,7 +404,7 @@ class Operator:
         # controller restore needs neither artifact private key nor worker DB password.
         secrets = self.state / 'inputs'
         private(secrets, directory=True)
-        keys = decode(read(self.state / 'public.json'))
+        keys = load(self.state / 'public.json')
         require(set(keys) == {'staging', 'artifact'} and sorted(keys['staging']) == self.controls,
                 'public trust does not cover the inventory')
         ca = read(secrets / 'ca.pem')
@@ -416,7 +419,7 @@ class Operator:
             if role == 'control':
                 files['input-key'] = read(secrets / f'staging-{name}')
                 require(public_key(files['input-key']) == keys['staging'][name], 'wrong staging key: ' + name)
-            if role == 'worker':
+            elif role == 'worker':
                 files['signing'] = read(secrets / 'artifacts')
                 require(public_key(files['signing']) == keys['artifact'], 'wrong artifact signing key')
                 files['trusted'] = ' '.join(keys['staging'][n] for n in self.controls)
@@ -457,7 +460,7 @@ class Operator:
         if self.io.fixture:
             return
         require(self.preparing.is_file(), 'missing original preparation')
-        original = decode(read(self.preparing))
+        original = load(self.preparing)
         current = self.preparation(keys)
         inventory = original.get('inventory')
         require(isinstance(inventory, dict) and isinstance(original.get('hosts'), list) and
@@ -472,7 +475,7 @@ class Operator:
         request = self.preparation(keys)
         started = [k for k, p in self.steps.items() if occupied(p)]
         if resuming:
-            require(matches(decode(read(self.preparing)), request), 'changed preparation; restore the original inputs')
+            require(matches(load(self.preparing), request), 'changed preparation; restore the original inputs')
             require(started == list(self.steps)[:len(started)], 'noncontiguous preparation intents')
         if not started:
             self.io.observe('fresh')
@@ -498,7 +501,7 @@ class Operator:
             retrieving = stage in started
             intent = dict(request=request, stage=stage, before=boot)
             if retrieving:
-                require(matches(decode(read(path)), intent), f'{stage}: conflicting request or earlier receipt')
+                require(matches(load(path), intent), f'{stage}: conflicting request or earlier receipt')
             else:
                 publish(path, intent)
             verb = 'hydra-fleet-install ' + operation + ('-receipt' if retrieving else '')
@@ -538,11 +541,10 @@ class Operator:
         validate(current)
         missing = 'missing progress witness; restore the latest backup'
         require(self.progress.exists(), missing)
-        old = decode(read(self.progress))
+        old = load(self.progress)
         if old == initial_progress(completed['record']):
             require(advance and not any(current.values()), missing)
-            require(matches(decode(read(self.pending)), completed['record']) and
-                    matches(decode(read(self.started)), completed['record']),
+            require(matches(load(self.pending), completed['record']) and matches(load(self.started), completed['record']),
                     'initial checkpoint requires original activation records')
         else:
             previous = old['facts']
@@ -575,9 +577,9 @@ class Operator:
 
     def verified(self, completed, *, advance=False, renderer=None):
         self._verified_progress = None
-        data = decode(read(self.completed if completed else self.pending))
+        data = load(self.completed if completed else self.pending)
         saved = data['record'] if completed else data
-        keys = decode(read(self.state / 'public.json'))
+        keys = load(self.state / 'public.json')
         self.check_owner(keys)
         # Before first roster intent, even a valid pending receipt must still
         # refer to two unused lanes. After intent, recover only from evidence.
@@ -620,8 +622,7 @@ class Operator:
                     require(type(interval) is int and 250 <= interval <= 60_000,
                             f'{name}: invalid controller cadence')
                 encoded = canonical(files)
-                if reference is not None:
-                    require(encoded == reference, f'{name}: controller projections disagree')
+                require(reference is None or encoded == reference, f'{name}: controller projections disagree')
                 reference = encoded
             else:
                 require(matches(files, expected[name]),
@@ -687,7 +688,7 @@ class Operator:
         # check_progress has already checked that this independently saved
         # lower bound is a subset. Require coverage of every registration
         # and retirement, not just equality of the current row counts.
-        progress = decode(read(self.progress))
+        progress = load(self.progress)
         floor = progress['facts']
         require(progress['binding'] == binding and matches(progress, progress_witness(completed, floor)),
                 'changed progress witness')
@@ -737,35 +738,32 @@ class Operator:
     def configure(self, action):
         controllers_only = action == 'restore-controllers'
         configured = action in ('activate', 'reinstall', 'restore-controllers', 'restore-services')
-        names = self.controls if controllers_only else sorted(self.hosts)
-        if action == 'restore-services':
-            names = sorted([*self.controls, *self.listeners])
+        services = self.controls if controllers_only else self.listeners + self.controls
+        names = sorted(services if controllers_only or action == 'restore-services' else self.hosts)
         if not configured:
             require(action in ('configure', 'finalize'), 'unknown installation action')
             require(not occupied(self.completed), 'use reinstall for a completed installation')
         keys, roles = self.inputs(names)
         if not configured:
-            require(matches(decode(read(self.preparing)), self.preparation(keys)),
+            require(matches(load(self.preparing), self.preparation(keys)),
                     'changed preparation; restore the original inputs')
         payload = self.verify_hosts(names, completed=configured)
         saved = payload['saved']
         require(saved['bindings']['keys'] == keys, 'changed installation trust')
         if action == 'activate':
-            require(matches(decode(read(self.pending)), saved) and matches(decode(read(self.started)), saved),
+            require(matches(load(self.pending), saved) and matches(load(self.started), saved),
                     'initial activation requires the original intent; use reinstall for recovery')
         started = occupied(self.started)
         reserved = occupied(self.progress)
         if not configured:
-            if reserved:
-                require(decode(read(self.progress)) == initial_progress(saved),
-                        'expected an initial progress reservation; restore the completed installation')
-            else:
-                require(not started, 'missing progress witness after roster intent; reconcile before retry')
+            require(reserved or not started, 'missing progress witness after roster intent; reconcile before retry')
+            require(not reserved or load(self.progress) == initial_progress(saved),
+                    'expected an initial progress reservation; restore the completed installation')
         # A lost roster reply is NOT a new request. Reconcile it without
         # mutating even one role, or fail if the host lacks a final receipt.
         if not configured and started:
             require(action == 'finalize', 'roster already started; reconcile with finalize')
-            require(matches(decode(read(self.started)), saved), 'changed pending installation')
+            require(matches(load(self.started), saved), 'changed pending installation')
             result = self.io.run(self.primary, 'hydra-fleet-install receipt')
         else:
             if not configured:
@@ -787,21 +785,17 @@ class Operator:
                 require(matches(self.io.observe('setup-b'), payload['live']), 'changed installation before roster')
                 publish(self.started, saved)
                 result = self.io.run(self.primary, 'hydra-fleet-install roster', payload['live'])
-        if not configured:
-            if action == 'finalize':
-                receipt = decode(result)
-                self.check_roster(receipt, saved, 'owner-roster')
-                publish(self.completed, receipt)
-            # The observer views depend on the roster tables. Do not open
-            # ingress while a DBA is granting access and before the first
-            # verified progress floor is durable.
-            return
-        # No startup path bypasses verified(True). Never enable workers.
-        if not controllers_only:
-            for name in self.listeners:
+        # The observer views depend on the roster tables. Do not open
+        # ingress while a DBA is granting access and before the first
+        # verified progress floor is durable.
+        if action == 'finalize':
+            receipt = decode(result)
+            self.check_roster(receipt, saved, 'owner-roster')
+            publish(self.completed, receipt)
+        elif configured:
+            # No startup path bypasses verified(True). Never enable workers.
+            for name in services:
                 self.io.ready(name)
-        for name in self.controls:
-            self.io.ready(name)
 
     def check_controllers(self, renderer, names, expected, *, guard, mismatch):
         # The renderer was described before verification. Still check its
@@ -863,8 +857,7 @@ class Operator:
                 'first registration requires unbound worker policies')
         self.check_controllers(renderer, self.controls, expected, guard=check,
                                mismatch='controller policy differs from initial installation')
-        facts = self.io.observe('progress')
-        require(facts == empty_progress(), 'not a fresh fleet; cannot register')
+        require(self.io.observe('progress') == empty_progress(), 'not a fresh fleet; cannot register')
 
         # A no-work admission followed by closeIdle need not leave any
         # directory or progress facts. Preserve the original attempt before
@@ -891,7 +884,7 @@ class Operator:
                     require(not occupied(path),
                             'registration intent with a closed gate; reconcile before proceeding')
                 else:
-                    require(path.exists() and decode(read(path)) ==
+                    require(path.exists() and load(path) ==
                             dict(binding=binding, claimant=who, worker=m['host'], invocation=m['admitted']),
                             'missing or incompatible registration intent')
             return needs_write
@@ -918,7 +911,7 @@ class Operator:
 
     def apply(self, action, *, renderer=None):
         if renderer is not None:
-            require(action in ('checkpoint', 'verify', 'verify-released', 'verify-settled') and renderer in self.controls,
+            require(action in VERIFICATION and renderer in self.controls,
                     'select a pinned controller for verification or checkpoint only')
         if action == 'bootstrap':
             self.require_new()
@@ -927,7 +920,7 @@ class Operator:
             self.prepare(resuming=action == 'resume-prepare')
         elif action == 'preflight':
             self.preflight()
-        elif action in ('verify', 'verify-released', 'verify-settled', 'checkpoint'):
+        elif action in VERIFICATION:
             self.verify_hosts([renderer or self.primary], advance=action == 'checkpoint', renderer=renderer)
             if action in ('verify-released', 'verify-settled'):
                 self.require_released()

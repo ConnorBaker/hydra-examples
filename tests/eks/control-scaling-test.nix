@@ -2,6 +2,7 @@
 # placement, HPA ownership and identity checks for all three elastic profiles.
 {
   lib,
+  capacity,
   found,
   external,
   evals,
@@ -9,7 +10,6 @@
   blds,
 }:
 let
-  capacity = import ../../examples/eks-fleet/service-capacity.nix { inherit lib; };
   controls = {
     gateway = 65;
     highs = 70;
@@ -31,17 +31,20 @@ let
   apply = overlay settings;
   byName = name: lib.findSingle (o: o.metadata.name == name) null null;
   names = map (o: o.metadata.name);
-  withFixedListeners = bundle: lib.filter (o: o.kind == "Deployment") (apply bundle).items;
-  staging = byName "staging-cache" (withFixedListeners found);
-  evaluator = byName "eval-a" (lib.filter (o: o.kind == "Deployment") evals.items);
+  deployments = bundle: lib.filter (o: o.kind == "Deployment") bundle.items;
+  staging = byName "staging-cache" (deployments (apply found));
+  evaluator = byName "eval-a" (deployments evals);
   rejected = expr: !(builtins.tryEval (builtins.deepSeq expr true)).success;
-  policies = periodSeconds: [
-    {
-      type = "Pods";
-      value = 1;
-      inherit periodSeconds;
-    }
-  ];
+  rate = stabilizationWindowSeconds: periodSeconds: {
+    inherit stabilizationWindowSeconds;
+    policies = [
+      {
+        type = "Pods";
+        value = 1;
+        inherit periodSeconds;
+      }
+    ];
+  };
   check =
     base: extra: expected:
     let
@@ -79,7 +82,7 @@ let
         config = lib.findSingle (v: v.name == "config") null null dep.spec.template.spec.volumes;
         cm = byName config.configMap.name objects.ConfigMap;
         cfg = builtins.fromJSON cm.data."evaluator.json";
-        fixed = byName name (withFixedListeners evals);
+        fixed = byName name (deployments (apply evals));
       in
       cm.immutable
       && cfg.postgresJournal.service == "journal_${lib.removePrefix "eval-" name}"
@@ -94,55 +97,49 @@ let
         }
       && dep.spec.strategy.type == "Recreate"
       && dep.spec.template == fixed.spec.template
-      &&
-        dep.spec.template.metadata.annotations."cluster-autoscaler.kubernetes.io/safe-to-evict" == "false"
     ) listeners;
     assert lib.all (
       old:
       let
         inherit (old.metadata) name;
         o = deployment name;
-        pod = o.spec.template.spec;
-        was = old.spec.template.spec;
         listener = builtins.elem name listeners;
         fixed = [ "scaler" ] ++ lib.optional (base == found) "staging-cache";
       in
       o.metadata.labels."hydra.io/control-scaling" == "cpu-v1"
       && o.spec.selector == old.spec.selector
       && o.spec.strategy == old.spec.strategy
-      && o.spec.template.metadata.labels == old.spec.template.metadata.labels
-      && (listener || o.spec.template.metadata == old.spec.template.metadata)
-      && pod == was // { inherit (pod) affinity topologySpreadConstraints; }
-      && (pod.affinity.podAntiAffinity or null) == (was.affinity.podAntiAffinity or null)
+      # Placement and the eviction annotation are the only allowed template
+      # changes. This also protects probes, credentials and soft preferences.
       &&
-        (pod.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution or null)
-        == (was.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution or null)
-      &&
-        pod.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms == [
+        o.spec.template == lib.recursiveUpdate old.spec.template (
           {
-            matchExpressions = [
+            spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms = [
               {
-                key = "eks.amazonaws.com/nodegroup";
-                operator = "In";
-                values = [
-                  "fleet-0"
-                  "fleet-1"
+                matchExpressions = [
+                  {
+                    key = "eks.amazonaws.com/nodegroup";
+                    operator = "In";
+                    values = builtins.attrNames settings.service_groups;
+                  }
                 ];
               }
             ];
+            spec.topologySpreadConstraints = [
+              {
+                maxSkew = 1;
+                topologyKey = "topology.kubernetes.io/zone";
+                whenUnsatisfiable = "DoNotSchedule";
+                nodeAffinityPolicy = "Honor";
+                nodeTaintsPolicy = "Honor";
+                labelSelector = old.spec.selector;
+              }
+            ];
           }
-        ]
-      &&
-        pod.topologySpreadConstraints == [
-          {
-            maxSkew = 1;
-            topologyKey = "topology.kubernetes.io/zone";
-            whenUnsatisfiable = "DoNotSchedule";
-            nodeAffinityPolicy = "Honor";
-            nodeTaintsPolicy = "Honor";
-            labelSelector = old.spec.selector;
+          // lib.optionalAttrs listener {
+            metadata.annotations."cluster-autoscaler.kubernetes.io/safe-to-evict" = "false";
           }
-        ]
+        )
       && (
         if builtins.hasAttr name targets then
           !(o.spec ? replicas) && o.spec.minReadySeconds == 15
@@ -187,18 +184,8 @@ let
               };
             }
           ];
-          behavior.scaleUp = {
-            stabilizationWindowSeconds = 0;
-            policies = policies 60;
-          };
-          behavior.scaleDown =
-            if listener then
-              { selectPolicy = "Disabled"; }
-            else
-              {
-                stabilizationWindowSeconds = 600;
-                policies = policies 120;
-              };
+          behavior.scaleUp = rate 0 60;
+          behavior.scaleDown = if listener then { selectPolicy = "Disabled"; } else rate 600 120;
         }
     ) objects.HorizontalPodAutoscaler;
     true;

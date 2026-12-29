@@ -21,9 +21,9 @@ from expected import encode
 COMMANDS = Path(__file__).with_name('commands.sh')
 
 
-def prepare(directory, saved):
+def prepare(directory, replies):
     subprocess.run(['bash', COMMANDS, '--prepare', directory], check=True)
-    (directory / 'saved').write_text(json.dumps(saved))
+    (directory / 'replies').write_text(json.dumps(replies))
     trace = directory / 'trace'
     trace.touch()
     return trace
@@ -72,8 +72,7 @@ def ec2_commands(install_role, case, shared):
     with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
         directory = role.RUN = Path(tmp)
         env = dict(os.environ, PATH=f"{directory}/bin:{os.environ['PATH']}")
-        replies = dict(saved, authorities=[live['lanes'][slot]['journal']['authority'] for slot in 'ab'])
-        trace = prepare(directory, replies)
+        trace = prepare(directory, case['replies'])
         role.plan = plan
         role.systemctl = lambda *args: None
         role.check_snapshot = lambda *args: None
@@ -91,7 +90,8 @@ def ec2_commands(install_role, case, shared):
             with redirect_stdout(StringIO()) as reply:
                 role.journal(host)
             authorities[slot] = reply.getvalue().strip()
-        assert list(authorities.values()) == saved['authorities']
+        observed = [live['lanes'][slot]['journal']['authority'] for slot in 'ab']
+        assert observed == list(authorities.values()) == saved['authorities']
         role.STATE = directory / 'control1'
         role.STATE.mkdir()
         for lane in 'ab':
@@ -154,17 +154,17 @@ def ec2_commands(install_role, case, shared):
 def eks_commands(entry, case, shared):
     with TemporaryDirectory() as tmp:
         directory = Path(tmp)
-        trace = prepare(directory, case['saved'])
+        trace = prepare(directory, case['replies'])
         log = directory / 'termination-log'
         log.touch()
 
-        def run(*args, payload, refused=False):
+        def run(*args, payload, refused=False, status=0):
             before = trace.read_bytes()
             result = subprocess.run(['bash', COMMANDS, entry, *args], check=False, cwd=tmp, input=payload,
                                     capture_output=True, timeout=10)
             if refused:
                 assert result.returncode > 0 and not result.stdout and trace.read_bytes() == before, args
-            elif result.returncode != 0:
+            elif result.returncode != status:
                 raise AssertionError((args, result.returncode, result.stderr.decode()))
             return result
 
@@ -207,7 +207,7 @@ def eks_commands(entry, case, shared):
             run(step, sha256(repeated).hexdigest(), payload=repeated, refused=True)
             reply = json.loads(run(step, digest, payload=data).stdout)
             if lane == 'a':
-                assert reply == {k: saved[k] for k in ('authorities', 'receipt_a')}
+                assert encode(reply) == encode({k: saved[k] for k in ('authorities', 'receipt_a')})
                 assert len(trace.read_bytes().splitlines()) == 3
                 # Check all seven paths from the template against A's actual
                 # reply. verify.py independently checks every emitted action.
@@ -220,7 +220,7 @@ def eks_commands(entry, case, shared):
                 # Python equality alone would silently equate true with 1.
                 assert encode(case['attach']) == encode(projected)
             else:
-                assert reply == saved['receipt_b']
+                assert encode(reply) == encode(saved['receipt_b'])
                 assert len(trace.read_bytes().splitlines()) == 4
         configs = {l: case['configs'][f'reconcile-{l}.json'] for l in 'ab'}
         payload = (encode(configs) + '\n').encode()
@@ -239,9 +239,8 @@ def eks_commands(entry, case, shared):
         before = trace.read_bytes()
         flag = directory / 'interrupt'
         flag.touch()
-        result = subprocess.run(['bash', COMMANDS, entry, 'install-rosters', digest], check=False, cwd=tmp,
-                                input=payload, capture_output=True, timeout=10)
-        assert result.returncode == 42 and not result.stdout and not log.read_bytes()
+        result = run('install-rosters', digest, payload=payload, status=42)
+        assert not result.stdout and not log.read_bytes()
         partial = trace.read_bytes()[len(before):].splitlines()
         assert len(partial) == 2
         # Independent clean run for the full trace; this is not authorization

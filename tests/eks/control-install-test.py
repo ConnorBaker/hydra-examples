@@ -17,20 +17,56 @@ control = runpy.run_path(PROGRAM)
 capacity = json.loads(Path(BUDGET).read_text())
 LIMITS = capacity['maxReplicas']
 del sys.argv[1:]
+NS = 'hydra-fleet'
+GROWTH = LIMITS | capacity['listenerMax']
+# Placement order is deliberately not lexical. One warm, one cold.
+WORKERS = [{'name': 'worker-b', 'uid': 'uid-b', 'claimant': 'b', 'baseline': True},
+           {'name': 'worker-a', 'uid': 'uid-a', 'claimant': 'a', 'baseline': False}]
+SCALER = {'history': 'ledger', 'wireHistory': 'wire', 'scope': 'scope', 'workers': WORKERS, 'intervalMs': 1000}
 
 
 def resource(name, kind, **spec):
-    meta = {'name': name, 'namespace': 'hydra-fleet', 'labels': {'hydra.io/control-scaling': 'cpu-v1'}}
+    meta = {'name': name, 'namespace': NS, 'labels': {'hydra.io/control-scaling': 'cpu-v1'}}
     return {'apiVersion': 'v1', 'kind': kind, 'metadata': meta, 'spec': spec}
+
+
+def workload(name, worker=None):
+    labels = {'app': name} if not worker else {
+        'hydra.io/autoscale': 'true', 'hydra.io/claimant': worker['claimant'], 'hydra.io/worker': name}
+    containers = [{'name': 'worker' if worker else name, 'image': 'builder' if worker else 'control'}]
+    if name == 'gateway':
+        containers.append({'name': 'proxy', 'image': 'control'})
+    init = {'name': 'object-cache' if worker else 'prepare', 'image': 'control'}
+    pod = {'containers': containers, 'initContainers': [init]}
+    dep = resource(name, 'Deployment', selector={'matchLabels': labels},
+                   strategy={'type': 'Recreate' if worker or name.startswith('eval-') else 'RollingUpdate'},
+                   template={'metadata': {'labels': labels.copy()}, 'spec': pod})
+    if name in ('highs', 'staging-cache'):
+        return dep, None
+    data = {'config': 'public'}
+    ref = {'name': name + '-1234567890'}
+    volume = {'name': 'config', 'configMap': ref}
+    if worker:
+        notes = {'hydra.io/history': 'wire', 'hydra.io/scope': 'scope'}
+        dep['metadata'].update(labels=labels.copy(), annotations=notes)
+        dep['spec']['replicas'] = int(worker['baseline'])
+        data = {'worker.json': name}
+        volume['name'] = 'worker'
+    elif name == 'scaler':
+        data = {'scaler.json': json.dumps(SCALER)}
+        volume = {'name': name, 'projected': {'sources': [{'configMap': ref}]}}
+    elif name.startswith('eval-'):
+        data = {'evaluator.json': 'journal_' + name[-1]}
+    pod['volumes'] = [volume, {'name': 'postgres', 'secret': {'secretName': 'postgres-' + name}}]
+    return dep, {'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': {**ref, 'namespace': NS},
+                 'immutable': True, 'data': data}
 
 
 def services(*names, limits=LIMITS):
     items, supporting = [], []
     for name in names:
         evaluator = name.startswith('eval-')
-        dep = resource(name, 'Deployment', selector={'matchLabels': {'app': name}},
-                       strategy={'type': 'Recreate' if evaluator else 'RollingUpdate'},
-                       template={'spec': {'containers': [{'image': 'old'}]}})
+        dep, cm = workload(name)
         items.append(dep)
         if name in limits:
             items.append(resource(name, 'HorizontalPodAutoscaler', minReplicas=2, maxReplicas=limits[name],
@@ -43,10 +79,8 @@ def services(*names, limits=LIMITS):
             dep['spec']['replicas'] = 1 if not limits and evaluator else 2
         if not limits:
             del dep['metadata']['labels']
-        if name not in ('highs', 'staging-cache'):
-            supporting.append({'apiVersion': 'v1', 'kind': 'ConfigMap',
-                               'metadata': {'name': name + '-1234567890', 'namespace': 'hydra-fleet'},
-                               'immutable': True, 'data': {'config': 'public'}})
+        if cm:
+            supporting.append(cm)
         if limits or not evaluator:
             supporting.append(resource(name, 'PodDisruptionBudget'))
     return {'kind': 'List', 'items': items + supporting}
@@ -56,16 +90,28 @@ class Cluster:
     def __init__(self, *, release_state='deployed', status_override=None):
         self.deps, self.hpas, self.objects = {}, {}, {}
         self.releases, self.history = {}, {}
-        self.events, self.writes, self.rollouts = [], [], []
+        self.events, self.writes = [], []
         self.orphans = []
         self.pause = False
+        self.admission = False
         self.release_state = release_state
         self.status_override = status_override or {}  # status may disagree with the stored release
 
+    def store(self, item, uid=None):
+        kind, meta = item['kind'], item['metadata']
+        name = meta['name']
+        meta['uid'] = uid or 'uid-' + name
+        if kind == 'Deployment':
+            item['spec']['template']['defaulted'] = True
+            self.deps[name] = item
+        elif kind == 'HorizontalPodAutoscaler':
+            self.hpas[name] = item
+        else:
+            self.objects[kind, name] = item
+
     def helm(self, *args, obj=None):
-        ns = 'hydra-fleet'
         if args == ('list', '--max', '0', '-o', 'json'):
-            return [{'name': name, 'namespace': ns, 'revision': str(status['version']),
+            return [{'name': name, 'namespace': NS, 'revision': str(status['version']),
                      'chart': 'hydra-grouped-0.1.0', 'status': status['info']['status']}
                     for name, status in self.releases.items()]
         if args[0] == 'history':
@@ -75,7 +121,7 @@ class Cluster:
             return deepcopy(self.history[args[1]][-int(args[3]):])
         if args[:2] == ('get', 'metadata'):
             status = self.releases[args[2]]
-            return {'name': args[2], 'namespace': ns, 'chart': 'hydra-grouped', 'version': '0.1.0',
+            return {'name': args[2], 'namespace': NS, 'chart': 'hydra-grouped', 'version': '0.1.0',
                     'revision': status['version'], 'status': status['info']['status']}
         if args[0] == 'status':
             return deepcopy(self.releases[args[1]] | self.status_override)
@@ -96,7 +142,7 @@ class Cluster:
             manifest += '---\n# Source: hydra-grouped/templates/release.yaml\n' + json.dumps(item) + '\n'
             meta.setdefault('labels', {})['app.kubernetes.io/managed-by'] = 'Helm'
             meta.setdefault('annotations', {}).update({'meta.helm.sh/release-name': release,
-                                                      'meta.helm.sh/release-namespace': ns})
+                                                      'meta.helm.sh/release-namespace': NS})
             if kind == 'Deployment':
                 assert not obj.get('externalScale') and not name.startswith('eval-')
                 assert item['spec']['replicas'] == 2
@@ -105,54 +151,44 @@ class Cluster:
                     assert self.deps[name]['spec']['replicas'] == 2
                 else:
                     assert 'uid' not in meta
-                item['spec']['template']['defaulted'] = True
-                self.deps[name] = item
                 self.writes.append(('fixed', name))
             elif kind == 'HorizontalPodAutoscaler':
                 assert len(obj['resources']) == 1 and obj['component'] == name + '-scale'
-                assert self.rollouts[-1] == 'deployment/' + name
+                assert self.events[-2] == ('rollout', 'deployment/' + name)
                 if self.pause:
                     raise InterruptedError
-                self.hpas[name] = item
                 self.writes.append(('hpa', name))
-            else:
-                self.objects[kind, name] = item
-            meta['uid'] = 'uid-' + name
+            self.store(item)
         revision = self.releases.get(release, {}).get('version', 0) + 1
         rows = self.history.setdefault(release, [])
         if rows:
             rows[-1]['status'] = 'superseded'
         rows.append({'revision': revision, 'chart': 'hydra-grouped-0.1.0', 'status': 'deployed'})
-        self.releases[release] = {'name': release, 'namespace': ns, 'version': revision, 'apply_method': 'ssa',
+        self.releases[release] = {'name': release, 'namespace': NS, 'version': revision, 'apply_method': 'ssa',
                                   'info': {'status': self.release_state}, 'config': deepcopy(obj), 'manifest': manifest}
 
     def __call__(self, *args, obj=None):
         if args == ('get', 'secrets', '--field-selector=type=helm.sh/release.v1', '-o', 'json'):
             return {'items': [{'metadata': {'name': name}} for name in self.history]}
-        if args == ('get', 'deployments', '-o', 'json'):
-            return {'items': deepcopy(list(self.deps.values()))}
-        if args == ('get', 'configmaps', '-o', 'json'):
-            return {'items': [deepcopy(o) for (kind, _), o in self.objects.items() if kind == 'ConfigMap']}
-        if args == ('get', 'hpa', '-o', 'json'):
-            return {'items': deepcopy(list(self.hpas.values()))}
         if args[:3] == ('get', 'replicasets,pods', '-l'):
             assert args[3] in ('app.kubernetes.io/name=eval-a', 'app.kubernetes.io/name=eval-b')
             return {'items': self.orphans}
         if args[0] == 'get':
+            assert args[2:] == ('-o', 'json')  # a filter can hide a competing writer
+            aliases = {'deployments': 'deployment', 'hpa': 'horizontalpodautoscaler', 'configmaps': 'configmap'}
+            kinds = aliases.get(args[1], args[1]).split(',')
             inventory = [*self.deps.values(), *self.hpas.values(), *self.objects.values()]
-            return {'items': [deepcopy(o) for o in inventory if o['kind'].lower() in args[1].split(',')]}
+            return {'items': [deepcopy(o) for o in inventory if o['kind'].lower() in kinds]}
         if args == ('create', '-f', '-', '-o', 'json'):
             assert isinstance(obj, dict)
             name = obj['metadata']['name']
             assert obj['kind'] == 'Deployment' and name not in self.deps
             assert obj['spec']['replicas'] == (1 if name.startswith('eval-') and 'labels' not in obj['metadata'] else 2)
-            dep = self.deps[name] = deepcopy(obj)
-            dep['metadata']['uid'] = f'uid-{name}'
-            dep['spec']['template']['defaulted'] = True
+            self.store(deepcopy(obj))
             assert self.releases['hydra-' + name]['config']['externalScale']
             self.writes.append(('seed', name))
             self.events.append(('seed', name))
-            return deepcopy(dep)
+            return deepcopy(self.deps[name])
         elif args[:2] == ('patch', 'deployment'):
             name = args[2]
             dep = self.deps[name]
@@ -169,13 +205,12 @@ class Cluster:
             assert patch['op'] == 'replace' and patch['path'] == '/spec/template'
             template = {**patch['value'], 'defaulted': True}
             if args[6:] == ('--dry-run=server', '-o', 'json'):
-                return {'spec': {'template': template}}
+                return deepcopy(dep) if self.admission else {'spec': {'template': template}}
             assert not name.startswith('eval-')
             assert self.releases['hydra-' + name]['config']['externalScale']
             dep['spec']['template'] = template
             self.writes.append(('template', name))
         elif args[:2] == ('rollout', 'status'):
-            self.rollouts.append(args[2])
             self.events.append(('rollout', args[2]))
         elif args[:2] == ('wait', '--for=condition=ScalingActive'):
             self.events.append(('active', args[2]))
@@ -183,28 +218,58 @@ class Cluster:
             raise AssertionError(args)
 
 
-class Installer(unittest.TestCase):
+class Operator(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, HYDRA_GROUPED_CHART='/chart'))
         self.k = Cluster()
-        self.evals = services('eval-a', 'eval-b')
+        self.enterContext(patch.dict(os.environ, HYDRA_GROUPED_CHART='/chart', HYDRA_RECORD='/state/receipt'))
+        self.pins = {w['name']: w['uid'] for w in WORKERS}
+        placements = [{'id': w['name'], 'claimant': w['claimant']} for w in WORKERS]
+        queue = {'wireHistory': 'wire', 'scope': 'scope', 'destination': {'ledgerHistory': 'ledger'},
+                 'rule': {'placements': placements}}
+        self.saved = {'version': 2, 'receipt_a': {'managedWarmQueue': queue}}
+        files = {Path(BUDGET): capacity, Path('/state/receipt'): self.saved,
+                 Path('/state/worker-deployments.json'): self.pins}
+        self.enterContext(patch.object(Path, 'is_file', return_value=True))
+        self.enterContext(patch.object(Path, 'is_symlink', return_value=False))
+        self.enterContext(patch.object(Path, 'read_text', lambda p: json.dumps(files[p])))
+
+    def workers(self):
+        items = []
+        for worker in WORKERS:
+            dep, cm = workload(worker['name'], worker)
+            items.extend((dep, cm))
+            self.k.store(deepcopy(cm))
+            live = deepcopy(dep)
+            self.k.store(live, worker['uid'])
+            live['metadata']['labels'].update({'hydra.io/activation': 'active-2', 'hydra.io/scale-revision': 'active-3'})
+            live['spec']['template']['metadata']['labels']['hydra.io/activation'] = 'active-2'
+        return items
 
     def install(self, bundle, limits=LIMITS, *, preflight=False, kube=None, helm=None):
         control['install'](kube or self.k, bundle, limits, preflight, helm or self.k.helm)
 
-    def test_cli_namespace_and_serialization(self):
-        command = ['kubectl', '--context', 'example', '-n', 'hydra-fleet']
-        helm = ['helm', '--kube-context', 'example', '-n', 'hydra-fleet']
+    def refuse(self, reason, *args, **kwargs):
+        self.assertRaisesRegex(ValueError, reason, self.install, *args, **kwargs)
+
+    def cli(self, phase, bundle=None, *, limits=LIMITS, k3s=False):
+        command = ['k3s', 'kubectl'] if k3s else ['kubectl', '--context', 'example']
+        helm = ['helm'] if k3s else ['helm', '--kube-context', 'example']
 
         def run(argv, **kwargs):
             self.assertTrue(kwargs['check'])
             obj = json.loads(kwargs['input']) if kwargs['input'] else None
             is_helm = argv[0] == 'helm'
-            prefix = helm if is_helm else command
+            prefix = (helm if is_helm else command) + ['-n', NS]
             self.assertEqual(argv[:len(prefix)], prefix)
             args = argv[len(prefix):]
+            if phase == 'verify':
+                self.assertIsNone(kwargs['input'])
+                self.assertIn(args[0], ('get', 'list', 'history', 'status') if is_helm else ('get', 'patch'))
+                if args[0] == 'patch':
+                    self.assertEqual(args[6:], ['--dry-run=server', '-o', 'json'])
+                    self.assertEqual(len(json.loads(args[5])), 2)
             if is_helm:
-                if command[0] == 'k3s':
+                if k3s:
                     self.assertEqual(kwargs['env']['KUBECONFIG'], '/etc/rancher/k3s/k3s.yaml')
                 self.assertEqual(kwargs['env']['HELM_DRIVER'], 'secret')
                 self.assertTrue(kwargs['capture_output'])
@@ -216,40 +281,49 @@ class Installer(unittest.TestCase):
                 self.assertEqual(response is None, kwargs['stdout'] is None)
             return SimpleNamespace(stdout=json.dumps(response))
 
-        def cli(phase, bundle=None):
-            stream = io.StringIO('' if bundle is None else json.dumps(bundle))
-            with patch.object(sys, 'argv', [PROGRAM, phase, BUDGET, *command]), patch.object(sys, 'stdin', stream):
-                runpy.run_path(PROGRAM, run_name='__main__')
+        settings = {'control_cpu_targets': {name: 60 for name in LIMITS} if limits else None,
+                    'listener_cpu_targets': {name: 60 for name in capacity['listenerMax']} if limits == GROWTH else None}
+        argv = [PROGRAM, phase, BUDGET, *command, '-n', NS]
+        stream = io.StringIO('' if bundle is None else json.dumps(bundle))
+        with (patch('subprocess.run', run), patch.dict(os.environ, HYDRA_CONTROL=json.dumps(settings)),
+              patch.object(sys, 'argv', argv), patch.object(sys, 'stdin', stream)):
+            if phase == 'verify':
+                return control['main']()
+            runpy.run_path(PROGRAM, run_name='__main__')
 
-        settings = json.dumps({'control_cpu_targets': {name: 60 for name in LIMITS}})
-        with patch('subprocess.run', run), patch.dict(os.environ, HYDRA_CONTROL=settings):
-            with patch.dict(os.environ, HELM_KUBEAPISERVER='other'), self.assertRaisesRegex(SystemExit, 'override'):
-                cli('apply', self.evals)
-            cli('unstarted')
-            for name, status, phase, bundle in [
-                ('hydra-network', 'deleted', 'unstarted', self.evals),
-                ('hydra-network', 'deleted', 'preflight', self.evals),
-                ('other', 'unknown', 'unstarted', None),
-            ]:
-                with patch.dict(self.k.history, {name: [{'revision': 1, 'status': status}]}):
-                    self.assertRaisesRegex(SystemExit, 'Unexpected Helm history', cli, phase, bundle)
-            cli('preflight', self.evals)
-            self.assertFalse(self.k.events)
+
+class Installer(Operator):
+    def setUp(self):
+        super().setUp()
+        self.evals = services('eval-a', 'eval-b')
+
+    def test_cli_namespace_and_serialization(self):
+        cli = self.cli
+        with patch.dict(os.environ, HELM_KUBEAPISERVER='other'), self.assertRaisesRegex(SystemExit, 'override'):
             cli('apply', self.evals)
-            self.assertRaisesRegex(SystemExit, 'no Helm releases', cli, 'unstarted')
-            cli('apply', self.evals)
-            command = ['k3s', 'kubectl', '-n', 'hydra-fleet']
-            helm = ['helm', '-n', 'hydra-fleet']
-            with patch.dict(os.environ, KUBECONFIG=''), self.assertRaisesRegex(SystemExit, 'K3s kubeconfig'):
-                cli('apply', self.evals)
-            with patch.dict(os.environ, KUBECONFIG='/etc/rancher/k3s/k3s.yaml'):
-                cli('apply', services('gateway'))
+        cli('unstarted')
+        for name, status, phase, bundle in [
+            ('hydra-network', 'deleted', 'unstarted', self.evals),
+            ('hydra-network', 'deleted', 'preflight', self.evals),
+            ('other', 'unknown', 'unstarted', None),
+        ]:
+            with patch.dict(self.k.history, {name: [{'revision': 1, 'status': status}]}):
+                self.assertRaisesRegex(SystemExit, 'Unexpected Helm history', cli, phase, bundle)
+        cli('preflight', self.evals)
+        self.assertFalse(self.k.events)
+        cli('apply', self.evals)
+        self.assertRaisesRegex(SystemExit, 'no Helm releases', cli, 'unstarted')
+        cli('apply', self.evals)
+        with patch.dict(os.environ, KUBECONFIG=''), self.assertRaisesRegex(SystemExit, 'K3s kubeconfig'):
+            cli('apply', self.evals, k3s=True)
+        with patch.dict(os.environ, KUBECONFIG='/etc/rancher/k3s/k3s.yaml'):
+            cli('apply', services('gateway'), k3s=True)
         self.assertEqual(self.k.writes, [('seed', 'eval-a'), ('seed', 'eval-b'),
                                          ('seed', 'gateway'), ('hpa', 'gateway')])
 
     def test_staging_rejects_incomplete_or_conflicting_history(self):
         self.k.releases['hydra-network'] = {'version': 1, 'info': {'status': 'pending-install'}}
-        self.assertRaisesRegex(ValueError, 'incomplete Helm', self.install, self.evals, preflight=True)
+        self.refuse('incomplete Helm', self.evals, preflight=True)
         self.k.releases.clear()
         bundle = services('gateway')
         self.install(bundle)
@@ -258,11 +332,11 @@ class Installer(unittest.TestCase):
         rows = self.k.history['hydra-gateway']
         for bad in ('pending-upgrade', 'deployed', 'unknown', 'failed', 'uninstalled', 'deleted'):
             with self.subTest(bad=bad), patch.dict(rows[0], status=bad):
-                self.assertRaisesRegex(ValueError, 'history', self.install, bundle)
-                self.assertRaisesRegex(ValueError, 'history', self.install, self.evals, preflight=True)
+                self.refuse('history', bundle)
+                self.refuse('history', self.evals, preflight=True)
         for bad in (rows[1:], [rows[0], *rows], rows[::-1], []):
-            with patch.dict(self.k.history, {'hydra-gateway': bad}), self.assertRaisesRegex(ValueError, 'history'):
-                self.install(bundle)
+            with patch.dict(self.k.history, {'hydra-gateway': bad}):
+                self.refuse('history', bundle)
         self.assertFalse(self.k.events)
 
         def competing(*args, obj=None):
@@ -271,21 +345,8 @@ class Installer(unittest.TestCase):
                 rows[-2]['status'] = 'deployed'
             return result
 
-        self.assertRaisesRegex(ValueError, 'history', self.install, bundle, helm=competing)
+        self.refuse('history', bundle, helm=competing)
         self.assertEqual(self.k.events, [('upgrade', 'gateway')])
-
-    def test_elastic_reinstall_preserves_requested_scale_and_listener(self):
-        # Production-profile overlay idea: Rio Build 59e832144, not a code port.
-        limits = LIMITS | {'eval-a': 3, 'eval-b': 3}
-        bundle = services('eval-a', 'eval-b', limits=limits)
-        self.install(bundle, limits)
-        self.k.deps['eval-a']['spec']['replicas'] = 3
-        self.install(bundle, limits)
-        self.assertEqual(self.k.deps['eval-a']['spec']['replicas'], 3)
-        self.k.events.clear()
-        bundle['items'][0]['spec']['template']['spec']['containers'][0]['image'] = 'changed'
-        self.assertRaisesRegex(ValueError, 'fenced evaluator', self.install, bundle, limits, preflight=True)
-        self.assertFalse(self.k.events)
 
     def test_lost_hpa_reuses_release_and_never_reseeds(self):
         bundle = services('gateway')
@@ -293,8 +354,8 @@ class Installer(unittest.TestCase):
         self.k.deps['gateway']['spec']['replicas'] = 3
         del self.k.hpas['gateway']
         self.k.events.clear()
-        with patch.dict(self.k.deps, clear=True), self.assertRaisesRegex(ValueError, 'incomplete Helm'):
-            self.install(bundle)
+        with patch.dict(self.k.deps, clear=True):
+            self.refuse('incomplete Helm', bundle)
         self.assertFalse(self.k.events)
         self.install(bundle)
         self.assertEqual(self.k.events, [('upgrade', 'gateway'), ('rollout', 'deployment/gateway'),
@@ -308,45 +369,32 @@ class Installer(unittest.TestCase):
         self.k.events.clear()
         del self.k.deps['eval-a']
         for preflight in (True, False):
-            with self.assertRaisesRegex(ValueError, 'Missing deployment membership'):
-                self.install(self.evals, preflight=preflight)
+            self.refuse('Missing deployment membership', self.evals, preflight=preflight)
         self.assertFalse(self.k.events)
 
     def test_lost_scaler_requires_original_worker_bindings(self):
-        pins = {'worker-a': 'uid-a', 'worker-b': 'uid-b'}
-        config = {'workers': [{'name': name, 'uid': uid, 'claimant': name} for name, uid in pins.items()],
-                  'intervalMs': 1000, 'scope': 'scope'}
         for limits in ({}, LIMITS):
             self.k = Cluster()
-            for name, identity in pins.items():
-                worker = self.k.deps[name] = resource(name, 'Deployment')
-                worker['metadata'].update(uid=identity, labels={'hydra.io/autoscale': 'true', 'hydra.io/claimant': name})
+            self.workers()
             bundle = services('scaler', limits=limits)
             dep, cm, _ = bundle['items']
-            ref = {'name': cm['metadata']['name']}
-            volumes = [{'name': 'scaler', 'projected': {'sources': [{'configMap': ref}]}}]
-            dep['spec']['template']['spec']['volumes'] = volumes
-            cm['data'] = {'scaler.json': json.dumps(config)}
+            ref = dep['spec']['template']['spec']['volumes'][0]['projected']['sources'][0]['configMap']
             self.install(bundle, limits)
             self.install(bundle, limits)  # original UID now in the release
             del self.k.deps['scaler']
             self.k.events.clear()
             ref['name'] = cm['metadata']['name'] = 'scaler-0123456789'
-            with (patch.dict(os.environ, HYDRA_RECORD='/state/fleet-receipts.json'),
-                  patch.object(Path, 'is_file', return_value=True), patch.object(Path, 'is_symlink', return_value=False),
-                  patch.object(Path, 'read_text', return_value=json.dumps(pins)) as checkpoint):
-                for override in ({'scope': 'other'}, {'workers': config['workers'][1:]},
-                                 {'workers': [w | {'uid': 'other'} for w in config['workers']]}):
-                    cm['data'] = {'scaler.json': json.dumps(config | override)}
-                    self.assertRaisesRegex(ValueError, 'worker pins', self.install, bundle, limits)
-                cm['data'] = {'scaler.json': json.dumps(config | {'intervalMs': 2000})}
-                checkpoint.return_value = '{}'
-                self.assertRaisesRegex(ValueError, 'worker pins', self.install, bundle, limits)
-                checkpoint.return_value = json.dumps(pins)
-                with patch.dict(self.k.deps['worker-a']['metadata'], uid='replaced'), self.assertRaises(ValueError):
-                    self.install(bundle, limits)
-                self.assertFalse(self.k.events)
+            for override in ({'scope': 'other'}, {'workers': WORKERS[1:]},
+                             {'workers': [w | {'uid': 'other'} for w in WORKERS]}):
+                cm['data'] = {'scaler.json': json.dumps(SCALER | override)}
+                self.refuse('worker pins', bundle, limits)
+            cm['data'] = {'scaler.json': json.dumps(SCALER | {'intervalMs': 2000})}
+            with patch.dict(self.pins, clear=True):
+                self.refuse('worker pins', bundle, limits)
+            with patch.dict(self.k.deps['worker-a']['metadata'], uid='replaced'), self.assertRaises(ValueError):
                 self.install(bundle, limits)
+            self.assertFalse(self.k.events)
+            self.install(bundle, limits)
             self.assertEqual(self.k.events, [('upgrade', 'scaler'), ('rollout', 'deployment/scaler')])
             self.assertEqual(self.k.releases['hydra-scaler']['version'], 3)
 
@@ -376,17 +424,17 @@ class Installer(unittest.TestCase):
     def test_unconfirmed_helm_cannot_seed_or_advance(self):
         for state in ('pending-install', 'failed', 'uninstalled', 'superseded'):
             self.k = Cluster(release_state=state)
-            with self.subTest(state=state), self.assertRaisesRegex(ValueError, 'Unconfirmed Helm'):
-                self.install(self.evals)
-            self.assertRaisesRegex(ValueError, 'incomplete Helm', self.install, self.evals)
+            with self.subTest(state=state):
+                self.refuse('Unconfirmed Helm', self.evals)
+            self.refuse('incomplete Helm', self.evals)
             self.assertEqual(self.k.events, [('install', 'eval-a')])
             self.assertFalse(self.k.writes)
 
     def test_independent_status_must_match_the_write(self):
         for field, bad in [('name', 'other'), ('manifest', ''), ('version', 2), ('info', {'status': 'failed'})]:
             self.k = Cluster(status_override={field: bad})
-            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'Unconfirmed Helm'):
-                self.install(self.evals)
+            with self.subTest(field=field):
+                self.refuse('Unconfirmed Helm', self.evals)
             self.assertNotEqual(self.k.releases['hydra-eval-a'][field], bad)
             self.assertEqual(self.k.events, [('install', 'eval-a')])
             self.assertFalse(self.k.writes)
@@ -409,16 +457,17 @@ class Installer(unittest.TestCase):
         ]:
             with self.subTest(key=key), patch.dict(record, {key: bad}), self.assertRaises(ValueError):
                 self.install(bundle, {})
-        with patch.dict(self.k.releases, clear=True), self.assertRaisesRegex(ValueError, 'Missing Helm'):
-            self.install(bundle, {})
-        with patch.dict(self.k.deps, clear=True), self.assertRaisesRegex(ValueError, 'membership'):
-            self.install(bundle, {})
+        with patch.dict(self.k.releases, clear=True):
+            self.refuse('Missing Helm', bundle, {})
+        with patch.dict(self.k.deps, clear=True):
+            self.refuse('membership', bundle, {})
         self.assertFalse(self.k.events)
         self.assertFalse(self.k.writes)
 
     def test_no_recreation_during_upgrade(self):
         bundle = services('gateway', limits={})
         self.install(bundle, {})
+        self.k.events.clear()
 
         def replaced(*args, obj=None):
             result = self.k.helm(*args, obj=obj)
@@ -426,16 +475,17 @@ class Installer(unittest.TestCase):
                 self.k.objects['PodDisruptionBudget', 'gateway']['metadata']['uid'] = 'replacement'
             return result
 
-        self.assertRaisesRegex(ValueError, 'Unexpected replacement', self.install, bundle, {}, helm=replaced)
-        self.assertEqual(self.k.rollouts, ['deployment/gateway'])
+        self.refuse('Unexpected replacement', bundle, {}, helm=replaced)
+        self.assertEqual(self.k.events, [('upgrade', 'gateway')])
 
     def test_keep_superseded_config_and_reject_unsafe_reuse(self):
         bundle = services('gateway', limits={})
         self.install(bundle, {})
+        self.k.events.clear()
         old = self.k.objects['ConfigMap', 'gateway-1234567890']
         new = deepcopy(bundle)
         new['items'][1]['metadata']['name'] = 'gateway-0123456789'
-        self.k.events.clear()
+        new['items'][0]['spec']['template']['spec']['volumes'][0]['configMap']['name'] = 'gateway-0123456789'
         for record, key, bad in [(old, 'immutable', False), (old, 'data', {'config': 'drift'}),
                                  (old['metadata']['annotations'], 'helm.sh/resource-policy', '')]:
             with self.subTest(key=key), patch.dict(record, {key: bad}), self.assertRaisesRegex(ValueError, 'contents'):
@@ -443,8 +493,8 @@ class Installer(unittest.TestCase):
         self.assertFalse(self.k.events)
         self.install(new, {})
         self.assertIn(('ConfigMap', 'gateway-1234567890'), self.k.objects)
-        with patch.dict(old, immutable=False), self.assertRaisesRegex(ValueError, 'contents'):
-            self.install(bundle, {})
+        with patch.dict(old, immutable=False):
+            self.refuse('contents', bundle, {})
         self.install(bundle, {})
         self.assertEqual(self.k.releases['hydra-gateway']['version'], 3)
 
@@ -488,42 +538,60 @@ class Installer(unittest.TestCase):
                     return {'metadata': {'continue': 'next-page'}, 'items': []}
                 return self.k(*args, **kwargs)
 
-            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'Incomplete'):
-                self.install(self.evals, kube=partial)
+            with self.subTest(kind=kind):
+                self.refuse('Incomplete', self.evals, kube=partial)
         for duplicate in services('gateway')['items']:
             bundle = services('gateway')
             bundle['items'].append(duplicate)
-            self.assertRaisesRegex(ValueError, 'Ambiguous', self.install, bundle)
+            self.refuse('Ambiguous', bundle)
         self.assertFalse(self.k.writes)
 
     def test_duplicate_live_scaling_objects_never_seed_listeners(self):
         self.install(services('gateway'))
         self.k.writes.clear()
         for objects in (self.k.deps, self.k.hpas):
-            with patch.dict(objects, duplicate=objects['gateway']), self.assertRaisesRegex(ValueError, 'Ambiguous'):
-                self.install(self.evals)
+            with patch.dict(objects, duplicate=objects['gateway']):
+                self.refuse('Ambiguous', self.evals)
             self.assertFalse(self.k.writes)
 
     def test_orphaned_replicaset(self):
         self.k.orphans = [{'kind': 'ReplicaSet'}]
-        self.assertRaisesRegex(ValueError, 'orphaned resources', self.install, self.evals)
+        self.refuse('orphaned resources', self.evals)
         self.assertFalse(self.k.writes)
 
     def test_listener_replay_never_rolls_or_resizes(self):
-        self.install(self.evals, preflight=True)
+        self.listener_replay(LIMITS)
+
+    def listener_replay(self, limits):
+        bundle = services('eval-a', 'eval-b', limits=limits)
+        self.install(bundle, limits, preflight=True)
         self.assertFalse(self.k.writes)
-        self.install(self.evals)
+        self.install(bundle, limits)
         self.assertEqual(self.k.writes, [('seed', 'eval-a'), ('seed', 'eval-b')])
+        self.assertEqual([target for event, target in self.k.events if event == 'rollout'],
+                         ['deployment/eval-a', 'deployment/eval-b'])
         self.k.writes.clear()
-        self.install(self.evals)
-        for count in (1, 3):
-            self.k.deps['eval-a']['spec']['replicas'] = count
-            self.assertRaisesRegex(ValueError, 'ownership or scale', self.install, self.evals, preflight=True)
-        self.k.deps['eval-a']['spec']['replicas'] = 2
-        self.evals['items'][1]['spec']['template']['spec']['containers'][0]['image'] = 'new'
+        self.install(bundle, limits)
+        for count in (1, 3) if limits else (0,):
+            with patch.dict(self.k.deps['eval-a']['spec'], replicas=count):
+                self.refuse('ownership or scale', bundle, limits, preflight=True)
+        # Reject drift in either the render or the live listener.
+        dep = bundle['items'][1] if limits else self.k.deps['eval-b']
+        dep['spec']['template']['spec']['containers'][0]['image'] = 'changed'
         for preflight in (True, False):
-            self.assertRaisesRegex(ValueError, 'fenced evaluator', self.install, self.evals, preflight=preflight)
+            self.refuse('fenced evaluator', bundle, limits, preflight=preflight)
         self.assertFalse(self.k.writes)
+
+    def test_static_control(self):
+        self.listener_replay({})
+        self.k.events.clear()
+        self.install(services('gateway', 'scaler', limits={}), {})
+        self.assertEqual(self.k.events, [('install', 'gateway'), ('rollout', 'deployment/gateway'),
+                                         ('install', 'scaler'), ('rollout', 'deployment/scaler')])
+        self.k.deps['gateway']['spec']['replicas'] = 1
+        self.install(services('gateway', limits={}), {})
+        self.assertEqual(self.k.deps['gateway']['spec']['replicas'], 2)
+        self.assertEqual(self.k.writes[-2:], [('repair', 'gateway'), ('fixed', 'gateway')])
 
     def test_conflicting_autoscalers_and_foreign_ownership(self):
         bundle = services('gateway', 'scaler', 'staging-cache')
@@ -533,13 +601,13 @@ class Installer(unittest.TestCase):
         hpa = self.k.hpas['gateway']
         for target in ('eval-a', 'worker-b', 'coordinator', 'scaler'):
             hpa['spec']['scaleTargetRef']['name'] = target
-            self.assertRaisesRegex(ValueError, 'Unexpected autoscaler', self.install, self.evals, preflight=True)
+            self.refuse('Unexpected autoscaler', self.evals, preflight=True)
         hpa['spec']['scaleTargetRef']['name'] = 'gateway'
-        self.assertRaisesRegex(ValueError, 'Unexpected autoscaler', self.install, self.evals, {}, preflight=True)
+        self.refuse('Unexpected autoscaler', self.evals, {}, preflight=True)
         self.k.hpas.clear()
-        self.assertRaisesRegex(ValueError, 'Cannot revert', self.install, self.evals, {}, preflight=True)
+        self.refuse('Cannot revert', self.evals, {}, preflight=True)
         self.k.deps['gateway']['metadata']['labels'].clear()
-        self.assertRaisesRegex(ValueError, 'ownership or scale', self.install, self.evals, preflight=True)
+        self.refuse('ownership or scale', self.evals, preflight=True)
         self.assertFalse(self.k.writes)
 
     def test_external_staging_preflight(self):
@@ -558,7 +626,8 @@ class Installer(unittest.TestCase):
             self.assertRaisesRegex(ValueError, 'Nix public key', verify, good, invalid)
 
     def test_listener_growth_does_not_reset_scale_or_allow_eviction(self):
-        limits = LIMITS | capacity['listenerMax']
+        # Production-profile overlay idea: Rio Build 59e832144, not a code port.
+        limits = GROWTH
         bundle = services('eval-a', 'eval-b', limits=limits)
         self.install(bundle, limits, preflight=True)
         self.install(bundle, limits)
@@ -570,15 +639,19 @@ class Installer(unittest.TestCase):
         self.assertEqual(self.k.writes, [('hpa', 'eval-a'), ('hpa', 'eval-b')])
         self.assertEqual(self.k.deps['eval-a']['spec']['replicas'], 3)
         self.k.writes.clear()
+        self.k.events.clear()
+        container = bundle['items'][0]['spec']['template']['spec']['containers'][0]
+        with patch.dict(container, image='changed'):
+            self.refuse('fenced evaluator', bundle, limits, preflight=True)
+        self.assertFalse(self.k.events)
         for bad in ('Max', 'Min', None):
             for obj in (self.k.hpas['eval-a'], bundle['items'][1]):
-                with (patch.dict(obj['spec'], behavior={'scaleDown': {'selectPolicy': bad}}),
-                      self.assertRaisesRegex(ValueError, 'Unsafe evaluator scale-down')):
-                    self.install(bundle, limits)
-        self.assertRaisesRegex(ValueError, 'Unexpected autoscaler', self.install, self.evals, preflight=True)
-        self.assertRaisesRegex(ValueError, 'external staging', self.install, services('staging-cache'), limits)
+                with patch.dict(obj['spec'], behavior={'scaleDown': {'selectPolicy': bad}}):
+                    self.refuse('Unsafe evaluator scale-down', bundle, limits)
+        self.refuse('Unexpected autoscaler', self.evals, preflight=True)
+        self.refuse('external staging', services('staging-cache'), limits)
         with patch.dict(self.k.deps, {'staging-cache': resource('staging-cache', 'Deployment')}):
-            self.assertRaisesRegex(ValueError, 'external staging', self.install, bundle, limits, preflight=True)
+            self.refuse('external staging', bundle, limits, preflight=True)
         self.assertFalse(self.k.writes)
 
     def test_scaling_active_does_not_prove_rollout(self):
@@ -593,98 +666,29 @@ class Installer(unittest.TestCase):
             self.install(services('gateway', 'highs'), kube=scaling)
         self.assertNotIn('highs', self.k.deps)
 
-    def test_static_control(self):
-        fixed = services('eval-a', 'eval-b', limits={})
-        self.install(fixed, {}, preflight=True)
-        self.assertFalse(self.k.writes)
-        self.install(fixed, {})
-        self.assertEqual(self.k.rollouts, ['deployment/eval-a', 'deployment/eval-b'])
-        self.k.writes.clear()
-        self.install(fixed, {})
-        self.k.deps['eval-b']['spec']['template']['spec']['containers'][0]['image'] = 'changed'
-        for preflight in (True, False):
-            self.assertRaisesRegex(ValueError, 'fenced evaluator', self.install, fixed, {}, preflight=preflight)
-        self.assertFalse(self.k.writes)
-        self.install(services('gateway', 'scaler', limits={}), {})
-        self.assertEqual(self.k.rollouts[-2:], ['deployment/gateway', 'deployment/scaler'])
-        self.k.deps['gateway']['spec']['replicas'] = 1
-        self.install(services('gateway', limits={}), {})
-        self.assertEqual(self.k.deps['gateway']['spec']['replicas'], 2)
-        self.assertEqual(self.k.writes[-2:], [('repair', 'gateway'), ('fixed', 'gateway')])
-        self.k.deps['eval-a']['spec']['replicas'] = 0
-        self.assertRaisesRegex(ValueError, 'ownership or scale', self.install, fixed, {}, preflight=True)
+class Verification(Operator):
+    def setUp(self):
+        super().setUp()
+        self.fleet()
 
-
-class Verification(unittest.TestCase):
     def fleet(self, limits=LIMITS, upgrade=False):
         self.k = Cluster()
-        self.pins = {'worker-b': 'uid-b', 'worker-a': 'uid-a'}  # placement order, not lexical order
-        placements = [{'id': n, 'claimant': n[-1]} for n in self.pins]
-        queue = {'wireHistory': 'wire', 'scope': 'scope', 'destination': {'ledgerHistory': 'ledger'},
-                 'rule': {'placements': placements}}
-        self.saved = {'version': 2, 'receipt_a': {'managedWarmQueue': queue}}
-        self.settings = {'control_cpu_targets': limits or None, 'listener_cpu_targets':
-                         capacity['listenerMax'] if 'eval-a' in limits else None}
+        self.limits = limits
         bundle = services('eval-a', 'eval-b', 'scaler', 'coordinator', 'gateway', 'highs', limits=limits)
-        self.bundle = bundle
-        worker_items = []
-        workers = []
-        for name, identity in self.pins.items():
-            warm = name == 'worker-b'
-            workers.append({'name': name, 'uid': identity, 'claimant': name[-1], 'baseline': warm})
-            labels = {'hydra.io/autoscale': 'true', 'hydra.io/claimant': name[-1], 'hydra.io/worker': name}
-            dep = resource(name, 'Deployment', selector={'matchLabels': labels}, strategy={'type': 'Recreate'},
-                           replicas=int(warm), template={'metadata': {'labels': labels.copy()}, 'spec': {}})
-            notes = {'hydra.io/history': 'wire', 'hydra.io/scope': 'scope'}
-            dep['metadata'].update(labels=labels.copy(), annotations=notes)
-            cm = resource(name + '-1234567890', 'ConfigMap')
-            cm['metadata'].pop('labels')
-            cm.update(immutable=True, data={'worker.json': name})
-            worker_items.extend([cm, dep])
-        self.scaler = {'history': 'ledger', 'wireHistory': 'wire', 'scope': 'scope', 'workers': workers}
-        for obj in bundle['items'] + worker_items:
-            name = obj['metadata']['name']
-            if obj['kind'] == 'ConfigMap':
-                if name.startswith('scaler-'):
-                    obj['data'] = {'scaler.json': json.dumps(self.scaler)}
-                if name.startswith('eval-'):
-                    obj['data'] = {'evaluator.json': 'journal_' + name[5]}
-            if obj['kind'] != 'Deployment':
-                continue
-            worker = name in self.pins
-            if not worker:
-                obj['spec']['template']['metadata'] = {'labels': {'app': name}}
-            cm = {'name': name + '-1234567890'}
-            volume = {'name': 'worker' if worker else 'config', 'configMap': cm}
-            if name == 'scaler':
-                volume = {'name': name, 'projected': {'sources': [{'configMap': cm}]}}
-            pod = obj['spec']['template']['spec']
-            pod['volumes'] = [volume, {'name': 'postgres', 'secret': {'secretName': 'postgres-' + name}}]
-            pod['containers'] = [{'name': 'worker' if worker else name, 'image': 'builder' if worker else 'control'}]
-            if name == 'gateway':
-                pod['containers'].append({'name': 'proxy', 'image': 'control'})
-            pod['initContainers'] = [{'name': 'object-cache' if worker else 'prepare', 'image': 'control'}]
-        for obj in bundle['items'] + worker_items:
+        workers = self.workers()
+        for obj in bundle['items'] + workers:
             name = obj['metadata']['name']
             if obj['kind'] == 'Deployment' and name not in ('scaler', 'coordinator'):
                 bundle['items'].append(resource(name, 'Service', selector=obj['spec']['selector']['matchLabels'],
                                                 ports=[{'port': 20060}]))
-        for _ in range(2 if upgrade else 1):
-            control['install'](self.k, bundle, limits, False, self.k.helm)
-        bundle['items'].extend(worker_items)
-        for item in deepcopy(worker_items):
-            kind, meta = item['kind'], item['metadata']
-            name = meta['name']
-            if kind == 'Deployment':
-                self.k.deps[name] = item
-                meta['uid'] = self.pins[name]
-                meta['labels'].update({'hydra.io/activation': 'active-2', 'hydra.io/scale-revision': 'active-3'})
-                item['spec']['template']['metadata']['labels']['hydra.io/activation'] = 'active-2'
-                item['spec']['template']['defaulted'] = True
-            else:
-                self.k.objects[kind, name] = item
-                meta['uid'] = 'uid-' + name
+        self.install(bundle, limits)
+        if upgrade:
+            self.install(bundle, limits)
+        bundle['items'].extend(workers)
+        self.bundle = bundle
+        self.pods = {}
         for name, dep in self.k.deps.items():
+            self.pods[name] = dep['spec']['template']['spec']
             dep['metadata']['generation'] = 4
             if name in limits:
                 dep['spec']['replicas'] = limits[name]
@@ -695,33 +699,11 @@ class Verification(unittest.TestCase):
                                      updatedReplicas=count, availableReplicas=count)
 
     def verify(self):
-        def read(argv, **kwargs):
-            self.assertIsNone(kwargs['input'])
-            args = argv[5:]
-            if argv[0] == 'helm':
-                self.assertIn(args[0], ('get', 'list', 'history', 'status'))
-                result = self.k.helm(*args)
-            else:
-                self.assertTrue(args[0] == 'get' or (args[0] == 'patch' and '--dry-run=server' in args))
-                result = self.k(*args)
-            return SimpleNamespace(stdout=json.dumps(result))
-
-        files = {Path(BUDGET): capacity, Path('/state/receipt'): self.saved,
-                 Path('/state/worker-deployments.json'): self.pins}
-        command = [PROGRAM, 'verify', BUDGET, 'kubectl', '--context', 'example', '-n', 'hydra-fleet']
-        with (patch.object(sys, 'argv', command), patch.object(sys, 'stdin', io.StringIO(json.dumps(self.bundle))),
-              patch.object(Path, 'is_file', return_value=True), patch.object(Path, 'is_symlink', return_value=False),
-              patch.object(Path, 'read_text', lambda p: json.dumps(files[p])), patch('subprocess.run', read),
-              patch.dict(os.environ, HYDRA_RECORD='/state/receipt', HYDRA_CONTROL=json.dumps(self.settings))):
-            control['main']()
-
-    def setUp(self):
-        self.enterContext(patch.dict(os.environ, HYDRA_GROUPED_CHART='/chart'))
-        self.fleet()
+        self.cli('verify', self.bundle, limits=self.limits)
 
     def test_fixed_elastic_and_listener_growth_at_idle(self):
         self.verify()
-        for limits in ({}, LIMITS | capacity['listenerMax']):
+        for limits in ({}, GROWTH):
             self.fleet(limits, upgrade=True)
             self.verify()
 
@@ -767,14 +749,12 @@ class Verification(unittest.TestCase):
             self.verify()
         # Even a mutating admission webhook that rewrites our dry run must
         # not be allowed to redirect B to A's journal or application login.
-        deps = self.k.deps
-        with patch.dict(deps['eval-b']['spec']['template']['spec'], volumes=deps['eval-a']['spec']['template']['spec']['volumes']), \
-                patch.dict(control['verify'].__globals__, check_template=lambda *_: None):
+        self.k.admission = True
+        with patch.dict(self.pods['eval-b'], volumes=self.pods['eval-a']['volumes']):
             self.assertRaisesRegex(ValueError, 'mounts', self.verify)
 
     def test_roles_images_activation_and_status(self):
-        deps = self.k.deps
-        pods = {name: dep['spec']['template']['spec'] for name, dep in deps.items()}
+        deps, pods = self.k.deps, self.pods
         for obj, key, value in [
             (self.saved, 'version', 1), (self.pins, 'worker-b', 'other'),
             (deps['worker-a']['metadata'], 'uid', 'other'), (deps['worker-b']['spec'], 'paused', True),
@@ -813,7 +793,7 @@ class Verification(unittest.TestCase):
     def test_immutable_configuration_including_ordered_scaler(self):
         cm = self.k.objects['ConfigMap', 'scaler-1234567890']
         for key in ('scope', 'wireHistory', 'history', 'workers'):
-            changed = self.scaler | {key: self.scaler['workers'][::-1] if key == 'workers' else 'wrong'}
+            changed = SCALER | {key: WORKERS[::-1] if key == 'workers' else 'wrong'}
             with (patch.dict(cm['data'], {'scaler.json': json.dumps(changed)}),
                   self.assertRaisesRegex(ValueError, 'ConfigMap')):
                 self.verify()

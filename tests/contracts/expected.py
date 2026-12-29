@@ -1,4 +1,4 @@
-"""Independent wire examples. No renderer, baseline snapshot or saved record as oracle."""
+"""Site expectations from synthetic bootstrap replies, never a renderer or saved record."""
 from hashlib import sha256
 import json
 
@@ -8,19 +8,15 @@ SERVICE = '/run/hydra/postgres/pg_service.conf'
 AUTH = {lane: 'hydra-journal-v1:' + lane * 64 for lane in 'ab'}
 ARGS = ['--impure', '--workers', '1', '--force-recurse', '--eval-store', 'daemon', '--max-memory-size', '0']
 SOURCES = {lane: {'source': f'/run/hydra-fleet/sources/{lane}.nix', 'evaluationArgs': ARGS} for lane in 'ab'}
-SLOTS = [('worker-a', '19', '81'), ('worker-b', '20', '82')]
-CLAIMANTS = [claimant for _, claimant, _ in SLOTS]
-LIMITS = [{'name': name, 'maximum': 1} for name, _, _ in SLOTS]
-ALLOCATION = [{'authority': 'lane-a', 'first': 1, 'last': 1000},
-              {'authority': 'lane-b', 'first': 1001, 'last': 2000}]
+SLOTS = [('worker-a', '19'), ('worker-b', '20')]
+CLAIMANTS = [claimant for _, claimant in SLOTS]
+LIMITS = [{'name': name, 'maximum': 1} for name, _ in SLOTS]
 SELECTION = {'name': ['ci', 'job'], 'output': 'out'}
-PLACEMENTS = [{'id': name, 'worker': name, 'claimant': claimant, 'operation': operation,
-               'profile': 'builder', 'targetStore': 'local', 'demand': [{'name': name, 'units': 1}]}
-              for name, claimant, operation in SLOTS]
-EVALUATION = {'worker': 'eval', 'claimant': '4', 'operation': '3', 'demand': [{'name': 'cpu', 'units': 1}]}
 GROUP = {'scope': 'b' * 64, 'wireHistory': 'a' * 32}
-DEST = {'pool': 'warm', 'resourceLimits': LIMITS, 'ledgerHistory': 'c' * 32,
-        'evaluationOrigin': '3' * 64, 'realizationOrigin': '4' * 64}
+# Fixed identities from the original independent examples, not a second
+# implementation of the platform's installation fingerprint algorithm.
+IDENTITY = {False: 'b5695f74460e32511848e5f5414f6a3d92165edace6f0549719b5cd9b0decbd0',
+            True: 'd02960973aa664f529a718b7d4190c38adb2e30d173bf15f6589efafa8a234b4'}
 POLICY = {'repair': True, 'autoSelect': True, 'autoSettle': False}
 
 
@@ -42,15 +38,17 @@ def evaluator(slot):
             'profiles': [dict(SOURCES[lane], key='lane-' + lane) for lane in 'ab']}
 
 
-def expected(shared):
+def expected(shared, boot):
     """The small, fixed a/b scenario in EKS coordinates, including command payloads."""
     primary = 'aa' if shared else 'ab'
     successors = 'bb' if shared else 'ba'
-    setup, roster, lanes, members, fingerprints = [], [], [], [], []
+    setup, roster, lanes, members = [], [], [], []
     schedule = {'admissionBatch': 4, 'realizationBatch': 8, 'interval': 1000,
                 'routes': [{'host': name + DNS, 'claimant': claimant, 'port': 20070, 'timeoutMs': 30000}
-                           for name, claimant, _ in SLOTS]}
+                           for name, claimant in SLOTS]}
     mode = {'groupedManaged': True, 'reserveWhileCold': True}
+    destination = boot['receipt_a']['managedWarmQueue']['destination']
+    group = GROUP | {k: v for k, v in destination.items() if k not in ('registry', 'ledger')}
     files = {}
     for i, lane in enumerate('ab'):
         source, ledger = pg('source_' + lane), pg('ledger_' + lane)
@@ -58,30 +56,22 @@ def expected(shared):
         endpoint = {'host': 'eval-' + primary[i] + DNS, 'port': 20060}
         successor = {'host': 'eval-' + successors[i] + DNS, 'port': 20060,
                      'authority': AUTH[successors[i]], 'maxConcurrent': 2}
-        rule = dict(SELECTION, profile='lane-' + lane, authority=AUTH[primary[i]],
-                    originStore='local', storeDir='/nix/store', placements=PLACEMENTS)
-        invocation = {'owner': 'lane-' + lane, 'ranges': ALLOCATION}
-        cpu = [{'name': 'cpu', 'maximum': 4}]
-        header = {**job, **endpoint, **mode, 'scalerElection': True}
-        attach = {'existingManaged': {**GROUP, **DEST}} if i else {'realizationResourceLimits': LIMITS}
+        # Use the original A/B observations, not the installer's interpretation
+        # of them. B must attach to exactly the group acquired by A.
+        receipt = boot['receipt_' + lane]
+        queue = receipt['managedWarmQueue']
+        evaluation = queue['evaluator']
+        attach = {'existingManaged': group} if i else {'realizationResourceLimits': LIMITS}
         setup.append(['--attach-group' if i else 'setup', {
-            **header, **attach, 'source': source, 'ledger': ledger, 'managed': pg('managed'),
-            'evaluationPlacement': EVALUATION, 'rule': rule, 'invocationRange': invocation,
-            'evaluationResourceLimits': cpu}])
-        history = 'de'[i] * 32
-        queue = {**GROUP, 'evaluationPlacement': EVALUATION, 'rule': rule,
-                 'destination': dict(DEST, registry=pg('managed'), ledger=pg('managed')),
-                 'evaluator': {'registry': source, 'ledger': ledger, 'pool': 'evaluation',
-                               'ledgerHistory': history, 'evaluationOrigin': '15'[i] * 64,
-                               'realizationOrigin': '26'[i] * 64, 'invocationRange': invocation,
-                               'resourceLimits': cpu}}
-        fingerprints.append(dict(job, rule=rule, evaluatorLedgerHistory=history, invocationRange=invocation))
+            **job, **endpoint, **mode, **attach, 'scalerElection': True,
+            'source': source, 'ledger': ledger, 'managed': pg('managed'),
+            'evaluationPlacement': queue['evaluationPlacement'], 'rule': queue['rule'],
+            'invocationRange': evaluation['invocationRange'], 'evaluationResourceLimits': evaluation['resourceLimits']}])
         lanes.append(dict(job, managedWarmQueue=queue))
         members.append({**mode, **job, 'managedSuccessor': successor, 'remote': {
             'managedWarmQueue': queue, 'profiles': [dict(job, profile='lane-' + lane)],
             'evaluator': dict(endpoint, authority=AUTH[primary[i]], iets='/bin/iets'),
             'registry': {'backend': 'postgres', 'executable': '/bin/psql', 'postgres': source}}})
-        receipt = dict(header, managedWarmQueue=queue)
         select = dict(receipt, managedSuccessor=successor, trustDirectSuccess=True)
         full = dict(select, managedSuccessorPolicy=POLICY)
         roster.extend([['--install-managed-successors', select],
@@ -94,11 +84,7 @@ def expected(shared):
     files['shared-schedule.json'] = {
         **mode, **schedule, 'lanes': lanes,
         'remotePlanner': {'host': 'highs' + DNS, 'port': 50080, 'timeoutMs': 10000}}
-    identity = digest(dict(GROUP, destination=DEST, lanes=fingerprints))
-    if shared:
-        identity = digest({'original': identity, 'authorities': list(AUTH.values()),
-                           'evaluationRouting': 'shared-v1'})
-    return files, setup + roster, identity
+    return files, setup + roster
 
 
 # Enumerate the allowed adapter differences, rather than stripping every
