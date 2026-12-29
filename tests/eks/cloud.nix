@@ -14,7 +14,19 @@ let
     o: o.kind == "ServiceAccount" && lib.hasPrefix "hydra-cache-" o.metadata.name
   ) services;
   azure = provider == "azure";
+  annotation =
+    if azure then "azure.workload.identity/client-id" else "iam.gke.io/gcp-service-account";
+  bound =
+    a: a.metadata.annotations.${annotation} == cache.${lib.removePrefix "hydra-cache-" a.metadata.name};
+  pools = plan.builder_pools;
   fixed = plan.control_cpu_targets == null;
+  growing = (plan.listener_cpu_targets or null) != null;
+  expectedHpas = if fixed then 0 else 3 + (if growing then 2 else 0);
+  protected =
+    name:
+    lib.any (
+      o: o.kind == "PodDisruptionBudget" && o.metadata.name == name && o.spec.maxUnavailable == 0
+    ) services;
   image = "${plan.repository}@sha256:${lib.concatStrings (lib.replicate 64 "0")}";
   # Distinct role wiring, inspired by Rio Build 59e832144. The control
   # image provides the native storage sidecar, never the worker executable.
@@ -26,8 +38,8 @@ let
     clientCidr = plan.client_cidr;
   };
   reader = repo.lib.eksFleet.cacheReader { inherit cache image; };
-  hasToken =
-    containers: lib.any (c: lib.any (m: m.name == "azure-identity") (c.volumeMounts or [ ])) containers;
+  identityMount = m: m.name == "azure-identity";
+  hasToken = lib.any (c: lib.any identityMount (c.volumeMounts or [ ]));
   # Lower bound for the 32 vCPU service nodes, including rollout overlap,
   # system reserve, TLS and all HPA ceilings on one surviving node.
   capacity = import ../../examples/eks-fleet/service-capacity.nix {
@@ -40,25 +52,12 @@ let
       pods = 64;
     };
   };
-  limits = import ../../examples/eks-fleet/pools.nix {
-    inherit lib;
-    pools = plan.builder_pools;
-  };
+  limits = import ../../examples/eks-fleet/pools.nix { inherit lib pools; };
   load = services ++ ingress.items;
 in
 assert plan.profile == "kubernetes" && cache.provider == provider;
 assert capacity.fitsElastic load;
-assert lib.all
-  (
-    name:
-    (lib.any (
-      o: o.kind == "PodDisruptionBudget" && o.metadata.name == name && o.spec.maxUnavailable == 0
-    ) services) == !fixed
-  )
-  [
-    "eval-a"
-    "eval-b"
-  ];
+assert protected "eval-a" == !fixed && protected "eval-b" == !fixed;
 assert lib.all (
   o:
   let
@@ -66,30 +65,12 @@ assert lib.all (
   in
   !(c ? livenessProbe) && c.readinessProbe.failureThreshold == 1 && c.readinessProbe ? exec
 ) (lib.filter (d: lib.hasPrefix "eval-" d.metadata.name) deps);
-assert
-  (plan.listener_cpu_targets or null) == null
-  || !(lib.any (d: d.metadata.name == "staging-cache") deps);
-assert
-  lib.length (lib.filter (o: o.kind == "HorizontalPodAutoscaler") services) == (
-    if fixed then
-      0
-    else if (plan.listener_cpu_targets or null) == null then
-      3
-    else
-      5
-  );
+assert growing -> !(lib.any (d: d.metadata.name == "staging-cache") deps);
+assert lib.count (o: o.kind == "HorizontalPodAutoscaler") services == expectedHpas;
 assert lib.all (o: !(lib.any (v: v ? hostPath) o.spec.template.spec.volumes)) deps;
 assert
   lib.length builders == lib.length (builtins.attrNames limits.slots) && lib.length accounts == 2;
-assert lib.all (
-  a:
-  let
-    role = lib.removePrefix "hydra-cache-" a.metadata.name;
-  in
-  a.metadata.annotations.${
-    if azure then "azure.workload.identity/client-id" else "iam.gke.io/gcp-service-account"
-  } == cache.${role}
-) accounts;
+assert lib.all bound accounts;
 assert lib.all (
   o:
   let
@@ -104,10 +85,10 @@ assert lib.all (
   && !(builtins.elem "--read-only" side.args)
   && !hasToken pod.containers
   && hasToken pod.initContainers == azure
-  && (lib.all (m: m.name == "azure-identity") (side.volumeMounts or [ ]))
+  && lib.all identityMount (side.volumeMounts or [ ])
   &&
     (lib.any (t: t.key == "kubernetes.azure.com/scalesetpriority") pod.tolerations)
-    == (azure && plan.builder_pools.${pod.nodeSelector."hydra.io/builder"}.capacity_type == "SPOT")
+    == (azure && pools.${pod.nodeSelector."hydra.io/builder"}.capacity_type == "SPOT")
 ) builders;
 assert lib.all (
   o:

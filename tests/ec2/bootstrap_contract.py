@@ -1,13 +1,9 @@
 """Exercise the shared VM and Kubernetes bootstrap on a private PG18."""
 import os
-import shlex
 import subprocess
 import sys
 from contextlib import contextmanager
 from itertools import groupby
-from pathlib import Path
-from shutil import which
-from tempfile import TemporaryDirectory
 from threading import Timer
 
 
@@ -40,7 +36,7 @@ def check(env, bootstrap, receiver):
     admin = [*client, '-U', 'hydra_admin', '-d', 'postgres']
 
     def sql(statement, db='postgres'):
-        return subprocess.check_output([*client, '-U', 'lab', '-d', db, '-c', statement],
+        return subprocess.check_output([*client, '-U', 'postgres', '-d', db, '-c', statement],
                                        env=env, text=True, timeout=10).strip()
 
     def occupied(db='postgres', user='hydra_admin'):
@@ -113,8 +109,9 @@ def check(env, bootstrap, receiver):
                            SET ROLE {peer}; INSERT INTO probe.t DEFAULT VALUES RETURNING id; ROLLBACK''', 'managed') == '1'
         print(f'{phase}: lock through creation, release at reconnect, ownership and grants verified')
 
+    assert sql('SHOW listen_addresses') == '' and sql('SHOW server_version_num').startswith('18')
     sql('CREATE ROLE hydra_admin LOGIN CREATEDB CREATEROLE')
-    occupied(user='lab')  # never provision as the DBA
+    occupied(user='postgres')  # never provision as the DBA
     sql('CREATE DATABASE misplaced')
     occupied(db='misplaced')  # lock must belong to the canonical database
     sql('DROP DATABASE misplaced')
@@ -133,7 +130,7 @@ def check(env, bootstrap, receiver):
 
     sql('CREATE ROLE hydra_receiver LOGIN NOINHERIT')
     for db in OWNERS:
-        cmd = [*client, '-1', '-U', 'lab', '-d', db, '-f', receiver]
+        cmd = [*client, '-1', '-U', 'postgres', '-d', db, '-f', receiver]
         if db.startswith('journal_'):
             result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
             assert result.returncode and "no rows returned for \\gset" in result.stderr, result
@@ -149,35 +146,12 @@ def check(env, bootstrap, receiver):
             AND NOT has_table_privilege('hydra_receiver','hydra_fleet_observer._private','SELECT')""", db) == 't'
 
 
-def trial(bootstrap, receiver):
-    with TemporaryDirectory() as root:
-        env = dict(PATH=os.environ['PATH'], LC_ALL='C', PGDATA=root + '/data', PGHOST=root,
-                   PGOPTIONS='-c statement_timeout=5000', **{
-                       f'HYDRA_{role}_PASSWORD': 'fixture' for role in ('CONTROL', 'WORKER', 'EVAL_A', 'EVAL_B')})
-        for tool in ('initdb', 'pg_ctl', 'psql'):
-            if not which(tool):
-                sys.exit(f'missing PostgreSQL tool: {tool}')
-            version = subprocess.check_output([tool, '--version'], env=env, text=True)
-            if not version.startswith(f'{tool} (PostgreSQL) 18.'):
-                sys.exit(f'expected PostgreSQL 18, got {version}')
-        subprocess.run(['initdb', '--no-sync', '--no-locale', '--encoding=UTF8', '--username=lab',
-                        '--auth-host=reject', '--auth-local=trust'], env=env, check=True)
-        subprocess.run(['pg_ctl', '-w', '-l', root + '/log', '-o',
-                        f'-k {shlex.quote(root)} -c listen_addresses=', 'start'], env=env, check=True)
-        try:
-            check(env, bootstrap, receiver)
-        finally:
-            subprocess.run(['pg_ctl', '-w', '-m', 'immediate', 'stop'], env=env, check=True)
-
-
-def main():
-    if len(sys.argv) != 3:
-        sys.exit('usage: bootstrap_contract.py BOOTSTRAP_SQL RECEIVER_SQL')
-    for script in sys.argv[1:]:
-        if not Path(script).is_file():
-            sys.exit(f'missing SQL input: {script}')
-    trial(*sys.argv[1:])
-
-
 if __name__ == '__main__':
-    main()
+    # The pinned Nixpkgs test hook owns this private socket and cluster.
+    root = os.environ['NIX_BUILD_TOP']
+    if not root or os.environ['PGHOST'] != root + '/run/postgresql':
+        sys.exit('expected the sandbox PostgreSQL fixture')
+    env = dict(PATH=os.environ['PATH'], LC_ALL='C', PGHOST=os.environ['PGHOST'],
+               PGOPTIONS='-c statement_timeout=5000', **{
+                   f'HYDRA_{role}_PASSWORD': 'fixture' for role in ('CONTROL', 'WORKER', 'EVAL_A', 'EVAL_B')})
+    check(env, *sys.argv[1:])

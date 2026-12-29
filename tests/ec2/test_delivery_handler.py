@@ -107,7 +107,7 @@ class TriggerTests(unittest.TestCase):
             {"triggerId": qualified["triggerId"], "force": False},
             dict(qualified, triggerId="retry"),
             dict(qualified, triggerId="v2-" + "c" * 64 + "-retry"),
-            dict(qualified, force=1),
+            dict(qualified, force=1), dict(qualified, force="true"), dict(qualified, url="x"),
             dict(qualified, lane="hello"),
         ]
         records = [{"messageId": str(i), "body": json.dumps(body)} for i, body in enumerate(invalid)]
@@ -152,6 +152,19 @@ class TriggerTests(unittest.TestCase):
                     ]
                     self.assert_batch(batch, "bad")
                     self.assertEqual(self.send.call_count, 3)
+
+    def test_batch_refuses_unknown_ids_and_preserves_exact_retry(self):
+        self.send.side_effect = [TimeoutError(), receipt(1), receipt(1001)]
+        lost = record("lost", "build_1", lane="b")
+        duplicate = {"messageId": "duplicate", "body": '{"lane":"b",' + lost["body"][1:]}
+        self.assert_batch([lost, duplicate, record("done", "build_1")], "lost", "duplicate")
+        self.assert_batch([lost])
+        for delivery, lane in zip(self.send.call_args_list, "bab", strict=True):
+            req = delivery.args[0]
+            self.assertEqual(req.full_url, f"{JOBSETS}/{lane}/trigger")
+            self.assertEqual(json.loads(req.data), {"triggerId": f"v2-{WIRE}-build_1", "force": False})
+        self.assertRaises(ValueError, grouped.deliver, lost, JOBSETS, "inactive")
+        self.assertEqual(self.send.call_count, 3)
 
     def test_partial_failures_preserve_the_exact_retry(self):
         self.send.side_effect = [

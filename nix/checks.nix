@@ -44,11 +44,14 @@ in
     ${pkgs.python3}/bin/python3 -B ${../tests/systemd-fleet/test_install.py} -v
     touch "$out"
   '';
-  capacity-election = import ../tests/ec2/coordination.nix { inherit pkgs; };
+  capacity-election = import ../tests/ec2/coordination.nix {
+    inherit pkgs;
+    inherit (appsPkg.fleetOperator) bootstrap;
+  };
   distributed-ec2 =
     pkgs.runCommand "hydra-distributed-ec2-tests" { nativeBuildInputs = [ pkgs.openssh ]; }
       ''
-        export PYTHONPATH=${../modules/ec2}:${../examples/managed-ec2}:${../modules/hydra}
+        export PYTHONPATH=${../modules/ec2}:${../modules/hydra}
         ${
           pkgs.python3.withPackages (p: [ p.aiohttp ])
         }/bin/python3 -B -m unittest discover -vs ${../tests/ec2} -p test_distributed.py
@@ -70,7 +73,6 @@ in
   ec2-termination = pkgs.runCommand "hydra-ec2-termination" { } ''
     export AWS_EC2_METADATA_DISABLED=true PYTHONDONTWRITEBYTECODE=1
     export PYTHONPATH=${../modules/ec2}
-    export SIMULATE_FILE=${../tests/systemd-fleet/provider.py}
     ${ec2Python}/bin/python3 -m unittest discover -vs ${../tests/ec2} -p test_termination.py
     ${lib.getExe ec2Preflight} --help
     touch "$out"
@@ -123,12 +125,18 @@ in
       {
         nativeBuildInputs = [
           pkgs.postgresql
+          pkgs.postgresqlTestHook
           pkgs.python3
         ];
+        PGUSER = "postgres";
+        PGDATABASE = "postgres";
+        postgresqlTestSetupCommands = ":";
       }
       ''
+        runHook preCheck
         timeout 90 python3 -IB ${../tests/ec2/bootstrap_contract.py} \
           ${appsPkg.fleetOperator.bootstrap} ${hydra.lib.fleetReceiverGrants}
+        runHook postCheck
         touch "$out"
       '';
   delivery-units = import ../tests/ec2/delivery.nix {

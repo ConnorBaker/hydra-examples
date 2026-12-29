@@ -98,5 +98,5 @@ python3 -I "${CONTROL_TEST}" "${CONTROL_INSTALL}" "${CONTROL_CAPACITY}"
 # Supply the sourced helpers only, never the deployer under test.
 FLEET_OBJECT="$TEST_FLEET_OBJECT" PG_PRIVATE="$TEST_PG_PRIVATE" \
   bash "${ROSTER_TEST}" "${INSTALLATION_SCRIPT}" "${HELPER_SCRIPT}"
-bash "${OPERATOR_TEST}" "${DEPLOY_EKS_FLEET}" "${INSTALLATION_SCRIPT}"
+bash "${OPERATOR_TEST}" "${DEPLOY_EKS_FLEET}"
 touch "${out:?}"

@@ -1,5 +1,5 @@
 """Offline contracts for VM admission evidence."""
-from itertools import permutations
+from itertools import product
 import unittest
 
 from host_identity import capture, check_binding
@@ -42,21 +42,13 @@ class Admission(unittest.TestCase):
 
         # Drain and takeover neither prove loss nor invalidate an existing charge.
         # A positive binding cannot be reconstructed from the later held report.
-        for order in permutations(('drain', 'disconnect', 'takeover')):
-            held = dict(member, held=True, action='keepHeld')
-            current = dict(report, members=[held])
-            for event in order:
-                if event == 'disconnect':
-                    held.update(live=None, routeReachable=False)
-                elif event == 'drain':
-                    held.update(drainRequested=True)
+        for drain, disconnected, epoch in product((False, True), (False, True), (1, 2)):
+            held = dict(member, held=True, action='keepHeld', drainRequested=drain,
+                        live=None if disconnected else actor, routeReachable=not disconnected)
+            current = dict(report, members=[held], epoch=epoch)
+            with self.subTest(drain=drain, disconnected=disconnected, epoch=epoch):
+                self.assertRaises(ValueError, capture, *args, current)
+                if disconnected:
+                    check_binding(binding, current)
                 else:
-                    current.update(epoch=2)
-                with self.subTest(order=order, event=event):
-                    with self.assertRaises(ValueError):
-                        capture(*args, current)
-                    if held['live'] is None:
-                        check_binding(binding, current)
-                    else:
-                        with self.assertRaisesRegex(ValueError, 'route still live'):
-                            check_binding(binding, current)
+                    self.assertRaisesRegex(ValueError, 'route still live', check_binding, binding, current)

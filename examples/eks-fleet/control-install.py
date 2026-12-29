@@ -460,11 +460,14 @@ def install(kube, bundle, limits, preflight, helm):
 
 
 def worker_template(live, want):
+    # The scaler retains its marker even at zero replicas. Preserve it on
+    # cold template updates and in the read-only smoke comparison.
     owner(live, None)
     meta = live['metadata']
-    require(all(want['metadata'][field].items() <= meta[field].items() for field in ('annotations', 'labels')),
+    require(type(meta.get('generation')) is int and meta['generation'] > 0, 'Missing worker generation')
+    require(meta['name'] == want['metadata']['name'] and
+            all(want['metadata'][field].items() <= meta[field].items() for field in ('annotations', 'labels')),
             f"Unexpected worker identity for {meta['name']}")
-    # Like apply_builders, retain the scaler's marker even on a cold worker.
     labels = meta['labels']
     marker = labels.get('hydra.io/activation')
     require(marker == live['spec']['template']['metadata']['labels'].get('hydra.io/activation') and
@@ -631,6 +634,13 @@ def clients(command):
 
 def main():
     action, budget, *command = sys.argv[1:]
+    if action == 'worker-patch':
+        live, want = json.load(sys.stdin)
+        template = worker_template(live, want)['spec']['template']
+        version = live['metadata']['resourceVersion']
+        require(isinstance(version, str) and version, 'Missing worker resourceVersion')
+        return json.dump([{'op': 'test', 'path': '/metadata/resourceVersion', 'value': version},
+                          {'op': 'replace', 'path': '/spec/template', 'value': template}], sys.stdout)
     if action == 'check-staging':
         return external_staging(os.environ['HYDRA_STAGING_URL'], os.environ['HYDRA_STAGING_PUB'])
     require(action in ('preflight', 'apply', 'unstarted', 'verify'), 'Unexpected control install phase')

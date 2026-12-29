@@ -1,8 +1,10 @@
-"""No network calls: botocore validates both the operation and its arguments."""
+"""No network calls: botocore validates both the operation and its arguments.
+
+Synthetic replies do not prove VM exit or authorize a replan. Exercise the
+read-only preflight itself, not a second command that interprets the result.
+"""
 import io
 import json
-import os
-import runpy
 import sys
 import tempfile
 import unittest
@@ -32,9 +34,9 @@ class TestPreflight(unittest.TestCase):
         held = dict(member, held=True, action='keepHeld', routeReachable=False, live=None)
         self.now = dict(admission, epoch=2, members=[held])
         instance = dict(InstanceId=self.binding['instanceId'], State=dict(Name='terminated', Code=48))
-        self.response = dict(Reservations=[dict(OwnerId=self.binding['account'], Instances=[instance])],
+        self.response = dict(Reservations=[dict(OwnerId='123456789012', Instances=[instance])],
                              ResponseMetadata=dict(HTTPStatusCode=200, RequestId='request-1'))
-        self.ec2 = get_session().create_client('ec2', region_name=self.binding['region'],
+        self.ec2 = get_session().create_client('ec2', region_name='us-east-2',
                                                aws_access_key_id='fixture', aws_secret_access_key='fixture')
         self.params = dict(InstanceIds=[self.binding['instanceId']])
         self.addCleanup(self.ec2.close)
@@ -86,51 +88,53 @@ class TestPreflight(unittest.TestCase):
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'binding.json'
         path.write_text(json.dumps(self.binding))
         self.enterContext(patch.object(sys, 'argv', ['preflight', str(path)]))
-        return self.enterContext(patch('termination.get_session'))
-
-    def test_cli_provider_response(self):
         # Use the actual SDK client object. A mock creation return value
         # would invent context-manager methods absent in this release.
-        session = self.prepare_cli()
+        session = self.enterContext(patch('termination.get_session'))
         session.return_value.create_client.return_value = self.ec2
+        return session
+
+    def test_cli_provider_response(self):
+        session = self.prepare_cli()
+        self.response['ResponseMetadata']['RequestId'] = 'request-cli'
         self.stub.add_response('describe_instances', self.response, self.params)
         with (patch.multiple(sys, stdin=io.StringIO(json.dumps(self.now)), stdout=io.StringIO()),
               patch.object(self.ec2, 'close', wraps=self.ec2.close) as close):
             main()
             close.assert_called_once()
-            self.assertEqual(json.loads(sys.stdout.getvalue()), self.expected)
+            self.assertEqual(json.loads(sys.stdout.getvalue()), dict(self.expected, requestId='request-cli'))
+        options = session.return_value.create_client.call_args.kwargs
+        self.assertEqual(options['region_name'], 'us-east-2')
+        self.assertTrue(options['config'].ignore_configured_endpoint_urls)
 
-    def test_vm_provider_stub_both_observations(self):
-        script = os.environ.get('SIMULATE_FILE') or Path(__file__).parents[1] / 'systemd-fleet/provider.py'
-        for state in ('running', 'terminated'):
-            observation = dict(binding=self.binding, inspection=self.now, instance=self.binding['instanceId'], state=state)
-            with (self.subTest(state=state),
-                  patch.multiple(sys, stdin=io.StringIO(json.dumps(observation)), stdout=io.StringIO())):
-                runpy.run_path(str(script), run_name='__main__')
-                output = sys.stdout.getvalue()
-                if state == 'running':
-                    self.assertEqual(output.strip(), 'running: termination refused')
-                else:
-                    self.assertEqual(json.loads(output), dict(self.expected, requestId='qemu-stub'))
+    def assert_refused(self, report):
+        with patch.multiple(sys, stdin=io.StringIO(report), stdout=io.StringIO(), stderr=io.StringIO()):
+            with self.assertRaises(SystemExit) as rc:
+                main()
+            self.assertEqual(rc.exception.code, 1)
+            self.assertEqual(sys.stdout.getvalue(), '')
+            self.assertNotIn(self.binding['invocation'], sys.stderr.getvalue())
+            return sys.stderr.getvalue()
+
+    def test_cli_rejects_running_instance(self):
+        self.prepare_cli()
+        self.response['Reservations'][0]['Instances'][0]['State'] = dict(Name='running', Code=16)
+        self.stub.add_response('describe_instances', self.response, self.params)
+        error = self.assert_refused(json.dumps(self.now))
+        self.assertEqual(error, 'Termination unconfirmed: EC2 termination not confirmed\n')
 
     def test_cli_rejects_before_provider_call(self):
         session = self.prepare_cli()
         for report in ('{}', '{"members": [], "members": []}', json.dumps(self.binding['admission'])):
-            session.reset_mock()
-            with (self.subTest(report=report),
-                  patch.multiple(sys, stdin=io.StringIO(report), stdout=io.StringIO(), stderr=io.StringIO())):
-                with self.assertRaises(SystemExit) as rc:
-                    main()
-                self.assertEqual(rc.exception.code, 1)
-                self.assertEqual(sys.stdout.getvalue(), '')
-                self.assertNotIn(self.binding['invocation'], sys.stderr.getvalue())
+            with self.subTest(report=report):
+                self.assert_refused(report)
                 session.assert_not_called()
 
     def test_nonterminal_and_inconsistent_states(self):
         for name, code in [('pending', 0), ('running', 16), ('shutting-down', 32), ('stopping', 64),
                            ('stopped', 80), ('terminated', 16), ('running', 48)]:
             self.response['Reservations'][0]['Instances'][0]['State'] = dict(Name=name, Code=code)
-            with self.subTest(name=name, code=code), self.assertRaises(ValueError):
+            with self.subTest(name=name, code=code), self.assertRaisesRegex(ValueError, 'EC2 termination not confirmed'):
                 self.probe(self.response)
 
     def test_wrong_instance_or_account(self):

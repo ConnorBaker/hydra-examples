@@ -54,6 +54,13 @@ nix --extra-experimental-features nix-command key generate-secret --key-name fix
 image="example.invalid/hydra@sha256:$(printf '%064d' 0)"
 worker_image="example.invalid/hydra@sha256:$(printf '%064d' 1)"
 
+# Require the intended refusal, not just a nonzero exit due to bad fixtures.
+refuse() {
+  local reason=$1; shift
+  if "$@" >out 2>err; then echo "Expected refusal: $reason ($*)" >&2; exit 1; fi
+  grep -Eq -- "$reason" err || { cat err >&2; exit 1; }
+}
+
 # Follow the parsed CLI options through the actual packaged worker renderer.
 # Check against expected roles in both orders, not merely that the digests differ.
 (
@@ -76,6 +83,40 @@ worker_image="example.invalid/hydra@sha256:$(printf '%064d' 1)"
   }
   check_images "$image" "$worker_image"
   check_images "$worker_image" "$image"
+
+  # Exercise the actual rendered template. Even a cold patch must pin the
+  # observed version and preserve the scaler's original activation stamp.
+  STATE_DIR=$PWD KCTL=(deployment) EXPECTED_UIDS='{"worker-a":"uid-a"}'
+  WORKERS_JSON=$(render_workers | jq -ce '{items:[.items[]|select(.kind=="Deployment" and .metadata.name=="worker-a")]}')
+  jq -e '.items[0] | .metadata += {generation:4,resourceVersion:"42",uid:"uid-a"} |
+    .metadata.labels["hydra.io/scale-revision"]="active-3" | .metadata.labels["hydra.io/activation"]="active-3" |
+    .spec.template.metadata.labels["hydra.io/activation"]="active-3" | .status.observedGeneration=4' <<<"$WORKERS_JSON" >current
+  deployment() {
+    case "$1 $2" in
+      'get Deployment') jq "${change:-.}" current ;;
+      'get pods') echo '{"items":[]}' ;;
+      'get deployments') jq -s '{items:.}' current ;;
+      'patch deployment')
+        jq -e --argjson patch "$6" '$patch == [
+          {op:"test",path:"/metadata/resourceVersion",value:"42"},
+          {op:"replace",path:"/spec/template",value:.spec.template}]' current >/dev/null || return 1
+        if [[ ${7-} == --dry-run=server ]]; then cat current; else echo write >>writes; fi ;;
+      *) return 1 ;;
+    esac
+  }
+  apply_builders preflight
+  for generation in 4 5; do
+    change="(.metadata.labels,.spec.template.metadata.labels)[\"hydra.io/activation\"]=\"active-$generation\"" \
+      refuse 'Inconsistent Hydra activation labels' apply_builders preflight
+  done
+  change='.metadata.labels["app.kubernetes.io/managed-by"]="Helm"' refuse 'Unexpected ownership' apply_builders
+  change='del(.metadata.generation)' refuse 'Missing worker generation' apply_builders
+  drift='.spec.template.spec.containers[0].image="other"'
+  change="$drift | .spec.replicas=1" refuse 'Drain worker-a' apply_builders
+  [[ ! -e writes ]]
+  change=$drift apply_builders
+  [[ $(<writes) == write ]]
+  rm worker-deployments.json
 )
 
 namespace() {
@@ -89,13 +130,6 @@ driver=("$installer" --context fixture --state-dir)
 op=("${driver[@]}" "$PWD")
 install_args=(install --image "$image" --worker-image "$worker_image" --signing-key signing-key)
 install=("${op[@]}" "${install_args[@]}")
-# Require the intended refusal, not just a nonzero exit due to bad fixtures.
-refuse() {
-  local reason=$1; shift
-  if "$@" >out 2>err; then echo "Expected refusal: $reason ($*)" >&2; exit 1; fi
-  grep -Eq -- "$reason" err || { cat err >&2; exit 1; }
-}
-
 cat >settings.json <<'JSON'
 {"cluster":"fixture","endpoint":"https://example.invalid","vpc_id":"example",
  "vpc_cidr":"10.0.0.0/16","region":"us-east-2","repository":"example.invalid/hydra",
@@ -471,28 +505,7 @@ for routing in paired shared; do
     end' bootstrap-request >/dev/null
 done
 
-# The stamp must come from a strictly earlier Deployment generation, even
-# when the duplicated metadata and template labels agree. No write on reapply.
-# shellcheck source=examples/eks-fleet/installation.sh
-source "$2"
 STATE_DIR=$PWD
-(
-  export STATE_DIR generation EXPECTED_UIDS='{"worker-a":"uid-a"}'
-  export WORKERS_JSON='{"items":[{"kind":"Deployment","metadata":{"name":"worker-a"},"spec":{"template":{"metadata":{"labels":{}}}}}]}'
-  deployment() {
-    [[ $1 == get || $* == *--dry-run=server* ]] || exit 1
-    jq -n --arg stamp "active-$generation" '{metadata:{generation:4,resourceVersion:"42",uid:"uid-a",
-      labels:{"hydra.io/activation":$stamp,"hydra.io/scale-revision":"active-3"}},
-      spec:{template:{metadata:{labels:{"hydra.io/activation":$stamp}}}}}'
-  }
-  # A new shell keeps errexit enabled inside the preflight pipeline.
-  export -f apply_builders deployment
-  preflight=(bash -euo pipefail -c 'KCTL=(deployment); apply_builders preflight')
-  generation=3 "${preflight[@]}"
-  for generation in 4 5; do
-    refuse 'Inconsistent Hydra activation labels' "${preflight[@]}"
-  done
-)
 
 # Now drive the packaged commands with three slots on two pools. In one
 # pool a node stays up without a Pod. In the other the warm Pod drives the

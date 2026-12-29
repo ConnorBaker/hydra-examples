@@ -18,18 +18,10 @@ import service_pool
 
 def grant(db):
     db.execute('''
-      CREATE ROLE hydra_managed_owner NOLOGIN;
-      CREATE ROLE hydra_control LOGIN;
-      CREATE ROLE hydra_worker LOGIN;
       CREATE ROLE hydra_capacity LOGIN NOINHERIT;
       CREATE ROLE hydra_observer LOGIN NOINHERIT;
-      GRANT hydra_managed_owner TO hydra_control, hydra_worker;
-      ALTER DATABASE managed OWNER TO hydra_managed_owner;
-      REVOKE CONNECT ON DATABASE managed FROM PUBLIC;
       GRANT CONNECT ON DATABASE managed TO hydra_observer;
       SET ROLE hydra_control;
-      ALTER DEFAULT PRIVILEGES GRANT ALL ON SCHEMAS TO hydra_managed_owner;
-      ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO hydra_managed_owner;
       CREATE SCHEMA hydra_resource_reserved;
       CREATE TABLE hydra_resource_reserved.slot_grants (held boolean);
     ''')

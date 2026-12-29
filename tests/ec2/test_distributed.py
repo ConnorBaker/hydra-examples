@@ -13,12 +13,11 @@ from uuid import UUID
 
 import distributed as d
 import ec2_boot
-import grouped
 import ingress
 import observer
 from static_operator import DATABASES, empty_progress, progress_witness
-from test_delivery_handler import WIRE, receipt
 
+WIRE = 'b' * 64
 ACTOR = '1' * 32
 TRIGGER = 'v2-' + WIRE + '-build_1'
 BASE = '/api/v1/jobsets/demo'
@@ -108,35 +107,6 @@ class Ingress(unittest.IsolatedAsyncioTestCase):
             await once(self.lookup, 502)
         self.conn.request.side_effect = TimeoutError()
         await once(self.post, 502)
-
-
-class Delivery(unittest.TestCase):
-    @patch.dict(os.environ, FLEET_HISTORY=WIRE, JOBSETS='https://demo.invalid' + BASE)
-    @patch.object(grouped.OPENER, 'open')
-    def test_batch_refuses_unknown_ids_and_preserves_exact_retry(self, send):
-        self.message = dict(triggerId=TRIGGER, force=False)
-
-        def record(i, **changes):
-            return dict(messageId=i, body=json.dumps(dict(self.message, lane='b') | changes))
-
-        send.side_effect = [TimeoutError(), receipt(1), receipt(1001)]
-        bad = [record('wrong', triggerId='old'), record('lane', lane='hello'), record('force', force='true'),
-               record('other', triggerId=TRIGGER.replace('b', 'c')), record('extra', url='x')]
-        for batch in (bad[:3], bad[3:]):
-            failed = [dict(itemIdentifier=r['messageId']) for r in batch]
-            self.assertEqual(grouped.handler(dict(Records=batch), None)['batchItemFailures'], failed)
-        send.assert_not_called()
-        duplicate = dict(messageId='duplicate', body='{"lane":"b",' + record('x')['body'][1:])
-        event = dict(Records=[record('lost'), duplicate, record('done', lane='a')])
-        failed = grouped.handler(event, None)['batchItemFailures']
-        self.assertEqual(failed, [dict(itemIdentifier=r['messageId']) for r in event['Records'][:-1]])
-        self.assertEqual(grouped.handler(dict(Records=[record('lost')]), None)['batchItemFailures'], [])
-        self.assertEqual(send.call_count, 3)
-        for delivery, lane in zip(send.call_args_list, 'bab', strict=True):
-            request = delivery.args[0]
-            self.assertEqual(request.full_url, 'https://demo.invalid' + BASE + '/' + lane + '/trigger')
-            self.assertEqual(json.loads(request.data), self.message)
-        self.assertRaises(ValueError, grouped.deliver, record('off'), BASE, 'inactive')
 
 
 class Installer(unittest.TestCase):

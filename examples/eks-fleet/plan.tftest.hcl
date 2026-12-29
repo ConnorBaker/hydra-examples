@@ -57,6 +57,35 @@ run "eks_fleet" {
     ])
     error_message = "Only EKS may assume the cluster role and only EC2 may assume the node role."
   }
+  # Inspect the serialized grants, not the locals that construct them.
+  assert {
+    condition = alltrue([for role in ["alb", "autoscaler"] : alltrue([
+      for action in flatten(jsondecode(aws_iam_role_policy.pod[role].policy).Statement[*].Action) : !can(regex("[?*]", action))
+    ])])
+    error_message = "Controller policies must name explicit actions."
+  }
+  assert {
+    condition = [for s in jsondecode(aws_iam_role_policy.pod["autoscaler"].policy).Statement : s
+      if !alltrue([for action in s.Action : can(regex(":(Describe|Get)", action))])] == [{
+        Effect = "Allow", Resource = "*", Action = ["autoscaling:SetDesiredCapacity", "autoscaling:TerminateInstanceInAutoScalingGroup"]
+        Condition = { StringEquals = {
+          "aws:ResourceTag/HydraBuilderGroup"                     = "true"
+          "aws:ResourceTag/k8s.io/cluster-autoscaler/enabled"     = "true"
+          "aws:ResourceTag/k8s.io/cluster-autoscaler/${var.name}" = "owned"
+        } }
+    }]
+    error_message = "Autoscaler writes must require all three builder tags."
+  }
+  assert {
+    condition = alltrue([for action in ["ec2:AuthorizeSecurityGroupIngress", "ec2:RevokeSecurityGroupIngress"] :
+      [for s in jsondecode(aws_iam_role_policy.pod["alb"].policy).Statement : [s.Resource, try(s.Condition, null)]
+        if s.Effect == "Allow" && contains(s.Action, action)] == [
+        ["arn:aws:ec2:us-east-2:*:security-group/${aws_eks_cluster.hydra.vpc_config[0].cluster_security_group_id}", null],
+        ["*", { StringEquals = { "aws:ResourceTag/elbv2.k8s.aws/cluster" = var.name } }]
+      ]
+    ])
+    error_message = "ALB ingress writes require the cluster security group or the matching cluster tag."
+  }
   assert {
     condition = (
       length(aws_route53_zone.hydra) == 0 && output.eks_fleet.route53_zone_id == null &&
@@ -85,9 +114,7 @@ run "eks_fleet" {
 
 run "eks_fleet_cold_builders" {
   command = plan
-  variables {
-    fleet_keep_on_demand_warm = false
-  }
+  variables { fleet_keep_on_demand_warm = false }
 
   assert {
     condition = (
@@ -119,9 +146,7 @@ run "eks_fleet_https_ingress" {
 
 run "eks_fleet_unpaired_ingress_rejected" {
   command = plan
-  variables {
-    hydra_hostname = "hydra.example.internal"
-  }
+  variables { hydra_hostname = "hydra.example.internal" }
   expect_failures = [output.eks_fleet]
 }
 
@@ -181,9 +206,7 @@ run "eks_fleet_wrong_certificate_partition_rejected" {
 
 run "undersized_service_rejected" {
   command = plan
-  variables {
-    service_instance_type = "m7i.large"
-  }
+  variables { service_instance_type = "m7i.large" }
   override_data {
     target = data.aws_ec2_instance_type.service
     values = { default_vcpus = 2, memory_size = 8192, supported_architectures = ["x86_64"] }
@@ -193,9 +216,7 @@ run "undersized_service_rejected" {
 
 run "eight_slot_pools" {
   command = plan
-  variables {
-    builder_pools = jsondecode(file("load.tfvars.json")).builder_pools
-  }
+  variables { builder_pools = jsondecode(file("load.tfvars.json")).builder_pools }
   assert {
     condition = (
       length(aws_eks_node_group.builder) == 2 &&
@@ -267,6 +288,36 @@ run "reject_incompatible_builder_shapes" {
   override_data {
     target = data.aws_ec2_instance_type.builder["m6i.large"]
     values = { default_vcpus = 2, memory_size = 8192, supported_architectures = ["x86_64"] }
+  }
+  expect_failures = [aws_eks_node_group.builder]
+}
+
+run "reject_builder_architecture" {
+  command = plan
+  variables { execution_instance_type = "fixture.large" }
+  override_data {
+    target = data.aws_ec2_instance_type.builder["fixture.large"]
+    values = { default_vcpus = 2, memory_size = 4096, supported_architectures = ["arm64"] }
+  }
+  expect_failures = [aws_eks_node_group.builder]
+}
+
+run "reject_builder_cpu" {
+  command = plan
+  variables { execution_instance_type = "fixture.large" }
+  override_data {
+    target = data.aws_ec2_instance_type.builder["fixture.large"]
+    values = { default_vcpus = 1, memory_size = 4096, supported_architectures = ["x86_64"] }
+  }
+  expect_failures = [aws_eks_node_group.builder]
+}
+
+run "reject_builder_memory" {
+  command = plan
+  variables { execution_instance_type = "fixture.large" }
+  override_data {
+    target = data.aws_ec2_instance_type.builder["fixture.large"]
+    values = { default_vcpus = 2, memory_size = 4095, supported_architectures = ["x86_64"] }
   }
   expect_failures = [aws_eks_node_group.builder]
 }
@@ -345,17 +396,13 @@ run "elastic_controls" {
 
 run "elastic_controls_too_small" {
   command = plan
-  variables {
-    control_cpu_targets = { gateway = 65, highs = 70, coordinator = 75 }
-  }
+  variables { control_cpu_targets = { gateway = 65, highs = 70, coordinator = 75 } }
   expect_failures = [data.aws_ec2_instance_type.service]
 }
 
 run "elastic_controls_bad_percentage" {
   command = plan
-  variables {
-    control_cpu_targets = { gateway = 39, highs = 60.5, coordinator = 91 }
-  }
+  variables { control_cpu_targets = { gateway = 39, highs = 60.5, coordinator = 91 } }
   override_data {
     target = data.aws_ec2_instance_type.service
     values = { default_vcpus = 16, memory_size = 32768, supported_architectures = ["x86_64"] }
@@ -365,9 +412,7 @@ run "elastic_controls_bad_percentage" {
 
 run "no_autoscaling_evaluators" {
   command = plan
-  variables {
-    control_cpu_targets = { gateway = 65, highs = 70, coordinator = 75, eval-a = 60 }
-  }
+  variables { control_cpu_targets = { gateway = 65, highs = 70, coordinator = 75, eval-a = 60 } }
   override_data {
     target = data.aws_ec2_instance_type.service
     values = { default_vcpus = 16, memory_size = 32768, supported_architectures = ["x86_64"] }
@@ -412,16 +457,12 @@ run "elastic_listeners" {
 
 run "listener_growth_requires_controls" {
   command = plan
-  variables {
-    listener_cpu_targets = { eval-a = 55, eval-b = 70 }
-  }
+  variables { listener_cpu_targets = { eval-a = 55, eval-b = 70 } }
   expect_failures = [var.listener_cpu_targets]
 }
 
 run "fixed_metrics_refused" {
   command = plan
-  variables {
-    manage_metrics_server = true
-  }
+  variables { manage_metrics_server = true }
   expect_failures = [var.manage_metrics_server]
 }

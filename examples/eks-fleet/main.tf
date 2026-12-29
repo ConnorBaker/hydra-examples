@@ -32,9 +32,7 @@ variable "name" {
   }
 }
 
-variable "eks_admin_principal_arn" {
-  type = string
-}
+variable "eks_admin_principal_arn" { type = string }
 
 variable "eks_admin_cidrs" {
   type    = list(string)
@@ -155,11 +153,11 @@ variable "builder_pools" {
   default = null
   validation {
     condition = var.builder_pools == null ? true : try(
-      length(distinct([for p in var.builder_pools : p.id])) == length(var.builder_pools) &&
+      length(distinct(values(var.builder_pools)[*].id)) == length(var.builder_pools) &&
       # Required hostname anti-affinity: two logical slots on one possible
       # node cannot provide two independently running workers.
-      sum([for p in var.builder_pools : p.max_nodes]) >= 2 &&
-      sum([for p in var.builder_pools : p.worker_slots]) <= 32 &&
+      sum(values(var.builder_pools)[*].max_nodes) >= 2 &&
+      sum(values(var.builder_pools)[*].worker_slots) <= 32 &&
       anytrue([for p in var.builder_pools : p.capacity_type == "ON_DEMAND" && length(p.zone_indexes) == 2]) &&
       alltrue([for name, p in var.builder_pools : (
         can(regex("^[a-z][a-z0-9-]{0,29}[a-z0-9]$", name)) &&
@@ -229,8 +227,14 @@ data "aws_caller_identity" "ingress" {
 data "aws_partition" "current" {}
 
 locals {
-  partition       = data.aws_partition.current.partition
+  partition = data.aws_partition.current.partition
+  service_trust = { for service in ["eks", "ec2"] : service => jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "${service}.amazonaws.com" } }]
+  }) }
   ec2_arn         = "arn:${local.partition}:ec2:${var.region}:*"
+  sg_arn          = "${local.ec2_arn}:security-group"
+  cluster_sg      = aws_eks_cluster.hydra.vpc_config[0].cluster_security_group_id
   elb_arn         = "arn:${local.partition}:elasticloadbalancing:${var.region}:*"
   alb_request_tag = { "aws:RequestTag/elbv2.k8s.aws/cluster" = var.name }
 }
@@ -261,7 +265,7 @@ resource "aws_security_group" "database" {
 
 resource "aws_vpc_security_group_ingress_rule" "eks_db" {
   security_group_id            = aws_security_group.database.id
-  referenced_security_group_id = aws_eks_cluster.hydra.vpc_config[0].cluster_security_group_id
+  referenced_security_group_id = local.cluster_sg
   ip_protocol                  = "tcp"
   from_port                    = 5432
   to_port                      = 5432
@@ -276,11 +280,8 @@ module "postgres" {
 }
 
 resource "aws_iam_role" "eks" {
-  name = "${var.name}-eks"
-  assume_role_policy = jsonencode({
-    Version   = "2012-10-17"
-    Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "eks.amazonaws.com" } }]
-  })
+  name               = "${var.name}-eks"
+  assume_role_policy = local.service_trust.eks
 }
 
 resource "aws_iam_role_policy_attachment" "eks" {
@@ -317,25 +318,18 @@ resource "aws_eks_access_policy_association" "operator" {
   cluster_name  = aws_eks_access_entry.operator.cluster_name
   principal_arn = aws_eks_access_entry.operator.principal_arn
   policy_arn    = "arn:${local.partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
-  access_scope {
-    type = "cluster"
-  }
+  access_scope { type = "cluster" }
 }
 
 resource "aws_ecr_repository" "hydra" {
   name                 = var.name
   image_tag_mutability = "IMMUTABLE"
-  image_scanning_configuration {
-    scan_on_push = true
-  }
+  image_scanning_configuration { scan_on_push = true }
 }
 
 resource "aws_iam_role" "eks_node" {
-  name = "${var.name}-eks-node"
-  assume_role_policy = jsonencode({
-    Version   = "2012-10-17"
-    Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "ec2.amazonaws.com" } }]
-  })
+  name               = "${var.name}-eks-node"
+  assume_role_policy = local.service_trust.ec2
 }
 
 resource "aws_iam_role_policy_attachment" "eks_node" {
@@ -416,48 +410,48 @@ resource "aws_eks_node_group" "service" {
 
 locals {
   # Preserve the resource addresses, labels and grants of old installations.
+  legacy_warm = var.fleet_keep_on_demand_warm ? 1 : 0
   legacy_slot = { max_nodes = 1, worker_slots = 1, zone_indexes = toset([0, 1]) }
-  legacy_pools = {
-    "worker-a" = merge(local.legacy_slot, {
-      id             = 1
-      min_nodes      = var.fleet_keep_on_demand_warm ? 1 : 0
-      warm_workers   = var.fleet_keep_on_demand_warm ? 1 : 0
-      capacity_type  = "ON_DEMAND"
-      instance_types = [var.execution_instance_type]
+  pools = var.builder_pools == null ? tomap({
+    worker-a = merge(local.legacy_slot, {
+      id            = 1, min_nodes = local.legacy_warm, warm_workers = local.legacy_warm
+      capacity_type = "ON_DEMAND", instance_types = [var.execution_instance_type]
     })
-    "worker-b" = merge(local.legacy_slot, {
-      id             = 2
-      min_nodes      = 0
-      warm_workers   = 0
-      capacity_type  = var.fleet_burst_capacity_type
-      instance_types = var.fleet_burst_instance_types
+    worker-b = merge(local.legacy_slot, {
+      id            = 2, min_nodes = 0, warm_workers = 0
+      capacity_type = var.fleet_burst_capacity_type, instance_types = var.fleet_burst_instance_types
     })
+  }) : var.builder_pools
+  max_nodes = { for kind in ["ON_DEMAND", "SPOT"] : kind =>
+    sum(concat([0], [for p in local.pools : p.max_nodes if p.capacity_type == kind]))
   }
-  pools = var.builder_pools == null ? tomap(local.legacy_pools) : var.builder_pools
+  # A pool is valid only when every type has the same eligible shape.
+  builder_shapes = { for name, t in data.aws_ec2_instance_type.builder : name => [t.default_vcpus, t.memory_size]
+    if contains(t.supported_architectures, "x86_64") && t.default_vcpus >= 2 && t.memory_size >= 4096
+  }
   pod_roles = {
     autoscaler   = { namespace = "kube-system", account = "hydra-node-autoscaler" }
     alb          = { namespace = "kube-system", account = "aws-load-balancer-controller" }
     cache        = { namespace = "hydra-fleet", account = "hydra-cache-writer" }
     cache_reader = { namespace = "hydra-fleet", account = "hydra-cache-reader" }
   }
+  autoscaler_prefix = "k8s.io/cluster-autoscaler"
   # The autoscaler's write policy requires these same three ASG tags.
   autoscaler_tags = {
-    "HydraBuilderGroup"                     = "true"
-    "k8s.io/cluster-autoscaler/enabled"     = "true"
-    "k8s.io/cluster-autoscaler/${var.name}" = "owned"
+    "HydraBuilderGroup"                      = "true"
+    "${local.autoscaler_prefix}/enabled"     = "true"
+    "${local.autoscaler_prefix}/${var.name}" = "owned"
   }
-  builder_asg_tags = merge([
-    for pool in keys(local.pools) : {
-      for key, value in merge(local.autoscaler_tags, {
-        "k8s.io/cluster-autoscaler/node-template/label/hydra.io/builder" = pool
-        "k8s.io/cluster-autoscaler/node-template/taint/hydra.io/builder" = "${pool}:NoSchedule"
-      }) : "${pool}/${key}" => { pool = pool, key = key, value = value }
-    }
-  ]...)
+  builder_asg_tags = merge([for pool in keys(local.pools) : {
+    for key, value in merge(local.autoscaler_tags, {
+      "${local.autoscaler_prefix}/node-template/label/hydra.io/builder" = pool
+      "${local.autoscaler_prefix}/node-template/taint/hydra.io/builder" = "${pool}:NoSchedule"
+    }) : "${pool}/${key}" => { pool = pool, key = key, value = value }
+  }]...)
 }
 
 data "aws_ec2_instance_type" "builder" {
-  for_each      = toset(flatten([for p in local.pools : p.instance_types]))
+  for_each      = toset(flatten(values(local.pools)[*].instance_types))
   instance_type = each.key
 }
 
@@ -492,11 +486,7 @@ resource "aws_eks_node_group" "builder" {
   lifecycle {
     ignore_changes = [scaling_config[0].desired_size]
     precondition {
-      condition = (
-        alltrue([for t in each.value.instance_types : contains(data.aws_ec2_instance_type.builder[t].supported_architectures, "x86_64") &&
-        data.aws_ec2_instance_type.builder[t].default_vcpus >= 2 && data.aws_ec2_instance_type.builder[t].memory_size >= 4096]) &&
-        length(distinct([for t in each.value.instance_types : [data.aws_ec2_instance_type.builder[t].default_vcpus, data.aws_ec2_instance_type.builder[t].memory_size]])) == 1
-      )
+      condition     = try(length(distinct([for t in each.value.instance_types : local.builder_shapes[t]])) == 1, false)
       error_message = "Within each pool, use x86_64 types with matching sizes and at least 2 vCPUs and 4096 MiB."
     }
   }
@@ -523,133 +513,107 @@ resource "aws_iam_role" "pod" {
       Effect    = "Allow"
       Principal = { Service = "pods.eks.amazonaws.com" }
       Action    = ["sts:AssumeRole", "sts:TagSession"]
-      Condition = {
-        StringEquals = {
-          "aws:RequestTag/eks-cluster-name"           = var.name
-          "aws:RequestTag/kubernetes-namespace"       = each.value.namespace
-          "aws:RequestTag/kubernetes-service-account" = each.value.account
-        }
-      }
+      Condition = { StringEquals = {
+        "aws:RequestTag/eks-cluster-name"           = var.name
+        "aws:RequestTag/kubernetes-namespace"       = each.value.namespace
+        "aws:RequestTag/kubernetes-service-account" = each.value.account
+      } }
     }]
   })
 }
 
+locals {
+  sg_ingress = ["ec2:AuthorizeSecurityGroupIngress", "ec2:RevokeSecurityGroupIngress"]
+  controller_grants = {
+    autoscaler = [
+      {
+        Action = [
+          "autoscaling:DescribeAutoScalingGroups", "autoscaling:DescribeAutoScalingInstances",
+          "autoscaling:DescribeLaunchConfigurations", "autoscaling:DescribeScalingActivities",
+          "autoscaling:DescribeTags", "ec2:DescribeImages", "ec2:DescribeInstanceTypes",
+          "ec2:DescribeLaunchTemplateVersions", "ec2:GetInstanceTypesFromInstanceRequirements",
+          "eks:DescribeNodegroup"
+        ]
+        Resource = "*"
+      },
+      {
+        Action    = ["autoscaling:SetDesiredCapacity", "autoscaling:TerminateInstanceInAutoScalingGroup"]
+        Resource  = "*"
+        Condition = { StringEquals = { for key, value in local.autoscaler_tags : "aws:ResourceTag/${key}" => value } }
+      }
+    ]
+    alb = [
+      {
+        Action    = ["iam:CreateServiceLinkedRole"]
+        Resource  = "*"
+        Condition = { StringEquals = { "iam:AWSServiceName" = "elasticloadbalancing.amazonaws.com" } }
+      },
+      {
+        Action = concat(
+          ["acm:DescribeCertificate", "acm:ListCertificates"],
+          formatlist("ec2:Describe%s", [
+            "AccountAttributes", "Addresses", "AvailabilityZones", "CoipPools", "Instances", "InternetGateways",
+            "IpamPools", "NetworkInterfaces", "RouteTables", "SecurityGroupRules", "SecurityGroups", "Subnets",
+            "Tags", "VpcPeeringConnections", "Vpcs"
+          ]),
+          ["ec2:GetCoipPoolUsage", "ec2:GetSecurityGroupsForVpc", "ec2:ValidateSecurityGroupQuotasForInterface"],
+          formatlist("elasticloadbalancing:Describe%s", [
+            "CapacityReservation", "ListenerAttributes", "ListenerCertificates", "Listeners", "LoadBalancerAttributes",
+            "LoadBalancers", "Rules", "SSLPolicies", "Tags", "TargetGroupAttributes", "TargetGroups", "TargetHealth", "TrustStores"
+          ])
+        )
+        Resource = "*"
+      },
+      { Action = ["ec2:CreateSecurityGroup"], Resource = "${local.ec2_arn}:vpc/${module.network.vpc_id}" },
+      {
+        Action    = ["ec2:CreateSecurityGroup"]
+        Resource  = "${local.sg_arn}/*"
+        Condition = { StringEquals = local.alb_request_tag }
+      },
+      {
+        Action    = ["ec2:CreateTags"]
+        Resource  = "${local.sg_arn}/*"
+        Condition = { StringEquals = merge(local.alb_request_tag, { "ec2:CreateAction" = "CreateSecurityGroup" }) }
+      },
+      { Action = local.sg_ingress, Resource = "${local.sg_arn}/${local.cluster_sg}" },
+      {
+        Action = concat(
+          local.sg_ingress, ["ec2:DeleteSecurityGroup", "ec2:CreateTags", "ec2:DeleteTags"],
+          formatlist("elasticloadbalancing:%s", [
+            "AddTags", "RemoveTags", "ModifyListener", "ModifyListenerAttributes", "ModifyRule", "SetRulePriorities",
+            "DeleteLoadBalancer", "ModifyLoadBalancerAttributes", "SetIpAddressType", "SetSecurityGroups", "SetSubnets",
+            "DeleteTargetGroup", "ModifyTargetGroup", "ModifyTargetGroupAttributes", "RegisterTargets", "DeregisterTargets"
+          ])
+        )
+        Resource  = "*"
+        Condition = { StringEquals = { "aws:ResourceTag/elbv2.k8s.aws/cluster" = var.name } }
+      },
+      {
+        Action   = formatlist("elasticloadbalancing:%s", ["CreateListener", "DeleteListener", "CreateRule", "DeleteRule"])
+        Resource = "*"
+      },
+      {
+        Action   = ["elasticloadbalancing:AddTags", "elasticloadbalancing:RemoveTags"]
+        Resource = ["${local.elb_arn}:listener/app/*/*/*", "${local.elb_arn}:listener-rule/app/*/*/*/*"]
+      },
+      {
+        Action    = formatlist("elasticloadbalancing:%s", ["CreateLoadBalancer", "CreateTargetGroup", "AddTags"])
+        Resource  = "*"
+        Condition = { StringEquals = local.alb_request_tag }
+      }
+    ]
+  }
+  controller_policies = { for role, grants in local.controller_grants : role => jsonencode({
+    Version   = "2012-10-17"
+    Statement = [for grant in grants : merge({ Effect = "Allow" }, grant)]
+  }) }
+}
+
 resource "aws_iam_role_policy" "pod" {
-  for_each = {
+  for_each = merge(local.controller_policies, {
     cache        = module.binary_cache.writer_policy
     cache_reader = module.binary_cache.reader_policy
-    autoscaler = jsonencode({
-      Version = "2012-10-17"
-      Statement = [
-        {
-          Effect = "Allow"
-          Action = [
-            "autoscaling:DescribeAutoScalingGroups", "autoscaling:DescribeAutoScalingInstances",
-            "autoscaling:DescribeLaunchConfigurations", "autoscaling:DescribeScalingActivities",
-            "autoscaling:DescribeTags", "ec2:DescribeImages", "ec2:DescribeInstanceTypes",
-            "ec2:DescribeLaunchTemplateVersions", "ec2:GetInstanceTypesFromInstanceRequirements",
-            "eks:DescribeNodegroup"
-          ]
-          Resource = "*"
-        },
-        {
-          Effect   = "Allow"
-          Action   = ["autoscaling:SetDesiredCapacity", "autoscaling:TerminateInstanceInAutoScalingGroup"]
-          Resource = "*"
-          Condition = {
-            StringEquals = { for key, value in local.autoscaler_tags : "aws:ResourceTag/${key}" => value }
-          }
-        }
-      ]
-    })
-    alb = jsonencode({
-      Version = "2012-10-17"
-      Statement = [
-        {
-          Effect    = "Allow"
-          Action    = ["iam:CreateServiceLinkedRole"]
-          Resource  = "*"
-          Condition = { StringEquals = { "iam:AWSServiceName" = "elasticloadbalancing.amazonaws.com" } }
-        },
-        {
-          Effect = "Allow"
-          Action = concat(
-            ["acm:DescribeCertificate", "acm:ListCertificates"],
-            formatlist("ec2:%s", [
-              "DescribeAccountAttributes", "DescribeAddresses", "DescribeAvailabilityZones", "DescribeCoipPools",
-              "DescribeInstances", "DescribeInternetGateways", "DescribeIpamPools", "DescribeNetworkInterfaces",
-              "DescribeRouteTables", "DescribeSecurityGroupRules", "DescribeSecurityGroups", "DescribeSubnets",
-              "DescribeTags", "DescribeVpcPeeringConnections", "DescribeVpcs", "GetCoipPoolUsage",
-              "GetSecurityGroupsForVpc", "ValidateSecurityGroupQuotasForInterface"
-            ]),
-            formatlist("elasticloadbalancing:%s", [
-              "DescribeCapacityReservation", "DescribeListenerAttributes", "DescribeListenerCertificates",
-              "DescribeListeners", "DescribeLoadBalancerAttributes", "DescribeLoadBalancers", "DescribeRules",
-              "DescribeSSLPolicies", "DescribeTags", "DescribeTargetGroupAttributes", "DescribeTargetGroups",
-              "DescribeTargetHealth", "DescribeTrustStores"
-            ])
-          )
-          Resource = "*"
-        },
-        {
-          Effect   = "Allow"
-          Action   = ["ec2:CreateSecurityGroup"]
-          Resource = "${local.ec2_arn}:vpc/${module.network.vpc_id}"
-        },
-        {
-          Effect    = "Allow"
-          Action    = ["ec2:CreateSecurityGroup"]
-          Resource  = "${local.ec2_arn}:security-group/*"
-          Condition = { StringEquals = local.alb_request_tag }
-        },
-        {
-          Effect    = "Allow"
-          Action    = ["ec2:CreateTags"]
-          Resource  = "${local.ec2_arn}:security-group/*"
-          Condition = { StringEquals = merge(local.alb_request_tag, { "ec2:CreateAction" = "CreateSecurityGroup" }) }
-        },
-        {
-          Effect   = "Allow"
-          Action   = ["ec2:AuthorizeSecurityGroupIngress", "ec2:RevokeSecurityGroupIngress"]
-          Resource = "${local.ec2_arn}:security-group/${aws_eks_cluster.hydra.vpc_config[0].cluster_security_group_id}"
-        },
-        {
-          Effect = "Allow"
-          Action = concat(
-            formatlist("ec2:%s", [
-              "AuthorizeSecurityGroupIngress", "RevokeSecurityGroupIngress", "DeleteSecurityGroup", "CreateTags", "DeleteTags"
-            ]),
-            formatlist("elasticloadbalancing:%s", [
-              "AddTags", "RemoveTags", "ModifyListener", "ModifyListenerAttributes", "ModifyRule", "SetRulePriorities",
-              "DeleteLoadBalancer", "ModifyLoadBalancerAttributes", "SetIpAddressType", "SetSecurityGroups", "SetSubnets",
-              "DeleteTargetGroup", "ModifyTargetGroup", "ModifyTargetGroupAttributes", "RegisterTargets", "DeregisterTargets"
-            ])
-          )
-          Resource  = "*"
-          Condition = { StringEquals = { "aws:ResourceTag/elbv2.k8s.aws/cluster" = var.name } }
-        },
-        {
-          Effect   = "Allow"
-          Action   = formatlist("elasticloadbalancing:%s", ["CreateListener", "DeleteListener", "CreateRule", "DeleteRule"])
-          Resource = "*"
-        },
-        {
-          Effect = "Allow"
-          Action = ["elasticloadbalancing:AddTags", "elasticloadbalancing:RemoveTags"]
-          Resource = [
-            "${local.elb_arn}:listener/app/*/*/*",
-            "${local.elb_arn}:listener-rule/app/*/*/*/*"
-          ]
-        },
-        {
-          Effect    = "Allow"
-          Action    = formatlist("elasticloadbalancing:%s", ["CreateLoadBalancer", "CreateTargetGroup", "AddTags"])
-          Resource  = "*"
-          Condition = { StringEquals = local.alb_request_tag }
-        }
-      ]
-    })
-  }
+  })
   name   = each.key
   role   = aws_iam_role.pod[each.key].name
   policy = each.value
@@ -695,9 +659,7 @@ resource "aws_route53_zone" "hydra" {
   count = var.hydra_hostname != null ? 1 : 0
   name  = var.hydra_hostname
 
-  vpc {
-    vpc_id = module.network.vpc_id
-  }
+  vpc { vpc_id = module.network.vpc_id }
 }
 
 output "eks_fleet" {
@@ -750,11 +712,9 @@ output "eks_fleet" {
 # Plan-visible even before AWS assigns resource names. Does not include
 # service nodes, transient managed upgrades, NAT, RDS or object storage.
 output "builder_budget" {
-  value = {
-    for kind in ["ON_DEMAND", "SPOT"] : kind => {
-      max_nodes    = sum(concat([0], [for p in local.pools : p.max_nodes if p.capacity_type == kind]))
-      idle_nodes   = sum(concat([0], [for p in local.pools : max(p.min_nodes, p.warm_workers) if p.capacity_type == kind]))
-      max_root_gib = var.execution_disk_gib * sum(concat([0], [for p in local.pools : p.max_nodes if p.capacity_type == kind]))
-    }
-  }
+  value = { for kind, nodes in local.max_nodes : kind => {
+    max_nodes    = nodes
+    idle_nodes   = sum(concat([0], [for p in local.pools : max(p.min_nodes, p.warm_workers) if p.capacity_type == kind]))
+    max_root_gib = var.execution_disk_gib * nodes
+  } }
 }

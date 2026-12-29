@@ -504,68 +504,52 @@ complete_fleet() {
 # image or a list of environment variables. Scale, UID and template edits all
 # change resourceVersion. Test it again in the actual atomic write.
 apply_builders() {
-  local phase=${1:-apply} kind name live patch preview expected actual obj items
-  local accepted=$EXPECTED_UIDS pin=$STATE_DIR/worker-deployments.json next
-  items=$(jq -ce '.items[]' <<< "$WORKERS_JSON")
+  local phase=${1:-apply} kind name live patch preview actual obj items command
+  local accepted=$EXPECTED_UIDS pin=$STATE_DIR/worker-deployments.json
+  items=$(jq -ce '.items[]' <<< "$WORKERS_JSON") || return
   while IFS= read -r obj; do
-    kind=$(jq -er .kind <<< "$obj"); name=$(jq -er .metadata.name <<< "$obj")
-    live=$("${KCTL[@]}" get "$kind" "$name" --ignore-not-found -o json)
+    kind=$(jq -er .kind <<< "$obj") || return
+    name=$(jq -er .metadata.name <<< "$obj") || return
+    live=$("${KCTL[@]}" get "$kind" "$name" --ignore-not-found -o json) || return
     if [[ $kind == Deployment ]]; then
-      expected=$(jq -r --arg n "$name" '.[$n] // ""' <<< "$EXPECTED_UIDS")
-      actual=$(jq -r '.metadata.uid' <<< "$live")
-      [[ $expected == "$actual" ]] || { echo "Worker $name changed during installation." >&2; return 1; }
+      jq -es --arg id "$name" --argjson pins "$EXPECTED_UIDS" '
+        if $pins | has($id) then length == 1 and .[0].metadata.uid == $pins[$id] else length == 0 end
+      ' <<< "$live" >/dev/null || { echo "Worker $name changed during installation." >&2; return 1; }
     fi
     if [[ -z $live ]]; then
-      if [[ $phase == apply ]]; then
-        actual=$("${KCTL[@]}" create -f - -o json <<< "$obj" | jq -er '.metadata.uid | select(length > 0)')
-        if [[ $kind == Deployment ]]; then
-          accepted=$(jq -c --arg id "$name" --arg uid "$actual" '.[$id] = $uid' <<< "$accepted")
-        fi
+      [[ $phase == apply ]] || continue
+      actual=$("${KCTL[@]}" create -f - -o json <<< "$obj" | jq -er '.metadata.uid | select(length > 0)') || return
+      if [[ $kind == Deployment ]]; then
+        accepted=$(jq -c --arg id "$name" --arg uid "$actual" '.[$id] = $uid' <<< "$accepted") || return
       fi
     elif [[ $kind == ConfigMap ]]; then
       jq -e --argjson want "$obj" '.immutable == true and .data == $want.data' <<< "$live" >/dev/null || {
         echo "Worker configuration $name is inconsistent." >&2; return 1; }
     elif [[ $kind == Deployment ]]; then
-      # The scaler rotates this marker on activation, and retains it even
-      # after scaling to zero. Never strip it during a cold template update.
-      patch=$(jq -ce --argjson want "$obj" '
-        .metadata.labels["hydra.io/activation"] as $activation |
-        if $activation != .spec.template.metadata.labels["hydra.io/activation"] or
-           (($activation != null) != ((.metadata.labels["hydra.io/scale-revision"] // "") | startswith("active-"))) or
-           ($activation != null and (
-             ($activation | test("^active-[1-9][0-9]*$") | not) or
-             ($activation | ltrimstr("active-") | tonumber) >= .metadata.generation))
-        then error("Inconsistent Hydra activation labels") else . end |
-        [{op:"test", path:"/metadata/resourceVersion", value:.metadata.resourceVersion},
-         {op:"replace", path:"/spec/template", value:($want.spec.template |
-            if $activation != null then .metadata.labels["hydra.io/activation"] = $activation else . end)}]' <<< "$live")
-      preview=$("${KCTL[@]}" patch deployment "$name" --type=json -p "$patch" --dry-run=server -o json)
-      if ! jq -e --argjson current "$live" '.spec.template == $current.spec.template' <<< "$preview" >/dev/null; then
-        jq -r --argjson current "$live" '
-          .spec.template as $a | $current.spec.template as $b |
-          [ ($a,$b) | paths(scalars) ] | unique[] as $path |
-          select(($a|getpath($path)) != ($b|getpath($path))) |
-          "Worker template changed at " + ($path | map(tostring) | join("."))' <<< "$preview" >&2
-        if ! jq -e '.spec.replicas == 0 and .status.observedGeneration == .metadata.generation and
-            (.status.replicas // 0) == 0' <<< "$live" >/dev/null ||
-           ! fleet_list pods -l "hydra.io/worker=$name" | jq -e '.items == []' >/dev/null; then
-          echo "Drain $name before changing its template." >&2; return 1
-        fi
-        if [[ $phase == apply ]]; then
-          "${KCTL[@]}" patch deployment "$name" --type=json -p "$patch" >/dev/null
-        fi
+      patch=$(control_install worker-patch <<< "[$live,$obj]") || return
+      command=("${KCTL[@]}" patch deployment "$name" --type=json -p "$patch")
+      preview=$("${command[@]}" --dry-run=server -o json | jq -cers --argjson current "$live" '
+        select(length == 1) | .[0].spec.template | select(type == "object") |
+        if . == $current.spec.template then "unchanged" else . end') || return
+      [[ $preview != unchanged ]] || continue
+      jq -r --argjson a "$preview" '
+        .spec.template as $b | [ ($a,$b) | paths(scalars) ] | unique[] as $path |
+        select(($a|getpath($path)) != ($b|getpath($path))) |
+        "Worker template changed at " + ($path | map(tostring) | join("."))' <<< "$live" >&2 || return
+      if ! jq -e '.spec.replicas == 0 and .status.observedGeneration == .metadata.generation and
+          (.status.replicas // 0) == 0' <<< "$live" >/dev/null ||
+         ! fleet_list pods -l "hydra.io/worker=$name" | jq -e '.items == []' >/dev/null; then
+        echo "Drain $name before changing its template." >&2; return 1
       fi
+      [[ $phase == apply ]] || continue
+      "${command[@]}" >/dev/null || return
     fi
   done <<< "$items"
   [[ $phase == apply ]] || return 0
   DEPLOYMENT_UIDS=$(fleet_list deployments | jq -ce --argjson accepted "$accepted" '
     [.items[].metadata | select(.labels["hydra.io/autoscale"] == "true") | {key:.name,value:.uid}] |
-    from_entries | if . == $accepted then . else error("Worker identity changed during installation") end')
+    from_entries | if . == $accepted then . else error("Worker identity changed during installation") end') || return
   # Write once, before creating the scaler. An interrupted control-plane
   # install can resume from this checkpoint without trusting names alone.
-  if [[ ! -e $pin ]]; then
-    next=$(mktemp "$STATE_DIR/.worker-deployments.XXXXXXXX")
-    printf '%s\n' "$DEPLOYMENT_UIDS" > "$next"
-    publish_record "$next" "$pin"
-  fi
+  [[ -e $pin ]] || roster_publish "$pin" "$DEPLOYMENT_UIDS"
 }
