@@ -101,7 +101,7 @@ class FakeRoles:
                 raise AssertionError('missing intent or duplicate submission')
             self.fresh = False
             self.issued.append(stage)
-            result = 'hydra-journal-v1:' + lane * 64 if kind == 'journal' else json.dumps({'lane': lane})
+            result = 'hydra-journal-v1:' + lane * 64 if kind == 'journal' else json.dumps(self.record['receipt_' + lane])
             self.saved[stage] = result
             if self.lost == stage:
                 raise TimeoutError(stage)
@@ -539,6 +539,29 @@ class OperatorTests(unittest.TestCase):
         self.refuse('checkpoint', 'missing progress witness')
         self.assert_inspections_only()
         self.assertEqual(self.operator.progress.read_bytes(), seed)
+
+    def test_original_provisioner_required_until_completion(self):
+        self.operator.apply('prepare')
+        self.io.calls.clear()
+        for action in ('configure', 'finalize'):
+            with patch.object(self.io, 'pins', [['replacement']]):
+                self.refuse(action, 'changed preparation')
+            with patch.dict(self.io.saved, clear=True):
+                self.refuse(action, 'no durable host receipt')
+            for lane in 'ab':
+                foreign = self.record['receipt_' + lane] | {'project': 'other'}
+                with patch.dict(self.io.saved, {'setup-' + lane: json.dumps(foreign)}):
+                    self.refuse(action, 'wrong setup receipt: ' + lane)
+        self.assert_inspections_only('a', 'b')
+        self.assertFalse(self.operator.started.exists() or self.operator.progress.exists())
+        self.assertRaises(TimeoutError, self.operator.apply, 'finalize')
+        with patch.object(self.io, 'pins', [['replacement']]):
+            self.refuse('finalize', 'changed preparation')
+        self.operator.apply('finalize')
+        self.operator.apply('checkpoint')
+        with patch.object(self.io, 'pins', [['replacement']]), patch.dict(self.io.saved, clear=True):
+            self.operator.apply('restore-controllers')
+        self.assertEqual(self.io.alive, ['c1', 'c2'])
 
     def test_existing_work_before_first_roster_write(self):
         self.operator.apply('prepare')

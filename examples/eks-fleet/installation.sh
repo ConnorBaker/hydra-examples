@@ -35,7 +35,9 @@ confirm_staged_fleet() {
 # scaler pins the UID, not merely the name. A recreated Deployment requires
 # explicit lifecycle recovery, not an implicit rebind during install.
 check_worker_set() {
-  local deployments workers cm pin=$STATE_DIR/worker-deployments.json
+  # Smoke additionally requires the configured idle scale and placement on
+  # this same sample. It cannot use the unstarted-installation exception.
+  local idle=${1:-null} deployments workers cm pin=$STATE_DIR/worker-deployments.json
   EXPECTED_UIDS='{}'
   if [[ ! -e $RECEIPTS ]]; then
     require_unstarted_fleet 'Deployment state exists; restore the original installation record.' || return 1
@@ -46,7 +48,7 @@ check_worker_set() {
   # Before first activation only the foundation and listeners can exist.
   # A retained scaler map or worker replica also rules out an empty start.
   if [[ ! -e $pin && ! -L $pin ]]; then
-    if ! jq -e 'all(.items[].metadata; (.name | IN("highs","staging-cache","eval-a","eval-b")) and
+    if [[ $idle != null ]] || ! jq -e 'all(.items[].metadata; (.name | IN("highs","staging-cache","eval-a","eval-b")) and
         .labels["hydra.io/autoscale"] != "true")' <<< "$deployments" >/dev/null ||
        ! fleet_list configmaps | jq -e 'all(.items[]; .data["scaler.json"] == null)' >/dev/null ||
        ! fleet_list replicasets,pods -l hydra.io/autoscale=true | jq -e '.items == []' >/dev/null; then
@@ -55,9 +57,12 @@ check_worker_set() {
     return 0
   fi
   [[ -f $pin && ! -L $pin ]] || { echo 'Invalid worker UID record.' >&2; return 1; }
-  workers=$(jq -ce --slurpfile record "$RECEIPTS" '
+  workers=$(jq -ce --argjson idle "$idle" --slurpfile record "$RECEIPTS" '
     $record[0].receipt_a.managedWarmQueue as $q |
     ($q.rule.placements | map({key:.id,value:.claimant}) | from_entries) as $slots |
+    if ($slots | length) < 2 or ($slots | length) != ($q.rule.placements | length) or
+       ($idle != null and ($idle.slots | map_values(.claimant)) != $slots)
+    then error("Unexpected worker identities in the installed roster") else . end |
     [.items[] | .metadata as $m | $m.name as $id |
       select($slots[$id] or $m.labels["hydra.io/autoscale"] == "true") |
       {name:$id, uid:$m.uid, claimant:$slots[$id]} as $row |
@@ -66,6 +71,9 @@ check_worker_set() {
           $m.annotations["hydra.io/scope"] == $q.scope and
           .spec.strategy.type == "Recreate" and (.spec.replicas | IN(0,1)) and
           .spec.paused != true and
+          ($idle == null or (.spec.template.spec.nodeSelector["hydra.io/builder"] == $idle.poolFor[$id] and
+            .spec.replicas == (if $idle.baseline | index($id) then 1 else 0 end) and
+            (.status.readyReplicas // 0) == .spec.replicas)) and
           ([$m.labels,.spec.selector.matchLabels,.spec.template.metadata.labels] | all(
              .["hydra.io/autoscale"] == "true" and .["hydra.io/worker"] == $id and
              .["hydra.io/claimant"] == $row.claimant)))
@@ -73,7 +81,7 @@ check_worker_set() {
       if map(.name) == ($slots | keys) and (map(.uid) | unique | length) == length then .
       else error("Installed worker roster is incomplete or ambiguous.") end' <<< "$deployments") || return 1
   EXPECTED_UIDS=$(jq -c 'map({key:.name,value:.uid}) | from_entries' <<< "$workers") || return 1
-  jq -es --argjson now "$EXPECTED_UIDS" 'length == 1 and .[0] == $now' "$pin" >/dev/null || {
+  fleet_object < "$pin" | jq -e --argjson now "$EXPECTED_UIDS" '. == $now' >/dev/null || {
     echo 'Worker Deployments differ from the saved UIDs. Restore the original identities.' >&2; return 1; }
   cm=$(jq -er '[.items[] | select(.metadata.name == "scaler")] |
     if length == 0 then "" else .[0].spec.template.spec.volumes[] | select(.name == "scaler") |
@@ -174,6 +182,10 @@ verify_bootstrap() {
       ! proof=$(bootstrap_proof "$record" "$writers") ||
       ! jq -e --arg proof "$proof" '.proof == $proof' "$done" >/dev/null; then
     echo 'Unconfirmed bootstrap. Conflicting bootstrap Pods or evidence.' >&2; return 1
+  fi
+  if [[ $record == "$STATE_DIR/fleet-receipts.pending.json" ]] &&
+     ! jq -e --arg image "$IMAGE" '.a.image == $image' <<< "$writers" >/dev/null; then
+    echo 'Pending setup requires the original bootstrap image.' >&2; return 1
   fi
 }
 
@@ -389,15 +401,9 @@ roster_confirm() {
   fi
   # Only this command's original successful helper may confirm a lost reply.
   # Existing tables or the absence of the Pod are not a receipt.
-  "${KCTL[@]}" get pod "$ROSTER_POD" -o json | jq -es --arg name "$ROSTER_POD" --arg image "$IMAGE" \
-    --arg input "$ROSTER_INPUT" --arg receipt "$ROSTER_INPUT:$live" '
-      length == 1 and (.[0] |
-      .metadata.name == $name and .metadata.deletionTimestamp == null and
-      .spec.restartPolicy == "Never" and .status.phase == "Succeeded" and
-      (.spec.containers | length == 1 and (.[0] | .name == $name and .image == $image and
-        (.command == null or .command == []) and .args == ["install-rosters",$input])) and
-      (.status.containerStatuses | length == 1 and (.[0] | .name == $name and .restartCount == 0 and
-        (.state.terminated | .exitCode == 0 and .message == $receipt))))
+  bootstrap_writers saved | jq -e --arg image "$IMAGE" --arg input "$ROSTER_INPUT" \
+    --arg receipt "$ROSTER_INPUT:$live" '
+      .roster | .image == $image and .args == ["install-rosters",$input] and .message == $receipt
     ' >/dev/null || { echo 'Missing or conflicting helper receipt. Do not repeat roster DDL.' >&2; return 1; }
   roster_publish "$ROSTER_DONE" "$ROSTER_RECORD:$ROSTER_ID:$live"
 }

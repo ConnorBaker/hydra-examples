@@ -169,12 +169,12 @@ def verify(case, shared):
         refusals = ['group', 'history', 'wire', 'election', 'cold', 'wrongProfile', 'wrongLedger',
                     'placementOrder', 'wrongAuthority', 'missingAuthority', 'switchedJournals', 'wrongJournal',
                     'overlappingRange', 'alteredPolicy', 'changedBindings', 'changedConfigHash',
-                    'bootstrapPort', 'nonIntegerPort', 'bootstrapHost', 'replayHost', 'replayPort']
+                    'bootstrapPort', 'nonIntegerPort', 'bootstrapHost', 'replayHost', 'replayPort',
+                    'firstHost', 'firstPort', 'firstAuthority', 'firstGroup', 'firstHistory',
+                    'firstPolicy', 'firstJournal', 'secondReceipt', 'secondHistory']
+        check('A-only prefix', candidate['prepared'], True)
         if platform == 'eks':
-            check('A-only prefix', candidate['prepared'], True)
-            refusals += ['firstHost', 'firstPort', 'firstAuthority', 'firstGroup', 'firstHistory',
-                         'firstPolicy', 'firstJournal', 'secondReceipt', 'secondHistory',
-                         'oldLimitsAtBootstrap', 'oldLimitsAtReplay', 'missingBindings', 'changedArgs', 'changedSource']
+            refusals += ['oldLimitsAtBootstrap', 'oldLimitsAtReplay', 'missingBindings', 'changedArgs', 'changedSource']
             if shared:
                 refusals += ['peerEndpoint', 'missingRecovery', 'aliasedRecovery']
         check('receipt refusals', candidate['refused'], dict.fromkeys(refusals, True))

@@ -592,9 +592,9 @@ kubectl() {
   case "$*" in
     'config view '*) echo https://example.invalid ;;
     'get namespace hydra-fleet -o json') namespace ;;
-    'get nodes -l hydra.io/builder -o json')
+    '-n hydra-fleet get nodes -l hydra.io/builder -o json')
       jq -n '{items:[("steady", "burst") | {metadata:{labels:{"hydra.io/builder":.}}}]}' ;;
-    '-n hydra-fleet get deployments -l hydra.io/autoscale=true -o json') cat deployments.json ;;
+    '-n hydra-fleet get deployments -o json') cat deployments.json ;;
     '-n hydra-fleet get pods -o json') cat writers.json ;;
     '-n hydra-fleet get deployments,pods -o wide'|'-n hydra-fleet get pods -l hydra.io/autoscale=true '*) ;;
     '-n hydra-fleet delete pod hydra-cache-recover --ignore-not-found') ;;
@@ -840,17 +840,20 @@ done
 refuse_reply "$replacement" 'Unconfirmed replan' "${retire[@]}"
 REPLAN_EXIT=1 refuse_reply "$replacement" 'Unconfirmed replan' "${retire[@]}" --fallback 1702
 jq -n 'def dep($name;$pool;$claimant;$n):
-  {metadata:{name:$name,uid:("uid-"+$name), labels:{"hydra.io/claimant":$claimant},
+  {"hydra.io/claimant":$claimant,"hydra.io/worker":$name,"hydra.io/autoscale":"true"} as $labels |
+  {metadata:{name:$name,uid:("uid-"+$name),labels:$labels,
      annotations:{"hydra.io/history":("a"*64),"hydra.io/scope":("b"*64)}},
-   spec:{replicas:$n,template:{spec:{nodeSelector:{"hydra.io/builder":$pool}}}},status:{readyReplicas:$n}};
+   spec:{replicas:$n,strategy:{type:"Recreate"},selector:{matchLabels:$labels},
+     template:{metadata:{labels:$labels},spec:{nodeSelector:{"hydra.io/builder":$pool}}}},status:{readyReplicas:$n}};
   {items:[dep("worker-steady-1";"steady";"1701";0),dep("worker-steady-2";"steady";"1702";0),
           dep("worker-burst-1";"burst";"1301";1)]}' > deployments.json
-jq -n --arg pub "$pub" --slurpfile cfg settings.json 'def target($s): {service:$s,serviceFile:"/run/hydra/postgres/pg_service.conf"};
+jq -n --arg pub "$pub" --slurpfile cfg settings.json --slurpfile workers deployments.json 'def target($s): {service:$s,serviceFile:"/run/hydra/postgres/pg_service.conf"};
   def db($source;$ledger;$id): {registry:target($source),ledger:target($ledger),ledgerHistory:($id*32),
   evaluationOrigin:("1"*64),realizationOrigin:("2"*64),pool:"fixture",resourceLimits:[{name:"cpu",maximum:1}]};
   def lane($l): {project:"demo", jobset:$l, groupedManaged:true, managedWarmQueue:{wireHistory:("a"*64),scope:("b"*64),
     destination:db("managed";"managed";"c"),evaluator:(db("source_"+$l;"ledger_"+$l;$l) + {invocationRange:{owner:("lane-"+$l)}}),
-    evaluationPlacement:{worker:"eval"},rule:{profile:("lane-"+$l),placements:[{id:"worker"}]}}};
+    evaluationPlacement:{worker:"eval"},rule:{profile:("lane-"+$l),
+      placements:($workers[0].items|map({id:.metadata.name,claimant:.metadata.labels["hydra.io/claimant"]}))}}};
   {version:2,bindings:($cfg[0] | {cluster,endpoint,region,writer,cache_bucket,cacheKey:$pub}),
    receipt_a:lane("a"),receipt_b:lane("b")}' >fixture-record
 fingerprint=$(HYDRA_DRAFT=$(<fixture-record) nix_eval '
@@ -1026,6 +1029,11 @@ for change in '.uid="replacement"' '.deletionTimestamp="now"' '.annotations["hyd
               '.annotations["hydra.io/scope"]=("e"*64)'; do
   jq ".items[1].metadata |= ($change)" good-workers >deployments.json
   refuse_submission 'differ from saved identities'
+done
+for change in '.paused=true' '.strategy.type="RollingUpdate"' '.template.metadata.labels["hydra.io/claimant"]="999"' \
+              '.selector.matchLabels["hydra.io/worker"]="other"' '.template.spec.nodeSelector["hydra.io/builder"]="other"'; do
+  jq ".items[1].spec |= ($change)" good-workers >deployments.json
+  refuse_submission 'Mismatched worker Deployment'
 done
 jq '.metadata.continue="more"' good-workers >deployments.json
 refuse_submission 'Incomplete deployment listing'

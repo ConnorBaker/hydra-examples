@@ -48,14 +48,6 @@ let
     && lib.all (k: builtins.match "[A-Za-z0-9_.-]+:[A-Za-z0-9+/]{43}=" k != null) public
     && distinct builtins.head
     && distinct lib.last;
-  validEndpoint =
-    lane: receipt:
-    let
-      primary = fleet.primaryJournal lane;
-    in
-    {
-      inherit (receipt) host port;
-    } == endpoints.evaluators.${primary};
   installation =
     {
       live,
@@ -63,36 +55,30 @@ let
       boot ? null,
       saved ? null,
     }:
-    let
-      record = fleet.installation {
-        inherit
-          live
-          sources
-          saved
-          boot
-          ;
-        # Bind logical addresses, source contents and public trust, not
-        # disposable disks, instance IDs or current controller leadership.
-        bindings = {
-          inherit
-            endpoints
-            writer
-            staging
-            cache
-            inputs
-            keys
-            psql
-            iets
-            ;
-        };
-      };
-    in
     assert lib.assertMsg (validKeys keys)
       "Expected separate publication and per-controller input public keys";
-    assert lib.assertMsg (lib.all (
-      lane: validEndpoint lane record."receipt_${lane}"
-    ) fleet.profiles) "Wrong static evaluator endpoint";
-    record;
+    fleet.installation {
+      inherit
+        live
+        sources
+        saved
+        boot
+        ;
+      # Bind logical addresses, source contents and public trust, not
+      # disposable disks, instance IDs or current controller leadership.
+      bindings = {
+        inherit
+          endpoints
+          writer
+          staging
+          cache
+          inputs
+          keys
+          psql
+          iets
+          ;
+      };
+    };
   files =
     name:
     { live, saved }:
@@ -168,8 +154,7 @@ in
       lanes = builtins.attrNames live.lanes;
     in
     if boot ? receipt_a then
-      validEndpoint "a" boot.receipt_a
-      && fleet.firstSetup {
+      fleet.firstSetup {
         inherit sources live boot;
         bindings = { };
       }

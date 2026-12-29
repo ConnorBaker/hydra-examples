@@ -18,17 +18,16 @@ let
     .success;
   summary = project deployment;
   inherit (deployment) nodes cache provider;
-  azure = provider == "azure";
-  patroni = deployment.profile == "nixos-ha";
+  physical =
+    _: node:
+    removeAttrs node [
+      "slot"
+      "lane"
+    ];
+  collision = field: { nodes.worker1.${field} = nodes.worker2.${field}; };
 in
 assert summary.provider == provider && summary.cache == cache && !(summary ? ami);
-assert lib.all (
-  name:
-  removeAttrs (summary.hosts // summary.databases).${name} [
-    "slot"
-    "lane"
-  ] == nodes.${name}
-) (builtins.attrNames nodes);
+assert lib.mapAttrs physical (summary.hosts // summary.databases) == nodes;
 assert summary.hosts.worker1.slot == "worker-a";
 assert summary.hosts.evaluator2.lane == "b";
 assert summary.databases == lib.filterAttrs (_: n: n.role == "database") nodes;
@@ -36,7 +35,7 @@ assert !(builtins.hasAttr deployment.receiver_ipv4 summary.hostMap);
 assert lib.all rejected (
   [
     { profile = "managed-ec2"; }
-    { provider = if azure then "gcp" else "azure"; }
+    { provider = if provider == "azure" then "gcp" else "azure"; }
     { image = "ami-0123456789abcdef0"; }
     { writer = "bad\nuser=admin"; }
     { warm_workers = 33; }
@@ -48,17 +47,17 @@ assert lib.all rejected (
     { nodes.evaluator1.lane = "b"; }
     { nodes.evaluator1.az = nodes.evaluator2.az; }
     { nodes.worker1.role = "control"; }
-    { nodes.worker1.root_volume = nodes.worker2.root_volume; }
-    { nodes.worker1.resource = nodes.worker2.resource; }
-    { nodes.worker1.instance_id = nodes.worker2.instance_id; }
+    (collision "root_volume")
+    (collision "resource")
+    (collision "instance_id")
+    (collision "ip")
     { nodes.worker1.instance_id = "i-0123456789abcdef0"; }
-    { nodes.worker1.ip = nodes.worker2.ip; }
     { nodes.worker1.disk_gib = 2; }
     { nodes.worker1.disk_id = nodes.control1.disk_id; }
     { nodes.worker1.disk_id = 123; }
     { nodes.worker1.disk_id = "18446744073709551616"; }
     { nodes.worker1.source_image_id = "123"; }
   ]
-  ++ lib.optional patroni { nodes.db1.az = nodes.db3.az; }
+  ++ lib.optional (deployment.profile == "nixos-ha") { nodes.db1.az = nodes.db3.az; }
 );
 true

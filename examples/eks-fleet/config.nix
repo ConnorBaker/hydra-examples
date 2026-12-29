@@ -230,23 +230,5 @@ in
 }
 // lib.optionalAttrs installer {
   inherit (fleet) validCacheSelector;
-  # Only the deployment helper needs the A-only validator. A full or
-  # partially written B must never be mistaken for a clean prefix.
-  preparing =
-    args@{
-      boot,
-      live,
-      sources,
-      bindings,
-    }:
-    let
-      desired = setupAConfig { authorityA = builtins.head boot.authorities; };
-    in
-    builtins.attrNames boot == [
-      "authorities"
-      "receipt_a"
-    ]
-    && builtins.attrNames live.lanes.b == [ "journal" ]
-    && { inherit (boot.receipt_a) host port; } == { inherit (desired) host port; }
-    && fleet.firstSetup args;
+  preparing = fleet.firstSetup;
 }

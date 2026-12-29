@@ -23,27 +23,28 @@ let
   rejected = v: !(builtins.tryEval (builtins.deepSeq v true)).success;
   primary = receiptA.managedWarmQueue.rule.authority;
   backup = receiptB.managedWarmQueue.rule.authority;
-  authorities = [
-    primary
-    backup
-  ];
   other = "hydra-journal-v1:${lib.concatStrings (lib.replicate 64 "c")}";
   endpoint = r: { inherit (r) host port; };
-  b = lib.recursiveUpdate receiptB (
-    endpoint receiptA
-    // {
+  # Apply just the observed listener and distinct origins to the historical
+  # receipts. Their original pool names are not the fresh installation's.
+  observed =
+    (import ../contracts/observations.nix {
+      inherit lib;
+      shared = true;
+      ec2 = false;
+    }).boot;
+  inputs = {
+    inherit receiptA;
+    inherit (observed) authorities;
+    receiptB = lib.recursiveUpdate receiptB {
+      inherit (observed.receipt_b) host port;
       managedWarmQueue = {
-        rule.authority = primary;
+        rule.authority = observed.receipt_b.managedWarmQueue.rule.authority;
         evaluator = {
-          evaluationOrigin = lib.concatStrings (lib.replicate 64 "5");
-          realizationOrigin = lib.concatStrings (lib.replicate 64 "6");
+          inherit (observed.receipt_b.managedWarmQueue.evaluator) evaluationOrigin realizationOrigin;
         };
       };
-    }
-  );
-  inputs = {
-    inherit receiptA authorities;
-    receiptB = b;
+    };
   };
   sources = {
     a.source = "a.nix";
@@ -59,117 +60,36 @@ let
     authority = backup;
     maxConcurrent = 2;
   };
-  # Pure rendering proof: a third source needs its own history and range,
-  # not an evaluator service, database login or a third authority. This is
-  # intentionally not a claim that the two-jobset installers provision it.
-  demo = (import groupedPostgres).exampleSpec;
-  catalogs =
-    lastStart:
-    demo
-    // {
-      laneOrder = [
-        "a"
-        "b"
-        "more"
-      ];
-      lanes = lib.mapAttrs (_: l: removeAttrs l [ "successor" ]) (
-        demo.lanes
-        // {
-          more = demo.lanes.a // {
-            first = lastStart;
-            last = 3000;
-          };
-        }
-      );
-    };
-  model =
-    lastStart:
-    (import groupedPostgres).mkFleet {
-      inherit lib;
-      elastic = true;
-      sharedEvaluation = true;
-      spec = catalogs lastStart;
-      serviceFile = receiptA.managedWarmQueue.evaluator.ledger.serviceFile;
-      endpoints = {
-        evaluators = {
-          a = endpoint receiptA;
-          b = endpoint receiptB;
-        };
-        workers = lib.genAttrs demo.placementOrder (host: {
-          inherit host;
-          port = 20070;
-        });
-        planner = {
-          host = "planner";
-          port = 50080;
-        };
-      };
-    };
-  three = model 2001;
-  extraSources = sources // {
-    more.source = "third.nix";
-  };
-  templates = three.bootstrapConfig { sources = extraSources; };
-  threeReceipts =
-    lib.mapAttrs
-      (
-        lane: r:
-        let
-          setup = templates."setup_${lane}";
-        in
-        lib.recursiveUpdate r {
-          jobset = lane;
-          managedWarmQueue = {
-            rule = setup.rule // {
-              authority = primary;
-            };
-            evaluator = {
-              inherit (setup) invocationRange ledger;
-              registry = setup.source;
-            }
-            // lib.optionalAttrs (lane == "more") {
-              ledgerHistory = lib.concatStrings (lib.replicate 32 "f");
-              evaluationOrigin = lib.concatStrings (lib.replicate 64 "7");
-              realizationOrigin = lib.concatStrings (lib.replicate 64 "8");
-            };
-          };
-        }
-      )
+  pairedArgs = { inherit sources receiptA receiptB; };
+  original = paired.fleetConfigs pairedArgs;
+  # Check the installed two-worker schedule in each mode. Even two mutually
+  # consistent receipts cannot authorize a different placement or capacity.
+  checkSchedule =
+    site: valid:
+    let
+      schedule = patch: (site.fleetConfigs (lib.recursiveUpdate valid patch))."shared-schedule.json";
+      q = receiptA.managedWarmQueue;
+      inherit (q.rule) placements;
+      stale.managedWarmQueue.rule.placements = lib.reverseList placements;
+      short.managedWarmQueue.destination.resourceLimits = lib.take 1 q.destination.resourceLimits;
+      inherit (schedule { }) routes;
+    in
+    map (r: r.host) routes == map (p: site.dnsHost p.id) placements
+    && map (r: r.claimant) routes == map (p: p.claimant) placements
+    && lib.all (patch: rejected (schedule patch)) [
       {
-        a = receiptA;
-        inherit b;
-        more = b;
-      };
-  threeMembers =
-    (three.fleetConfigs {
-      inherit authorities;
-      sources = extraSources;
-      receipts = threeReceipts;
-    })."gateway.json".remote.managedWarmQueues;
-  original = paired.fleetConfigs { inherit sources receiptA receiptB; };
+        receiptA = stale;
+        receiptB = stale;
+      }
+      { receiptB = stale; }
+      {
+        receiptA = short;
+        receiptB = short;
+      }
+      { receiptB.managedWarmQueue.scope = "foreign"; }
+    ];
 in
-assert
-  three.evaluatorNames == [
-    "eval-a"
-    "eval-b"
-  ];
-assert
-  three.evaluatorServices == [
-    "journal_a"
-    "journal_b"
-  ];
-assert !(templates ? eval_more) && !(three.roleDatabases ? eval-more);
-assert
-  templates.eval_a.profiles == templates.eval_b.profiles && lib.length templates.eval_a.profiles == 3;
-assert
-  map (m: m.jobset) threeMembers == three.profiles
-  && lib.all (
-    m:
-    m.managedSuccessor == successor
-    && m.remote.evaluator.authority == primary
-    && endpoint m.remote.evaluator == endpoint receiptA
-  ) threeMembers;
-assert rejected (model 2000).invocationRanges;
+assert checkSchedule paired pairedArgs && checkSchedule shared args;
 assert boot.evaluationRouting == "shared-v1";
 assert endpoint boot.setup_a == endpoint boot.setup_b && endpoint boot.setup_a == endpoint receiptA;
 assert boot.setup_a.rule.profile != boot.setup_b.rule.profile;

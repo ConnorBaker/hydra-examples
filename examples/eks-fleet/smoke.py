@@ -103,9 +103,6 @@ def submission_inputs(state, settings, public_key):
     require(re.fullmatch("[0-9a-f]{64}", intent)
             and re.fullmatch(prefix + "[0-9a-f]{64}", done.read_text().removesuffix("\n")),
             "mismatched roster witnesses")
-    pins = json.loads((state / "worker-deployments.json").read_bytes(), object_pairs_hook=unique_fields)
-    require(isinstance(pins, dict) and pins and all(isinstance(uid, str) and uid for uid in pins.values())
-            and len(set(pins.values())) == len(pins), "missing or duplicate worker identities")
     fingerprint = record.get("safety_fingerprint")
     require(isinstance(fingerprint, str) and re.fullmatch("[0-9a-f]{64}", fingerprint),
             "missing installation fingerprint")
@@ -119,7 +116,7 @@ def submission_inputs(state, settings, public_key):
         require(record.get("successors") == {"a": "b", "b": "b"},
                 "expected both jobsets to use the installed recovery journal")
         receipts["authorities"] = record["authorities"]
-    return receipts | {"pins": pins, "fingerprint": fingerprint}
+    return receipts | {"fingerprint": fingerprint}
 
 
 def recovered(log, history, expected=None):

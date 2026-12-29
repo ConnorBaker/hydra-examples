@@ -92,7 +92,7 @@ With `shared_evaluation = true`, the routing for the [demo lanes](https://github
 | `demo/a` | 1–1000 | `journal_a` | `journal_b` | `ledger_a` |
 | `demo/b` | 1001–2000 | `journal_a` | `journal_b` | `ledger_b` |
 
-Both pools load both profiles. Adding a source does not inherently require a new listener, database login or authority. The [three-profile rendering check](../tests/fleet/shared-routing.nix) demonstrates that distinction. The installers and delivery audits here still support **two demo jobsets**, not arbitrary multi-tenant installations.
+Both pools load both profiles. The [routing check](../tests/fleet/shared-routing.nix) verifies the two installed jobsets in shared and paired modes, including worker placement and successor identity. The installers and delivery audits do not support arbitrary multi-tenant installations.
 
 The primary and recovery journals have distinct identities so that Hydra can authenticate a successor's work against the original prefix. The recovery pool is not an overflow pool. Losing the whole primary can block **both** jobsets. Do not route ordinary Starts to the recovery journal on a health-check failure.
 

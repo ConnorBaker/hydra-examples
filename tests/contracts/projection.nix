@@ -156,7 +156,8 @@ let
         };
       };
       # preparing can either return false or fail an assertion.
-      invalidPrefix = patch: !(builtins.tryEval (eks.preparing (lib.recursiveUpdate prefix patch))).value;
+      preparing = if ec2 then args: plan.preparing { inherit (args) boot live; } else eks.preparing;
+      invalidPrefix = patch: !(builtins.tryEval (preparing (lib.recursiveUpdate prefix patch))).value;
       invalid = patch: rejected (install (lib.recursiveUpdate fresh patch));
       invalidRecord =
         record:
@@ -191,6 +192,7 @@ let
     in
     {
       inherit saved live;
+      prepared = preparing prefix;
       replay = install { inherit saved live; };
       pg = logins (if ec2 then grouped.fleet.postgres "/run/hydra-fleet/ca.pem" else eks);
       refused = {
@@ -219,8 +221,6 @@ let
         alteredPolicy = invalid { live.lanes.b.ledger.policy = live.lanes.a.ledger.policy; };
         changedBindings = invalidRecord (saved // { bindings = { }; });
         changedConfigHash = invalidRecord (saved // { safety_fingerprint = "invalid"; });
-      }
-      // lib.optionalAttrs (!ec2) {
         firstHost = invalidPrefix { boot.receipt_a.host = "foreign"; };
         firstPort = invalidPrefix { boot.receipt_a.port = 1; };
         firstAuthority = invalidPrefix { boot.authorities = lib.reverseList authorities; };
@@ -230,6 +230,8 @@ let
         firstJournal = invalidPrefix { live.lanes.b.journal.target = live.lanes.a.journal.target; };
         secondReceipt = invalidPrefix { inherit boot; };
         secondHistory = invalidPrefix { inherit live; };
+      }
+      // lib.optionalAttrs (!ec2) {
         oldLimitsAtBootstrap = rejected (install {
           live = oldLive;
           boot = boot // {
@@ -284,7 +286,6 @@ let
         }
       else
         {
-          prepared = eks.preparing prefix;
           attach = eks.setupBConfig {
             inherit receiptA;
             authorityB = builtins.elemAt authorities 1;

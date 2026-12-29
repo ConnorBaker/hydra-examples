@@ -117,21 +117,21 @@ run_helper() {
 api() {
   if [[ $1 == delete ]]; then [[ $scenario == recover ]]; return; fi
   [[ $1 == get && $scenario != missing ]] || return 1
-  if [[ $4 == --ignore-not-found ]]; then
+  if [[ $2 == pod && $4 == --ignore-not-found ]]; then
     if [[ $scenario == existing && $3 == hydra-fleet-roster ]]; then echo "pod/$3"; fi
     return
   fi
   local name input message phase=Succeeded
   read -r name input <writers
-  [[ $3 == "$name" ]] || return 1
+  [[ $* == "get pods -o json" ]] || return 1
   message="$input:$(roster_sha <<< "$observed_scopes")"
   if [[ $scenario == failed ]]; then phase=Failed; fi
   if [[ $scenario == receipt ]]; then message="${message}0"; fi
   if [[ $scenario == repeated ]]; then echo '{}'; fi
   jq -n --arg scenario "$scenario" --arg phase "$phase" --arg receipt "$message" --arg name "$name" --arg input "$input" '
-    {metadata:{name:$name},spec:{restartPolicy:"Never",containers:[{name:$name,image:"pinned",args:["install-rosters",$input]}]},
-     status:{phase:$phase,containerStatuses:[{name:$name,restartCount:0,state:{terminated:{exitCode:0,message:$receipt}}}]}} |
-    if $scenario == "override" then .spec.containers[0].command = ["/bin/true"] else . end'
+    {items:[{metadata:{name:$name,uid:"original"},spec:{restartPolicy:"Never",containers:[{name:$name,image:"pinned",args:["install-rosters",$input]}]},
+     status:{phase:$phase,containerStatuses:[{name:$name,restartCount:0,state:{terminated:{exitCode:0,message:$receipt}}}]}}]} |
+    if $scenario == "override" then .items[0].spec.containers[0].command = ["/bin/true"] else . end'
 }
 prepare_fleet
 complete_fleet

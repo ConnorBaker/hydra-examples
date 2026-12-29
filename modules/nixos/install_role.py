@@ -318,12 +318,12 @@ def roster(spec):
         require(roster_receipt(spec) == receipt, 'incompatible roster receipt')
     else:
         require(not (STATE / 'armed').exists(), 'do not reinstall the roster on an active controller')
+        intent = STATE / 'roster-started'
+        require(not (intent.exists() or intent.is_symlink()), 'uncertain roster; recover the original receipt')
+        check_setup(spec, decode(data['record.json']))
         systemctl('start', 'hydra-fleet-config.service')
         configs = {lane: decode(files[f'reconcile-{lane}.json']) for lane in 'ab'}
         require(all(isinstance(cfg, dict) for cfg in configs.values()), 'invalid roster configuration')
-        # Retain the local no-replay barrier even if the operator loses its copy.
-        intent = STATE / 'roster-started'
-        require(not (intent.exists() or intent.is_symlink()), 'uncertain roster; recover the original receipt')
         checkpoint(intent, receipt)
         with tempfile.NamedTemporaryFile(dir=RUN) as f:
             f.write(canonical(configs))
@@ -345,6 +345,18 @@ def check_lock(path):
             stat.S_IMODE(info.st_mode) == 0o600, 'invalid installer lock')
 
 
+def match_checkpoint(name, expected):
+    require(bundle(STATE / name, expected) == expected, f'incompatible {name} receipt or intent')
+
+
+def check_setup(spec, record):
+    authorities = dict(zip('ab', record['authorities'], strict=True))
+    for lane in 'ab':
+        first = None if lane == 'a' else record['receipt_a']
+        match_checkpoint('setup-' + lane + '-started', setup_request(spec, lane, authorities, first))
+        match_checkpoint('setup-' + lane, {'receipt': canonical(record['receipt_' + lane])})
+
+
 def check_provisioning(spec, present, config):
     # A replacement needs no bootstrap state. If it survived, never mix
     # another installation's receipts with a new set of role checkpoints.
@@ -354,32 +366,23 @@ def check_provisioning(spec, present, config):
     require(config is not None, 'prior provisioning state on a fresh host; reconcile first')
     require('credentials' in present, 'prior provisioning without matching credentials')
     identity = spec['identity'].encode()
-    record = decode(config['record.json'])
-
-    def match(name, expected):
-        require(bundle(STATE / name, expected) == expected, f'incompatible {name} receipt or intent')
-
     if spec['role'] == 'evaluator':
         require(retained == {'journal-started', 'journal'}, 'incomplete or unexpected journal checkpoints')
         database, = spec['databases']
         # The physical journal, even if both jobsets initially use A.
         slot = database.removeprefix('journal_')
         authority = decode(config['live.json'])['lanes'][slot]['journal']['authority']
-        match('journal-started', {'identity': identity, 'request': JOURNAL.read_bytes()})
-        match('journal', {'receipt': canonical(authority)})
+        match_checkpoint('journal-started', {'identity': identity, 'request': JOURNAL.read_bytes()})
+        match_checkpoint('journal', {'receipt': canonical(authority)})
         return
     setup = {'setup-a-started', 'setup-a', 'setup-b-started', 'setup-b'}
     require(spec['role'] == 'control' and retained in (setup, setup | {'roster'}, setup | {'roster', 'roster-started'}),
             'incomplete or unexpected setup checkpoints')
-    authorities = dict(zip('ab', record['authorities'], strict=True))
-    for lane in 'ab':
-        first = None if lane == 'a' else record['receipt_a']
-        match('setup-' + lane + '-started', setup_request(spec, lane, authorities, first))
-        match('setup-' + lane, {'receipt': canonical(record['receipt_' + lane])})
+    check_setup(spec, decode(config['record.json']))
     if 'roster' in retained:
         require('config' in present, 'roster without configuration checkpoint')
         for name in retained - setup:
-            match(name, {'identity': identity, 'record.json': config['record.json']})
+            match_checkpoint(name, {'identity': identity, 'record.json': config['record.json']})
 
 
 def check_inputs(spec, request):

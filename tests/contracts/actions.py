@@ -102,8 +102,15 @@ def ec2_commands(install_role, case, shared):
             if host['role'] != 'control':
                 with TestCase().assertRaisesRegex(SystemExit, 'roster requires a controller'):
                     role.roster(host)
-        # A valid A must not be installed before B has been parsed.
+        # Even with valid config and credentials a restored controller with
+        # no setup checkpoints must never issue a first roster write.
         before = trace.read_bytes()
+        with patch.object(role, 'STATE', copytree(role.STATE, directory / 'replacement')):
+            (role.STATE / 'setup-b/receipt').unlink()
+            with TestCase().assertRaisesRegex(SystemExit, 'wrong installation file set'):
+                roster()
+            assert trace.read_bytes() == before and not (role.STATE / 'roster-started').exists()
+        # A valid A must not be installed before B has been parsed.
         with patch.dict(case['files']['control1'], {'reconcile-b.json': None}), \
                 TestCase().assertRaisesRegex(SystemExit, '^invalid roster configuration$'):
             roster()

@@ -438,12 +438,14 @@ class Operator:
             paths += [self.preparing, *self.steps.values()]
         require(not any(map(occupied, paths)), 'operator state exists; do not provision again')
 
+    def preparation(self, keys):
+        # Preparation through roster completion is bound to the original hosts.
+        return dict(format=1, registration=REGISTRATION, keys=keys, hosts=self.io.pins, inventory=self.io.inventory)
+
     def prepare(self, *, resuming=False):
         self.require_new(resuming=resuming)
         keys, roles = self.inputs(self.hosts)
-        # Credentials themselves never belong in the non-secret request.
-        # Pin the *original* hosts here: this is not replacement or rotation.
-        request = dict(format=1, registration=REGISTRATION, keys=keys, hosts=self.io.pins, inventory=self.io.inventory)
+        request = self.preparation(keys)
         started = [k for k, p in self.steps.items() if occupied(p)]
         if resuming:
             require(matches(decode(read(self.preparing)), request), 'changed preparation; restore the original inputs')
@@ -705,6 +707,9 @@ class Operator:
             require(action in ('configure', 'finalize'), 'unknown installation action')
             require(not occupied(self.completed), 'use reinstall for a completed installation')
         keys, roles = self.inputs(names)
+        if not configured:
+            require(matches(decode(read(self.preparing)), self.preparation(keys)),
+                    'changed preparation; restore the original inputs')
         payload = self.verify_hosts(names, completed=configured)
         saved = payload['saved']
         require(saved['bindings']['keys'] == keys, 'changed installation trust')
@@ -726,6 +731,13 @@ class Operator:
             require(matches(decode(read(self.started)), saved), 'changed pending installation')
             result = self.io.run(self.primary, 'hydra-fleet-install receipt')
         else:
+            if not configured:
+                # B binds only part of A. Check both original receipts before
+                # sending even the first credential-bearing probe.
+                authorities = dict(zip('ab', saved['authorities'], strict=True))
+                for lane in 'ab':
+                    reply = self.io.run(self.primary, f'hydra-fleet-install setup-receipt {lane}', authorities)
+                    require(matches(decode(reply), saved['receipt_' + lane]), f'wrong setup receipt: {lane}')
             self.projections(names, payload)
             config = {'record.json': json.dumps(saved), 'live.json': json.dumps(payload['live'])}
             self.check_inputs(roles, config)

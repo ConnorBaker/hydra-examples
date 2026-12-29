@@ -26,6 +26,7 @@ if [[ $# == 5 ]]; then
         reject orphan 'Operator state exists without an installation record'
         rm "$dir/fleet-receipts.legacy.json"
         run good || { cat "$dir/log" >&2; exit 1; }
+        reject pending-image 'original bootstrap image'
         reject pending-work 'Work appeared before roster'
         run pending || { cat "$dir/log" >&2; exit 1; }
         # A successful original roster command may remain after a lost
@@ -95,6 +96,7 @@ control_install() { [[ $1 == unstarted ]]; }
 # shellcheck disable=SC2034  # Variables referenced by the sourced installer.
 {
   STATE_DIR=$PWD tmp=$PWD IMAGE=pinned
+  if [[ $scenario == pending-image ]]; then IMAGE=other; fi
   KCTL=(api)
   jq -c --argjson shared "$shared" 'if $shared then .shared.eks else .paired.eks end' "$FIXTURE" >case.json
   jq -c .saved case.json >saved

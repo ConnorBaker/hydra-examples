@@ -578,28 +578,17 @@ case "$CMD" in
     # before either trigger, even if no cold recovery has been requested.
     PUB=$(nix --extra-experimental-features nix-command key convert-secret-to-public < "$SIGNING_KEY")
     RECOVERY_INPUTS=$(python3 "$SMOKE_CLIENT" submission-inputs "$STATE_DIR" "$PUB" <<< "$SETTINGS")
-    verify_bootstrap "$STATE_DIR/fleet-receipts.json"
+    RECEIPTS=$STATE_DIR/fleet-receipts.json
+    verify_bootstrap "$RECEIPTS"
     HYDRA_RECEIPTS="$RECOVERY_INPUTS" nix_eval '
       let r = json "HYDRA_RECEIPTS";
       in if r.fingerprint == f.installationFingerprint {
         receiptA = r.a; receiptB = r.b; authorities = r.authorities or null;
       } then true
          else throw "Saved installation fingerprint mismatch"' >/dev/null
-    fleet_list deployments -l hydra.io/autoscale=true | jq -e \
-      --argjson f "$INVENTORY" --argjson saved "$RECOVERY_INPUTS" '
-      $saved.a.managedWarmQueue as $q |
-      ($saved.pins | keys) == ($f.slots | keys) and
-      (.items | map(.metadata.name) | sort) == ($f.slots | keys) and
-      all(.items[]; .metadata.name as $name |
-        .metadata.deletionTimestamp == null and .metadata.uid == $saved.pins[$name] and
-        .metadata.annotations["hydra.io/history"] == $q.wireHistory and
-        .metadata.annotations["hydra.io/scope"] == $q.scope and
-        .metadata.labels["hydra.io/claimant"] == $f.slots[$name].claimant and
-        .spec.template.spec.nodeSelector["hydra.io/builder"] == $f.poolFor[$name] and
-        .spec.replicas == (if $f.baseline | index($name) then 1 else 0 end) and
-        (.status.readyReplicas // 0) == .spec.replicas)' >/dev/null || {
-          echo 'Workers are not at the configured idle baseline or differ from saved identities.' >&2; exit 1; }
-    kubectl --context "$CONTEXT" get nodes -l hydra.io/builder -o json | jq -e --argjson cfg "$SETTINGS" '
+    check_worker_set "$INVENTORY" || {
+      echo 'Workers are not at the configured idle baseline or differ from saved identities.' >&2; exit 1; }
+    fleet_list nodes -l hydra.io/builder | jq -e --argjson cfg "$SETTINGS" '
       [.items[].metadata.labels["hydra.io/builder"]] as $nodes |
       all($cfg.worker_capacity | to_entries[]; .key as $p |
         ([$nodes[] | select(. == $p)] | length) == ([.value.min_size, (.value.warm_workers // 0)] | max))' >/dev/null || {

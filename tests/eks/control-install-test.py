@@ -13,8 +13,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 PROGRAM, BUDGET = sys.argv[1:3]
-install = runpy.run_path(PROGRAM)['install']
-LIMITS = json.loads(Path(BUDGET).read_text())['maxReplicas']
+control = runpy.run_path(PROGRAM)
+capacity = json.loads(Path(BUDGET).read_text())
+LIMITS = capacity['maxReplicas']
 del sys.argv[1:]
 
 
@@ -24,44 +25,42 @@ def resource(name, kind, **spec):
 
 
 def services(*names, limits=LIMITS):
-    items = []
+    items, supporting = [], []
     for name in names:
+        evaluator = name.startswith('eval-')
         dep = resource(name, 'Deployment', selector={'matchLabels': {'app': name}},
-                       strategy={'type': 'Recreate' if name.startswith('eval-') else 'RollingUpdate'},
+                       strategy={'type': 'Recreate' if evaluator else 'RollingUpdate'},
                        template={'spec': {'containers': [{'image': 'old'}]}})
         items.append(dep)
         if name in limits:
             items.append(resource(name, 'HorizontalPodAutoscaler', minReplicas=2, maxReplicas=limits[name],
                                   scaleTargetRef={'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': name},
                                   metrics=[{'target': 65}]))
-            if name.startswith('eval-'):
+            if evaluator:
                 items[-1]['spec']['behavior'] = {'scaleDown': {'selectPolicy': 'Disabled'}}
             dep['spec']['minReadySeconds'] = 15
         else:
-            dep['spec']['replicas'] = 1 if not limits and name.startswith('eval-') else 2
+            dep['spec']['replicas'] = 1 if not limits and evaluator else 2
         if not limits:
             del dep['metadata']['labels']
-    for name in names:
         if name not in ('highs', 'staging-cache'):
-            items.append({'apiVersion': 'v1', 'kind': 'ConfigMap',
-                          'metadata': {'name': name + '-1234567890', 'namespace': 'hydra-fleet'},
-                          'immutable': True, 'data': {'config': 'public'}})
-        if limits or not name.startswith('eval-'):
-            items.append(resource(name, 'PodDisruptionBudget'))
-    return {'kind': 'List', 'items': items}
+            supporting.append({'apiVersion': 'v1', 'kind': 'ConfigMap',
+                               'metadata': {'name': name + '-1234567890', 'namespace': 'hydra-fleet'},
+                               'immutable': True, 'data': {'config': 'public'}})
+        if limits or not evaluator:
+            supporting.append(resource(name, 'PodDisruptionBudget'))
+    return {'kind': 'List', 'items': items + supporting}
 
 
 class Cluster:
-    def __init__(self):
-        self.deps, self.hpas = {}, {}
+    def __init__(self, *, release_state='deployed', status_override=None):
+        self.deps, self.hpas, self.objects = {}, {}, {}
+        self.releases, self.history = {}, {}
+        self.events, self.writes, self.rollouts = [], [], []
         self.orphans = []
-        self.writes = []
-        self.rollouts = []
         self.pause = False
-        self.objects = {}
-        self.releases = {}
-        self.events = []
-        self.history = {}
+        self.release_state = release_state
+        self.status_override = status_override or {}  # status may disagree with the stored release
 
     def helm(self, *args, obj=None):
         ns = 'hydra-fleet'
@@ -79,7 +78,7 @@ class Cluster:
             return {'name': args[2], 'namespace': ns, 'chart': 'hydra-grouped', 'version': '0.1.0',
                     'revision': status['version'], 'status': status['info']['status']}
         if args[0] == 'status':
-            return deepcopy(self.releases[args[1]])
+            return deepcopy(self.releases[args[1]] | self.status_override)
         verb, release, chart, *flags = args
         assert chart == '/chart' and release == 'hydra-' + obj['component']
         assert verb == ('upgrade' if release in self.releases else 'install')
@@ -88,8 +87,7 @@ class Cluster:
         assert flags == ['--server-side=true', '--no-hooks', '--wait=hookOnly', '--timeout=600s', '--values', '-']
         self.events.append((verb, obj['component']))
         manifest = ''
-        for obj_in in obj['resources']:
-            item = deepcopy(obj_in)
+        for item in deepcopy(obj['resources']):
             kind, meta = item['kind'], item['metadata']
             name = meta['name']
             assert kind not in ('Namespace', 'Secret', 'Pod')
@@ -125,8 +123,8 @@ class Cluster:
         if rows:
             rows[-1]['status'] = 'superseded'
         rows.append({'revision': revision, 'chart': 'hydra-grouped-0.1.0', 'status': 'deployed'})
-        self.releases[release] = {'name': release, 'namespace': ns, 'version': revision, 'info': {'status': 'deployed'},
-                                  'config': deepcopy(obj), 'manifest': manifest, 'apply_method': 'ssa'}
+        self.releases[release] = {'name': release, 'namespace': ns, 'version': revision, 'apply_method': 'ssa',
+                                  'info': {'status': self.release_state}, 'config': deepcopy(obj), 'manifest': manifest}
 
     def __call__(self, *args, obj=None):
         if args == ('get', 'secrets', '--field-selector=type=helm.sh/release.v1', '-o', 'json'):
@@ -185,14 +183,12 @@ class Cluster:
 
 class Installer(unittest.TestCase):
     def setUp(self):
-        chart = patch.dict(os.environ, HYDRA_GROUPED_CHART='/chart')
-        chart.start()
-        self.addCleanup(chart.stop)
+        self.enterContext(patch.dict(os.environ, HYDRA_GROUPED_CHART='/chart'))
         self.k = Cluster()
         self.evals = services('eval-a', 'eval-b')
 
-    def install(self, bundle, limits, preflight, kube=None):
-        install(kube or self.k, bundle, limits, preflight, self.k.helm)
+    def install(self, bundle, limits=LIMITS, *, preflight=False, kube=None, helm=None):
+        control['install'](kube or self.k, bundle, limits, preflight, helm or self.k.helm)
 
     def test_cli_namespace_and_serialization(self):
         command = ['kubectl', '--context', 'example', '-n', 'hydra-fleet']
@@ -201,44 +197,44 @@ class Installer(unittest.TestCase):
         def run(argv, **kwargs):
             self.assertTrue(kwargs['check'])
             obj = json.loads(kwargs['input']) if kwargs['input'] else None
-            if argv[0] == 'helm':
-                self.assertEqual(argv[:len(helm)], helm)
+            is_helm = argv[0] == 'helm'
+            prefix = helm if is_helm else command
+            self.assertEqual(argv[:len(prefix)], prefix)
+            args = argv[len(prefix):]
+            if is_helm:
                 if command[0] == 'k3s':
                     self.assertEqual(kwargs['env']['KUBECONFIG'], '/etc/rancher/k3s/k3s.yaml')
                 self.assertEqual(kwargs['env']['HELM_DRIVER'], 'secret')
                 self.assertTrue(kwargs['capture_output'])
-                response = self.k.helm(*argv[len(helm):], obj=obj)
-                if argv[len(helm)] == 'history' and response is None:
+                response = self.k.helm(*args, obj=obj)
+                if args[0] == 'history' and response is None:
                     raise subprocess.CalledProcessError(1, argv, output='', stderr='Error: release: not found\n')
-                return SimpleNamespace(stdout=json.dumps(response))
-            self.assertEqual(argv[:len(command)], command)
-            response = self.k(*argv[len(command):], obj=obj)
-            self.assertEqual(response is None, kwargs['stdout'] is None)
+            else:
+                response = self.k(*args, obj=obj)
+                self.assertEqual(response is None, kwargs['stdout'] is None)
             return SimpleNamespace(stdout=json.dumps(response))
 
-        settings = json.dumps({'control_cpu_targets': {name: 60 for name in LIMITS}})
-        def cli(phase, bundle):
+        def cli(phase, bundle=None):
             stream = io.StringIO('' if bundle is None else json.dumps(bundle))
             with patch.object(sys, 'argv', [PROGRAM, phase, BUDGET, *command]), patch.object(sys, 'stdin', stream):
                 runpy.run_path(PROGRAM, run_name='__main__')
 
+        settings = json.dumps({'control_cpu_targets': {name: 60 for name in LIMITS}})
         with patch('subprocess.run', run), patch.dict(os.environ, HYDRA_CONTROL=settings):
             with patch.dict(os.environ, HELM_KUBEAPISERVER='other'), self.assertRaisesRegex(SystemExit, 'override'):
                 cli('apply', self.evals)
-            cli('unstarted', None)
-            self.k.history['hydra-network'] = [{'revision': 1, 'status': 'deleted'}]
-            for phase in ('unstarted', 'preflight'):
-                with self.assertRaisesRegex(SystemExit, 'Unexpected Helm history'):
-                    cli(phase, self.evals)
-            self.k.history.clear()
-            with patch.dict(self.k.history, {'other': [{'revision': 1, 'status': 'unknown'}]}), \
-                    self.assertRaisesRegex(SystemExit, 'Unexpected Helm history'):
-                cli('unstarted', None)
+            cli('unstarted')
+            for name, status, phase, bundle in [
+                ('hydra-network', 'deleted', 'unstarted', self.evals),
+                ('hydra-network', 'deleted', 'preflight', self.evals),
+                ('other', 'unknown', 'unstarted', None),
+            ]:
+                with patch.dict(self.k.history, {name: [{'revision': 1, 'status': status}]}):
+                    self.assertRaisesRegex(SystemExit, 'Unexpected Helm history', cli, phase, bundle)
             cli('preflight', self.evals)
             self.assertFalse(self.k.events)
             cli('apply', self.evals)
-            with self.assertRaisesRegex(SystemExit, 'no Helm releases'):
-                cli('unstarted', None)
+            self.assertRaisesRegex(SystemExit, 'no Helm releases', cli, 'unstarted')
             cli('apply', self.evals)
             command = ['k3s', 'kubectl', '-n', 'hydra-fleet']
             helm = ['helm', '-n', 'hydra-fleet']
@@ -251,23 +247,20 @@ class Installer(unittest.TestCase):
 
     def test_staging_rejects_incomplete_or_conflicting_history(self):
         self.k.releases['hydra-network'] = {'version': 1, 'info': {'status': 'pending-install'}}
-        with self.assertRaisesRegex(ValueError, 'incomplete Helm'):
-            self.install(self.evals, LIMITS, True)
+        self.assertRaisesRegex(ValueError, 'incomplete Helm', self.install, self.evals, preflight=True)
         self.k.releases.clear()
         bundle = services('gateway')
-        self.install(bundle, LIMITS, False)
-        self.install(bundle, LIMITS, False)
+        self.install(bundle)
+        self.install(bundle)
         self.k.events.clear()
         rows = self.k.history['hydra-gateway']
         for bad in ('pending-upgrade', 'deployed', 'unknown', 'failed', 'uninstalled', 'deleted'):
             with self.subTest(bad=bad), patch.dict(rows[0], status=bad):
-                with self.assertRaisesRegex(ValueError, 'history'):
-                    self.install(bundle, LIMITS, False)
-                with self.assertRaisesRegex(ValueError, 'history'):
-                    self.install(self.evals, LIMITS, True)
+                self.assertRaisesRegex(ValueError, 'history', self.install, bundle)
+                self.assertRaisesRegex(ValueError, 'history', self.install, self.evals, preflight=True)
         for bad in (rows[1:], [rows[0], *rows], rows[::-1], []):
             with patch.dict(self.k.history, {'hydra-gateway': bad}), self.assertRaisesRegex(ValueError, 'history'):
-                self.install(bundle, LIMITS, False)
+                self.install(bundle)
         self.assertFalse(self.k.events)
 
         def competing(*args, obj=None):
@@ -276,34 +269,32 @@ class Installer(unittest.TestCase):
                 rows[-2]['status'] = 'deployed'
             return result
 
-        with self.assertRaisesRegex(ValueError, 'history'):
-            install(self.k, bundle, LIMITS, False, competing)
+        self.assertRaisesRegex(ValueError, 'history', self.install, bundle, helm=competing)
         self.assertEqual(self.k.events, [('upgrade', 'gateway')])
 
     def test_elastic_reinstall_preserves_requested_scale_and_listener(self):
         # Production-profile overlay idea: Rio Build 59e832144, not a code port.
         limits = LIMITS | {'eval-a': 3, 'eval-b': 3}
         bundle = services('eval-a', 'eval-b', limits=limits)
-        self.install(bundle, limits, False)
+        self.install(bundle, limits)
         self.k.deps['eval-a']['spec']['replicas'] = 3
-        self.install(bundle, limits, False)
+        self.install(bundle, limits)
         self.assertEqual(self.k.deps['eval-a']['spec']['replicas'], 3)
         self.k.events.clear()
         bundle['items'][0]['spec']['template']['spec']['containers'][0]['image'] = 'changed'
-        with self.assertRaisesRegex(ValueError, 'fenced evaluator'):
-            self.install(bundle, limits, True)
+        self.assertRaisesRegex(ValueError, 'fenced evaluator', self.install, bundle, limits, preflight=True)
         self.assertFalse(self.k.events)
 
     def test_lost_hpa_reuses_release_and_never_reseeds(self):
         bundle = services('gateway')
-        self.install(bundle, LIMITS, False)
+        self.install(bundle)
         self.k.deps['gateway']['spec']['replicas'] = 3
         del self.k.hpas['gateway']
         self.k.events.clear()
         with patch.dict(self.k.deps, clear=True), self.assertRaisesRegex(ValueError, 'incomplete Helm'):
-            self.install(bundle, LIMITS, False)
+            self.install(bundle)
         self.assertFalse(self.k.events)
-        self.install(bundle, LIMITS, False)
+        self.install(bundle)
         self.assertEqual(self.k.events, [('upgrade', 'gateway'), ('rollout', 'deployment/gateway'),
                                          ('upgrade', 'gateway-scale'), ('active', 'hpa/gateway'),
                                          ('rollout', 'deployment/gateway')])
@@ -311,12 +302,12 @@ class Installer(unittest.TestCase):
         self.assertEqual(self.k.writes.count(('seed', 'gateway')), 1)
 
     def test_existing_release_never_authorizes_reseeding_listener(self):
-        self.install(self.evals, LIMITS, False)
+        self.install(self.evals)
         self.k.events.clear()
         del self.k.deps['eval-a']
         for preflight in (True, False):
             with self.assertRaisesRegex(ValueError, 'Missing deployment membership'):
-                self.install(self.evals, LIMITS, preflight)
+                self.install(self.evals, preflight=preflight)
         self.assertFalse(self.k.events)
 
     def test_lost_scaler_requires_original_worker_bindings(self):
@@ -334,8 +325,8 @@ class Installer(unittest.TestCase):
             volumes = [{'name': 'scaler', 'projected': {'sources': [{'configMap': ref}]}}]
             dep['spec']['template']['spec']['volumes'] = volumes
             cm['data'] = {'scaler.json': json.dumps(config)}
-            self.install(bundle, limits, False)
-            self.install(bundle, limits, False)  # original UID now in the release
+            self.install(bundle, limits)
+            self.install(bundle, limits)  # original UID now in the release
             del self.k.deps['scaler']
             self.k.events.clear()
             ref['name'] = cm['metadata']['name'] = 'scaler-0123456789'
@@ -345,17 +336,15 @@ class Installer(unittest.TestCase):
                 for override in ({'scope': 'other'}, {'workers': config['workers'][1:]},
                                  {'workers': [w | {'uid': 'other'} for w in config['workers']]}):
                     cm['data'] = {'scaler.json': json.dumps(config | override)}
-                    with self.assertRaisesRegex(ValueError, 'worker pins'):
-                        self.install(bundle, limits, False)
+                    self.assertRaisesRegex(ValueError, 'worker pins', self.install, bundle, limits)
                 cm['data'] = {'scaler.json': json.dumps(config | {'intervalMs': 2000})}
                 checkpoint.return_value = '{}'
-                with self.assertRaisesRegex(ValueError, 'worker pins'):
-                    self.install(bundle, limits, False)
+                self.assertRaisesRegex(ValueError, 'worker pins', self.install, bundle, limits)
                 checkpoint.return_value = json.dumps(pins)
                 with patch.dict(self.k.deps['worker-a']['metadata'], uid='replaced'), self.assertRaises(ValueError):
-                    self.install(bundle, limits, False)
+                    self.install(bundle, limits)
                 self.assertFalse(self.k.events)
-                self.install(bundle, limits, False)
+                self.install(bundle, limits)
             self.assertEqual(self.k.events, [('upgrade', 'scaler'), ('rollout', 'deployment/scaler')])
             self.assertEqual(self.k.releases['hydra-scaler']['version'], 3)
 
@@ -363,7 +352,7 @@ class Installer(unittest.TestCase):
         bundle = services('highs', 'staging-cache')
         bundle['items'] += [{'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {'name': 'hydra-fleet'}},
                             resource('highs', 'Service'), resource('highs', 'NetworkPolicy')]
-        self.install(bundle, LIMITS, False)
+        self.install(bundle)
         self.assertEqual(self.k.events, [
             ('install', 'network'), ('install', 'highs'), ('seed', 'highs'), ('rollout', 'deployment/highs'),
             ('install', 'highs-scale'), ('active', 'hpa/highs'), ('rollout', 'deployment/highs'),
@@ -379,42 +368,30 @@ class Installer(unittest.TestCase):
             bundle = services('gateway')
             bundle['items'].append(resource('worker-a', kind))
             with self.subTest(kind=kind), self.assertRaises(ValueError):
-                self.install(bundle, LIMITS, False)
+                self.install(bundle)
         self.assertFalse(self.k.events)
 
     def test_unconfirmed_helm_cannot_seed_or_advance(self):
         for state in ('pending-install', 'failed', 'uninstalled', 'superseded'):
-            def helm(*args, obj=None, state=state):
-                result = self.k.helm(*args, obj=obj)
-                if obj:
-                    self.k.releases[args[1]]['info']['status'] = state
-                return result
-
-            self.k = Cluster()
+            self.k = Cluster(release_state=state)
             with self.subTest(state=state), self.assertRaisesRegex(ValueError, 'Unconfirmed Helm'):
-                install(self.k, self.evals, LIMITS, False, helm)
-            with self.assertRaisesRegex(ValueError, 'incomplete Helm'):
-                self.install(self.evals, LIMITS, False)
+                self.install(self.evals)
+            self.assertRaisesRegex(ValueError, 'incomplete Helm', self.install, self.evals)
             self.assertEqual(self.k.events, [('install', 'eval-a')])
             self.assertFalse(self.k.writes)
 
     def test_independent_status_must_match_the_write(self):
         for field, bad in [('name', 'other'), ('manifest', ''), ('version', 2), ('info', {'status': 'failed'})]:
-            def lost(*args, obj=None, field=field, bad=bad):
-                result = self.k.helm(*args, obj=obj)
-                if args[0] == 'status':
-                    result[field] = bad
-                return result
-
-            self.k = Cluster()
+            self.k = Cluster(status_override={field: bad})
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'Unconfirmed Helm'):
-                install(self.k, self.evals, LIMITS, False, lost)
+                self.install(self.evals)
+            self.assertNotEqual(self.k.releases['hydra-eval-a'][field], bad)
             self.assertEqual(self.k.events, [('install', 'eval-a')])
             self.assertFalse(self.k.writes)
 
     def test_lost_release_owner_or_revision_stops_before_update(self):
         bundle = services('gateway', limits={})
-        self.install(bundle, {}, False)
+        self.install(bundle, {})
         self.k.events.clear()
         self.k.writes.clear()
         dep = self.k.deps['gateway']
@@ -429,17 +406,17 @@ class Installer(unittest.TestCase):
             (status['config'], 'externalScale', True),
         ]:
             with self.subTest(key=key), patch.dict(record, {key: bad}), self.assertRaises(ValueError):
-                self.install(bundle, {}, False)
+                self.install(bundle, {})
         with patch.dict(self.k.releases, clear=True), self.assertRaisesRegex(ValueError, 'Missing Helm'):
-            self.install(bundle, {}, False)
+            self.install(bundle, {})
         with patch.dict(self.k.deps, clear=True), self.assertRaisesRegex(ValueError, 'membership'):
-            self.install(bundle, {}, False)
+            self.install(bundle, {})
         self.assertFalse(self.k.events)
         self.assertFalse(self.k.writes)
 
     def test_no_recreation_during_upgrade(self):
         bundle = services('gateway', limits={})
-        self.install(bundle, {}, False)
+        self.install(bundle, {})
 
         def replaced(*args, obj=None):
             result = self.k.helm(*args, obj=obj)
@@ -447,13 +424,12 @@ class Installer(unittest.TestCase):
                 self.k.objects['PodDisruptionBudget', 'gateway']['metadata']['uid'] = 'replacement'
             return result
 
-        with self.assertRaisesRegex(ValueError, 'Unexpected replacement'):
-            install(self.k, bundle, {}, False, replaced)
+        self.assertRaisesRegex(ValueError, 'Unexpected replacement', self.install, bundle, {}, helm=replaced)
         self.assertEqual(self.k.rollouts, ['deployment/gateway'])
 
     def test_keep_superseded_config_and_reject_unsafe_reuse(self):
         bundle = services('gateway', limits={})
-        self.install(bundle, {}, False)
+        self.install(bundle, {})
         old = self.k.objects['ConfigMap', 'gateway-1234567890']
         new = deepcopy(bundle)
         new['items'][1]['metadata']['name'] = 'gateway-0123456789'
@@ -461,32 +437,27 @@ class Installer(unittest.TestCase):
         for record, key, bad in [(old, 'immutable', False), (old, 'data', {'config': 'drift'}),
                                  (old['metadata']['annotations'], 'helm.sh/resource-policy', '')]:
             with self.subTest(key=key), patch.dict(record, {key: bad}), self.assertRaisesRegex(ValueError, 'contents'):
-                self.install(new, {}, False)
+                self.install(new, {})
         self.assertFalse(self.k.events)
-        self.install(new, {}, False)
+        self.install(new, {})
         self.assertIn(('ConfigMap', 'gateway-1234567890'), self.k.objects)
         with patch.dict(old, immutable=False), self.assertRaisesRegex(ValueError, 'contents'):
-            self.install(bundle, {}, False)
-        self.install(bundle, {}, False)
+            self.install(bundle, {})
+        self.install(bundle, {})
         self.assertEqual(self.k.releases['hydra-gateway']['version'], 3)
 
     def test_rollout_is_not_identity_or_template_evidence(self):
-        for change in ('uid', 'paused', 'template'):
-            self.k = Cluster()
-
-            def drift(*args, obj=None, change=change):
+        changes = [('metadata', 'uid', 'replacement'), ('spec', 'paused', True), ('spec', 'template', {})]
+        for change in changes:
+            def drift(*args, change=change, **kwargs):
                 if args[0] == 'rollout':
-                    dep = self.k.deps['gateway']
-                    if change == 'uid':
-                        dep['metadata']['uid'] = 'replacement'
-                    elif change == 'paused':
-                        dep['spec']['paused'] = True
-                    else:
-                        dep['spec']['template'] = {}
-                return self.k(*args, obj=obj)
+                    section, key, bad = change
+                    self.k.deps['gateway'][section][key] = bad
+                return self.k(*args, **kwargs)
 
+            self.k = Cluster()
             with self.subTest(change=change), self.assertRaises(ValueError):
-                self.install(services('gateway', 'highs'), LIMITS, False, drift)
+                self.install(services('gateway', 'highs'), kube=drift)
             self.assertFalse(self.k.hpas)
             self.assertNotIn('highs', self.k.deps)
 
@@ -494,16 +465,15 @@ class Installer(unittest.TestCase):
         for name in LIMITS:
             bundle = services(name)
             self.k.pause = True
-            with self.assertRaises(InterruptedError):
-                self.install(bundle, LIMITS, False)
+            self.assertRaises(InterruptedError, self.install, bundle)
             self.assertEqual(self.k.writes[-1], ('seed', name))
             self.k.pause = False
-            self.install(bundle, LIMITS, False)
+            self.install(bundle)
             live = self.k.deps[name]
             live['spec']['replicas'] = LIMITS[name]
             bundle['items'][0]['spec']['template']['spec']['containers'][0]['image'] = 'new'
             bundle['items'][1]['spec']['metrics'][0]['target'] = 75
-            self.install(bundle, LIMITS, False)
+            self.install(bundle)
             self.assertEqual(live['spec']['replicas'], LIMITS[name])
             self.assertEqual(live['spec']['template']['spec']['containers'][0]['image'], 'new')
             self.assertEqual(self.k.hpas[name]['spec']['metrics'], [{'target': 75}])
@@ -517,69 +487,61 @@ class Installer(unittest.TestCase):
                 return self.k(*args, **kwargs)
 
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'Incomplete'):
-                self.install(self.evals, LIMITS, False, partial)
+                self.install(self.evals, kube=partial)
         for duplicate in services('gateway')['items']:
             bundle = services('gateway')
             bundle['items'].append(duplicate)
-            with self.assertRaisesRegex(ValueError, 'Ambiguous'):
-                self.install(bundle, LIMITS, False)
+            self.assertRaisesRegex(ValueError, 'Ambiguous', self.install, bundle)
         self.assertFalse(self.k.writes)
 
     def test_duplicate_live_scaling_objects_never_seed_listeners(self):
-        self.install(services('gateway'), LIMITS, False)
+        self.install(services('gateway'))
         self.k.writes.clear()
         for objects in (self.k.deps, self.k.hpas):
             with patch.dict(objects, duplicate=objects['gateway']), self.assertRaisesRegex(ValueError, 'Ambiguous'):
-                self.install(self.evals, LIMITS, False)
+                self.install(self.evals)
             self.assertFalse(self.k.writes)
 
     def test_orphaned_replicaset(self):
         self.k.orphans = [{'kind': 'ReplicaSet'}]
-        with self.assertRaisesRegex(ValueError, 'orphaned resources'):
-            self.install(self.evals, LIMITS, False)
+        self.assertRaisesRegex(ValueError, 'orphaned resources', self.install, self.evals)
         self.assertFalse(self.k.writes)
 
     def test_listener_replay_never_rolls_or_resizes(self):
-        self.install(self.evals, LIMITS, True)
+        self.install(self.evals, preflight=True)
         self.assertFalse(self.k.writes)
-        self.install(self.evals, LIMITS, False)
+        self.install(self.evals)
         self.assertEqual(self.k.writes, [('seed', 'eval-a'), ('seed', 'eval-b')])
         self.k.writes.clear()
-        self.install(self.evals, LIMITS, False)
+        self.install(self.evals)
         for count in (1, 3):
             self.k.deps['eval-a']['spec']['replicas'] = count
-            with self.assertRaisesRegex(ValueError, 'ownership or scale'):
-                self.install(self.evals, LIMITS, True)
+            self.assertRaisesRegex(ValueError, 'ownership or scale', self.install, self.evals, preflight=True)
         self.k.deps['eval-a']['spec']['replicas'] = 2
         self.evals['items'][1]['spec']['template']['spec']['containers'][0]['image'] = 'new'
         for preflight in (True, False):
-            with self.assertRaisesRegex(ValueError, 'fenced evaluator'):
-                self.install(self.evals, LIMITS, preflight)
+            self.assertRaisesRegex(ValueError, 'fenced evaluator', self.install, self.evals, preflight=preflight)
         self.assertFalse(self.k.writes)
 
     def test_conflicting_autoscalers_and_foreign_ownership(self):
         bundle = services('gateway', 'scaler', 'staging-cache')
-        self.install(bundle, LIMITS, False)
+        self.install(bundle)
         self.assertEqual(list(self.k.hpas), ['gateway'])
         self.k.writes.clear()
         hpa = self.k.hpas['gateway']
         for target in ('eval-a', 'worker-b', 'coordinator', 'scaler'):
             hpa['spec']['scaleTargetRef']['name'] = target
-            with self.assertRaisesRegex(ValueError, 'Unexpected autoscaler'):
-                self.install(self.evals, LIMITS, True)
+            self.assertRaisesRegex(ValueError, 'Unexpected autoscaler', self.install, self.evals, preflight=True)
         hpa['spec']['scaleTargetRef']['name'] = 'gateway'
-        with self.assertRaisesRegex(ValueError, 'Unexpected autoscaler'):
-            self.install(self.evals, {}, True)
+        self.assertRaisesRegex(ValueError, 'Unexpected autoscaler', self.install, self.evals, {}, preflight=True)
         self.k.hpas.clear()
-        with self.assertRaisesRegex(ValueError, 'Cannot revert'):
-            self.install(self.evals, {}, True)
+        self.assertRaisesRegex(ValueError, 'Cannot revert', self.install, self.evals, {}, preflight=True)
         self.k.deps['gateway']['metadata']['labels'].clear()
-        with self.assertRaisesRegex(ValueError, 'ownership or scale'):
-            self.install(self.evals, LIMITS, True)
+        self.assertRaisesRegex(ValueError, 'ownership or scale', self.install, self.evals, preflight=True)
         self.assertFalse(self.k.writes)
 
     def test_external_staging_preflight(self):
-        verify = runpy.run_path(PROGRAM)['external_staging']
+        verify = control['external_staging']
         key = 'test-1:' + 'A' * 43 + '='
         good = 'https://cache.example.invalid:8443/nix'
         verify(good, key)
@@ -591,19 +553,18 @@ class Installer(unittest.TestCase):
             with self.subTest(url=url), self.assertRaisesRegex(ValueError, 'independent HTTPS staging'):
                 verify(url, key)
         for invalid in ('', 'test', key[:-1], key[:-2] + 'B=', key + ' '):
-            with self.assertRaisesRegex(ValueError, 'Nix public key'):
-                verify(good, invalid)
+            self.assertRaisesRegex(ValueError, 'Nix public key', verify, good, invalid)
 
     def test_listener_growth_does_not_reset_scale_or_allow_eviction(self):
-        limits = LIMITS | json.loads(Path(BUDGET).read_text())['listenerMax']
+        limits = LIMITS | capacity['listenerMax']
         bundle = services('eval-a', 'eval-b', limits=limits)
-        self.install(bundle, limits, True)
-        self.install(bundle, limits, False)
+        self.install(bundle, limits, preflight=True)
+        self.install(bundle, limits)
         self.assertEqual(self.k.writes, [('seed', 'eval-a'), ('hpa', 'eval-a'),
                                          ('seed', 'eval-b'), ('hpa', 'eval-b')])
         self.k.deps['eval-a']['spec']['replicas'] = 3
         self.k.writes.clear()
-        self.install(bundle, limits, False)
+        self.install(bundle, limits)
         self.assertEqual(self.k.writes, [('hpa', 'eval-a'), ('hpa', 'eval-b')])
         self.assertEqual(self.k.deps['eval-a']['spec']['replicas'], 3)
         self.k.writes.clear()
@@ -611,13 +572,11 @@ class Installer(unittest.TestCase):
             for obj in (self.k.hpas['eval-a'], bundle['items'][1]):
                 with (patch.dict(obj['spec'], behavior={'scaleDown': {'selectPolicy': bad}}),
                       self.assertRaisesRegex(ValueError, 'Unsafe evaluator scale-down')):
-                    self.install(bundle, limits, False)
-        with self.assertRaisesRegex(ValueError, 'Unexpected autoscaler'):
-            self.install(self.evals, LIMITS, True)
-        with self.assertRaisesRegex(ValueError, 'external staging'):
-            self.install(services('staging-cache'), limits, False)
-        with patch.dict(self.k.deps, {'staging-cache': resource('staging-cache', 'Deployment')}), self.assertRaisesRegex(ValueError, 'external staging'):
-            self.install(bundle, limits, True)
+                    self.install(bundle, limits)
+        self.assertRaisesRegex(ValueError, 'Unexpected autoscaler', self.install, self.evals, preflight=True)
+        self.assertRaisesRegex(ValueError, 'external staging', self.install, services('staging-cache'), limits)
+        with patch.dict(self.k.deps, {'staging-cache': resource('staging-cache', 'Deployment')}):
+            self.assertRaisesRegex(ValueError, 'external staging', self.install, bundle, limits, preflight=True)
         self.assertFalse(self.k.writes)
 
     def test_scaling_active_does_not_prove_rollout(self):
@@ -629,31 +588,29 @@ class Installer(unittest.TestCase):
             return self.k(*args, obj=obj)
 
         with self.assertRaisesRegex(TimeoutError, 'only two available'):
-            self.install(services('gateway', 'highs'), LIMITS, False, scaling)
+            self.install(services('gateway', 'highs'), kube=scaling)
         self.assertNotIn('highs', self.k.deps)
 
     def test_static_control(self):
         fixed = services('eval-a', 'eval-b', limits={})
-        self.install(fixed, {}, True)
+        self.install(fixed, {}, preflight=True)
         self.assertFalse(self.k.writes)
-        self.install(fixed, {}, False)
+        self.install(fixed, {})
         self.assertEqual(self.k.rollouts, ['deployment/eval-a', 'deployment/eval-b'])
         self.k.writes.clear()
-        self.install(fixed, {}, False)
+        self.install(fixed, {})
         self.k.deps['eval-b']['spec']['template']['spec']['containers'][0]['image'] = 'changed'
         for preflight in (True, False):
-            with self.assertRaisesRegex(ValueError, 'fenced evaluator'):
-                self.install(fixed, {}, preflight)
+            self.assertRaisesRegex(ValueError, 'fenced evaluator', self.install, fixed, {}, preflight=preflight)
         self.assertFalse(self.k.writes)
-        self.install(services('gateway', 'scaler', limits={}), {}, False)
+        self.install(services('gateway', 'scaler', limits={}), {})
         self.assertEqual(self.k.rollouts[-2:], ['deployment/gateway', 'deployment/scaler'])
         self.k.deps['gateway']['spec']['replicas'] = 1
-        self.install(services('gateway', limits={}), {}, False)
+        self.install(services('gateway', limits={}), {})
         self.assertEqual(self.k.deps['gateway']['spec']['replicas'], 2)
         self.assertEqual(self.k.writes[-2:], [('repair', 'gateway'), ('fixed', 'gateway')])
         self.k.deps['eval-a']['spec']['replicas'] = 0
-        with self.assertRaisesRegex(ValueError, 'ownership or scale'):
-            self.install(fixed, {}, True)
+        self.assertRaisesRegex(ValueError, 'ownership or scale', self.install, fixed, {}, preflight=True)
 
 
 if __name__ == '__main__':
