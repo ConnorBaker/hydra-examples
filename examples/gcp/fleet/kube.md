@@ -27,9 +27,9 @@ Service nodes allow 110 Pods each; builders allow 32. Their respective
 are `/24` and `/26` so even 32 builder nodes fit the `/20` with surge room.
 
 GKE seeds both zones equally: an odd `min_nodes` starts one extra node
-until scale-down, so leave room in `max_nodes`. `burst` uses Spot with
+until scale-down, so leave room in `max_nodes`. By default `burst` uses Spot with
 [ANY placement](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/cluster-autoscaler)
-at a zero minimum, otherwise BALANCED. Capacity, notice and even distribution
+at a zero minimum, otherwise BALANCED. Setting `burst_capacity_type = "ON_DEMAND"` uses regular nodes and BALANCED even at zero. Capacity, notice and even distribution
 aren't guaranteed. Regular-channel upgrades and auto-repair
 can evict Pods despite disruption budgets. Plan maintenance windows, fence
 submissions, reconcile pending writes and preserve recovery evidence before
@@ -67,7 +67,7 @@ gcloud container node-pools list --cluster="$cluster" --project="$project" --reg
 Require private API access only, Ready Linux amd64 `service1`/`service2` nodes
 in the two expected zones without external IPs and fresh metrics. Check the
 `steady` and `burst` pools for builder labels and taints even at zero nodes. Verify
-`kubectl --context "$context" -n hydra-fleet top pods` and HPA targets after
+`kubectl --context "$context" -n hydra-fleet top pods` and, for elastic services, HPA targets after
 install. No separate node autoscaler or metrics-server installation is needed.
 
 ## Publish by digest

@@ -2,6 +2,7 @@
 import io
 import json
 import unittest
+from contextlib import contextmanager
 from http.client import HTTPMessage, IncompleteRead
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -10,13 +11,20 @@ from runner import DemoRun, confirmed_recovery, receipt_handle
 from smoke import burst, gateway, recovered, recovery_inputs
 
 
+def malformed(record, changes=()):
+    for missing in record:
+        yield {k: v for k, v in record.items() if k != missing}
+    for change in changes:
+        yield record | change
+
+
 class Gateway:
-    def __init__(self):
+    def __init__(self, **override):
         self.triggers = {}
         self.submissions = []
         self.lookups = []
         self.handles = {"a": {"runId": 1, "epoch": "21"}, "b": {"runId": 1001, "epoch": "23"}}
-        self.override = {}
+        self.override = override
 
     def __call__(self, path, payload):
         prefix = "/api/v1/jobsets/demo/"
@@ -25,25 +33,23 @@ class Gateway:
         handle = self.handles[lane]
         if tail in ("trigger", "trigger/lookup"):
             assert set(payload) == {"triggerId", "force"} and type(payload["force"]) is bool
+            replay = lane in self.triggers
             if tail == "trigger":
                 self.submissions.append(lane)
-                replay = lane in self.triggers
                 self.triggers.setdefault(lane, payload.copy())
-                section = "receipt"
             else:
                 self.lookups.append(lane)
-                replay = True
-                section = "lookup"
             assert payload == self.triggers[lane]
-            return {"durable": True, "accepted": True, "replayed": replay} | handle | self.override.get(section, {})
+            receipt = dict(durable=True, accepted=True, replayed=replay)
+            return receipt | handle | self.override.get(tail.removeprefix("trigger/"), {})
         # Even the first observation must already name a complete handle.
         assert payload is None and tail == f"runs/{handle['epoch']}/{handle['runId']}"
-        build = {"selection": {"name": ["ci", "job"], "output": "out"},
-                 "status": "succeeded", "reportedPath": f"/nix/store/{'0' * 32}-{lane}"}
+        selection = {"name": ["ci", "job"], "output": "out"}
+        build = dict(selection=selection, status="succeeded", reportedPath=f"/nix/store/{'0' * 32}-{lane}")
         run = {"id": handle["runId"], "status": "succeeded", "evaluation": {"status": "succeeded"},
                "builds": [build | self.override.get("build", {})]} | self.override.get("run", {})
         return {"project": "demo", "name": lane, "run": run, "epoch": handle["epoch"],
-                "selections": [{"name": ["ci", "job"], "output": "out"}]} | self.override.get("record", {})
+                "selections": [selection]} | self.override.get("record", {})
 
 
 class ContractTests(unittest.TestCase):
@@ -82,8 +88,8 @@ class ContractTests(unittest.TestCase):
 
     def test_wrong_run_or_result(self):
         for section, diff in [
-            ("receipt", {"durable": False}), ("receipt", {"accepted": False}),
-            ("receipt", {"replayed": True}),
+            ("trigger", {"durable": False}), ("trigger", {"accepted": False}),
+            ("trigger", {"replayed": True}),
             ("record", {"project": "other"}), ("record", {"name": "b"}), ("record", {"run": None}),
             ("record", {"epoch": "10"}), ("record", {"epoch": 2}), ("record", {"selections": []}),
             ("run", {"id": 42}), ("run", {"id": True}), ("run", {"id": 1.0}),
@@ -94,29 +100,24 @@ class ContractTests(unittest.TestCase):
             ("build", {"reportedPath": "not-an-output"}),
         ]:
             with self.subTest(section=section, diff=diff), self.assertRaises(AssertionError):
-                api = Gateway()
-                api.override[section] = diff
-                DemoRun(api, "a", "burst-a").wait(0)
+                DemoRun(Gateway(**{section: diff}), "a", "burst-a").wait(0)
 
     def test_malformed_run_handles(self):
         valid = dict(accepted=True, durable=True, runId=1, replayed=True, epoch="21")
-        for bad in [None, [], {}, *[{k: v for k, v in valid.items() if k != missing} for missing in valid]]:
+        for bad in [None, [], {}, *malformed(valid)]:
             with self.subTest(receipt=bad), self.assertRaisesRegex(AssertionError, "unexpected receipt"):
                 receipt_handle(bad, replay=None)
         bad_epochs = [None, 21, "", "-2", "2", "11", "2/1", "2\u0662", "200", "201", "2" + str(2**128), "2" * 41]
-        for section in ("receipt", "lookup"):
+        for section in ("trigger", "lookup"):
             for diff in [{"accepted": 1}, {"durable": 1}, {"replayed": 1}, {"extra": 0},
                          *[{"runId": v} for v in [None, 0, -1, True, 1.0, "1", 2**64]],
                          *[{"epoch": v} for v in bad_epochs]]:
-                api = Gateway()
-                api.override[section] = diff
                 with self.subTest(section=section, diff=diff), self.assertRaisesRegex(AssertionError, "unexpected receipt"):
-                    DemoRun(api, "a", "burst-a")
+                    DemoRun(Gateway(**{section: diff}), "a", "burst-a")
 
     def test_lookup_must_confirm_submission(self):
         for diff in [{"epoch": "22"}, {"runId": 2}, {"replayed": False}, {"durable": False}, {"accepted": False}]:
-            api = Gateway()
-            api.override["lookup"] = diff
+            api = Gateway(lookup=diff)
             with self.subTest(diff=diff), self.assertRaises(AssertionError):
                 DemoRun(api, "a", "burst-a")
             self.assertEqual(api.submissions, ["a"])
@@ -129,17 +130,14 @@ class ContractTests(unittest.TestCase):
         api("/api/v1/jobsets/demo/a/trigger", {"triggerId": "lost", "force": True})
         retry = DemoRun(api, "a", "lost", force=True, expect_replay=True)
         self.assertEqual((retry.run_id, retry.epoch), (1, "21"))
-        with self.assertRaisesRegex(AssertionError, "unexpected receipt"):
-            DemoRun(Gateway(), "a", "lost", force=True, expect_replay=True)
-        api.override["receipt"] = {"durable": False}
-        with self.assertRaisesRegex(AssertionError, "unexpected receipt"):
-            DemoRun(api, "a", "lost", force=True, expect_replay=True)
+        api.override["trigger"] = {"durable": False}
+        for invalid in (Gateway(), api):
+            with self.assertRaisesRegex(AssertionError, "unexpected receipt"):
+                DemoRun(invalid, "a", "lost", force=True, expect_replay=True)
 
     def test_payload_is_not_shared_with_retries(self):
-        api = Gateway()
-        run = DemoRun(api, "a", "original", force=True)
-        envelope = run.payload
-        envelope.update(lane="b", triggerId="changed", force=False)
+        run = DemoRun(Gateway(), "a", "original", force=True)
+        run.payload.update(lane="b", triggerId="changed", force=False)
         run.replay()
         self.assertEqual(run.payload, {"triggerId": "original", "force": True})
 
@@ -147,7 +145,7 @@ class ContractTests(unittest.TestCase):
         for diff in [{"runId": 2}, {"replayed": False}, {"durable": False}]:
             api = Gateway()
             run = DemoRun(api, "a", "original")
-            api.override["receipt"] = diff
+            api.override["trigger"] = diff
             with self.subTest(diff=diff), self.assertRaises(AssertionError):
                 run.replay()
         api.override = {"lookup": {"epoch": "24"}}
@@ -159,8 +157,7 @@ class ContractTests(unittest.TestCase):
             run.replay()
 
     def test_rescue_requires_terminal_success(self):
-        api = Gateway()
-        api.override["run"] = {"status": "pending", "evaluation": {"status": "pending"}}
+        api = Gateway(run={"status": "pending", "evaluation": {"status": "pending"}})
         run = DemoRun(api, "a", "rescue", force=True)
         with self.assertRaisesRegex(AssertionError, "timed out"):
             run.wait(0)
@@ -208,9 +205,7 @@ class ContractTests(unittest.TestCase):
                 confirmed_recovery(bad)
         # The gateway and recovery must agree on an exact Nix store root.
         def observed(output):
-            api = Gateway()
-            api.override["build"] = {"reportedPath": output}
-            return DemoRun(api, "a", "output-name").wait(0)
+            return DemoRun(Gateway(build={"reportedPath": output}), "a", "output-name").wait(0)
 
         for suffix in ["", "name@bad", "a" * 212, ".", "..", ".-jobs", "..-jobs",
                        "x/y", "x#job", "x^out", "☃", "a\0b"]:
@@ -223,38 +218,33 @@ class ContractTests(unittest.TestCase):
             valid = report | dict(path=path[:-1] + suffix)
             self.assertEqual(observed(valid["path"]), valid["path"])
             self.assertEqual(recovered(json.dumps(valid), history), valid)
-        for field in report:
-            with self.subTest(missing=field), self.assertRaises(AssertionError):
-                confirmed_recovery(json.dumps({k: v for k, v in report.items() if k != field}))
         for extra in [{"error": "failed"}, {"extra": None}]:
             for bad in [report | extra, report | {"reference": json.dumps(handle | extra)}]:
                 with self.subTest(unexpected=bad), self.assertRaises(AssertionError):
                     recovered(json.dumps(bad), history)
-        for change in [dict(status="failed"), dict(status="skipped"), dict(path="other"), dict(path=True),
-                       dict(closureSha256=""), dict(closureSha256="not-a-digest"), dict(narSize=0),
-                       dict(narSize=True), dict(narSize=1.0), dict(narSize="1"), dict(narHash="sha256-wrong"),
-                       dict(reference="[]"), dict(reference=handle)]:
-            with self.subTest(change=change), self.assertRaises(AssertionError):
-                confirmed_recovery(json.dumps(report | change))
+        changes = [dict(status="failed"), dict(status="skipped"), dict(path="other"), dict(path=True),
+                   dict(closureSha256=""), dict(closureSha256="not-a-digest"), dict(narSize=0),
+                   dict(narSize=True), dict(narSize=1.0), dict(narSize="1"), dict(narHash="sha256-wrong"),
+                   dict(reference="[]"), dict(reference=handle)]
+        for bad in malformed(report, changes):
+            with self.subTest(receipt=bad), self.assertRaises(AssertionError):
+                confirmed_recovery(json.dumps(bad))
         with self.assertRaises(json.JSONDecodeError):
             confirmed_recovery(json.dumps(report | dict(reference=reference[:-1])))
-        for field in handle:
-            partial = {k: v for k, v in handle.items() if k != field}
-            with self.subTest(missing_handle=field), self.assertRaises(AssertionError):
-                recovered(json.dumps(report | dict(reference=json.dumps(partial))), history)
         for rid, generation, assignment in [(2**63, 0, 0), (2**64 - 1, 2**64 - 1, 1), (2**63, 1, 2**64)]:
             boundary = handle | {"key": f"published-{history}-{rid}-{generation}-{assignment}"}
             valid = report | {"reference": json.dumps(boundary)}
             self.assertEqual(recovered(json.dumps(valid), history), valid)
-        for change in [dict(key=key + "-1"), dict(key=key[:-1] + "x"), dict(directory="/other"),
-                       dict(key=None), dict(key=request + "-00-1"), dict(key=request + "-0-01"),
-                       dict(key=f"{request}-{2**64}-1"), dict(key=request + "-0-" + "1" * 64),
-                       dict(key=f"published-{history}-09223372036854775809-0-1"),
-                       dict(key=f"published-{history}-{2**63 - 1}-0-1"),
-                       dict(key=f"published-{history}-{2**64}-0-1"),
-                       dict(identity="bad"), dict(destination="another-receiver")]:
-            with self.subTest(change=change), self.assertRaises(AssertionError):
-                recovered(json.dumps(report | dict(reference=json.dumps(handle | change))), history)
+        changes = [dict(key=key + "-1"), dict(key=key[:-1] + "x"), dict(directory="/other"),
+                   dict(key=None), dict(key=request + "-00-1"), dict(key=request + "-0-01"),
+                   dict(key=f"{request}-{2**64}-1"), dict(key=request + "-0-" + "1" * 64),
+                   dict(key=f"published-{history}-09223372036854775809-0-1"),
+                   dict(key=f"published-{history}-{2**63 - 1}-0-1"),
+                   dict(key=f"published-{history}-{2**64}-0-1"),
+                   dict(identity="bad"), dict(destination="another-receiver")]
+        for bad in malformed(handle, changes):
+            with self.subTest(reference=bad), self.assertRaises(AssertionError):
+                recovered(json.dumps(report | dict(reference=json.dumps(bad))), history)
 
     def test_recovery_history(self):
         def record(lane, history="a" * 64):
@@ -271,33 +261,31 @@ class ContractTests(unittest.TestCase):
             return dict(project="demo", jobset=lane, groupedManaged=True, managedWarmQueue=queue)
         saved = dict(receipt_a=record("a"), receipt_b=record("b"))
         self.assertEqual(recovery_inputs(json.dumps(saved)), {"a": record("a"), "b": record("b")})
-        for other in [record("a"), record("b", "1" * 64), record("b", ""),
-                      record("b") | dict(project="other"), record("b") | dict(groupedManaged=1)]:
-            with self.subTest(other=other), self.assertRaises(AssertionError):
-                recovery_inputs(json.dumps(saved | dict(receipt_b=other)))
         with self.assertRaisesRegex(AssertionError, "duplicate JSON field"):
             recovery_inputs('{"receipt_a":null,' + json.dumps(saved)[1:])
-        for key in record("b")["managedWarmQueue"]:
-            bad = record("b")
-            del bad["managedWarmQueue"][key]
-            with self.subTest(missing=key), self.assertRaises(AssertionError):
-                recovery_inputs(json.dumps(saved | dict(receipt_b=bad)))
+        b = saved["receipt_b"]
+        invalid = [record("a"), record("b", "1" * 64), record("b", ""),
+                   dict(b, project="other"), dict(b, groupedManaged=1)]
+        invalid.extend(dict(b, managedWarmQueue=q) for q in malformed(b["managedWarmQueue"]))
         for key in ("registry", "ledger"):
             bad = record("b")
             bad["managedWarmQueue"]["evaluator"][key]["service"] = "source_a"
-            with self.subTest(misrouted=key), self.assertRaises(AssertionError):
-                recovery_inputs(json.dumps(saved | dict(receipt_b=bad)))
+            invalid.append(bad)
+        for other in invalid:
+            with self.subTest(other=other), self.assertRaises(AssertionError):
+                recovery_inputs(json.dumps(saved | dict(receipt_b=other)))
 
 
-class Response(io.BytesIO):
-    def __init__(self, status, body):
-        super().__init__(body)
-        self.status = status
+@contextmanager
+def response(status, body, *, late_error=None):
+    with io.BytesIO(body) as reply:
+        reply.status = status
+        yield reply
+    if late_error:
+        raise late_error
 
 
 class SmokeTransportTests(unittest.TestCase):
-    timeout = 15
-
     def setUp(self):
         opener = self.enterContext(patch("smoke.build_opener"))
         self.send = opener.return_value.open
@@ -312,17 +300,16 @@ class SmokeTransportTests(unittest.TestCase):
         def send(req, *, timeout):
             path = req.full_url.removeprefix(self.base)
             paths.append(path)
-            self.assertEqual(timeout, self.timeout)
+            self.assertEqual(timeout, 15)
             self.assertEqual(req.get_header("Content-type"), "application/json")
             if "/runs/" in path:
                 self.assertEqual(req.get_method(), "GET")
                 self.assertIsNone(req.data)
-                body = None
             else:
                 self.assertEqual(req.get_method(), "POST")
                 self.assertEqual(req.data, b'{"triggerId": "lost/opaque-id", "force": true}')
-                body = json.loads(req.data)
-            return Response(202 if path.endswith("/trigger") else 200, json.dumps(api(path, body)).encode())
+            body = None if req.data is None else json.loads(req.data)
+            return response(202 if path.endswith("/trigger") else 200, json.dumps(api(path, body)).encode())
 
         self.send.side_effect = send
         run = DemoRun(self.request, "a", "lost/opaque-id", force=True)
@@ -334,12 +321,12 @@ class SmokeTransportTests(unittest.TestCase):
     def test_only_endpoint_specific_status(self):
         for path, statuses in [("trigger", (200, 201, 204)), ("trigger/lookup", (202, 204, 302)), ("runs/21/1", (202,))]:
             for status in statuses:
-                self.send.return_value = Response(status, b"{}")
+                self.send.return_value = response(status, b"{}")
                 with self.subTest(path=path, status=status), self.assertRaisesRegex(AssertionError, "unexpected status"):
                     self.request("/api/v1/jobsets/demo/a/" + path, None if path.startswith("runs") else {})
 
     def test_ambiguous_receipt(self):
-        self.send.return_value = Response(200, b'{"runId":2,"runId":1}')
+        self.send.return_value = response(200, b'{"runId":2,"runId":1}')
         with self.assertRaisesRegex(AssertionError, "duplicate JSON field"):
             self.request("/api/v1/jobsets/demo/a/trigger/lookup", {"triggerId": "lost", "force": False})
 
@@ -347,21 +334,17 @@ class SmokeTransportTests(unittest.TestCase):
         receipt = b'{"accepted":true,"durable":true,"runId":1,"epoch":"21","replayed":false}'
         lookup = receipt.replace(b"false", b"true")
 
-        class LateFailure(Response):
-            def __exit__(self, exc_type, exc_val, exc_tb):
-                super().__exit__(exc_type, exc_val, exc_tb)
-                raise IncompleteRead(lookup)
-
         for failure, error in [
-            (HTTPError(self.base, 404, "unknown_trigger", HTTPMessage(), None), HTTPError),
-            (HTTPError(self.base, 409, "trigger_conflict", HTTPMessage(), None), HTTPError),
-            (TimeoutError(), TimeoutError), (LateFailure(200, lookup), IncompleteRead),
-            (Response(200, b'{"epoch":"24",' + lookup[1:]), AssertionError),
-            (Response(200, lookup.replace(b'"runId":1', b'"runId":2')), AssertionError),
-            (Response(200, lookup + b'{}'), ValueError),
+            (self.enterContext(HTTPError(self.base, 404, "unknown_trigger", HTTPMessage(), None)), HTTPError),
+            (self.enterContext(HTTPError(self.base, 409, "trigger_conflict", HTTPMessage(), None)), HTTPError),
+            (TimeoutError(), TimeoutError),
+            (response(200, lookup, late_error=IncompleteRead(lookup)), IncompleteRead),
+            (response(200, b'{"epoch":"24",' + lookup[1:]), AssertionError),
+            (response(200, lookup.replace(b'"runId":1', b'"runId":2')), AssertionError),
+            (response(200, lookup + b'{}'), ValueError),
         ]:
             self.send.reset_mock()
-            self.send.side_effect = [Response(202, receipt), failure]
+            self.send.side_effect = [response(202, receipt), failure]
             with self.subTest(failure=failure), self.assertRaises(error):
                 DemoRun(self.request, "a", "original")
             self.assertEqual(self.send.call_count, 2)

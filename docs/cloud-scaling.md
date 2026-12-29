@@ -19,7 +19,14 @@ Check SKU support, availability and capacity in **every** zone and [Azure](https
 
 ## AKS and GKE
 
-`steady` (ID 1, regular) and `burst` (ID 2, Spot) each default to two cold slots and 0–2 nodes **across both zones**. For seven slots, two warm workers, larger Spot disks and listener growth, add inside the Kubernetes `site`:
+`steady` (ID 1, always regular) and `burst` (ID 2, Spot by default) each default to two cold slots and 0–2 nodes **across both zones**. Two independent Kubernetes-only options apply at creation:
+
+- Set `site.burst_capacity_type` to `ON_DEMAND` instead of `SPOT` for two regular pools. Names, IDs and `hydra.io/builder` labels and taints stay the same. Expect no native Spot taint on AKS and `BALANCED` placement on GKE. The Spot budget is then all zeros; check combined regular quotas.
+- Set `site.fixed_services` to `true` (default `false`) for fixed service replicas without Hydra HPAs. Omit **both** CPU target maps; both deployment fields will be null. Service nodes and builder autoscaling are unchanged. As on fixed EKS, this gives **one listener per journal**, two replicas per stateless service and no listener disruption budget. A single listener failure can interrupt evaluation. The chart prefers zone spread rather than requiring it. Keep the cluster dedicated: verify every builder pool has its `hydra.io/builder` `NoSchedule` taint (and AKS system nodes accept only critical add-ons). Permit no additional untainted pools. Check the actual service Pod placements before admitting work.
+
+For example, `"fixed_services": true, "burst_capacity_type": "ON_DEMAND"` inside a new Kubernetes `site` keeps four cold slots with a regular ceiling of four nodes and 512 GiB of builder disks at default sizes. These choices are stored at installation. Changing a node pool can replace machines **before** an operator can reject the changed settings. Never change profiles in place.
+
+For seven slots, two warm workers, larger Spot disks and listener growth, add inside the Kubernetes `site`:
 
 ```json
 {
@@ -34,11 +41,11 @@ Check SKU support, availability and capacity in **every** zone and [Azure](https
 ```
 
 - Specify both entries of `builder_pools` or omit it: integers `1 <= max_nodes <= worker_slots`, ≤32 slots combined; `min_nodes` and `warm_workers` each 0 through `max_nodes`. Leave room for a cold worker if any slots are cold. GKE needs startup headroom for one extra node at odd minima. Hydra keeps the first `warm_workers` **Pods** ready; the autoscaler manages **nodes**. Workers need separate hosts. Neither Spot nor floors guarantee supply.
-- Check `builder_budget` by capacity type: `idle_nodes = max(min_nodes, warm_workers)` after settling. Here regular/Spot idle counts are 2/1, caps 3/2 and `max_root_gib` 384/512. Excludes system/service nodes, upgrades, managed services and persistent data. Investigate pending Pods or surplus nodes before smoke testing.
-- Override all control targets together (defaults coordinator 75, gateway 65, highs 70). Use integer percentages of requested Pod CPU (40–90); verify metrics and `ScalingActive` per HPA. Controls scale 2–3. Listeners stay at two **per journal** unless both targets are set, then grow to three without automatic downscale. Growth requires independent HTTPS staging: pass `--staging-cache-url` and `--staging-public-key` to `install`. Verify reachability, signatures and trust separately; the [installer](../scripts/deploy-eks-fleet.sh) checks inputs, not availability.
+- Check `builder_budget` by capacity type: `idle_nodes` sums `max(min_nodes, warm_workers)` per pool after settling. Here regular/Spot idle counts are 2/1, caps 3/2 and `max_root_gib` 384/512. Excludes system/service nodes, upgrades, managed services and persistent data. Investigate pending Pods or surplus nodes before smoke testing.
+- For elastic services, override all control targets together (defaults coordinator 75, gateway 65, highs 70). Use integer percentages of requested Pod CPU (40–90); verify metrics and `ScalingActive` per HPA. Controls scale 2–3. Listeners stay at two **per journal** unless both targets are set, then grow to three without automatic downscale. Growth requires independent HTTPS staging: pass `--staging-cache-url` and `--staging-public-key` to `install`. Verify reachability, signatures and trust separately; the [installer](../scripts/deploy-eks-fleet.sh) checks inputs, not availability.
 
 ## Loss of a service zone and maintenance
 
 Reserve **each** service node for ≥20 vCPU, 40 GiB and 32 application Pods. At control ceilings including one surge and one terminating Pod per rolling Deployment, allow 13,250m CPU and 24,192 MiB for 27 service Pods (25 with growing listeners and external staging), plus four overlapping [TLS Pods](cloud-ingress.md) (1,000m, 2,048 MiB) and [system reserve](../examples/eks-fleet/control-capacity.json) (2,400m, 6,144 MiB). Check actual allocatable resources, Pod IPs, DaemonSets, terminating Pods and placement on the survivor. Requests aren't limits; builders don't count.
 
-Listener disruption budgets forbid voluntary eviction. Schedule maintenance while supported. Before replacement fence submissions, retries and starts; reconcile outstanding work and independently establish producer quiescence. Preserve original journals, receipts, profiles, release and recovery evidence. Never force a drain, relax the PDB or infer termination from node loss. Plan replacements separately; verify placement, metrics, recovery and both lanes before reopening.
+In elastic profiles listener disruption budgets forbid voluntary eviction. In fixed profiles there is no such protection. Schedule maintenance while supported. Before replacement fence submissions, retries and starts; reconcile outstanding work and independently establish producer quiescence. Preserve original journals, receipts, profiles, release and recovery evidence. Never force a drain, relax the PDB or infer termination from node loss. Plan replacements separately; verify placement, metrics, recovery and both lanes before reopening.

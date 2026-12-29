@@ -3,7 +3,7 @@
   fixture ? null,
   fleetSource ? null,
   fleetObserver,
-  fleetObservation,
+  fleetObserve,
   fleetBootstrap,
 }:
 let
@@ -23,31 +23,19 @@ let
     "grant-capacity.sql" = ./grant-capacity.sql;
     "runner.py" = ../hydra/runner.py;
   };
-  bootstrap = fleetBootstrap;
-  observer = pkgs.writeShellApplication {
-    name = "observe-static-fleet";
-    runtimeInputs = [
-      pkgs.postgresql
-      pkgs.jq
-    ];
-    text = ''
-      readonly FLEET_INSPECT=${fleetObserver}/fleet-inspect.sql
-    ''
-    + builtins.readFile fleetObservation;
-  };
 in
 assert pkgs.lib.assertMsg (builtins.pathExists (
   fleetObserver + "/fleet-inspect.sql"
 )) "The pinned Hydra release must provide fleet inspection";
 assert guest == (fleetSource == null);
 pkgs.writeShellApplication {
-  passthru = { inherit bootstrap; };
+  passthru.bootstrap = fleetBootstrap;
   name = "hydra-fleet-operator";
   runtimeInputs = [
     pkgs.openssh
     pkgs.nix
     pkgs.postgresql
-    observer
+    fleetObserve
   ]
   ++ pkgs.lib.optionals (!guest) [
     pkgs.coreutils # SSH LocalCommand signals readiness with touch.
@@ -56,7 +44,7 @@ pkgs.writeShellApplication {
     pkgs.ssm-session-manager-plugin
   ];
   runtimeEnv = {
-    HYDRA_STATIC_BOOTSTRAP = "${bootstrap}";
+    HYDRA_STATIC_BOOTSTRAP = "${fleetBootstrap}";
   }
   // pkgs.lib.optionalAttrs (!guest) { HYDRA_FLAKE = "${fleetSource}"; };
   text =

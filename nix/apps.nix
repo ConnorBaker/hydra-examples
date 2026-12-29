@@ -2,7 +2,7 @@
   pkgs,
   source,
   fleetObserver,
-  fleetObservation,
+  fleetObserve,
   fleetBootstrap,
   groupedPostgres,
   groupedKubernetes,
@@ -17,7 +17,7 @@ let
     inherit
       pkgs
       fleetObserver
-      fleetObservation
+      fleetObserve
       fleetBootstrap
       ;
     fleetSource = source;

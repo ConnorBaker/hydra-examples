@@ -7,7 +7,7 @@ set -euo pipefail
 python3 -IB -c 'import socket; assert [name for _, name in socket.if_nameindex()] == ["lo"]'
 umask 077
 export GOMAXPROCS=1 HELM_DRIVER=secret NO_PROXY='*'
-for profile in fixed elastic growth; do (
+for profile in fixed elastic growth regular; do (
   mkdir "$profile"; cd "$profile"
   api=
   export HOME=$PWD KUBECONFIG=$PWD/config HYDRA_RECORD=$PWD/receipt.json

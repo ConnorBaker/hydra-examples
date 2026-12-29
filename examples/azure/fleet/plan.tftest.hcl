@@ -99,7 +99,14 @@ run "kubernetes" {
   command = plan
   assert {
     condition = (length(local.vm_nodes) == 0 && length(azurerm_postgresql_flexible_server.db) == 1 && length(azurerm_servicebus_namespace.queue_delivery) == 0 && one([for c in azurerm_kubernetes_cluster.fleet : c.private_cluster_enabled && c.local_account_disabled && c.workload_identity_enabled && c.node_os_upgrade_channel == "None" && c.automatic_upgrade_channel == null]) && !azurerm_container_registry.kube[0].public_network_access_enabled &&
-      length(local.service_groups) == 2 && azurerm_kubernetes_cluster_node_pool.kube_builder["burst"].priority == "Spot" && alltrue([for n, p in azurerm_kubernetes_cluster_node_pool.kube_builder : p.vm_size == "Standard_D4s_v5" && p.os_disk_size_gb == 128 && p.min_count == 0 && p.max_count == 2 && p.auto_scaling_enabled && p.node_labels["hydra.io/builder"] == n]) &&
+      length(local.service_groups) == 2 && azurerm_kubernetes_cluster_node_pool.kube_builder["burst"].priority == "Spot" &&
+      azurerm_kubernetes_cluster_node_pool.kube_builder["steady"].priority == "Regular" &&
+      alltrue([for n, p in azurerm_kubernetes_cluster_node_pool.kube_builder :
+        contains(p.node_taints, "hydra.io/builder=${n}:NoSchedule") &&
+        contains(p.node_taints, "kubernetes.azure.com/scalesetpriority=spot:NoSchedule") == (n == "burst") &&
+        (lookup(p.node_labels, "kubernetes.azure.com/scalesetpriority", "") == "spot") == (n == "burst") &&
+        p.vm_size == "Standard_D4s_v5" && p.os_disk_size_gb == 128 && p.min_count == 0 && p.max_count == 2 && p.auto_scaling_enabled && p.node_labels["hydra.io/builder"] == n
+      ]) &&
       azurerm_federated_identity_credential.store["reader"].subject == "system:serviceaccount:hydra-fleet:hydra-cache-reader" && output.deployment.cache.reader != output.deployment.cache.writer && azurerm_role_assignment.store["reader"].role_definition_name == "Storage Blob Data Reader" &&
     one([for r in jsondecode(azurerm_resource_group_template_deployment.store.template_content).resources : !r.properties.allowSharedKeyAccess && r.properties.publicNetworkAccess == "Disabled" if r.type == "Microsoft.Storage/storageAccounts"]))
     error_message = "Require private AKS, workload identity, autoscaling and a Blob reader."
@@ -138,6 +145,42 @@ run "warm_and_growing" {
     output.builder_budget.ON_DEMAND.idle_nodes == 2 && output.builder_budget.SPOT.idle_nodes == 1 && output.builder_budget.ON_DEMAND.max_root_gib == 384)
     error_message = "Check HPA targets, builder shapes, IDs and scaling budgets."
   }
+}
+run "fixed_services" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { fixed_services = true, burst_capacity_type = "ON_DEMAND" }) }
+  assert {
+    condition = (
+      output.deployment.control_cpu_targets == null && output.deployment.listener_cpu_targets == null &&
+      output.deployment.builder_pools.steady.id == 1 && output.deployment.builder_pools.burst.id == 2 &&
+      alltrue([for n in ["steady", "burst"] :
+        output.deployment.builder_pools[n].capacity_type == "ON_DEMAND" && output.deployment.worker_capacity[n].capacity_type == "ON_DEMAND"
+      ]) &&
+      output.builder_budget.ON_DEMAND == { idle_nodes = 0, max_nodes = 4, max_root_gib = 512 } &&
+      output.builder_budget.SPOT == { idle_nodes = 0, max_nodes = 0, max_root_gib = 0 } &&
+      toset(keys(azurerm_kubernetes_cluster_node_pool.kube_builder)) == toset(["burst", "steady"]) &&
+      alltrue([for n, p in azurerm_kubernetes_cluster_node_pool.kube_builder :
+        p.priority == "Regular" && p.auto_scaling_enabled && p.min_count == 0 && p.max_count == 2 &&
+        p.node_labels == tomap({ "hydra.io/builder" = n }) && one(p.node_taints) == "hydra.io/builder=${n}:NoSchedule"
+      ])
+    )
+    error_message = "Fix only services; retain both autoscaling builder pools without Spot scheduling or costs."
+  }
+}
+run "refuse_fixed_controls" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { fixed_services = true, control_cpu_targets = { coordinator = 75, gateway = 65, highs = 70 } }) }
+  expect_failures = [var.site]
+}
+run "refuse_vm_fixed_services" {
+  command = plan
+  variables { site = merge(jsondecode(file("managed.tfvars.json")).site, { ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA fixture" }, { fixed_services = true }) }
+  expect_failures = [var.site]
+}
+run "refuse_unknown_capacity" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { burst_capacity_type = "PREEMPTIBLE" }) }
+  expect_failures = [var.site]
 }
 run "dispatch" {
   command = plan

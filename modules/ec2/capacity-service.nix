@@ -1,10 +1,6 @@
 # Deploy on two independent trusted operator machines, NOT on application
 # roles. No secret, installation record or deployment value in the Nix store.
-{
-  fleetObserver,
-  fleetObservation,
-  fleetBootstrap,
-}:
+{ hydra }:
 {
   config,
   lib,
@@ -22,12 +18,9 @@ in
     package = lib.mkOption {
       type = lib.types.package;
       default = import ./static-operator.nix {
-        inherit
-          pkgs
-          fleetObserver
-          fleetObservation
-          fleetBootstrap
-          ;
+        inherit pkgs;
+        inherit (hydra.lib) fleetObserver fleetBootstrap;
+        fleetObserve = hydra.packages.${pkgs.stdenv.hostPlatform.system}.hydra-fleet-observe;
         fleetSource = "/no-install-on-capacity-replica";
       };
       description = "Grouped fleet operator; provision its protected runtime directory with fleet replica.";

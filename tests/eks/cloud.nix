@@ -14,6 +14,7 @@ let
     o: o.kind == "ServiceAccount" && lib.hasPrefix "hydra-cache-" o.metadata.name
   ) services;
   azure = provider == "azure";
+  fixed = plan.control_cpu_targets == null;
   image = "${plan.repository}@sha256:${lib.concatStrings (lib.replicate 64 "0")}";
   # Distinct role wiring, inspired by Rio Build 59e832144. The control
   # image provides the native storage sidecar, never the worker executable.
@@ -47,6 +48,17 @@ let
 in
 assert plan.profile == "kubernetes" && cache.provider == provider;
 assert capacity.fitsElastic load;
+assert lib.all
+  (
+    name:
+    (lib.any (
+      o: o.kind == "PodDisruptionBudget" && o.metadata.name == name && o.spec.maxUnavailable == 0
+    ) services) == !fixed
+  )
+  [
+    "eval-a"
+    "eval-b"
+  ];
 assert lib.all (
   o:
   let
@@ -58,8 +70,14 @@ assert
   (plan.listener_cpu_targets or null) == null
   || !(lib.any (d: d.metadata.name == "staging-cache") deps);
 assert
-  lib.length (lib.filter (o: o.kind == "HorizontalPodAutoscaler") services)
-  == (if (plan.listener_cpu_targets or null) == null then 3 else 5);
+  lib.length (lib.filter (o: o.kind == "HorizontalPodAutoscaler") services) == (
+    if fixed then
+      0
+    else if (plan.listener_cpu_targets or null) == null then
+      3
+    else
+      5
+  );
 assert lib.all (o: !(lib.any (v: v ? hostPath) o.spec.template.spec.volumes)) deps;
 assert
   lib.length builders == lib.length (builtins.attrNames limits.slots) && lib.length accounts == 2;
@@ -89,7 +107,7 @@ assert lib.all (
   && (lib.all (m: m.name == "azure-identity") (side.volumeMounts or [ ]))
   &&
     (lib.any (t: t.key == "kubernetes.azure.com/scalesetpriority") pod.tolerations)
-    == (azure && pod.nodeSelector."hydra.io/builder" == "burst")
+    == (azure && plan.builder_pools.${pod.nodeSelector."hydra.io/builder"}.capacity_type == "SPOT")
 ) builders;
 assert lib.all (
   o:
@@ -107,14 +125,19 @@ assert lib.all (
     terms =
       d.spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms;
   in
-  (lib.head (lib.head terms).matchExpressions) == {
-    key = "hydra.io/service";
-    operator = "In";
-    values = [
-      "service1"
-      "service2"
-    ];
-  }
+  if fixed then
+    # Fixed Helm workloads rely on the dedicated node pools' NoSchedule taints.
+    (d.spec.template.spec.tolerations or [ ]) == [ ]
+    && d.spec.replicas == (if lib.hasPrefix "eval-" d.metadata.name then 1 else 2)
+  else
+    (lib.head (lib.head terms).matchExpressions) == {
+      key = "hydra.io/service";
+      operator = "In";
+      values = [
+        "service1"
+        "service2"
+      ];
+    }
 ) (lib.filter (o: o.kind == "Deployment") services);
 {
   inherit provider reader;

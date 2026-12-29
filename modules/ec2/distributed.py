@@ -35,7 +35,6 @@ class Fleet(Transport):
         self.managed = inventory['profile'] == ('managed' if direct else 'managed-ec2')
         self.operator = Operator(self, state)
         self.control, self.controls = self.operator.primary, self.operator.controls
-        self.port = '15432'
 
     def select(self):
         # An offline transport removes only a controller candidate. Never
@@ -55,11 +54,6 @@ class Fleet(Transport):
                 yield journal
             finally:
                 self.tracking = None
-
-    def database_env(self):
-        # A separate, long-lived foreground forward. Never change PGHOST to
-        # localhost: libpq must verify the actual database certificate name.
-        return super().database_env() | dict(PGHOSTADDR='127.0.0.1', PGPORT=self.port)
 
     def forward(self, name):
         require(name in self.operator.controls, 'not a controller')

@@ -23,8 +23,10 @@ variable "site" {
     }), {})
     # Preserve types and unknown keys for validation; object(...) drops typos.
     shapes = optional(any, {})
-    # New Kubernetes installations only; identity and capacity type are fixed.
+    # Keep omissions distinguishable from explicit VM settings. Pool IDs are fixed.
     builder_pools        = optional(map(map(number)))
+    burst_capacity_type  = optional(string)
+    fixed_services       = optional(bool)
     control_cpu_targets  = optional(map(number))
     listener_cpu_targets = optional(map(number))
     ingress              = optional(bool, false)
@@ -96,13 +98,19 @@ variable "site" {
     error_message = "Kubernetes needs steady and burst pools (2–32 slots combined). Use integer 0 <= min_nodes, warm_workers <= max_nodes <= worker_slots with max_nodes >= 1 and room for cold workers in each pool."
   }
   validation {
-    condition = var.site.profile == "kubernetes" ? try(
+    condition = var.site.profile == "kubernetes" ? (
+      var.site.burst_capacity_type == null ? true : contains(["SPOT", "ON_DEMAND"], var.site.burst_capacity_type)
+    ) : var.site.fixed_services == null && var.site.burst_capacity_type == null
+    error_message = "Only Kubernetes accepts fixed_services or burst_capacity_type (SPOT or ON_DEMAND)."
+  }
+  validation {
+    condition = var.site.profile == "kubernetes" && var.site.fixed_services != true ? try(
       (var.site.control_cpu_targets == null ? true : keys(var.site.control_cpu_targets) == tolist(["coordinator", "gateway", "highs"])) &&
       (var.site.listener_cpu_targets == null ? true : keys(var.site.listener_cpu_targets) == tolist(["eval-a", "eval-b"])) &&
       alltrue([for t in merge(var.site.control_cpu_targets, var.site.listener_cpu_targets) : t == floor(t) && t >= 40 && t <= 90]),
       false
     ) : var.site.control_cpu_targets == null && var.site.listener_cpu_targets == null
-    error_message = "Kubernetes CPU targets must be integer percentages 40–90 for all controls (coordinator, gateway, highs) or both listeners (eval-a, eval-b). Listener growth requires external staging at install."
+    error_message = "Only elastic Kubernetes services accept CPU targets: integer percentages 40–90 for all controls (coordinator, gateway, highs) or both listeners (eval-a, eval-b). Listener growth requires external staging at install."
   }
   validation {
     condition     = var.site.profile != "kubernetes" || !var.site.ingress
@@ -153,16 +161,16 @@ locals {
   default_pool = { worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0 }
   pools = { for name, identity in {
     steady = { id = 1, capacity_type = "ON_DEMAND" }
-    burst  = { id = 2, capacity_type = "SPOT" }
+    burst  = { id = 2, capacity_type = coalesce(var.site.burst_capacity_type, "SPOT") }
   } : name => merge(var.site.builder_pools == null ? local.default_pool : var.site.builder_pools[name], identity) if local.kube }
 }
 
 output "builder_budget" {
   description = "Builder nodes and root disks by capacity type, excluding service nodes and upgrade surge."
-  value = local.kube ? { for name, p in local.pools : p.capacity_type => {
-    max_nodes    = p.max_nodes
-    idle_nodes   = max(p.min_nodes, p.warm_workers)
-    max_root_gib = local.shapes[name].disk_gib * p.max_nodes
+  value = local.kube ? { for kind in(local.kube ? ["ON_DEMAND", "SPOT"] : []) : kind => {
+    max_nodes    = sum([for p in local.pools : p.capacity_type == kind ? p.max_nodes : 0])
+    idle_nodes   = sum([for p in local.pools : p.capacity_type == kind ? max(p.min_nodes, p.warm_workers) : 0])
+    max_root_gib = sum([for n, p in local.pools : p.capacity_type == kind ? local.shapes[n].disk_gib * p.max_nodes : 0])
   } } : null
 }
 
@@ -191,7 +199,7 @@ output "deployment" {
     } : null, local.kube ? {
     cluster              = local.cluster_name, endpoint = local.cluster_endpoint, repository = local.repository
     service_groups       = local.service_groups, zones = values(local.service_groups)
-    control_cpu_targets  = coalesce(var.site.control_cpu_targets, { coordinator = 75, gateway = 65, highs = 70 })
+    control_cpu_targets  = var.site.fixed_services == true ? null : coalesce(var.site.control_cpu_targets, { coordinator = 75, gateway = 65, highs = 70 })
     listener_cpu_targets = var.site.listener_cpu_targets
     builder_pools        = local.pools
     worker_capacity      = { for name, pool in local.pools : name => merge(pool, { min_size = pool.min_nodes, max_size = pool.max_nodes }) }

@@ -104,7 +104,7 @@ cat >settings.json <<'JSON'
                     "worker-b":{"min_size":0,"capacity_type":"SPOT"}}}
 JSON
 tofu() {
-  if [[ -n ${dbcase:-} && $* == '-chdir=examples/azure/fleet output -json deployment' ]]; then cat azure.json; return; fi
+  if [[ -n ${dbcase:-} && $* == '-chdir=examples/azure/fleet output -json deployment' ]]; then jq "${SITE_FILTER:-.}" azure.json; return; fi
   [[ $* == '-chdir=examples/eks-fleet output -json eks_fleet' ]] || return 1
   if [[ -n ${DNS_SETTINGS:-} ]]; then printf '%s\n' "${CURRENT_FLEET:-$DNS_SETTINGS}"; return "${TOFU_EXIT:-0}"; fi
   jq --arg mode "${CONTROL_CASE:-fixed}" --arg routing "${BOOTSTRAP_CASE:-}" '
@@ -225,11 +225,34 @@ done
       tenant:"00000000-0000-0000-0000-000000000001",reader:"00000000-0000-0000-0000-000000000002",
       writer:"00000000-0000-0000-0000-000000000003"} |
     .builder_pools={steady:{id:1,min_nodes:0,max_nodes:2,warm_workers:0,worker_slots:2,capacity_type:"ON_DEMAND"}} |
-    .worker_capacity=(.builder_pools | map_values({min_size:.min_nodes,max_size:.max_nodes,capacity_type,warm_workers,worker_slots})) |
-    .control_cpu_targets={gateway:65,highs:70,coordinator:75}' settings.json >azure.json
+    .builder_pools.burst=(.builder_pools.steady + {id:2}) | .service_groups={service1:"az-a",service2:"az-b"} |
+    .worker_capacity=(.builder_pools | map_values(. + {min_size:.min_nodes,max_size:.max_nodes})) |
+    .zones=["az-a","az-b"] | .control_cpu_targets=null | .listener_cpu_targets=null' settings.json >azure.json
   mkdir -p examples/azure/fleet
   touch examples/azure/fleet/main.tf
   export CONTEXT_REPLY=https://example.invalid:443 RECEIVER_UID=replacement
+  dbcase=azure
+  rm -f context-requests
+  for bad in 'del(.control_cpu_targets)' 'del(.listener_cpu_targets)' 'del(.zones)' '.zones|=reverse' \
+      '(.zones[0],.service_groups.service1)=""' '(.zones[0],.service_groups.service1)="az-b"' \
+      '.builder_pools.steady.id=2|.builder_pools.burst.id=1' '.builder_pools.extra=.builder_pools.steady' \
+      '.worker_capacity.burst.id=3' '.listener_cpu_targets={"eval-a":60,"eval-b":65}'; do
+    SITE_FILTER=$bad CONTEXT_EXIT=70 refuse 'Expected a matching grouped cluster' \
+      "${driver[@]}" "$PWD/rejected-site" --cloud azure db-bootstrap --image "$image"
+    [[ ! -e context-requests && ! -e rejected-site ]]
+  done
+  mkdir accepted-site
+  jq '{bindings:{controlScaling:{profile:"fixed-v1",groups:.service_groups},
+                 builderCapacity:{steady:"ON_DEMAND",burst:"ON_DEMAND"}}}' azure.json >accepted-site/fleet-receipts.json
+  native=("${driver[@]}" "$PWD/accepted-site" --cloud azure)
+  for option in install smoke; do
+    if [[ $option == install ]]; then args=("${install_args[@]}"); else args=(smoke --image "$image" --signing-key signing-key); fi
+    SITE_FILTER='(.builder_pools.burst.capacity_type,.worker_capacity.burst.capacity_type)="SPOT"' \
+      CONTEXT_EXIT=70 refuse 'Different service or builder profile' "${native[@]}" "${args[@]}"
+    [[ ! -e context-requests ]]
+  done
+  CONTEXT_EXIT=70 refuse 'Cannot read Kubernetes context' "${native[@]}" "${install_args[@]}"
+  rm context-requests
   namespaced() {
     case "$*" in
       'wait --for=create serviceaccount/default --timeout=60s')
@@ -1006,6 +1029,7 @@ for bad in '.status.conditions[0].status="False"' '.spec.unschedulable=true' '.m
   NODE_FILTER=" | .items[0] |= ($bad)" refuse_submission 'Builder nodes'
 done
 DRIFT=1 refuse_submission 'Live template drift'
+CONTROL_CASE=ready refuse_submission 'Different service or builder profile'
 SCOPE_FILTER=reverse refuse_submission 'Roster checkpoint|scope'
 SCOPE_FILTER='.[1].scope="ef"' refuse_submission 'Roster checkpoint'
 SCOPE_EXIT=72 refuse_submission 'Could not observe'

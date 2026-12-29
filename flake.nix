@@ -62,7 +62,7 @@
 
         flake = {
           nixosModules.ec2-capacity = import ./modules/ec2/capacity-service.nix {
-            inherit (hydra.lib) fleetObserver fleetObservation fleetBootstrap;
+            inherit hydra;
           };
           lib = {
             inherit eksFleet;
@@ -122,7 +122,8 @@
                 groupedKubernetes
                 ;
               inherit (hydra.lib) groupedChart groupedJSON;
-              inherit (hydra.lib) fleetObserver fleetObservation fleetBootstrap;
+              inherit (hydra.lib) fleetObserver fleetBootstrap;
+              fleetObserve = hydra.packages.${system}.hydra-fleet-observe;
             };
             commands = import ./nix/commands.nix { inherit pkgs appsPkg lib; };
           in

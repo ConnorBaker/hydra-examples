@@ -1,4 +1,5 @@
 """Only synthetic files and a scripted issuer; no Nix, AWS, PostgreSQL or root."""
+from functools import partial
 import json
 from subprocess import CompletedProcess
 import tempfile
@@ -24,7 +25,7 @@ class ReceiverTest(unittest.TestCase):
         self.enterContext(patch.multiple(recover, WORK=self.root / 'registry',
                                          RUNTIME=self.root / 'runtime', Path=self.local))
         self.issuer = self.enterContext(patch('recover.subprocess.run', side_effect=self.issue))
-        self.fault = None
+        self.requests = {'a': 2**64 - 1, 'b': 2**63}
         recover.RUNTIME.mkdir(mode=0o700)
         for name in ['ca.pem', 'pgpass']:
             (recover.RUNTIME / name).touch(mode=0o600)
@@ -60,7 +61,16 @@ class ReceiverTest(unittest.TestCase):
             self.write(f'canary-{lane}', {k: v for k, v in run.items() if k != 'path'})
         self.write('canary-complete', {'wireHistory': WIRE, 'runs': runs})
 
-    def issue(self, cmd, **options):
+    def receipt(self, profile, status='confirmed'):
+        # Realization allocation is independent of the parent invocation. Even
+        # when requests collide, the assignments and full keys still differ.
+        lane = profile['jobset']
+        ref = dict(identity=lane * 64, directory=profile['directory'], destination=profile['receiver'],
+                   key=f'published-{WIRE}-{self.requests[lane]}-0-{int(lane == "b")}')
+        return dict(status=status, path=self.runs[lane]['path'], reference=json.dumps(ref),
+                    closureSha256='d' * 64, narHash='sha256-' + 'A' * 43 + '=', narSize=1)
+
+    def issue(self, cmd, *, fault=None, first=None, replay=None, **options):
         self.assertEqual(cmd[:2], ['hydra-managed-warm-issuer-postgres', '--recover-published-from-cache'])
         profile = recover.read(Path(cmd[2]))
         lane, step = divmod(self.issuer.call_count - 1, 4)
@@ -69,7 +79,6 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual((profile['jobset'], cmd[3]), (lane, run['triggerId']))
         path = self.local(run['path'])
         self.assertEqual(path.exists(), step >= 2)
-        fault = self.fault
         if step in (0, 2):
             self.assertEqual(profile['trustedPublicKey'], 'artifacts-1:' + recover.OTHER_KEY)
             failure = f"path '{run['path']}' is untrusted"
@@ -86,43 +95,10 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual(profile['trustedPublicKey'], KEY)
         if step == 1:
             path.write_text('bad\n' if fault == 'content' else lane + '\n')
-        # Realization allocation is independent of the parent invocation. Even
-        # when requests collide, the assignments and full keys still differ.
-        request = {'a': 2**64 - 1, 'b': 2**63}[lane]
-        request = {'duplicate': 2**63, 'low': 2**63 - 1, 'high': 2**64}.get(fault, request)
-        generation = int(fault == 'generation')
-        assignment = '1' * 64 if fault == 'long-key' else int(lane == 'b')
-        ref = {'identity': lane * 64, 'directory': profile['directory'], 'destination': profile['receiver'],
-               'key': f'published-{WIRE}-{request}-{generation}-{assignment}'}
-        if fault == 'foreign':
-            ref['directory'] = '/other'
-        if fault == 'nested-error':
-            ref['error'] = 'failed'
-        report = {'status': 'confirmed' if step == 1 else 'skipped', 'path': run['path'], 'reference': json.dumps(ref),
-                  'closureSha256': 'd' * 64, 'narHash': 'sha256-' + 'A' * 43 + '=', 'narSize': 1}
-        if step == 1 and fault in ('skipped', 'failed'):
-            report['status'] = fault
-        if fault == 'path':
-            report['path'] = self.runs['b']['path']
-        if fault == 'extra':
-            report['error'] = 'failed'
-        if step == 3:
-            replay = {'changed': {'narSize': True}, 'reconfirmed': {'status': 'confirmed'},
-                      'extra-replay': {'error': 'failed'}}
-            report.update(replay.get(fault, {}))
-        if fault == 'duplicate-reference':
-            report['reference'] = '{"key":"other",' + report['reference'][1:]
-        stdout = json.dumps(report) + '\n'
-        if fault == 'mixed' and step == 1:
-            stdout = 'skipped\n' + stdout
-        if fault == 'kubectl':
-            stdout += 'pod deleted\n'
-        if fault == 'double':
-            stdout *= 2
-        if fault == 'duplicate-field':
-            stdout = '{"status":"skipped",' + stdout[1:]
-        if fault == 'warm-chatter' and step == 3:
-            stdout += 'confirmed\n'
+        stdout = first if step == 1 else replay
+        if stdout is None:
+            receipt = self.receipt(profile, 'confirmed' if step == 1 else 'skipped')
+            stdout = json.dumps(receipt) + '\n'
         if fault == 'transport':
             return CompletedProcess(cmd, 1, stdout, 'failed')
         return CompletedProcess(cmd, 0, stdout, '')
@@ -197,7 +173,7 @@ class ReceiverTest(unittest.TestCase):
                 self.refuse('invocation range')
 
     def test_duplicate_publication(self):
-        self.fault = 'duplicate'
+        self.requests['a'] = self.requests['b']
         self.assertRaisesRegex(AssertionError, 'duplicate published request', recover.recover, self.root)
 
     def test_foreign_profile(self):
@@ -213,32 +189,51 @@ class ReceiverTest(unittest.TestCase):
         recover.WORK.mkdir(mode=0o700)
         profile = self.plan['profiles']['a']
         run = self.runs['a']
-        errors = {
-            'signature rejection': ('denied', 'accepted', 'noisy-rejection', 'ambiguous'),
-            'fresh receiver': ('import',),
-            'wrong local demo': ('content', 'removed'),
-            'wrong recovery registry': ('foreign',),
-            'wrong recovered': ('path', 'generation'),
-            'issuer failed': ('transport',),
-            'invalid published key': ('low', 'high', 'long-key'),
-            'Expecting value': ('mixed',),
-            'Extra data': ('double', 'warm-chatter', 'kubectl'),
-            'unconfirmed': ('skipped', 'failed'),
-            'unexpected issuer result': ('extra',),
-            'invalid retention reference': ('nested-error',),
-            'duplicate JSON field': ('duplicate-field', 'duplicate-reference'),
-            'changed retained': ('extra-replay', 'reconfirmed', 'changed'),
-        }
-        for error, faults in errors.items():
-            for fault in faults:
-                with self.subTest(fault=fault):
-                    self.fault = fault
-                    self.issuer.reset_mock()
-                    try:
-                        self.assertRaisesRegex((AssertionError, ValueError), error, recover.recover_lane, profile, run)
-                    finally:
-                        (recover.WORK / 'a').rmdir()
-                        self.local(run['path']).unlink(missing_ok=True)
+
+        def reject(error, fault=None, **output):
+            with self.subTest(fault=fault, **output):
+                self.issuer.reset_mock()
+                self.issuer.side_effect = partial(self.issue, fault=fault, **output)
+                try:
+                    self.assertRaisesRegex((AssertionError, ValueError), error, recover.recover_lane, profile, run)
+                finally:
+                    (recover.WORK / 'a').rmdir()
+                    self.local(run['path']).unlink(missing_ok=True)
+
+        for fault in ('denied', 'accepted', 'noisy-rejection', 'ambiguous'):
+            reject('signature rejection', fault)
+        reject('fresh receiver', 'import')
+        reject('wrong local demo', 'content')
+        reject('wrong local demo', 'removed')
+        reject('issuer failed', 'transport')
+
+        first = self.receipt(profile)
+        line = json.dumps(first) + '\n'
+        reject('Expecting value', first='skipped\n' + line)
+        reject('Extra data', first=line * 2)
+        reject('Extra data', first=line + 'pod deleted\n')
+        reject('duplicate JSON field', first='{"status":"skipped",' + line[1:])
+        replay = self.receipt(profile, 'skipped')
+        reject('Extra data', replay=json.dumps(replay) + '\nconfirmed\n')
+        for change in [dict(error='failed'), dict(status='confirmed'), dict(narSize=True)]:
+            reject('changed retained', replay=json.dumps(replay | change) + '\n')
+
+        def changed(reason, **fields):
+            reject(reason, first=json.dumps(first | fields) + '\n')
+
+        def retention(reason, **fields):
+            changed(reason, reference=json.dumps(json.loads(first['reference']) | fields))
+
+        changed('unconfirmed', status='skipped')
+        changed('unconfirmed', status='failed')
+        changed('wrong recovered', path=self.runs['b']['path'])
+        changed('unexpected issuer result', error='failed')
+        changed('duplicate JSON field', reference='{"key":"other",' + first['reference'][1:])
+        retention('wrong recovery registry', directory='/other')
+        retention('invalid retention reference', error='failed')
+        retention('wrong recovered', key=f'published-{WIRE}-{2**64 - 1}-1-0')
+        for suffix in [f'{2**63 - 1}-0-0', f'{2**64}-0-0', f'{2**64 - 1}-0-' + '1' * 64]:
+            retention('invalid published key', key=f'published-{WIRE}-{suffix}')
 
 
 if __name__ == '__main__':

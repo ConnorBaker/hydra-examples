@@ -51,12 +51,16 @@ cfg
   pooled = builderPools != null;
   spotTolerations =
     cache: pool:
-    lib.optional (cache != null && cache.provider == "azure" && pool == "burst") {
-      key = "kubernetes.azure.com/scalesetpriority";
-      operator = "Equal";
-      value = "spot";
-      effect = "NoSchedule";
-    };
+    lib.optional
+      (
+        cache != null && cache.provider == "azure" && (builderPools.${pool}.capacity_type or null) == "SPOT"
+      )
+      {
+        key = "kubernetes.azure.com/scalesetpriority";
+        operator = "Equal";
+        value = "spot";
+        effect = "NoSchedule";
+      };
   ingress =
     {
       hostname,

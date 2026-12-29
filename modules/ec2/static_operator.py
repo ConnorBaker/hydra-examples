@@ -186,11 +186,6 @@ def owner_login(inputs, db):
     return 'hydra_' + name, role_password(inputs, name)
 
 
-def read_only(env, connection, sql):
-    env = env | {'PGOPTIONS': '-c default_transaction_read_only=on -c statement_timeout=10000'}
-    return decode(subprocess.check_output([*PSQL, *connection, '-c', sql], text=True, env=env, timeout=30))
-
-
 def observation(query, phase='live'):
     # One read-only statement per database, not a cross-database snapshot.
     # Delivery is public only through snapshot; avoid computing it on routine reads.
@@ -263,6 +258,7 @@ class Transport:
         # Only the grouped operator validates a native-provider inventory.
         require(direct == ('provider' in inventory) and not (direct and fixture), 'unexpected transport')
         self.state, self.inventory, self.fixture = state, inventory, fixture
+        self.port = '5432' if fixture else '15432'
         self.targets = {name: name if fixture else host['ip' if direct else 'instance_id']
                         for name, host in inventory['hosts'].items()}
         # The history and observer packages use the record checks without SSH.
@@ -278,17 +274,22 @@ class Transport:
                 and sorted(row[0] for row in pins) == sorted(self.targets.values())
                 and len({row[2] for row in pins}) == len(self.targets), 'invalid SSH host pins')
 
-    def database_env(self):
-        # Never take a second route from a backup, service file, or the
-        # caller's environment. Use exactly the same CA as the role clients.
-        inputs = self.state / 'inputs'
-        private(inputs, directory=True)
-        ca = inputs / 'ca.pem'
+    def database_route(self):
+        # Service values are literal. Never take a route from the environment or a backup.
+        ca = self.state / 'inputs/ca.pem'
+        require(ca.is_absolute() and not re.search(r'[\r\n\0]', str(ca)), 'invalid PostgreSQL CA path')
+        private(ca.parent, directory=True)
         require('-----BEGIN CERTIFICATE-----' in read(ca), 'missing PostgreSQL trust anchor')
         writer = self.inventory['writer']
-        require(re.fullmatch(r'[a-zA-Z0-9.-]+', writer), 'invalid database writer')
-        return dict(PATH=os.environ['PATH'], PGHOST=writer, PGPORT='5432', PGSSLMODE='verify-full',
-                    PGSSLROOTCERT=str(ca), PGCONNECT_TIMEOUT='10', PGPASSFILE='/dev/null')
+        require(re.fullmatch(r'[a-zA-Z0-9.-]+', writer) and self.port.isdecimal(), 'invalid database writer')
+        route = dict(host=writer, port=self.port, sslmode='verify-full', sslrootcert=str(ca))
+        if not self.fixture:  # Forward over SSH but verify the logical writer's certificate.
+            route['hostaddr'] = '127.0.0.1'
+        return route
+
+    def database_env(self):
+        route = {'PG' + key.upper(): value for key, value in self.database_route().items()}
+        return dict(route, PATH=os.environ['PATH'], PGCONNECT_TIMEOUT='10', PGPASSFILE='/dev/null')
 
     def bootstrap(self):
         # The administrative login is a one-time input, never transferred over SSH.
@@ -319,8 +320,10 @@ class Transport:
 
     def observer_query(self, db, sql):
         self.check_session()
-        env = dict(self.database_env(), PGPASSWORD=password(self.state / 'inputs/observer-password'))
-        return read_only(env, ['-U', 'hydra_observer', '-d', db], sql)
+        env = dict(self.database_env(), PGPASSWORD=password(self.state / 'inputs/observer-password'),
+                   PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=10000')
+        cmd = [*PSQL, '-U', 'hydra_observer', '-d', db, '-c', sql]
+        return decode(subprocess.check_output(cmd, text=True, env=env, timeout=30))
 
     def observe(self, phase='live'):
         # Only bootstrap, prepare and the original roster operation may use
@@ -333,15 +336,16 @@ class Transport:
             return observation(self.observer_query, phase)
         require(not occupied(observer) and not occupied(self.state / 'grants-started.json'),
                 'owner observations disabled after grants')
-        env = self.database_env()
+        # Hydra clears every PG variable except the private service file.
+        route = ''.join(f'{key}={value}\n' for key, value in self.database_route().items())
         with tempfile.NamedTemporaryFile(mode='w', dir=self.state) as services:
             for db in DATABASES:
                 name, pw = owner_login(inputs, db)
-                services.write(f'[{db}]\ndbname={db}\nuser={name}\npassword={pw}\n')
+                services.write(f'[{db}]\n{route}dbname={db}\nuser={name}\npassword={pw}\n')
             services.flush()
-            env['PGSERVICEFILE'] = services.name
-            output = subprocess.check_output(['observe-static-fleet', phase.removeprefix('owner-')],
-                                             text=True, env=env, timeout=120)
+            cmd = ['hydra-fleet-observe', phase.removeprefix('owner-')]
+            env = dict(PATH=os.environ['PATH'], PGSERVICEFILE=services.name)
+            output = subprocess.check_output(cmd, text=True, env=env, timeout=120)
         return None if phase == 'fresh' else decode(output)
 
     def describe(self, name):

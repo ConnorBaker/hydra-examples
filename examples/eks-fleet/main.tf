@@ -228,6 +228,13 @@ data "aws_caller_identity" "ingress" {
 
 data "aws_partition" "current" {}
 
+locals {
+  partition       = data.aws_partition.current.partition
+  ec2_arn         = "arn:${local.partition}:ec2:${var.region}:*"
+  elb_arn         = "arn:${local.partition}:elasticloadbalancing:${var.region}:*"
+  alb_request_tag = { "aws:RequestTag/elbv2.k8s.aws/cluster" = var.name }
+}
+
 module "network" {
   source                  = "../../modules/terraform/network"
   name                    = var.name
@@ -278,7 +285,7 @@ resource "aws_iam_role" "eks" {
 
 resource "aws_iam_role_policy_attachment" "eks" {
   role       = aws_iam_role.eks.name
-  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AmazonEKSClusterPolicy"
+  policy_arn = "arn:${local.partition}:iam::aws:policy/AmazonEKSClusterPolicy"
 }
 
 resource "aws_eks_cluster" "hydra" {
@@ -309,7 +316,7 @@ resource "aws_eks_access_entry" "operator" {
 resource "aws_eks_access_policy_association" "operator" {
   cluster_name  = aws_eks_access_entry.operator.cluster_name
   principal_arn = aws_eks_access_entry.operator.principal_arn
-  policy_arn    = "arn:${data.aws_partition.current.partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+  policy_arn    = "arn:${local.partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
   access_scope {
     type = "cluster"
   }
@@ -338,7 +345,7 @@ resource "aws_iam_role_policy_attachment" "eks_node" {
     pull   = "AmazonEC2ContainerRegistryPullOnly"
   }
   role       = aws_iam_role.eks_node.name
-  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/${each.value}"
+  policy_arn = "arn:${local.partition}:iam::aws:policy/${each.value}"
 }
 
 # Service nodes host the replicated control plane and Iets evaluators (local Nix daemon).
@@ -409,27 +416,22 @@ resource "aws_eks_node_group" "service" {
 
 locals {
   # Preserve the resource addresses, labels and grants of old installations.
+  legacy_slot = { max_nodes = 1, worker_slots = 1, zone_indexes = toset([0, 1]) }
   legacy_pools = {
-    "worker-a" = {
+    "worker-a" = merge(local.legacy_slot, {
       id             = 1
       min_nodes      = var.fleet_keep_on_demand_warm ? 1 : 0
-      max_nodes      = 1
-      worker_slots   = 1
       warm_workers   = var.fleet_keep_on_demand_warm ? 1 : 0
-      zone_indexes   = toset([0, 1])
       capacity_type  = "ON_DEMAND"
       instance_types = [var.execution_instance_type]
-    }
-    "worker-b" = {
+    })
+    "worker-b" = merge(local.legacy_slot, {
       id             = 2
       min_nodes      = 0
-      max_nodes      = 1
-      worker_slots   = 1
       warm_workers   = 0
-      zone_indexes   = toset([0, 1])
       capacity_type  = var.fleet_burst_capacity_type
       instance_types = var.fleet_burst_instance_types
-    }
+    })
   }
   pools = var.builder_pools == null ? tomap(local.legacy_pools) : var.builder_pools
   pod_roles = {
@@ -438,15 +440,18 @@ locals {
     cache        = { namespace = "hydra-fleet", account = "hydra-cache-writer" }
     cache_reader = { namespace = "hydra-fleet", account = "hydra-cache-reader" }
   }
+  # The autoscaler's write policy requires these same three ASG tags.
+  autoscaler_tags = {
+    "HydraBuilderGroup"                     = "true"
+    "k8s.io/cluster-autoscaler/enabled"     = "true"
+    "k8s.io/cluster-autoscaler/${var.name}" = "owned"
+  }
   builder_asg_tags = merge([
-    for pool, _ in local.pools : {
-      for key, value in {
-        "HydraBuilderGroup"                                              = "true"
-        "k8s.io/cluster-autoscaler/enabled"                              = "true"
-        "k8s.io/cluster-autoscaler/${var.name}"                          = "owned"
+    for pool in keys(local.pools) : {
+      for key, value in merge(local.autoscaler_tags, {
         "k8s.io/cluster-autoscaler/node-template/label/hydra.io/builder" = pool
         "k8s.io/cluster-autoscaler/node-template/taint/hydra.io/builder" = "${pool}:NoSchedule"
-      } : "${pool}/${key}" => { pool = pool, key = key, value = value }
+      }) : "${pool}/${key}" => { pool = pool, key = key, value = value }
     }
   ]...)
 }
@@ -552,11 +557,7 @@ resource "aws_iam_role_policy" "pod" {
           Action   = ["autoscaling:SetDesiredCapacity", "autoscaling:TerminateInstanceInAutoScalingGroup"]
           Resource = "*"
           Condition = {
-            StringEquals = {
-              "aws:ResourceTag/HydraBuilderGroup"                     = "true"
-              "aws:ResourceTag/k8s.io/cluster-autoscaler/enabled"     = "true"
-              "aws:ResourceTag/k8s.io/cluster-autoscaler/${var.name}" = "owned"
-            }
+            StringEquals = { for key, value in local.autoscaler_tags : "aws:ResourceTag/${key}" => value }
           }
         }
       ]
@@ -572,92 +573,79 @@ resource "aws_iam_role_policy" "pod" {
         },
         {
           Effect = "Allow"
-          Action = [
-            "acm:DescribeCertificate", "acm:ListCertificates",
-            "ec2:DescribeAccountAttributes", "ec2:DescribeAddresses", "ec2:DescribeAvailabilityZones",
-            "ec2:DescribeCoipPools", "ec2:DescribeInstances", "ec2:DescribeInternetGateways",
-            "ec2:DescribeIpamPools", "ec2:DescribeNetworkInterfaces", "ec2:DescribeRouteTables",
-            "ec2:DescribeSecurityGroupRules", "ec2:DescribeSecurityGroups", "ec2:DescribeSubnets",
-            "ec2:DescribeTags", "ec2:DescribeVpcPeeringConnections", "ec2:DescribeVpcs",
-            "ec2:GetCoipPoolUsage", "ec2:GetSecurityGroupsForVpc", "ec2:ValidateSecurityGroupQuotasForInterface",
-            "elasticloadbalancing:DescribeCapacityReservation", "elasticloadbalancing:DescribeListenerAttributes",
-            "elasticloadbalancing:DescribeListenerCertificates", "elasticloadbalancing:DescribeListeners",
-            "elasticloadbalancing:DescribeLoadBalancerAttributes", "elasticloadbalancing:DescribeLoadBalancers",
-            "elasticloadbalancing:DescribeRules", "elasticloadbalancing:DescribeSSLPolicies",
-            "elasticloadbalancing:DescribeTags", "elasticloadbalancing:DescribeTargetGroupAttributes",
-            "elasticloadbalancing:DescribeTargetGroups", "elasticloadbalancing:DescribeTargetHealth",
-            "elasticloadbalancing:DescribeTrustStores"
-          ]
+          Action = concat(
+            ["acm:DescribeCertificate", "acm:ListCertificates"],
+            formatlist("ec2:%s", [
+              "DescribeAccountAttributes", "DescribeAddresses", "DescribeAvailabilityZones", "DescribeCoipPools",
+              "DescribeInstances", "DescribeInternetGateways", "DescribeIpamPools", "DescribeNetworkInterfaces",
+              "DescribeRouteTables", "DescribeSecurityGroupRules", "DescribeSecurityGroups", "DescribeSubnets",
+              "DescribeTags", "DescribeVpcPeeringConnections", "DescribeVpcs", "GetCoipPoolUsage",
+              "GetSecurityGroupsForVpc", "ValidateSecurityGroupQuotasForInterface"
+            ]),
+            formatlist("elasticloadbalancing:%s", [
+              "DescribeCapacityReservation", "DescribeListenerAttributes", "DescribeListenerCertificates",
+              "DescribeListeners", "DescribeLoadBalancerAttributes", "DescribeLoadBalancers", "DescribeRules",
+              "DescribeSSLPolicies", "DescribeTags", "DescribeTargetGroupAttributes", "DescribeTargetGroups",
+              "DescribeTargetHealth", "DescribeTrustStores"
+            ])
+          )
           Resource = "*"
         },
         {
           Effect   = "Allow"
           Action   = ["ec2:CreateSecurityGroup"]
-          Resource = "arn:${data.aws_partition.current.partition}:ec2:${var.region}:*:vpc/${module.network.vpc_id}"
+          Resource = "${local.ec2_arn}:vpc/${module.network.vpc_id}"
         },
         {
           Effect    = "Allow"
           Action    = ["ec2:CreateSecurityGroup"]
-          Resource  = "arn:${data.aws_partition.current.partition}:ec2:${var.region}:*:security-group/*"
-          Condition = { StringEquals = { "aws:RequestTag/elbv2.k8s.aws/cluster" = var.name } }
+          Resource  = "${local.ec2_arn}:security-group/*"
+          Condition = { StringEquals = local.alb_request_tag }
         },
         {
-          Effect   = "Allow"
-          Action   = ["ec2:CreateTags"]
-          Resource = "arn:${data.aws_partition.current.partition}:ec2:${var.region}:*:security-group/*"
-          Condition = {
-            StringEquals = {
-              "ec2:CreateAction"                     = "CreateSecurityGroup"
-              "aws:RequestTag/elbv2.k8s.aws/cluster" = var.name
-            }
-          }
+          Effect    = "Allow"
+          Action    = ["ec2:CreateTags"]
+          Resource  = "${local.ec2_arn}:security-group/*"
+          Condition = { StringEquals = merge(local.alb_request_tag, { "ec2:CreateAction" = "CreateSecurityGroup" }) }
         },
         {
           Effect   = "Allow"
           Action   = ["ec2:AuthorizeSecurityGroupIngress", "ec2:RevokeSecurityGroupIngress"]
-          Resource = "arn:${data.aws_partition.current.partition}:ec2:${var.region}:*:security-group/${aws_eks_cluster.hydra.vpc_config[0].cluster_security_group_id}"
+          Resource = "${local.ec2_arn}:security-group/${aws_eks_cluster.hydra.vpc_config[0].cluster_security_group_id}"
         },
         {
           Effect = "Allow"
-          Action = [
-            "ec2:AuthorizeSecurityGroupIngress", "ec2:RevokeSecurityGroupIngress",
-            "ec2:DeleteSecurityGroup", "ec2:CreateTags", "ec2:DeleteTags",
-            "elasticloadbalancing:AddTags", "elasticloadbalancing:RemoveTags",
-            "elasticloadbalancing:ModifyListener", "elasticloadbalancing:ModifyListenerAttributes",
-            "elasticloadbalancing:ModifyRule", "elasticloadbalancing:SetRulePriorities",
-            "elasticloadbalancing:DeleteLoadBalancer", "elasticloadbalancing:ModifyLoadBalancerAttributes",
-            "elasticloadbalancing:SetIpAddressType", "elasticloadbalancing:SetSecurityGroups", "elasticloadbalancing:SetSubnets",
-            "elasticloadbalancing:DeleteTargetGroup", "elasticloadbalancing:ModifyTargetGroup",
-            "elasticloadbalancing:ModifyTargetGroupAttributes",
-            "elasticloadbalancing:RegisterTargets", "elasticloadbalancing:DeregisterTargets"
-          ]
+          Action = concat(
+            formatlist("ec2:%s", [
+              "AuthorizeSecurityGroupIngress", "RevokeSecurityGroupIngress", "DeleteSecurityGroup", "CreateTags", "DeleteTags"
+            ]),
+            formatlist("elasticloadbalancing:%s", [
+              "AddTags", "RemoveTags", "ModifyListener", "ModifyListenerAttributes", "ModifyRule", "SetRulePriorities",
+              "DeleteLoadBalancer", "ModifyLoadBalancerAttributes", "SetIpAddressType", "SetSecurityGroups", "SetSubnets",
+              "DeleteTargetGroup", "ModifyTargetGroup", "ModifyTargetGroupAttributes", "RegisterTargets", "DeregisterTargets"
+            ])
+          )
           Resource  = "*"
           Condition = { StringEquals = { "aws:ResourceTag/elbv2.k8s.aws/cluster" = var.name } }
         },
         {
-          Effect = "Allow"
-          Action = [
-            "elasticloadbalancing:CreateListener", "elasticloadbalancing:DeleteListener",
-            "elasticloadbalancing:CreateRule", "elasticloadbalancing:DeleteRule"
-          ]
+          Effect   = "Allow"
+          Action   = formatlist("elasticloadbalancing:%s", ["CreateListener", "DeleteListener", "CreateRule", "DeleteRule"])
           Resource = "*"
         },
         {
           Effect = "Allow"
           Action = ["elasticloadbalancing:AddTags", "elasticloadbalancing:RemoveTags"]
           Resource = [
-            "arn:${data.aws_partition.current.partition}:elasticloadbalancing:${var.region}:*:listener/app/*/*/*",
-            "arn:${data.aws_partition.current.partition}:elasticloadbalancing:${var.region}:*:listener-rule/app/*/*/*/*"
+            "${local.elb_arn}:listener/app/*/*/*",
+            "${local.elb_arn}:listener-rule/app/*/*/*/*"
           ]
         },
         {
-          Effect = "Allow"
-          Action = [
-            "elasticloadbalancing:CreateLoadBalancer", "elasticloadbalancing:CreateTargetGroup",
-            "elasticloadbalancing:AddTags"
-          ]
+          Effect    = "Allow"
+          Action    = formatlist("elasticloadbalancing:%s", ["CreateLoadBalancer", "CreateTargetGroup", "AddTags"])
           Resource  = "*"
-          Condition = { StringEquals = { "aws:RequestTag/elbv2.k8s.aws/cluster" = var.name } }
+          Condition = { StringEquals = local.alb_request_tag }
         }
       ]
     })
@@ -720,7 +708,7 @@ output "eks_fleet" {
   }
   precondition {
     condition = var.certificate_arn == null ? true : startswith(
-      var.certificate_arn, "arn:${data.aws_partition.current.partition}:acm:${var.region}:${data.aws_caller_identity.ingress[0].account_id}:certificate/"
+      var.certificate_arn, "arn:${local.partition}:acm:${var.region}:${data.aws_caller_identity.ingress[0].account_id}:certificate/"
     )
     error_message = "Use an ACM certificate in the fleet's AWS partition, region and account."
   }

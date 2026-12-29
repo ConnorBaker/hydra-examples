@@ -225,7 +225,15 @@ jq -es --arg cloud "$CLOUD" '
     (if $cloud == "" then .rds_admin_secret_arn and .vpc_cidr and .provider == null and .cache == null
      else .provider == $cloud and .profile == "kubernetes" and .cache.provider == $cloud and
        .cache.region == .region and .cache.bucket == .cache_bucket and .builder_pools != null and
-       .control_cpu_targets != null and .certificate_arn == null and .route53_zone_id == null and
+       has("control_cpu_targets") and has("listener_cpu_targets") and
+       (.control_cpu_targets != null or .listener_cpu_targets == null) and
+       (.service_groups | keys == ["service1","service2"]) and
+       .zones == [.service_groups.service1,.service_groups.service2] and
+       (.zones | (unique|length) == 2 and all(.[]; type == "string" and test("^[a-zA-Z0-9-]+\\z"))) and
+       (.builder_pools | map_values(.id) == {steady:1,burst:2} and .steady.capacity_type == "ON_DEMAND" and
+         (.burst.capacity_type | IN("SPOT","ON_DEMAND"))) and
+       .worker_capacity == (.builder_pools | map_values(. + {min_size:.min_nodes,max_size:.max_nodes})) and
+       .certificate_arn == null and .route53_zone_id == null and
        .rds_admin_secret_arn == null and (.endpoint | startswith("https://")) end))' <<< "$SETTINGS" >/dev/null || {
   echo "Expected a matching grouped cluster from $TF_DIR." >&2; exit 1; }
 
@@ -249,8 +257,23 @@ HYDRA_RENDER=$(jq -ce '
   {cache,builder_pools,shared_evaluation:(.shared_evaluation // false),zones,cache_bucket,region,
    hostname:(.hostname // ""),certificate_arn:(.certificate_arn // ""),vpc_cidr}' <<< "$SETTINGS")
 export HYDRA_CONTROL HYDRA_RENDER
+# Bind the ownership decision, not the tunable CPU percentages. Historical
+# readback below deliberately requires no live scaling configuration.
+SCALING=$(jq -c '
+  if .control_cpu_targets == null and .cache == null then {} else
+    {controlScaling:{groups:.service_groups,profile:(if .control_cpu_targets == null then "fixed-v1"
+      elif .listener_cpu_targets == null then "cpu-v1" else "grow-listeners-v1" end)}} end +
+  (if .cache == null then {} else {builderCapacity:(.builder_pools | map_values(.capacity_type))} end)' <<< "$SETTINGS")
 
 STATE_DIR=$(realpath -m -- "$STATE_DIR")
+if [[ $CMD == install || $CMD == smoke ]]; then
+  for record in "$STATE_DIR"/fleet-receipts{,.pending}.json; do
+    [[ -f $record && ! -L $record ]] || continue
+    jq -es --argjson scaling "$SCALING" '
+      length == 1 and ((.[0].bindings | {controlScaling,builderCapacity}) == ($scaling | {controlScaling,builderCapacity}))' "$record" >/dev/null || {
+      echo 'Different service or builder profile. Restore the original settings.' >&2; exit 1; }
+  done
+fi
 KUBE=(kubectl --context "$CONTEXT")
 KCTL=("${KUBE[@]}" -n "$NS")
 source "$EKS_FILES/deploy.sh"
@@ -560,16 +583,13 @@ case "$CMD" in
       stage_secret hydra-staging-key "--from-file=signing-key=$STATE_DIR/staging-signing-key"
     fi
 
-    # Pin the profile and node groups, not the tunable CPU targets.
-    # Omit the binding entirely for pre-existing fixed-size fleets.
-    BINDINGS=$(jq -ce --arg revision "$HYDRA_REVISION" --arg controller "$IMAGE" --arg worker "$WORKER_IMAGE" \
+    BINDINGS=$(jq -ce --argjson scaling "$SCALING" --arg revision "$HYDRA_REVISION" --arg controller "$IMAGE" --arg worker "$WORKER_IMAGE" \
       --arg cacheKey "$CACHE_PUB" --arg stagingKey "$STAGING_PUB" \
       --arg url "$STAGING_URL" --argjson netrc "$INPUT_SECRET" --argjson ca "$INPUT_CA_SECRET" '
       {cluster,endpoint,region,writer,cache_bucket,cacheKey:$cacheKey,release:{$revision,$controller,$worker},
        staging:{key:$stagingKey,url:$url,netrc:$netrc,ca:$ca}} +
       (if .cache != null then {nativeCache:.cache,account,repository} else {} end) +
-      (if .control_cpu_targets == null then {} else
-         {controlScaling:{profile:(if .listener_cpu_targets == null then "cpu-v1" else "grow-listeners-v1" end),groups:.service_groups}} end)' <<< "$SETTINGS")
+      $scaling' <<< "$SETTINGS")
     prepare_install
     HYDRA_WARM=$(jq -c .baseline <<< "$INVENTORY")
     HYDRA_STAGING=$(jq -ce .staging <<< "$BINDINGS")

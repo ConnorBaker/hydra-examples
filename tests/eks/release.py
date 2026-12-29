@@ -20,7 +20,7 @@ control = runpy.run_path(script)
 kube, helm = control['clients'](command)
 fleet = json.loads(Path(profiles).read_text())[profile]
 capacity = json.loads(Path(budget).read_text())
-limits = {} if profile == 'fixed' else capacity['maxReplicas']
+limits = {} if profile in ('fixed', 'regular') else capacity['maxReplicas']
 if profile == 'growth':
     limits = limits | capacity['listenerMax']
 os.environ['HYDRA_CONTROL'] = json.dumps({'control_cpu_targets': limits or None,
@@ -199,7 +199,7 @@ def verify_readbacks():
     for bad in ({'immutable': False}, {'data': {}}, {'metadata': config['metadata'] | {'annotations': {}}}):
         with patch.dict(config, bad), refuses(ValueError, 'contents|ownership'):
             control['install'](read, fleet['control'], limits, False, release)
-    if profile == 'fixed':
+    if not limits:
         # Returning to the previous hash is safe only if the retained map
         # is still owned, immutable and protected from pruning.
         prior = next(o for o in members if o['metadata']['name'] == old)
@@ -231,7 +231,7 @@ def verify_readbacks():
         for marker in ('active-0', 'active-04', 'active-4', 'active-5'):
             with patch.dict(template, {'hydra.io/activation': marker}):
                 reject(labels, {'hydra.io/activation': marker})
-    if profile == 'growth':
+    if profile in ('growth', 'regular'):
         sidecar = pods[next(iter(pins))]['initContainers'][0]
         assert sidecar['name'] == 'object-cache'
         with patch.dict(sidecar, env=[]), refuses(ValueError, 'mounts'):
@@ -241,7 +241,7 @@ def verify_readbacks():
 
 
 cli('unstarted')
-if profile == 'fixed':
+if not limits:
     kube('create', 'secret', 'generic', 'unlisted', '--type=helm.sh/release.v1')
     cli('unstarted', error='Unexpected Helm history')
     kube('delete', 'secret', 'unlisted', '--wait=false')
@@ -323,7 +323,7 @@ for name in (old, new):
 for name in limits or ['gateway']:
     assert kube('get', 'deployment', name, '-o', 'json')['spec']['replicas'] == (3 if limits else 2)
 releases = helm('list', '-o', 'json')
-assert len(releases) == {'fixed': 8, 'elastic': 11, 'growth': 12}[profile]
+assert len(releases) == 8 + len(limits) - int(profile == 'growth')
 extra = {'hydra-network', 'hydra-highs'} if profile == 'elastic' else set()
 assert all(row['status'] == 'deployed' and int(row['revision']) == 2 + (row['name'] in extra) for row in releases)
 verify_readbacks()
@@ -363,7 +363,7 @@ print(profile, 'verified recovery without reseeding surviving targets', flush=Tr
 
 # Inject a lost/contradictory response *after* a real Helm write. No listener
 # may be created from an unconfirmed release or re-seeded from its history.
-if profile == 'fixed':
+if not limits:
     def contradictory(*args, obj=None):
         result = helm(*args, obj=obj)
         if args[:2] == ('status', 'hydra-eval-a') and result['version'] == 3:

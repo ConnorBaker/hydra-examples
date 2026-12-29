@@ -19,7 +19,7 @@ let
   render = plan: import ../baseline/profiles.nix { inherit repo base plan; };
   aws = render null;
   # Include native cache workloads with real sidecars, warm and cold slots.
-  native = render {
+  native = {
     region = "eastus2";
     repository = "test.azurecr.io/hydra";
     shared_evaluation = true;
@@ -73,7 +73,17 @@ pkgs.runCommand "hydra-kubernetes-releases" {
     builtins.toJSON {
       fixed = aws.noexternal-noload-noshared;
       inherit (aws) elastic;
-      growth = native;
+      growth = render native;
+      regular = render (
+        native
+        // {
+          control_cpu_targets = null;
+          listener_cpu_targets = null;
+          builder_pools = lib.mapAttrs (
+            _: pool: pool // { capacity_type = "ON_DEMAND"; }
+          ) native.builder_pools;
+        }
+      );
     }
   );
 } (builtins.readFile ./release.sh)

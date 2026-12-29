@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import static_operator as op
 
@@ -1282,20 +1282,21 @@ class OperatorTests(unittest.TestCase):
 
     def transport(self):
         private_file(self.state / 'identity', 'fixture')
-        private_file(self.state / 'known_hosts', 'c1 ssh-ed25519 one')
+        private_file(self.state / 'known_hosts', '10.0.0.1 ssh-ed25519 one')
         (self.inputs / 'ca.pem').write_text('-----BEGIN CERTIFICATE-----')
+        untrusted = private_file(self.state / 'observer.conf', '[managed]\nhostaddr=other\n')
+        self.enterContext(patch.dict(os.environ, PGSERVICEFILE=str(untrusted), PGHOSTADDR='other',
+                                     PGSSLMODE='disable', PGPASSWORD='unexpected', HYDRA_STATIC_BOOTSTRAP='test.sql'))
         self.writer = dict(PATH=os.environ['PATH'], PGHOST='infra', PGPORT='5432', PGSSLMODE='verify-full',
                            PGSSLROOTCERT=str(self.inputs / 'ca.pem'), PGCONNECT_TIMEOUT='10', PGPASSFILE='/dev/null')
-        return op.Transport({'writer': 'infra', 'hosts': {'c1': {}}}, self.state, True)
+        return op.Transport(dict(writer='infra', hosts={'10.0.0.1': {}}), self.state, True)
 
-    def test_database_preflight(self):
+    @patch('subprocess.run')
+    @patch.object(op.Transport, 'observe')
+    def test_database_preflight(self, check, run):
         tx = self.transport()
         private_file(self.state / 'admin-password', 'fixture-admin')
-        self.enterContext(patch.dict(os.environ, HYDRA_STATIC_BOOTSTRAP='test.sql', PGHOSTADDR='other'))
-        run = self.enterContext(patch.object(op.subprocess, 'run'))
-        check = self.enterContext(patch.object(tx, 'observe'))
-        run.return_value.returncode = 0
-        run.return_value.stdout = 'occupied\n'
+        run.return_value = Mock(returncode=0, stdout='occupied\n')
         self.assertRaisesRegex(SystemExit, 'already present', tx.bootstrap)
         self.assertEqual(run.call_count, 1)
         check.assert_not_called()
@@ -1303,110 +1304,103 @@ class OperatorTests(unittest.TestCase):
         run.return_value.stdout = 't\ninitialized\n'
         tx.bootstrap()
         check.assert_called_once_with('fresh')
-        self.assertEqual(run.call_count, 5)
         logins = [('admin', 'postgres', 'fixture-admin'), ('control', 'source_a', 'controller'),
                   ('worker', 'managed', 'worker'), ('eval_a', 'journal_a', 'alpha'), ('eval_b', 'journal_b', 'beta')]
         for call, (role, db, secret) in zip(run.call_args_list, logins, strict=True):
-            env = call.kwargs['env']
             self.assertEqual(call.args[0][:8], [*PSQL, 'hydra_' + role, '-d', db])
             self.assertEqual(call.kwargs['timeout'], 180 if role == 'admin' else 20)
             self.assertNotIn('fixture-admin', str(call.args))
             expected = dict(self.writer, PGPASSWORD=secret)
             if role == 'admin':
                 expected.update({f'HYDRA_{r.upper()}_PASSWORD': pw for r, _, pw in logins[1:]})
-            self.assertEqual(env, expected)
+            self.assertEqual(call.kwargs['env'], expected)
 
     def test_observations_cannot_override_writer(self):
         tx = self.transport()
-        untrusted = self.state / 'observer.conf'
-        untrusted.write_text('[managed]\nhostaddr=other\n')
-        self.enterContext(patch.dict(os.environ, PGSERVICEFILE=str(untrusted), PGHOSTADDR='other',
-                                     PGSSLMODE='disable', PGPASSWORD='unexpected'))
-        files = []
+        forwarded = op.Transport(dict(writer='infra', provider='gcp', hosts={'ctl': dict(ip='10.0.0.1')}),
+                                 self.state, False, direct=True)
+        expected = dict.fromkeys(DATABASES[:-2], ('control', 'controller'))
+        expected.update(journal_a=('eval_a', 'alpha'), journal_b=('eval_b', 'beta'))
 
         def observe(cmd, *, env, **kwargs):
             path = Path(env['PGSERVICEFILE'])
-            self.assertEqual(env, dict(self.writer, PGSERVICEFILE=str(path)))
+            self.assertEqual(cmd, ['hydra-fleet-observe', 'live'])
+            self.assertEqual(env, dict(PATH=os.environ['PATH'], PGSERVICEFILE=str(path)))
             op.private(path)
-            files.append((path, path.read_text()))
+            self.assertEqual(path.read_text(), ''.join(
+                f'[{db}]\nhost=infra\nport={port}\nsslmode=verify-full\nsslrootcert={self.inputs}/ca.pem\n{addr}'
+                f'dbname={db}\nuser=hydra_{role}\npassword={secret}\n' for db, (role, secret) in expected.items()))
             return '{}'
 
         shell = self.enterContext(patch.object(op.subprocess, 'check_output', side_effect=observe))
         for phase in ('live', 'roster', 'balances', 'delivery', 'progress'):
             self.assertRaisesRegex(SystemExit, 'requires the independent observer', tx.observe, phase)
+        with patch.object(tx, 'state', self.state / 'bad\nhost=other'):
+            self.assertRaisesRegex(SystemExit, 'CA path', tx.observe, 'fresh')
+        with patch.object(forwarded, 'port', '15432\nhostaddr=other'):
+            self.assertRaisesRegex(SystemExit, 'invalid database writer', forwarded.observe, 'fresh')
         shell.assert_not_called()
-        tx.observe('owner-live')
-        self.assertEqual(shell.call_args.args[0], ['observe-static-fleet', 'live'])
-        expected = dict.fromkeys(('managed', 'source_a', 'source_b', 'ledger_a', 'ledger_b'), ('control', 'controller'))
-        expected.update(journal_a=('eval_a', 'alpha'), journal_b=('eval_b', 'beta'))
-        self.assertEqual(files[0][1], ''.join(f'[{db}]\ndbname={db}\nuser=hydra_{role}\npassword={secret}\n'
-                                              for db, (role, secret) in expected.items()))
-        self.assertFalse(files[0][0].exists())
+        for client, port, addr in [(tx, '5432', ''), (forwarded, '15432', 'hostaddr=127.0.0.1\n')]:
+            client.observe('owner-live')
+            self.assertFalse(Path(shell.call_args.kwargs['env']['PGSERVICEFILE']).exists())
         (self.state / 'grants-started.json').touch()
         self.assertRaisesRegex(SystemExit, 'owner observations disabled', tx.observe, 'owner-live')
-        (self.inputs / 'password-eval-a').unlink()
-        pw = private_file(self.inputs / 'observer-password', 'independent')
+        private_file(self.inputs / 'observer-password', 'independent\nhost=other')
+        self.assertRaisesRegex(SystemExit, 'password format', tx.observe)
+        self.assertEqual(shell.call_count, 2)
+
+    @patch('subprocess.check_output')
+    def test_observer_projects_the_original_owner_shapes(self, calls):
+        tx = self.transport()
+        (self.state / 'grants-started.json').touch()
+        private_file(self.inputs / 'observer-password', 'independent')
         env = dict(self.writer, PGPASSWORD='independent',
                    PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=10000')
-        for phase, databases, row, sql in [
-            ('balances', LEDGERS, dict(unfinished=1, held=2, unpaired=0),
-             'SELECT evidence FROM hydra_fleet_observer.balances WHERE NOT pg_is_in_recovery()'),
-            ('delivery', DELIVERY, dict(format=7, invalid=0, tokens=[]),
-             "SELECT evidence->'delivery' FROM hydra_fleet_observer.snapshot"),
-        ]:
-            with patch.object(op.subprocess, 'check_output', return_value=json.dumps(row)) as calls:
-                self.assertEqual(tx.observe(phase), dict.fromkeys(databases, row))
-            for call, db in zip(calls.call_args_list, databases, strict=True):
-                self.assertEqual(call.args[0], [*PSQL, 'hydra_observer', '-d', db, '-c', sql])
-                self.assertEqual(call.kwargs, dict(text=True, timeout=30, env=env))
-        pw.write_text('independent\nhost=other')
-        self.assertRaisesRegex(SystemExit, 'password format', tx.observe)
-        shell.assert_called_once()
-
-    def test_observer_projects_the_original_owner_shapes(self):
-        tx = self.transport()
-        op.publish(self.inputs / 'observer-password', 'independent')
         scopes = dict(a='1122', b='3344')
         rows = {db: dict(db=db, kind=db.split('_')[0], oid=i, sysId='123', field=db)
                 for i, db in enumerate(DATABASES, 1)}
-        for lane in 'ab':
-            rows['ledger_' + lane]['scope'] = scopes[lane]
+        for lane, scope in scopes.items():
+            rows['ledger_' + lane]['scope'] = scope
         rows['managed']['scope'] = '5566'
         directory = {'a' * 64: ['9' * 5000, 'b' * 64]}
-        facts = {db: [op.fingerprint(db)] for db in DATABASES}
+        order = ['managed', 'journal_a', 'journal_b', 'ledger_a', 'ledger_b', 'source_a', 'source_b']
+        facts = {db: [op.fingerprint(db)] for db in order}
         progress = {db: dict(facts=v, directory=directory if db == 'managed' else {}) for db, v in facts.items()}
 
-        order = []
+        def check(phase, replies, sql, expected=None):
+            calls.reset_mock()
+            calls.side_effect = map(json.dumps, replies.values())
+            self.assertEqual(tx.observe(phase), replies if expected is None else expected)
+            self.assertEqual(calls.call_args_list, [
+                call([*PSQL, 'hydra_observer', '-d', db, '-c', sql], text=True, timeout=30, env=env) for db in replies])
 
-        def query(cmd, **kwargs):
-            db, _, sql = cmd[-3:]
-            self.assertEqual(cmd[-5:-3], ['hydra_observer', '-d'])
-            if sql == 'SELECT evidence FROM hydra_fleet_observer.progress WHERE NOT pg_is_in_recovery()':
-                order.append(db)
-                return json.dumps(progress[db])
-            self.assertEqual(sql, 'SELECT evidence FROM hydra_fleet_observer.installation WHERE NOT pg_is_in_recovery()')
-            return json.dumps(rows[db])
-
-        with patch.object(op.subprocess, 'check_output', side_effect=query):
-            self.assertEqual(tx.observe(), dict(managed=dict(field='managed', scope='5566'), lanes={
-                lane: {kind: dict(field=f'{kind}_{lane}') for kind in ('source', 'journal', 'ledger')} for lane in 'ab'}))
-            self.assertEqual(tx.observe('roster'), [dict(lane=k, scope=v) for k, v in scopes.items()])
-            self.assertEqual(tx.observe('progress'), facts | dict(directory=directory))
-            self.assertEqual(order, ['managed', 'journal_a', 'journal_b', 'ledger_a', 'ledger_b', 'source_a', 'source_b'])
-            progress['source_b']['directory'] = directory
-            self.assertRaisesRegex(SystemExit, 'invalid progress', tx.observe, 'progress')
-            for bad in (dict(db='journal_a'), dict(kind='managed'), dict(sysId='456'), dict(oid=1), dict(oid=True)):
-                with patch.dict(rows['journal_b'], bad), self.assertRaises(SystemExit):
-                    tx.observe()
-        # All owner passwords are still present. Even on a failed query
-        # with apparently valid output, no second connection is allowed.
+        (self.inputs / 'password-eval-a').unlink()
+        sql = 'SELECT evidence FROM hydra_fleet_observer.{} WHERE NOT pg_is_in_recovery()'
+        check('balances', dict.fromkeys(LEDGERS, dict(unfinished=1, held=2, unpaired=0)), sql.format('balances'))
+        check('delivery', dict.fromkeys(DELIVERY, dict(format=7, invalid=0, tokens=[])),
+              "SELECT evidence->'delivery' FROM hydra_fleet_observer.snapshot")
+        (self.state / 'grants-started.json').unlink()  # no marker on replicas
+        private_file(self.inputs / 'password-eval-a', 'alpha')
+        check('live', rows, sql.format('installation'), dict(managed=dict(field='managed', scope='5566'), lanes={
+            lane: {kind: dict(field=f'{kind}_{lane}') for kind in ('source', 'journal', 'ledger')} for lane in 'ab'}))
+        check('roster', {db: rows[db] for db in LEDGERS[1:]}, sql.format('installation'),
+              [dict(lane=k, scope=v) for k, v in scopes.items()])
+        check('progress', progress, sql.format('progress'), facts | dict(directory=directory))
+        progress['source_b']['directory'] = directory
+        with self.assertRaisesRegex(SystemExit, 'invalid progress'):
+            check('progress', progress, sql.format('progress'))
+        for bad in (dict(db='journal_a'), dict(kind='managed'), dict(sysId='456'), dict(oid=1), dict(oid=True)):
+            with patch.dict(rows['journal_b'], bad), self.assertRaises(SystemExit):
+                check('live', rows, sql.format('installation'))
+        # Even with owner credentials available, never retry a failed or ambiguous read.
         failure = op.subprocess.CalledProcessError(1, 'psql', output=json.dumps(rows['managed']))
-        with patch.object(op.subprocess, 'check_output', side_effect=failure) as calls:
-            self.assertRaises(op.subprocess.CalledProcessError, tx.observe)
-            calls.assert_called_once()
-        for raw in ('', '{}\n{}', '{"x":0,"x":1}'):
-            with patch.object(op.subprocess, 'check_output', return_value=raw) as calls, self.assertRaises(ValueError):
-                tx.observe('progress')
+        for raw in (failure, '', '{}\n{}', '{"x":0,"x":1}'):
+            calls.reset_mock()
+            calls.side_effect = [raw]
+            if raw is failure:
+                self.assertRaises(type(failure), tx.observe)
+            else:
+                self.assertRaises(ValueError, tx.observe, 'progress')
             calls.assert_called_once()
 
     def test_known_hosts_aliases(self):

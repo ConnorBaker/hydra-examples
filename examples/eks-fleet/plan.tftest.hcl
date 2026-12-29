@@ -240,8 +240,8 @@ run "reject_duplicate_pool_ids" {
   command = plan
   variables {
     builder_pools = {
-      steady = { id = 1, capacity_type = "ON_DEMAND", instance_types = ["m7i.xlarge"], min_nodes = 0, max_nodes = 1, worker_slots = 1, warm_workers = 0 }
-      burst  = { id = 1, capacity_type = "SPOT", instance_types = ["m6i.large"], min_nodes = 0, max_nodes = 2, worker_slots = 2, warm_workers = 0 }
+      steady = merge(jsondecode(file("example.tfvars.json")).builder_pools.steady, { max_nodes = 1, worker_slots = 1 })
+      burst  = merge(jsondecode(file("example.tfvars.json")).builder_pools.burst, { id = 1, instance_types = ["m6i.large"] })
     }
   }
   expect_failures = [var.builder_pools]
@@ -251,7 +251,7 @@ run "reject_stranded_cold_slots" {
   command = plan
   variables {
     builder_pools = {
-      steady = { id = 1, capacity_type = "ON_DEMAND", instance_types = ["m7i.xlarge"], min_nodes = 0, max_nodes = 2, worker_slots = 3, warm_workers = 2 }
+      steady = merge(jsondecode(file("example.tfvars.json")).builder_pools.steady, { worker_slots = 3, warm_workers = 2 })
     }
   }
   expect_failures = [var.builder_pools]
@@ -261,7 +261,7 @@ run "reject_incompatible_builder_shapes" {
   command = plan
   variables {
     builder_pools = {
-      steady = { id = 9, capacity_type = "ON_DEMAND", instance_types = ["m7i.xlarge", "m6i.large"], min_nodes = 0, max_nodes = 2, worker_slots = 2, warm_workers = 0 }
+      steady = merge(jsondecode(file("example.tfvars.json")).builder_pools.steady, { id = 9, instance_types = ["m7i.xlarge", "m6i.large"] })
     }
   }
   override_data {
@@ -276,7 +276,7 @@ run "reject_single_node_ceiling" {
   command = plan
   variables {
     builder_pools = {
-      steady = { id = 1, capacity_type = "ON_DEMAND", instance_types = ["m7i.xlarge"], min_nodes = 0, max_nodes = 1, worker_slots = 2, warm_workers = 0 }
+      steady = merge(jsondecode(file("example.tfvars.json")).builder_pools.steady, { max_nodes = 1 })
     }
   }
   expect_failures = [var.builder_pools]
@@ -287,7 +287,7 @@ run "reject_singleton_deployment" {
   command = plan
   variables {
     builder_pools = {
-      steady = { id = 1, capacity_type = "ON_DEMAND", instance_types = ["m7i.xlarge"], min_nodes = 0, max_nodes = 1, worker_slots = 1, warm_workers = 0 }
+      steady = merge(jsondecode(file("example.tfvars.json")).builder_pools.steady, { max_nodes = 1, worker_slots = 1 })
     }
   }
   expect_failures = [var.builder_pools]

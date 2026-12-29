@@ -80,6 +80,7 @@ run "kubernetes" {
   assert {
     condition = (length(local.vm_nodes) == 0 && length(google_sql_database_instance.db) == 1 && length(google_pubsub_topic.queue) == 0 && one([for c in google_container_cluster.fleet : c.private_cluster_config[0].enable_private_endpoint && c.private_cluster_config[0].enable_private_nodes && c.datapath_provider == "ADVANCED_DATAPATH"]) &&
       length(local.service_groups) == 2 && toset(keys(google_container_node_pool.kube)) == toset(["steady", "burst", "service1", "service2"]) && google_container_node_pool.kube["burst"].node_config[0].spot &&
+      google_container_node_pool.kube["burst"].autoscaling[0].location_policy == "ANY" &&
     google_storage_bucket.cache.public_access_prevention == "enforced" && google_storage_bucket.cache.uniform_bucket_level_access && output.deployment.cache.reader != output.deployment.cache.writer && google_storage_bucket_iam_member.cache["reader"].role == "roles/storage.objectViewer" && endswith(google_service_account_iam_member.cache["reader"].member, "[hydra-fleet/hydra-cache-reader]"))
     error_message = "Require private GKE, autoscaling and separate recovery permissions."
   }
@@ -121,6 +122,39 @@ run "warm_and_growing" {
     output.builder_budget.ON_DEMAND.idle_nodes == 2 && output.builder_budget.SPOT.idle_nodes == 1 && output.builder_budget.ON_DEMAND.max_root_gib == 384)
     error_message = "Check HPA targets, builder shapes, IDs and scaling budgets."
   }
+}
+run "fixed_services" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { fixed_services = true, burst_capacity_type = "ON_DEMAND" }) }
+  assert {
+    condition = (
+      output.deployment.control_cpu_targets == null && output.deployment.listener_cpu_targets == null &&
+      output.deployment.builder_pools.steady.id == 1 && output.deployment.builder_pools.burst.id == 2 &&
+      alltrue([for n in ["steady", "burst"] :
+        output.deployment.builder_pools[n].capacity_type == "ON_DEMAND" && output.deployment.worker_capacity[n].capacity_type == "ON_DEMAND"
+      ]) &&
+      output.builder_budget.ON_DEMAND == { idle_nodes = 0, max_nodes = 4, max_root_gib = 512 } &&
+      output.builder_budget.SPOT == { idle_nodes = 0, max_nodes = 0, max_root_gib = 0 } &&
+      toset(keys(google_container_node_pool.kube)) == toset(["burst", "service1", "service2", "steady"]) &&
+      alltrue([for n, p in google_container_node_pool.kube : (
+        !p.node_config[0].spot && p.autoscaling[0].location_policy == "BALANCED" &&
+        p.autoscaling[0].total_min_node_count == 0 && p.autoscaling[0].total_max_node_count == 2 &&
+        p.node_config[0].labels["hydra.io/builder"] == n &&
+        one([for t in p.node_config[0].taint : t.key == "hydra.io/builder" && t.value == n && t.effect == "NO_SCHEDULE"])
+      ) if contains(["steady", "burst"], n)])
+    )
+    error_message = "Fix only services; retain both autoscaling builder pools without Spot scheduling or costs."
+  }
+}
+run "refuse_fixed_listeners" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { fixed_services = true, listener_cpu_targets = { eval-a = 55, eval-b = 70 } }) }
+  expect_failures = [var.site]
+}
+run "refuse_vm_burst_type" {
+  command = plan
+  variables { site = merge(jsondecode(file("nixos-ha.tfvars.json")).site, { ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA fixture" }, { burst_capacity_type = "ON_DEMAND" }) }
+  expect_failures = [var.site]
 }
 run "dispatch" {
   command = plan
