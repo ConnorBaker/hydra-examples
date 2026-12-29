@@ -40,16 +40,17 @@ class Storage:
 
     def bootstrap_local(self):
         self.infra.succeed(f"cat <<'EOF_SQL' > /tmp/bootstrap-rds.sql\n{self.bootstrap_sql}\nEOF_SQL")
-        for _ in (1, 2):
-            self.infra.succeed(
+        for marker in ("initialized", "occupied"):
+            result = self.infra.succeed(
                 f"PGHOST={self.rds_host} PGPORT=5432 PGSSLMODE=verify-full PGSSLROOTCERT={self.tls_ca} "
                 f"PGPASSWORD={shlex.quote(self.admin_pw)} "
                 f"HYDRA_CONTROL_PASSWORD={shlex.quote(self.ctrl_pw)} "
                 f"HYDRA_WORKER_PASSWORD={shlex.quote(self.work_pw)} "
                 f"HYDRA_EVAL_A_PASSWORD={shlex.quote(self.eval_a_pw)} "
                 f"HYDRA_EVAL_B_PASSWORD={shlex.quote(self.eval_b_pw)} "
-                f"psql -X -q -v ON_ERROR_STOP=1 -U hydra_admin -d postgres -f /tmp/bootstrap-rds.sql"
+                "psql -XqAtw -v ON_ERROR_STOP=1 -U hydra_admin -d postgres -f /tmp/bootstrap-rds.sql"
             )
+            assert result.strip() == marker, marker
 
     def check_storage(self):
         for role in ["hydra_control", "hydra_worker", "hydra_managed_owner", "hydra_eval_a", "hydra_eval_b"]:

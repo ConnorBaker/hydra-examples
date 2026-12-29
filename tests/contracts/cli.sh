@@ -41,7 +41,7 @@ for profile in managed-ec2 nixos-ha; do
     refuse 2 'Usage: nix run .#deploy-ec2' "$ec2" "$profile" "$command"
   done
   # A real repository and a readable plan must not move invalid syntax
-  # past dispatch or allow a fixed or null layout into either operator.
+  # past dispatch or allow a fixed or null layout into the operator.
   layout=$(jq -nc --arg p "$profile" '{profile:$p,
     static_fleet:{control:{count:2},evaluator:{count:2},worker:{count:2}}}')
   echo "$layout" >file
@@ -50,24 +50,12 @@ for profile in managed-ec2 nixos-ha; do
     read -ra words <<< "$args"
     refuse 2 'Usage: nix run .#deploy-ec2' "$ec2" "$profile" "${words[@]}"
   done
-  if [[ $profile == managed-ec2 ]]; then
-    refuse 2 'static requires nixos-ha' "$ec2" "$profile" static file state bootstrap
-  else
-    for count in 4 6 8 null '"2"'; do
-      jq --argjson n "$count" '.shared_evaluation = true | .static_fleet.evaluator.count = $n' <<< "$layout" >file
-      refuse 1 'static requires exactly two evaluators' "$ec2" "$profile" static file state verify
-    done
-  fi
+  refuse 2 'Usage: nix run .#deploy-ec2' "$ec2" "$profile" static file state bootstrap
   for invalid in '.execution = null' '.execution = "ip"' '.static_fleet = null' '.static_fleet = false' \
                  '.static_fleet = {}' 'del(.static_fleet) | .shared_evaluation = false' '.shared_evaluation = null'; do
     jq "$invalid" <<< "$layout" >file
     refuse 1 'Expected a grouped' "$ec2" "$profile" inventory file
     refuse 1 'Expected a grouped' "$ec2" "$profile" fleet file state credentials
-    if [[ $profile == nixos-ha ]]; then
-      refuse 1 'Expected a grouped' "$ec2" "$profile" static file state bootstrap
-    else
-      refuse 2 'static requires nixos-ha' "$ec2" "$profile" static file state bootstrap
-    fi
   done
 done
 

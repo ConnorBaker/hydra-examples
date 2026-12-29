@@ -599,7 +599,7 @@ def watch(io):
 
 def main():
     from cli import parse_operator
-    args = parse_operator('fleet')
+    args = parse_operator()
     os.umask(0o077)
     private(args.state, directory=True)
     state = args.state.resolve()
@@ -607,6 +607,10 @@ def main():
     if args.action == 'forward':
         return Fleet(inventory, state).forward(args.controller)
     with locked(state):
+        if args.transport == 'fixture':
+            # Disposable guests have a direct TLS route and no cloud identities.
+            io = Transport(inventory, state, True)
+            return Operator(io, state).apply(args.action, renderer=getattr(args, 'controller', None))
         if args.action == 'credentials':
             from ec2_boot import credentials
             if 'provider' in inventory:

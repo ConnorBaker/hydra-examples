@@ -64,24 +64,17 @@ let
   model = pkgs.writeText "hydra-static.json" (builtins.toJSON settings);
   plan = pkgs.writeShellApplication {
     name = "hydra-fleet-plan";
-    runtimeInputs = [ pkgs.coreutils ];
     text = ''
       case "$1" in setup|preparing|installation|files|expected|validKeys) ;; *) exit 2 ;; esac
-      export HYDRA_PHASE="$1"
-      umask 077
-      input=$(mktemp)
-      trap 'rm -f "$input"' EXIT
-      cat > "$input"
-      export HYDRA_ARGUMENT="$input"
       # shellcheck disable=SC2016
-      ${pkgs.nix}/bin/nix-instantiate --eval --strict --json --expr '
+      ${pkgs.nix}/bin/nix-instantiate --eval --strict --json --argstr phase "$1" --arg-from-stdin request --expr '
+        { phase, request }:
         let
           # The model roots the binaries. Only the JSON decoder needs a context-free string.
           settings = builtins.fromJSON (builtins.unsafeDiscardStringContext (builtins.readFile ${model}));
           deps = { lib = import ${pkgs.path}/lib; groupedPostgres = ${groupedPostgres}; };
           plan = import ${./static-plan.nix} (settings // deps);
-          arg = builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_ARGUMENT"));
-          phase = builtins.getEnv "HYDRA_PHASE";
+          arg = builtins.fromJSON request;
         in if phase == "files" then plan.files "${name}" arg else builtins.getAttr phase plan arg'
     '';
   };
@@ -180,12 +173,6 @@ let
     set -eu
     ${lib.getExe installer} restore credentials
     ${lib.optionalString (!worker) ''
-      export PATH=${
-        lib.makeBinPath [
-          pkgs.coreutils
-          pkgs.nix
-        ]
-      }:$PATH
       export NIX_CONFIG='experimental-features = nix-command'
       # LoadCredential can expose an ACL mask in the group mode bits. Hydra
       # requires zero group/other bits for a file containing a password.
@@ -275,6 +262,7 @@ in
         lib.genAttrs (services ++ lib.optional control "hydra-host-group") (_: depends [ configUnit ])
         // {
           hydra-fleet-credentials = depends [ "nix-daemon.socket" ] // {
+            path = lib.optional (!worker) pkgs.nix;
             serviceConfig = once prepare;
           };
           hydra-fleet-config = depends [ credentialsUnit ] // {

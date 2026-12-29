@@ -447,6 +447,7 @@ def main(spec, action='', *args):
         require(data['identity'] == spec['identity'].encode(), 'foreign roster receipt')
         print(data['record.json'].decode())
         return
+    require(action not in ('credentials', 'config'), 'use receive with validated stdin')
     data = None
     if action == 'receive':
         require(len(args) == 1 and args[0] in ('config', 'credentials'), 'invalid transfer phase')
@@ -483,9 +484,8 @@ def install_role(spec, action, args, data):
         if subprocess.run(['systemctl', 'is-active', '--quiet', 'hydra-fleet.target']).returncode:
             systemctl('start', 'hydra-fleet.target')
         return
-    if len(args) != 1 or action not in ('credentials', 'config', 'receive', 'restore'):
-        raise SystemExit('usage: hydra-fleet-install credentials DIR | journal[-receipt] | setup[-receipt] LANE | config DIR | roster | enable')
-    phase = args[0] if action in ('receive', 'restore') else action
+    require(len(args) == 1 and action in ('receive', 'restore'), 'unknown installation command')
+    phase = args[0]
     require(phase in ('credentials', 'config'), 'unknown installation phase')
     if phase == 'config':
         require((STATE / 'credentials').is_dir(), 'install credentials first')
@@ -493,8 +493,6 @@ def install_role(spec, action, args, data):
     if restoring:
         data = bundle(STATE / phase, [*spec[phase], 'identity'])
         require(data.pop('identity') == identity, 'checkpoint belongs to another host or role')
-    elif action != 'receive':
-        data = bundle(Path(args[0]), spec[phase])
     files = list((credentials if phase == 'credentials' else configuration)(spec, data))
     if restoring:
         for item in files:

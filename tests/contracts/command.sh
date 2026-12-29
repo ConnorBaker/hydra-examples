@@ -15,9 +15,9 @@ nix() {
      $HYDRA_DEPLOYMENT == "$expected_plan" && ${!#} == *'builtins.getEnv "HYDRA_DEPLOYMENT"'* &&
      ${!#} != *HYDRA_SETTINGS* && ${!#} == *'.lib.mkStaticEc2 deployment).summary'* ]] || return 60
   echo inventory >>calls
-  # Capture both installed wrappers from the deployer's readonly bindings.
-  printf '%s\n' "$FLEET_OPERATOR" "$STATIC_OPERATOR" >operators
-  printf '%s' "$mock_summary" # No hosts: the real operators must reject this via stdin.
+  # Capture the installed wrapper from the deployer's readonly bindings.
+  printf '%s\n' "$FLEET_OPERATOR" >operators
+  printf '%s' "$mock_summary" # No hosts: the real operator must reject this via stdin.
   return "${eval_status:-0}"
 }
 export -f nix
@@ -41,9 +41,6 @@ check_handoff() {
   eval_status=71 invoke "$@" >out 2>err || rc=$?
   [[ $rc == 71 && ! -s out && ! -s err && $(<calls) == inventory ]]
 
-  if [[ $1 == static ]]; then
-    expected+=$'\nstatic requires exactly two evaluators; use fleet for pooled listeners.'
-  fi
   # shellcheck disable=SC2016 # $other is a jq argument.
   for change in 'empty' '., .' 'del(.profile)' '.profile = $other' 'del(.pools.evaluator.count)' \
                 '.receiver_ipv4 = "10.42.0.101"' '.receiver_ipv4 = null' \
@@ -70,13 +67,10 @@ for profile in managed-ec2 nixos-ha; do
     (if .shared_evaluation then {shared_evaluation} else {} end)' "$plan")
   check_handoff inventory
   check_handoff fleet 'operator state' verify
-  if [[ $profile == nixos-ha ]]; then check_handoff static 'operator state' verify; fi
 done
-while read -r app; do
-  "$app" --help >out 2>err
-  [[ ! -s err ]]
-  grep -Fq 'state' out
-  if grep -Fq '{ec2' out; then exit 1; fi
-done <operators
+"$(<operators)" --help >out 2>err
+[[ ! -s err ]]
+grep -Fq 'state' out
+if grep -Eq 'fixture|register-initial' out; then exit 1; fi
 [[ ! -e .aws-local && -z $(ls -A 'operator state') ]]
 echo 'Refused incomplete, ambiguous and mismatched inventories and failed evaluations'

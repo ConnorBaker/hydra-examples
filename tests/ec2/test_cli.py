@@ -17,43 +17,31 @@ class Arguments(unittest.TestCase):
             self.assertTrue(err.getvalue())
 
     def test_operator_handoff(self):
-        for kind, action in [('fleet', ['install', 'worker1']), ('fleet', ['forward', 'control1']),
-                             ('fleet', ['replica', 'new replica']), ('static', ['verify-settled']),
-                             ('static', ['checkpoint', '--controller', 'peer']),
-                             ('static', ['admission', '--worker', 'worker1']),
-                             ('static', ['register-initial', '--controller', 'peer', '--worker', 'worker1',
-                                         '--invocation', 'a' * 32])]:
+        for action in (['install', 'worker1'], ['forward', 'control1'], ['replica', 'new replica'],
+                       ['verify-settled'], ['first-start'], ['admissions']):
             args = ['operator state', *action]
-            profile = 'managed-ec2' if kind == 'fleet' else 'nixos-ha'
-            public = cli.parse_deploy([profile, kind, 'my deployment.json', *args])
-            direct = cli.parse_operator(kind, ['ec2', *args])
+            public = cli.parse_deploy(['managed-ec2', 'fleet', 'my deployment.json', *args])
+            direct = cli.parse_operator(['ec2', *args])
             self.assertEqual(public.action, action[0])
             self.assertEqual(public.state, Path('operator state'))
             self.assertEqual(vars(public) | {'transport': 'ec2'},
-                             vars(direct) | dict(profile=profile, command=kind, file='my deployment.json'))
+                             vars(direct) | dict(profile='managed-ec2', command='fleet', file='my deployment.json'))
 
     def test_operator_help(self):
-        for kind, transport in [('fleet', 'ec2'), ('static', 'ec2'), ('static', 'fixture')]:
-            with self.subTest(kind=kind, transport=transport), redirect_stdout(StringIO()) as out:
+        for transport in ('ec2', 'fixture'):
+            with self.subTest(transport=transport), redirect_stdout(StringIO()) as out:
                 with self.assertRaises(SystemExit) as raised:
-                    cli.parse_operator(kind, [transport, '--help'])
+                    cli.parse_operator([transport, '--help'])
                 self.assertEqual(raised.exception.code, 0)
-                help_text = out.getvalue()
-                self.assertIn('state', help_text)
-                self.assertNotIn('{ec2', help_text)
-                self.assertNotIn('fixture', help_text)
-                if kind == 'static':
-                    for action in ('admission', 'register-initial'):
-                        self.assertEqual(action in help_text, transport == 'ec2')
+                text = out.getvalue()
+                self.assertIn('state', text)
+                self.assertNotIn('fixture', text)
+                self.assertEqual('first-start' in text, transport == 'ec2')
 
-    def test_static_help_shows_supported_profile(self):
-        for nested in ([], ['file', 'state', 'register-initial']):
-            with self.subTest(nested=nested), redirect_stdout(StringIO()) as out:
-                with self.assertRaises(SystemExit) as raised:
-                    cli.parse_deploy(['nixos-ha', 'static', *nested, '--help'])
-                self.assertEqual(raised.exception.code, 0)
-                self.assertIn('nixos-ha static', out.getvalue())
-                self.assertNotIn('managed-ec2', out.getvalue())
+    def test_no_static_fallback(self):
+        for profile in ('managed-ec2', 'nixos-ha', *cli.CLOUD_PROFILES):
+            for tail in (['--help'], ['verify'], ['bootstrap'], ['register-initial', '--worker', 'w1', '--invocation', 'a'*32]):
+                self.refuse(cli.parse_deploy, [profile, 'static', 'file', 'state', *tail])
 
     def test_capacity_help_only_on_managed_fleets(self):
         for command in cli.CAPACITY:
@@ -67,13 +55,13 @@ class Arguments(unittest.TestCase):
                 self.refuse(cli.parse_deploy, ['nixos-ha', *tail])
 
     def test_fixture(self):
-        self.assertEqual(cli.parse_operator('static', ['fixture', 'state', 'bootstrap']).transport, 'fixture')
-        args = cli.parse_operator('static', ['fixture', 'state', 'verify', '--controller', 'peer'])
-        self.assertEqual(args.controller, 'peer')
-        self.refuse(cli.parse_operator, 'static', ['fixture', 'state', 'admission', '--worker', 'worker1'])
-        self.refuse(cli.parse_operator, 'static', ['fixture', 'state', 'register-initial', '--worker', 'worker1',
-                                                   '--invocation', 'a' * 32])
-        self.refuse(cli.parse_operator, 'fleet', ['fixture', 'state', 'bootstrap'])
+        self.assertEqual(cli.parse_operator(['fixture', 'state', 'bootstrap']).transport, 'fixture')
+        for check in cli.CHECKS:
+            args = cli.parse_operator(['fixture', 'state', check, '--controller', 'peer'])
+            self.assertEqual(args.controller, 'peer')
+        for action in set(cli.FLEET) - set(cli.COMMON) - set(cli.CHECKS):
+            self.refuse(cli.parse_operator, ['fixture', 'state', action])
+        self.refuse(cli.parse_operator, ['ec2', 'fixture', 'state', 'bootstrap'])
 
     def test_profile(self):
         for profile in ('managed-ec2', 'nixos-ha'):
@@ -110,22 +98,18 @@ class Arguments(unittest.TestCase):
                      ['replica'], ['verify', 'extra'], ['verify', '--controller', 'peer'], ['verify', '--'],
                      ['smoke'], ['register-initial']):
             self.refuse(cli.parse_deploy, ['managed-ec2', 'fleet', 'file', 'state', *tail])
-            self.refuse(cli.parse_operator, 'fleet', ['ec2', 'state', *tail])
+            self.refuse(cli.parse_operator, ['ec2', 'state', *tail])
         self.refuse(cli.parse_deploy, ['managed-ec2', 'fleet', '', 'state', 'verify'])
         self.refuse(cli.parse_deploy, ['managed-ec2', 'fleet', 'file', '', 'verify'])
 
-    def test_static_options(self):
+    def test_guest_options(self):
         for tail in (['install', 'control1'], ['verify', '--cont', 'peer'], ['verify', '--controller='],
                      ['checkpoint', '--controller', 'one', '--controller=two'],
                      ['prepare', '--controller', 'peer'], ['verify', '--worker', 'worker1'],
-                     ['admission'], ['admission', '--worker', 'a', '--worker', 'a'],
-                     ['admission', '--worker', 'a', '--invocation', 'a' * 32],
-                     ['register-initial', '--worker', 'a'], ['register-initial', '--invocation', 'b' * 32],
-                     ['register-initial', '--worker', 'a', '--invocation', 'short'],
-                     ['register-initial', '--worker', 'a', '--invocation', 'b' * 32, '--invocation', 'b' * 32]):
-            self.refuse(cli.parse_deploy, ['nixos-ha', 'static', 'file', 'state', *tail])
-            self.refuse(cli.parse_operator, 'static', ['ec2', 'state', *tail])
-            self.refuse(cli.parse_operator, 'static', ['fixture', 'state', *tail])
+                     ['admission', '--worker', 'a'], ['register-initial', '--worker', 'a', '--invocation', 'b'*32]):
+            self.refuse(cli.parse_operator, ['fixture', 'state', *tail])
+            if tail[0] != 'install':
+                self.refuse(cli.parse_operator, ['ec2', 'state', *tail])
 
 
 if __name__ == '__main__':

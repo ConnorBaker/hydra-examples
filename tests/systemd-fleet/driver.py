@@ -10,7 +10,7 @@ from bootstrap import Storage, transfer
 from runner import CURL_STATUS, DemoRun, confirmed_recovery, curl_reply, store_name
 
 STATE = "/root/operator"
-OPERATOR = f"hydra-static-operator {STATE} "
+OPERATOR = f"hydra-fleet-operator {STATE} "
 RUNTIME = "/run/hydra-fleet"
 
 
@@ -22,7 +22,7 @@ def pin_hosts(admin, applications):
     )
     public = admin.succeed(f"cat {STATE}/identity.pub")
     # The NixOS test channel is the independent trust root, not the transport
-    # used by hydra-static-operator to inspect and install the application roles.
+    # used by hydra-fleet-operator to inspect and install the application roles.
     pins = []
     for vm in applications:
         vm.wait_for_unit("multi-user.target")

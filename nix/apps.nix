@@ -11,7 +11,6 @@ let
     inherit pkgs fleetObserver;
     fleetSource = source;
   };
-  staticOperator = import ../modules/ec2/static-operator.nix { inherit pkgs fleetObserver; };
   inherit (import ./eks-renderer.nix { inherit lib; }) renderer;
   # Only include the operator client, not diagnostic SQL and test injectors.
   smoke = pkgs.runCommand "hydra-eks-smoke" { } ''
@@ -91,7 +90,6 @@ let
       readonly NIX_FLAKE=${flakeLiteral}
       readonly EC2_CLI=${lib.escapeShellArg "${../modules/ec2/cli.py}"}
       readonly FLEET_OPERATOR=${lib.escapeShellArg (lib.getExe fleetOperator)}
-      readonly STATIC_OPERATOR=${lib.escapeShellArg (lib.getExe staticOperator)}
     ''
     + builtins.readFile ../scripts/deploy-ec2.sh;
   };
@@ -121,7 +119,6 @@ in
     deployEksFleet
     deployEc2
     testTerraform
-    staticOperator
     fleetOperator
     smoke
     ;

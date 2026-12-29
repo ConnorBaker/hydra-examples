@@ -58,9 +58,6 @@ def check_argv(argv, targets, apps, *, profile=None):
         profiles = EC2['CLOUD_PROFILES'] if args[0] == 'check-loss' else ['managed-ec2', 'nixos-ha']
         for name in ([profile] if profile else profiles):
             EC2['parse_deploy']([name, 'fleet', 'file', 'state', *args])
-    elif command in ('admission', 'register-initial'):
-        EC2['parse_deploy'](['nixos-ha', 'static', 'file', 'state', command,
-                             *('a' * 32 if a == 'ID' else a for a in args)])
     elif command == 'python3':
         for name in args:
             if name.endswith('.py') and name.startswith(('tests/', 'examples/', 'modules/')):
@@ -103,14 +100,12 @@ def check_argv(argv, targets, apps, *, profile=None):
                     if platform == '$profile' and params[0] == 'fleet':
                         assert params == ['fleet', '$file', '$state', '$@'], argv
                         params[-1] = 'verify'
-                    if params == ['static', 'DEPLOYMENT.json', 'STATE', 'ACTION']:
-                        params[-1] = 'verify'
                     for name in (['nixos-ha', 'managed-ec2'] if platform == '$profile' else [platform]):
                         EC2['parse_deploy']([name, *params])
                 else:
                     assert label == 'check-ec2-termination' and len(params) == 1 and not params[0].startswith('-')
     else:
-        assert command != 'history_tool', 'retired history tool'
+        assert command not in ('history_tool', 'admission', 'register-initial'), 'retired operator command'
 
 
 def parse_nix(code):

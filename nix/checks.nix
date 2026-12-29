@@ -116,8 +116,7 @@ in
       }
       ''
         timeout 90 python3 -IB ${../tests/ec2/bootstrap_contract.py} \
-          ${appsPkg.staticOperator.bootstrap} ${appsPkg.fleetOperator.bootstrap} \
-          ${../modules/hydra/bootstrap-rds.sql} ${../examples/ec2-receiver/grants.sql}
+          ${appsPkg.fleetOperator.bootstrap} ${../examples/ec2-receiver/grants.sql}
         touch "$out"
       '';
   eks-fleet-credentials = import ../tests/eks/credentials-test.nix {

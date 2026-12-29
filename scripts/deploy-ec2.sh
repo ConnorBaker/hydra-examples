@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 # Validate the entire request before even evaluating the inventory. The same
-# parser checks the two standalone operators (including their fixture mode).
+# parser checks the packaged fleet operator.
 python3 -I "$EC2_CLI" "$@"
 for arg in "$@"; do
   case "$arg" in -h*|--help) exit 0 ;; esac
@@ -19,23 +19,18 @@ fi
 HYDRA_SETTINGS=$(realpath -- "$file")
 export HYDRA_SETTINGS
 
-# Static indexes one listener per journal, independent of shared_evaluation.
 layout_error() {
   echo "Expected a grouped $profile deployment." >&2
-  if [[ $command == static ]]; then
-    echo 'static requires exactly two evaluators; use fleet for pooled listeners.' >&2
-  fi
   exit 1
 }
 
 # Validate one JSON value and give Nix the same input, not a path to reopen.
 # Fleet installation still needs HYDRA_SETTINGS for its separate closure check.
-deployment=$(jq -Rser --arg p "$profile" --arg cloud "$cloud" --arg cmd "$command" 'select(fromjson? |
+deployment=$(jq -Rser --arg p "$profile" --arg cloud "$cloud" 'select(fromjson? |
   type == "object" and .profile == $p and
   (if $cloud == "" then has("provider") | not else .provider == $cloud end) and (has("execution") | not) and
   (.static_fleet | type == "object" and length > 0) and
-  ((has("shared_evaluation") | not) or (.shared_evaluation | type == "boolean")) and
-  ($cmd != "static" or .static_fleet.evaluator.count == 2))' "$HYDRA_SETTINGS") || layout_error
+  ((has("shared_evaluation") | not) or (.shared_evaluation | type == "boolean")))' "$HYDRA_SETTINGS") || layout_error
 
 # Do not feed a partial inventory to a writer if the evaluator exits nonzero.
 # shellcheck disable=SC2016
@@ -61,5 +56,4 @@ HYDRA_DEPLOYMENT="$deployment" jq -se '
 case "$command" in
   inventory) printf '%s\n' "$inventory" ;;
   fleet) exec "$FLEET_OPERATOR" "$@" <<< "$inventory" ;;
-  static) exec "$STATIC_OPERATOR" "$@" <<< "$inventory" ;;
 esac

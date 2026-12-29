@@ -84,7 +84,7 @@ def run(*, subtest, start_all, control1, control2, worker, db_nodes, db_addresse
         printf %s temporary-admin >admin-password
         for role in control worker eval-a eval-b; do printf %s "$role-password" >"inputs/password-$role"; done
     ''')
-        bootstrap = 'hydra-static-operator /root/operator bootstrap'
+        bootstrap = 'hydra-fleet-operator /root/operator bootstrap'
         # The REST leader may be elected before this client's HAProxy has
         # finished its own checks. Retry only the read, never database creation.
         route(control1, 'PGPASSWORD=temporary-admin psql -XqAtw -U hydra_admin -d postgres', db_addresses[original.name])

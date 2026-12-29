@@ -1,4 +1,4 @@
-"""Fault injection at the static operator's DB, storage and transport boundaries."""
+"""Fault injection at the fleet operator's DB, storage and transport boundaries."""
 import hashlib
 import json
 import os
@@ -150,8 +150,7 @@ class OperatorTests(unittest.TestCase):
         self.operator.apply('prepare')
         self.operator.apply('configure')
         self.assertFalse(self.io.alive)
-        with self.assertRaises(TimeoutError):
-            self.operator.apply('finalize')
+        self.assertRaisesRegex(TimeoutError, 'lost SSH reply', self.operator.apply, 'finalize')
         self.assertTrue(self.operator.started.exists())
         self.assertFalse(self.operator.completed.exists())
         self.assertFalse(self.io.alive)
@@ -165,23 +164,21 @@ class OperatorTests(unittest.TestCase):
         for name in without:
             (self.inputs / name).unlink()
 
-    def assert_inspections_only(self):
+    def assert_inspections_only(self, *extra, since=0):
         self.assertFalse(self.io.alive)
-        self.assertTrue(all(cmd in ('describe', 'installation') for _, cmd in self.io.calls))
+        self.assertFalse({cmd for _, cmd in self.io.calls[since:]} - {'describe', 'installation', *extra})
 
     def refuse(self, action, reason, **kwargs):
-        with self.assertRaisesRegex(SystemExit, reason):
-            self.operator.apply(action, **kwargs)
+        self.assertRaisesRegex(SystemExit, reason, self.operator.apply, action, **kwargs)
 
     def reject_changes(self, attempt, row, **changes):
         for key, value in changes.items():
             with self.subTest(key=key, value=value), patch.dict(row, {key: value}), self.assertRaises(ValueError):
                 attempt()
 
-    def lose_preparation(self, stage):
+    def lose_preparation(self, stage, action='prepare', *, operator=None):
         self.io.lost = stage
-        with self.assertRaises(TimeoutError):
-            self.operator.apply('prepare')
+        self.assertRaisesRegex(TimeoutError, stage, (operator or self.operator).apply, action)
 
     def lose_registration(self):
         register = self.initial_fixture()
@@ -233,9 +230,8 @@ class OperatorTests(unittest.TestCase):
 
     def test_all_four_replies_lost_with_receipts(self):
         for i, stage in enumerate(self.operator.steps):
-            self.io.lost = stage
-            with self.assertRaisesRegex(TimeoutError, stage):
-                op.Operator(self.io, self.state).apply('prepare' if i == 0 else 'resume-prepare')
+            attempt = op.Operator(self.io, self.state)
+            self.lose_preparation(stage, 'resume-prepare' if i else 'prepare', operator=attempt)
             self.refuse('prepare', 'operator state exists')
             self.assertFalse(self.io.alive or self.operator.pending.exists())
         self.operator.apply('resume-prepare')
@@ -251,9 +247,7 @@ class OperatorTests(unittest.TestCase):
         hosts = self.io.inventory['hosts']
         expanded = hosts | {'replica-b': hosts['eb'], 'replica-a': hosts['ea']}
         self.io.inventory = {'hosts': expanded}
-        self.io.lost = 'journal-a'
-        with self.assertRaisesRegex(TimeoutError, 'journal-a'):
-            op.Operator(self.io, self.state).apply('prepare')
+        self.lose_preparation('journal-a', operator=op.Operator(self.io, self.state))
         calls = self.io.calls.copy()
         switched = expanded | {'ea': hosts['eb'], 'eb': hosts['ea']}
         self.io.inventory = {'hosts': switched}
@@ -267,8 +261,7 @@ class OperatorTests(unittest.TestCase):
                          [('ea', 'journal'), ('ea', 'journal-receipt'), ('eb', 'journal')])
         self.assertEqual(self.io.issued, list(operator.steps))
         operator.apply('configure')
-        with self.assertRaisesRegex(TimeoutError, 'lost SSH reply'):
-            operator.apply('finalize')
+        self.assertRaisesRegex(TimeoutError, 'lost SSH reply', operator.apply, 'finalize')
         operator.apply('finalize')
         operator.apply('checkpoint')
         self.assertFalse(self.io.alive)
@@ -295,9 +288,8 @@ class OperatorTests(unittest.TestCase):
         self.io.diverged = False
         with patch.object(self.io, 'pins', [['replacement']]), self.assertRaisesRegex(SystemExit, 'changed preparation'):
             self.operator.apply('resume-prepare')
-        self.io.saved['journal-a'] = 'hydra-journal-v1:' + 'c' * 64
-        self.refuse('resume-prepare', 'earlier receipt')
-        self.io.saved['journal-a'] = 'hydra-journal-v1:' + 'a' * 64
+        with patch.dict(self.io.saved, {'journal-a': 'hydra-journal-v1:' + 'c' * 64}):
+            self.refuse('resume-prepare', 'earlier receipt')
         self.operator.steps['setup-a'].unlink()
         self.refuse('resume-prepare', 'unexpected DB prefix')
         self.assertEqual(self.io.issued, ['journal-a', 'journal-b', 'setup-a'])
@@ -342,39 +334,42 @@ class OperatorTests(unittest.TestCase):
         self.io.facts['ledger_b'] = []
         self.refuse('verify-released', 'progress regressed: ledger_b')
 
-    def test_settlement_matches_each_accepted_registration_once_across_all_ledgers(self):
+    def installed_delivery(self):
         self.installed()
+        return {db: row['tokens'] for db, row in self.io.delivery.items()}
+
+    def test_settlement_matches_each_accepted_registration_once_across_all_ledgers(self):
+        rows = self.installed_delivery()
         frozen = self.operator.progress.read_bytes()
         self.operator.apply('verify-settled', renderer='c2')
         a, b, other = [n * 64 for n in 'abc']
         first, second = '1' * 64, '2' * 64
         left, right = '5' * 64, '6' * 64
         prefix_a, prefix_b = 'd' * 64, 'e' * 64
-        evidence = self.io.delivery
-        evidence['source_a']['tokens'] = [[a, first, None, None, first]]
-        evidence['source_b']['tokens'] = [[b, second, None, None, second]]
+        source_b = [b, second, None, None, second]
+        ledger_b = [b, second, right, prefix_b, None]
+        rows['source_a'].append([a, first, None, None, first])
+        rows['source_b'].append(source_b)
         self.operator.apply('verify-released')
         self.refuse('verify-settled', 'successful evaluations differ: a')
-        evidence['ledger_b']['tokens'] = [[b, second, right, prefix_b, None]]
-        evidence['managed']['tokens'] = [[b, None, right, None, None], [a, None, left, None, None]]
-        for altered in ([b, second, right, prefix_b, None], [a, second, left, prefix_a, None]):
-            evidence['ledger_a']['tokens'] = [altered]
-            self.refuse('verify-settled', 'successful evaluations differ: a')
-        evidence['ledger_a']['tokens'] = [[a, first, left, prefix_a, None]]
         ca, cb, extra = [a, None, left, None, None], [b, None, right, None, None], [other, None, right, None, None]
-        for children in ([ca], [ca, extra], [ca, cb, extra], [ca, cb, ca], [[a, None, right, None, None], [b, None, left, None, None]]):
-            evidence['managed']['tokens'] = children
-            with self.assertRaises(SystemExit):
-                self.operator.apply('verify-settled')
-        evidence['source_b']['tokens'] = [[a, second, None, None, second]]
-        evidence['ledger_b']['tokens'] = [[a, second, right, prefix_b, None]]
-        evidence['managed']['tokens'] = [ca]
-        self.refuse('verify-settled', 'overlapping invocation ranges')
-        evidence['source_b']['tokens'] = [[b, second, None, None, second]]
-        evidence['ledger_b']['tokens'] = [[b, second, right, prefix_b, None]]
-        evidence['managed']['tokens'] = [cb, ca]
-        evidence['journal_a']['tokens'] = [[a, None, None, prefix_a, [0, True, 2, first]]]
-        evidence['journal_b']['tokens'] = [[b, None, None, prefix_b, [0, True, 2, second]]]
+        rows['managed'].extend([cb, ca])
+        rows['ledger_b'].append(ledger_b)
+        for altered in (ledger_b.copy(), [a, second, left, prefix_a, None]):
+            rows['ledger_a'][:] = [altered]
+            self.refuse('verify-settled', 'successful evaluations differ: a')
+        rows['ledger_a'][:] = [[a, first, left, prefix_a, None]]
+        swapped = [[a, None, right, None, None], [b, None, left, None, None]]
+        for children in ([ca], [ca, extra], [ca, cb, extra], [ca, cb, ca], swapped):
+            with self.subTest(children=children), patch.dict(self.io.delivery['managed'], tokens=children):
+                self.assertRaises(SystemExit, self.operator.apply, 'verify-settled')
+        # Duplicate an invocation across sources, with otherwise matching ledgers.
+        source_b[0] = ledger_b[0] = a
+        with patch.dict(self.io.delivery['managed'], tokens=[ca]):
+            self.refuse('verify-settled', 'overlapping invocation ranges')
+        source_b[0] = ledger_b[0] = b
+        rows['journal_a'].append([a, None, None, prefix_a, [0, True, 2, first]])
+        rows['journal_b'].append([b, None, None, prefix_b, [0, True, 2, second]])
         self.refuse('verify-settled', 'unwitnessed trigger registrations: source_a')
         self.assertEqual(self.operator.progress.read_bytes(), frozen)
         self.io.facts.update(source_a=['7' * 64], source_b=['8' * 64])
@@ -384,14 +379,12 @@ class OperatorTests(unittest.TestCase):
         # Our latest backup predates evaluation, but not registration.
         # Loss or a changed prefix in just the journal must still refuse.
         for stale in ([], [[a, None, None, prefix_b, [0, True, 2, second]]], [[other, None, None, prefix_a, [0, True, 2, first]]]):
-            evidence['journal_a']['tokens'] = stale
-            self.operator.apply('verify-released')
-            self.refuse('verify-settled', 'sealed journal and successful evaluations differ: a')
-        evidence['journal_a']['tokens'] = [[a, None, None, prefix_a, [0, True, 2, first]]]
+            with patch.dict(self.io.delivery['journal_a'], tokens=stale):
+                self.operator.apply('verify-released')
+                self.refuse('verify-settled', 'sealed journal and successful evaluations differ: a')
         self.operator.apply('verify-settled')
-        self.io.facts['source_a'] = ['9' * 64]
-        self.refuse('verify-settled', 'progress regressed: source_a')
-        self.io.facts['source_a'] = ['7' * 64]
+        with patch.dict(self.io.facts, source_a=['9' * 64]):
+            self.refuse('verify-settled', 'progress regressed: source_a')
         self.io.balances['ledger_b']['held'] = 2
         self.refuse('verify-settled', 'outstanding ledger obligations: .*ledger_b')
         self.assert_inspections_only()
@@ -432,20 +425,17 @@ class OperatorTests(unittest.TestCase):
         completed = op.decode(op.read(self.operator.completed))
         replica = op.Operator(self.io, self.state)
         replica.check_progress(completed)
-        with self.assertRaisesRegex(SystemExit, 'verified installation'):
-            replica.require_delivery()
+        self.assertRaisesRegex(SystemExit, 'verified installation', replica.require_delivery)
         facts = dict(self.io.facts, ledger_b=['b' * 64])
         changed = op.progress_witness(completed, facts)
         original = op.decode(op.read(self.operator.progress))
         for replacement in [dict(original, facts=facts), changed]:
             op.publish(self.operator.progress, replacement, advance=True)
-            with self.assertRaisesRegex(SystemExit, 'changed progress witness'):
-                self.operator.require_delivery()
+            self.assertRaisesRegex(SystemExit, 'changed progress witness', self.operator.require_delivery)
 
     def test_shared_journals_for_both_sources_and_only_authorized_successors(self):
         self.shared_record()
-        self.installed()
-        rows = {db: row['tokens'] for db, row in self.io.delivery.items()}
+        rows = self.installed_delivery()
         for lane in 'ab':
             key, enrollment, trigger, selection, pages, prefix = [lane + c * 63 for c in '123456']
             self.io.facts['source_' + lane].append(enrollment)
@@ -478,42 +468,39 @@ class OperatorTests(unittest.TestCase):
         self.refuse('verify-settled', 'sealed journal .* differ: b')
 
     def test_successor_requires_both_attempts_bound_trigger_and_witnessed_retirement(self):
-        self.installed()
+        rows = self.installed_delivery()
         identity, enrollment, trigger, prefix, late, selected, pages, retirement = [k * 64 for k in '12345678']
-        rows = self.io.delivery
         self.io.facts['source_b'] = [enrollment]
-        rows['source_b']['tokens'] = [[identity, enrollment, None, None, trigger]]
+        rows['source_b'].append([identity, enrollment, None, None, trigger])
         transfer = [trigger, 'external-termination', prefix, retirement]
-        rows['ledger_b']['tokens'] = [[identity, enrollment, selected, pages, transfer]]
-        rows['managed']['tokens'] = [[identity, None, selected, None, None]]
+        rows['ledger_b'].append([identity, enrollment, selected, pages, transfer])
+        rows['managed'].append([identity, None, selected, None, None])
         original = [identity, None, None, prefix, [0, False, 1, prefix]]
         replacement = [identity, None, None, pages, [1, True, 2, late]]
-        rows['journal_a']['tokens'] = [replacement]
-        rows['journal_b']['tokens'] = [original]
+        primary, recovery = rows['journal_b'], rows['journal_a']
+        primary.append(original)
+        recovery.append(replacement)
         self.operator.apply('checkpoint')
         self.refuse('verify-settled', 'unwitnessed evaluator retirement')
         self.io.facts['ledger_b'] = [retirement]
         self.operator.apply('checkpoint')
         self.operator.apply('verify-settled')
         # The shared layout is equally invalid for this legacy installation.
-        rows['journal_a']['tokens'], rows['journal_b']['tokens'] = [original], [replacement]
+        primary[0], recovery[0] = replacement, original
         self.refuse('verify-settled', 'sealed journal .* differ: b')
-        rows['journal_a']['tokens'], rows['journal_b']['tokens'] = [replacement], [original]
+        primary[0], recovery[0] = original, replacement
         for target, index, wrong in ((transfer, 0, late), (transfer, 1, 'journal-quiescent'), (transfer, 3, late),
                                      (original, 3, late), (original[4], 0, 1), (original[4], 1, True),
                                      (original[4], 2, 2), (original[4], 3, late), (replacement, 3, late),
                                      (replacement[4], 0, 0), (replacement[4], 1, False), (replacement[4], 2, 1)):
             prior, target[index] = target[index], wrong
-            with self.assertRaises(SystemExit):
-                self.operator.apply('verify-settled')
+            with self.subTest(target=target, index=index, wrong=wrong):
+                self.assertRaises(SystemExit, self.operator.apply, 'verify-settled')
             target[index] = prior
-        rows['journal_a']['tokens'] = []
-        with self.assertRaises(SystemExit):
-            self.operator.apply('verify-settled')
-        rows['journal_a']['tokens'] = [replacement]
+        with patch.dict(self.io.delivery['journal_a'], tokens=[]):
+            self.refuse('verify-settled', 'sealed journal .* differ: b')
         original[3:] = [late, [0, True, 2, prefix]]
-        with self.assertRaises(SystemExit):
-            self.operator.apply('verify-settled')
+        self.refuse('verify-settled', 'sealed journal .* differ: b')
         transfer[1] = 'journal-quiescent'
         transfer[3] = '9' * 64
         self.io.facts['ledger_b'].append(transfer[3])
@@ -522,8 +509,7 @@ class OperatorTests(unittest.TestCase):
         self.operator.apply('verify-settled')
         for target in (original[4], replacement):
             saved, target[3] = target[3], late
-            with self.assertRaises(SystemExit):
-                self.operator.apply('verify-settled')
+            self.refuse('verify-settled', 'sealed journal .* differ: b')
             target[3] = saved
         self.operator.apply('verify-settled')
         self.io.facts['ledger_b'] = []
@@ -551,9 +537,8 @@ class OperatorTests(unittest.TestCase):
         self.io.facts['source_a'] = ['b' * 64]
         seed = self.operator.progress.read_bytes()
         self.refuse('checkpoint', 'missing progress witness')
-        self.assertFalse(self.io.alive)
+        self.assert_inspections_only()
         self.assertEqual(self.operator.progress.read_bytes(), seed)
-        self.assertTrue(all(cmd in ('describe', 'installation') for _, cmd in self.io.calls))
 
     def test_existing_work_before_first_roster_write(self):
         self.operator.apply('prepare')
@@ -570,21 +555,18 @@ class OperatorTests(unittest.TestCase):
         self.io.calls.clear()
         for action in ('finalize', 'configure'):
             self.refuse(action, 'absence of roster')
-        self.assertTrue(all(c in ('describe', 'installation') for _, c in self.io.calls))
-        self.assertFalse(self.io.alive)
+        self.assert_inspections_only()
         self.assertFalse(self.operator.started.exists())
 
     def test_unconfirmed_ddl_never_resubmitted(self):
         self.pending()
         before = len(self.io.calls)
         self.refuse('configure', 'already started')
-        for wrong in (None, {'other': 'history'}):
-            self.io.receipt = wrong
-            with self.assertRaises(SystemExit):
-                self.operator.apply('finalize')
-        self.assertTrue(all(c in ('describe', 'installation', 'receipt') for _, c in self.io.calls[before:]))
+        for receipt, reason in ((None, 'no roster receipt'), ({'other': 'history'}, 'unexpected roster result')):
+            with patch.object(self.io, 'receipt', receipt):
+                self.refuse('finalize', reason)
+        self.assert_inspections_only('receipt', since=before)
         self.assertEqual(self.io.calls.count(('c1', 'roster')), 1)
-        self.assertFalse(self.io.alive)
         self.assertFalse(self.operator.completed.exists())
 
     def test_explicit_surviving_renderer(self):
@@ -643,10 +625,14 @@ class OperatorTests(unittest.TestCase):
             return run(name, cmd, data)
 
         self.io.run = command
-        return lambda: self.operator.apply('admission', renderer='c2', worker='w1')
+        def inspect():
+            account, model, _ = self.operator.worker_context('w1', 'c2')
+            return self.operator.capture_admissions({'w1': model}, 'c2', account)['w1']
+
+        return inspect
 
     def initial_fixture(self):
-        self.admission_fixture()
+        self.inspect_admission = self.admission_fixture()
         for m in self.report['members']:
             m.update(admitted=None, live=None, directoryWorker=None, directoryRevision=0, expectedWorker=None, generation=0,
                      action='waitClosed', held=False, routeReachable=True, directoryMatches=False,
@@ -696,7 +682,7 @@ class OperatorTests(unittest.TestCase):
             return run(name, cmd, data)
 
         self.io.run = command
-        return lambda: self.operator.apply('register-initial', renderer='c2', worker='w1', invocation=self.actor)
+        return lambda: self.operator.register_initial('w1', 'c2', self.actor)
 
     def test_initial_registration_never_advertises(self):
         register = self.initial_fixture()
@@ -709,7 +695,7 @@ class OperatorTests(unittest.TestCase):
         self.assertFalse(self.io.alive)
         # A registered gate is not yet positive admission evidence.
         with self.assertRaises(ValueError):
-            self.operator.apply('admission', renderer='c2', worker='w1')
+            self.inspect_admission()
 
     def test_new_provider_uses_original_registration_intents(self):
         register = self.initial_fixture()
@@ -799,9 +785,7 @@ class OperatorTests(unittest.TestCase):
             register()
         for invalid in (None, 'a' * 32 + ' ', 'a' * 31, 'b' * 32):
             with self.assertRaises(SystemExit):
-                self.operator.apply('register-initial', worker='w1', renderer='c2', invocation=invalid)
-        with self.assertRaises(SystemExit):
-            self.operator.apply('admission', worker='w1', renderer='c2', invocation=self.actor)
+                self.operator.register_initial('w1', 'c2', invalid)
         self.ids = iter((self.actor, 'c' * 32))
         with self.assertRaisesRegex(SystemExit, 'worker restarted'):
             register()
@@ -854,9 +838,9 @@ class OperatorTests(unittest.TestCase):
 
     def test_admission_requires_verified_operator_and_stable_actor(self):
         inspect = self.admission_fixture()
-        for action, worker in [('verify', 'w1'), ('admission', None), ('admission', 'ea')]:
-            with self.assertRaises(SystemExit):
-                self.operator.apply(action, worker=worker)
+        for worker in (None, 'ea', 'c1'):
+            with self.assertRaisesRegex(SystemExit, 'select an EC2 worker'):
+                self.operator.worker_context(worker, 'c2')
         self.io.fixture = True
         with self.assertRaisesRegex(SystemExit, 'select an EC2 worker'):
             inspect()
@@ -904,22 +888,18 @@ class OperatorTests(unittest.TestCase):
         self.installed()
         self.operator.apply('preflight')
         self.assertEqual([h for h, cmd in self.io.calls if cmd == 'files'], sorted(self.io.inventory['hosts']))
-        self.io.models['w2'] = {'evaluator.json': {'name': 'w2'}}
-        for action in ('preflight', 'reinstall'):
-            self.refuse(action, 'w2: missing worker projection')
-        del self.io.models['w2']
+        with patch.dict(self.io.models, w2={'evaluator.json': {'name': 'w2'}}):
+            for action in ('preflight', 'reinstall'):
+                self.refuse(action, 'w2: missing worker projection')
         for host, role, wrong in [('w2', 'worker', 'w1'), ('eb', 'evaluator', 'ea')]:
-            self.io.models[host] = {role + '.json': {'name': wrong}}
-            self.refuse('reinstall', f'{host}: {role} projection disagrees')
-            del self.io.models[host]
+            with patch.dict(self.io.models, {host: {role + '.json': {'name': wrong}}}):
+                self.refuse('reinstall', f'{host}: {role} projection disagrees')
         candidate = self.io.models['c2']['shared-schedule.json']
-        candidate['interval'] = 0
-        self.refuse('reinstall', 'cadence')
-        candidate.update(interval=2000, lanes=['b', 'a'])
-        self.refuse('restore-controllers', 'projections disagree')
-        self.assertFalse(self.io.alive)
-        self.assertTrue(all(cmd in ('describe', 'installation', 'expected', 'files') for _, cmd in self.io.calls))
-        candidate['lanes'].reverse()
+        with patch.dict(candidate, interval=0):
+            self.refuse('reinstall', 'cadence')
+        with patch.dict(candidate, lanes=['b', 'a']):
+            self.refuse('restore-controllers', 'projections disagree')
+        self.assert_inspections_only('expected', 'files')
         self.io.calls.clear()
         self.operator.apply('reinstall')
         first = next(i for i, (_, cmd) in enumerate(self.io.calls) if cmd == 'credentials')
@@ -932,11 +912,10 @@ class OperatorTests(unittest.TestCase):
         self.installed(without=('artifacts', 'password-worker'))
         self.io.facts['source_a'].append('1' * 64)
         self.operator.apply('checkpoint')
-        self.io.facts['source_a'].clear()
-        self.refuse('restore-services', 'progress regressed')
-        self.refuse('reinstall', 'missing artifact signing key')
-        self.assert_inspections_only()
-        self.io.facts['source_a'].append('1' * 64)
+        with patch.dict(self.io.facts, source_a=[]):
+            self.refuse('restore-services', 'progress regressed')
+            self.refuse('reinstall', 'missing artifact signing key')
+            self.assert_inspections_only()
         self.operator.apply('restore-services')
         self.assertEqual(self.io.alive, ['ea', 'eb', 'c1', 'c2'])
         self.assertEqual({n for n, _ in self.io.calls}, {'ea', 'eb', 'c1', 'c2'})
@@ -990,10 +969,9 @@ class OperatorTests(unittest.TestCase):
 
     def test_restore_preflight_before_remote_writes(self):
         self.installed(without=('artifacts', 'password-worker', 'password-eval-a', 'password-eval-b'))
-        self.io.scopes = ['b', 'a']
-        self.refuse('restore-controllers', 'roster')
-        self.assert_inspections_only()
-        self.io.scopes = ['a', 'b']
+        with patch.object(self.io, 'scopes', ['b', 'a']):
+            self.refuse('restore-controllers', 'roster')
+            self.assert_inspections_only()
         self.operator.apply('restore-controllers')
         self.assertEqual(self.io.alive, ['c1', 'c2'])
         self.assertEqual({n for n, _ in self.io.calls}, {'c1', 'c2'})
@@ -1008,8 +986,7 @@ class OperatorTests(unittest.TestCase):
             self.assertEqual(original.count(field), 1)
             with self.subTest(file=file.name):
                 file.write_text(original.replace(field, field + ' "other", ' + field))
-                with self.assertRaisesRegex(ValueError, 'ambiguous JSON key'):
-                    self.operator.apply('restore-controllers')
+                self.assertRaisesRegex(ValueError, 'ambiguous JSON key', self.operator.apply, 'restore-controllers')
                 self.assert_inspections_only()
                 self.assertEqual(self.operator.progress.read_bytes(), before)
             file.write_text(original)
@@ -1039,6 +1016,12 @@ class OperatorTests(unittest.TestCase):
         self.operator.apply('resume-prepare')
         self.assertEqual(self.io.issued, ['journal-a', 'journal-b', 'setup-a', 'setup-b'])
 
+    def assert_progress_regression(self, subject, floor):
+        for action in ('checkpoint', 'verify', 'restore-controllers', 'restore-services', 'activate', 'reinstall'):
+            self.refuse(action, 'progress regressed: ' + subject)
+        self.assertEqual(self.operator.progress.read_bytes(), floor)
+        self.assert_inspections_only()
+
     def test_rollback_and_divergent_facts_before_any_transfer(self):
         self.pending()
         self.operator.apply('finalize')
@@ -1052,12 +1035,9 @@ class OperatorTests(unittest.TestCase):
         self.io.calls.clear()
         for db in op.DATABASES:
             for missing in ([], ['b' * 64]):
-                self.io.facts[db] = missing
-                for action in ('checkpoint', 'verify', 'restore-controllers', 'restore-services', 'activate', 'reinstall'):
-                    self.refuse(action, 'progress regressed: ' + db)
-                self.assertEqual(self.operator.progress.read_bytes(), floor)
-            self.io.facts[db] = ['a' * 64, 'c' * 64]
-        self.assert_inspections_only()
+                with self.subTest(db=db, missing=missing), patch.dict(self.io.facts, {db: missing}):
+                    self.assert_progress_regression(db, floor)
+            self.io.facts[db].append('c' * 64)
         self.operator.apply('verify')
         self.operator.apply('checkpoint')
         self.assertNotEqual(self.operator.progress.read_bytes(), floor)
@@ -1075,11 +1055,8 @@ class OperatorTests(unittest.TestCase):
         self.io.calls.clear()
         floor = self.operator.progress.read_bytes()
         for routes in ({}, {key: entry}, {key: [revision, 'a' * 64]}, {'2' * 64: ['12', 'b' * 64]}):
-            self.io.facts['directory'] = routes
-            for action in ('checkpoint', 'verify', 'restore-controllers', 'restore-services', 'activate', 'reinstall'):
-                self.refuse(action, 'progress regressed: executor directory')
-        self.assertEqual(self.operator.progress.read_bytes(), floor)
-        self.assertTrue(all(c in ('describe', 'installation') for _, c in self.io.calls))
+            with patch.dict(self.io.facts, directory=routes):
+                self.assert_progress_regression('executor directory', floor)
         for bad in (10, True, '010', '11.', '0', '-2'):
             self.io.facts['directory'] = {key: [bad, 'a' * 64]}
             self.refuse('checkpoint', 'invalid directory')
@@ -1098,8 +1075,8 @@ class OperatorTests(unittest.TestCase):
         for action in ('checkpoint', 'activate', 'reinstall', 'restore-controllers', 'restore-services'):
             with self.assertRaisesRegex(SystemExit, 'missing progress witness'):
                 op.Operator(self.io, self.state).apply(action)
-        self.assertFalse(self.operator.progress.exists() or self.io.alive)
-        self.assertTrue(all(c in ('describe', 'installation') for _, c in self.io.calls))
+        self.assertFalse(self.operator.progress.exists())
+        self.assert_inspections_only()
         # Even the original intents and receipt cannot regenerate the floor.
         self.operator.completed.unlink()
         self.refuse('finalize', 'missing progress witness')
@@ -1126,12 +1103,10 @@ class OperatorTests(unittest.TestCase):
         self.operator.progress.write_text('{"initial": "foreign"}')
         self.refuse('finalize', 'expected an initial progress reservation')
         self.operator.progress.write_text('{"initial": "foreign",' + seed[1:])
-        with self.assertRaisesRegex(ValueError, 'ambiguous JSON key'):
-            self.operator.apply('finalize')
-        self.assertTrue(all(c in ('describe', 'installation') for _, c in self.io.calls))
+        self.assertRaisesRegex(ValueError, 'ambiguous JSON key', self.operator.apply, 'finalize')
+        self.assert_inspections_only()
         self.operator.progress.write_text(seed)
-        with self.assertRaisesRegex(TimeoutError, 'lost SSH reply'):
-            self.operator.apply('finalize')
+        self.assertRaisesRegex(TimeoutError, 'lost SSH reply', self.operator.apply, 'finalize')
         self.operator.apply('finalize')
         self.assertEqual(self.operator.progress.read_text(), seed)
         self.refuse('verify', 'missing progress witness')

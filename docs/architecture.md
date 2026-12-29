@@ -58,7 +58,7 @@ Both installers follow the same [roster plan](../modules/hydra/grouped/roster-pl
 
 ## Where the state lives
 
-The seven databases normally share **one** PostgreSQL HA installation. They are separate authorization and transaction boundaries, not seven independent failure domains. The [bootstrap SQL](../modules/hydra/bootstrap-rds.sql) separates application logins. Different stages can commit in different databases, so recovery cannot rely on a single status bit.
+The seven databases normally share **one** PostgreSQL HA installation. They are separate authorization and transaction boundaries, not seven independent failure domains. The [bootstrap SQL](../modules/hydra/bootstrap-rds.sql) separates application logins. Both installers run this same fresh-only script as `hydra_admin` on `postgres`. It holds the session lock through database creation, refuses occupied names, and reports `initialized` only after removing temporary role privileges. An exit code alone is not confirmation. Different stages can commit in different databases, so recovery cannot rely on a single status bit.
 
 | State | Durable evidence | What can change independently |
 | --- | --- | --- |

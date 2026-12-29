@@ -10,7 +10,8 @@ class Infrastructure(unittest.TestCase):
     def test_distinct_stores(self):
         for label in ('one', 'two'):
             node = Mock()
-            node.succeed.side_effect = lambda cmd: cmd.split()[-1]
+            markers = iter(('initialized', 'occupied'))
+            node.succeed.side_effect = lambda cmd: next(markers) if 'HYDRA_CONTROL_PASSWORD=' in cmd else cmd.split()[-1]
             storage = Storage(infra=node, garage_port=55, rds_host=label, tls_ca='/ca', bootstrap_sql='SELECT 1;',
                               admin_pw='fixture', ctrl_pw="a'b", work_pw='w', eval_a_pw='a', eval_b_pw='b')
             storage.start_storage()

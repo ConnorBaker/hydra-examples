@@ -92,25 +92,17 @@ for dir in examples/azure examples/gcp examples/azure/fleet examples/gcp/fleet e
       install -m 600 /dev/null "state-$profile/identity"
       printf '%s\n' 'not-in-inventory ssh-ed25519 synthetic' > "state-$profile/known_hosts"
       chmod 600 "state-$profile/known_hosts"
-      check_static() {
-        local plan=$1 expected=$2
-        if "$DEPLOY_EC2" "$profile" static "$plan" "state-$profile" verify >rejected 2>error; then exit 1; fi
-        test ! -s rejected
-        grep -Fq "$expected" error
-        # The full argument list must reach the same guard.
-        if "$DEPLOY_EC2" "$profile" static "$plan" "state-$profile" \
-            register-initial --controller control1 --worker worker1 --invocation aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa >rejected 2>error; then exit 1; fi
-        test ! -s rejected
-        grep -Fq "$expected" error
-      }
+      # The retired static entry point must not reach credentials or SSH.
+      if "$DEPLOY_EC2" "$profile" static "$settings" "state-$profile" verify >rejected 2>error; then exit 1; fi
+      test ! -s rejected
+      grep -Fq 'Usage: nix run .#deploy-ec2' error
       if [[ $profile == nixos-ha ]]; then
-        check_static "$settings" 'static requires exactly two evaluators'
-        # Reuse plan.nix's distinct mock IDs by host on the two-listener plan.
+        # Test the two-listener plan with the same production operator as the pooled plan.
         jq --slurpfile pooled "$settings" '.static_direct | .nodes |= with_entries(
           .key as $host | .value += ($pooled[0].nodes[$host] | {instance_id,root_volume}))' inventories >direct.json
-        check_static direct.json 'invalid SSH host pins'
-      else
-        check_static "$settings" 'static requires nixos-ha'
+        if "$DEPLOY_EC2" "$profile" fleet direct.json "state-$profile" first-start >rejected 2>error; then exit 1; fi
+        test ! -s rejected
+        grep -Fq 'invalid SSH host pins' error
       fi
       # Pooled listeners on both profiles must still reach the real fleet operator.
       if "$DEPLOY_EC2" "$profile" fleet "$settings" "state-$profile" install control1 2>error; then exit 1; fi

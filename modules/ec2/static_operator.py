@@ -1,4 +1,4 @@
-"""Provision already booted static roles. Single operator; explicit first registration only.
+"""Install and verify the grouped VM roles. Only the fleet operator invokes first registration.
 
 The inventory is evaluated by Nix. Pin SSH host keys independently; PostgreSQL
 observations are local to the operator, never delegated to a fleet member.
@@ -12,7 +12,6 @@ from pathlib import Path
 import re
 import stat
 import subprocess
-import sys
 import tempfile
 
 from host_identity import capture, machine, pending_first, unique_object
@@ -782,11 +781,6 @@ class Operator:
     def actor(self, worker):
         return self.io.run(worker, 'systemctl is-active --quiet hydra-worker && systemctl show -p InvocationID --value hydra-worker')
 
-    def admission(self, worker, renderer):
-        # Read only. Never infer a lost invocation from a replacement route.
-        account, model, _ = self.worker_context(worker, renderer)
-        return self.capture_admissions({worker: model}, renderer, account)[worker]
-
     def capture_admissions(self, models, renderer, account):
         # Bracket the same read-only group inspection for every invocation.
         first = {name: self.actor(name) for name in models}
@@ -871,18 +865,10 @@ class Operator:
         return dict(machine(self.io.inventory, worker, account), claimant=claimant, invocation=invocation,
                     issued=issued, status='awaiting-advertisement')
 
-    def apply(self, action, *, renderer=None, worker=None, invocation=None):
-        require((action in ('admission', 'register-initial')) == (worker is not None),
-                'use --worker only with admission or register-initial')
-        require((action == 'register-initial') == (invocation is not None),
-                'use --invocation only with register-initial')
+    def apply(self, action, *, renderer=None):
         if renderer is not None:
-            require(action in ('checkpoint', 'verify', 'verify-released', 'verify-settled', 'admission', 'register-initial') and renderer in self.controls,
-                    'select a pinned controller for checkpoint, verify, verify-released, verify-settled, admission or initial registration only')
-        if action == 'register-initial':
-            return self.register_initial(worker, renderer or self.primary, invocation)
-        if action == 'admission':
-            return self.admission(worker, renderer or self.primary)
+            require(action in ('checkpoint', 'verify', 'verify-released', 'verify-settled') and renderer in self.controls,
+                    'select a pinned controller for verification or checkpoint only')
         if action == 'bootstrap':
             self.require_new()
             self.io.bootstrap()
@@ -898,23 +884,3 @@ class Operator:
                 self.require_delivery()
         else:
             self.configure(action)
-
-
-def main():
-    from cli import parse_operator
-    args = parse_operator('static')
-    os.umask(0o077)
-    private(args.state, directory=True)
-    state = args.state.resolve()
-    with locked(state):
-        transport = Transport(decode(sys.stdin.read()), state, args.transport == 'fixture')
-        result = Operator(transport, state).apply(args.action, renderer=args.controller, worker=args.worker, invocation=args.invocation)
-        if args.action in ('admission', 'register-initial'):
-            print(json.dumps(result, sort_keys=True))
-
-
-if __name__ == '__main__':
-    try:
-        main()
-    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
-        raise SystemExit(f'operator failed ({type(exc).__name__}); reconcile durable state before retry') from None
