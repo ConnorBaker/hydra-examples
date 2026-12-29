@@ -2,7 +2,7 @@
 
 Start with [Azure](../examples/azure/README.md) or [Google Cloud](../examples/gcp/README.md). Pick **one** new VM pair or Kubernetes cluster. Use the same reviewed checkout and [lock](../flake.lock) for both hosts. No cloud operation is authorized by these instructions. Review placement, administrative access, costs and teardown first.
 
-The two machines run [Hydra's two-host example](https://github.com/ConnorBaker/hydra/tree/d52739c93777eebab59ad249d904dd67cfc22eaf/examples/two-hosts). Hydra provisions the identities, evaluates `demo/hello`, schedules the selected output and builds it on the worker. The [bundle](../nix/packages.nix) contains the stock initializer, evaluator, realization worker and a scheduler-enabled web launcher. No database server, cloud API credentials, bucket or external worker controller is needed.
+The two machines run [Hydra's two-host example](https://github.com/ConnorBaker/hydra/tree/67d9c6f4e08e9884d8e7da48c15219b19cf3e32a/examples/two-hosts). Hydra provisions the identities, evaluates `demo/hello`, schedules the selected output and builds it on the worker. The [bundle](../nix/packages.nix) contains the stock initializer, evaluator, realization worker and a scheduler-enabled web launcher. No database server, cloud API credentials, bucket or external worker controller is needed.
 
 | Host | Listener | Allowed source |
 | --- | --- | --- |
