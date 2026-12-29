@@ -1,13 +1,12 @@
 # shellcheck shell=bash
-# Exercise the real installation shell, filtered Nix renderer and image commands.
-# Replace Pod transport, read-only observations and initializer children, not
-# the preparation decision or request generation. Each attempt has its own shell.
+# Exercise the real staged installer up to the public image API. Record the
+# actual requests; verify.py checks them independently of the renderer.
 set -euo pipefail
 umask 077
-if [[ $# == 5 ]]; then
-  export INSTALLER=$2 RENDERER=$3 LIB=$4 ENTRY=$5
+if [[ $# == 4 ]]; then
+  export INSTALLER=$2 RENDERER=$3 LIB=$4
   script=$(realpath "$0")
-  export COMMANDS=${script%/*}/commands.sh
+  capture=$PWD
   accept() { bash "$script" "$1" >log 2>&1 || { cat log >&2; exit 1; }; }
   reject() {
     if bash "$script" "$1" >log 2>&1; then echo "Accepted $1 ($scenario)" >&2; exit 1; fi
@@ -17,7 +16,6 @@ if [[ $# == 5 ]]; then
   fixture=$(realpath "$1")
   dir=$(mktemp -d)
   trap 'rm -r "$dir"' EXIT
-  bash "$COMMANDS" --prepare "$dir"
   for shared in false true; do
     export shared
     jq -c --argjson shared "$shared" '(if $shared then .shared else .paired end).eks' "$fixture" >"$dir/case.json"
@@ -29,7 +27,7 @@ if [[ $# == 5 ]]; then
                     transport lost-a lost-b bad-b unexpected-work false-result; do
       mkdir "$dir/$shared-$scenario"
       cd "$dir/$shared-$scenario"
-      cp -r "$dir"/{bin,live,replies,saved} .
+      cp "$dir"/{live,replies,saved} .
       if [[ $scenario == good ]]; then
         printf '{"version":1,"version":2}' >fleet-receipts.json
         reject duplicate-record 'Repeated fleet field'
@@ -37,6 +35,8 @@ if [[ $# == 5 ]]; then
         reject orphan 'Operator state exists without an installation record'
         rm fleet-receipts.legacy.json
         accept good
+        printf '%s\n' bootstrap-fleet-{a,b}-v1 | cmp - trace
+        for request in a b roster; do cp "sent-$request" "$capture/$shared-$request"; done
         reject pending-image 'original bootstrap image'
         reject pending-work 'Work appeared before roster'
         accept pending
@@ -67,7 +67,7 @@ if [[ $# == 5 ]]; then
         accept saved
         rm fleet-bootstrap.complete
         reject missing-proof 'Unconfirmed bootstrap'
-        [[ $(wc -l <trace) == 4 && $(wc -l <accepted) == 5 ]]
+        [[ $(wc -l <trace) == 2 && $(wc -l <accepted) == 5 ]]
         # Removing all the evidence must not bypass the check, for either
         # filename or format. No writer may be invoked to replace it.
         rm fleet-bootstrap-{a,b}.started fleet-receipts.json
@@ -78,15 +78,15 @@ if [[ $# == 5 ]]; then
           done
           rm "$file"
         done
-        [[ $(wc -l <trace) == 4 && ! -e fleet-roster.started ]]
+        [[ $(wc -l <trace) == 2 && ! -e fleet-roster.started ]]
       else
         reject "$scenario"
         if [[ $scenario == repeated-* ]]; then grep -q 'Repeated fleet field' log; fi
         n=$(wc -l <trace)
         [[ -s fleet-bootstrap-a.started ]]
         case $scenario in
-          lost-b|bad-b|unexpected-work) [[ $n == 4 && -s fleet-bootstrap-b.started ]] ;;
-          *) [[ $n == 3 && ! -e fleet-bootstrap-b.started ]] ;;
+          lost-b|bad-b|unexpected-work) [[ $n == 2 && -s fleet-bootstrap-b.started ]] ;;
+          *) [[ $n == 1 && ! -e fleet-bootstrap-b.started ]] ;;
         esac
         # Fresh writer Pod may have vanished. A surviving intent alone must
         # preclude replay, even on a second invocation with healthy responses.
@@ -112,7 +112,6 @@ control_install() { [[ $1 == unstarted ]]; }
   KCTL=(api)
 }
 touch writers roster-pod
-if [[ $scenario == repeated-receipt ]]; then touch duplicate-receipt; fi
 api() {
   case "$*" in
     'get configmaps -o json'|'get replicasets,pods -l hydra.io/autoscale=true -o json') echo '{"items":[]}' ;;
@@ -139,12 +138,12 @@ nix_eval() {
     --expr "let f = import $RENDERER { lib = import $LIB; installer = true; sharedEvaluation = $shared; }; in $1"
 }
 run_helper() {
-  local result
+  local result lane=${1##*-}
   case $7 in
     sources-v2)
       [[ $scenario != saved && $scenario != pending && $scenario != retained ]] || return 1
-      [[ $5 == nostdin && -z $6 && $8 == bootstrap-staged-v1 ]] || return 1
-      bash "$COMMANDS" "$ENTRY" "$7" "$8" ;;
+      [[ $# == 8 && $5 == nostdin && -z $6 && $8 == bootstrap-staged-v1 ]] || return 1
+      echo '{"bootstrap":"staged-v1"}' ;;
     observe-fleet)
       case ${8:-live} in
         fresh) : ;;
@@ -159,16 +158,23 @@ run_helper() {
         *) return 1 ;;
       esac ;;
     bootstrap-fleet-?-v1)
-      [[ $5 == once && $6 == hydra-postgres-bootstrap ]] || return 1
-      [[ -s $STATE_DIR/fleet-bootstrap-${1##*-}.started ]] || return 1
+      echo "$7" >>trace
+      [[ $# == 8 && -z $3 && $4 == nonroot && $5 == once && $6 == hydra-postgres-bootstrap ]] || return 1
+      [[ $1 == hydra-fleet-bootstrap-[ab] && $2 == "$IMAGE" && $7 == "bootstrap-fleet-$lane-v1" ]] || return 1
+      cat > "sent-$lane" || return 1
+      [[ $(sha256sum < "sent-$lane" | cut -d ' ' -f1) == "$8" ]] || return 1
+      jq -e --arg image "$2" --arg cmd "$7" --arg digest "$8" '.image==$image and .args==[$cmd,$digest]' \
+        "fleet-bootstrap-$lane.started" >/dev/null || return 1
       jq -nc --arg name "$1" --arg image "$2" --arg cmd "$7" --arg digest "$8" '
         {metadata:{name:$name,uid:("uid-"+$name)},spec:{restartPolicy:"Never",
           containers:[{name:$name,image:$image,args:[$cmd,$digest]}]},
           status:{phase:"Succeeded",containerStatuses:[{name:$name,restartCount:0,
             state:{terminated:{exitCode:0}}}]}}' >>writers || return 1
-      result=$(bash "$COMMANDS" "$ENTRY" "$7" "$8") || return 1
+      if [[ $lane == a ]]; then result=$(jq -c '{authorities,receipt_a}' replies)
+      else result=$(jq -c .receipt_b replies); fi
       case "$scenario:$7" in
         repeated-field:*a-v1) printf '{"receipt_a":false,%s\n' "${result#\{}" ;;
+        repeated-receipt:*a-v1) printf '%s\n' "${result/\"host\":/\"host\":\"other\",\"host\":}" ;;
         conflict:*a-v1) jq '.receipt_a.managedWarmQueue.scope="foreign"' <<<"$result" ;;
         wrong-host:*a-v1) jq '.receipt_a.host="foreign"' <<<"$result" ;;
         mixed-authority:*a-v1) jq '.authorities |= reverse' <<<"$result" ;;
@@ -186,6 +192,11 @@ roster_preflight() {
   local record=$PENDING
   if [[ -e $RECEIPTS ]]; then record=$RECEIPTS; fi
   jq -es --slurpfile want saved 'length == 1 and .[0] == ($want[0] + {version:2})' "$record" >/dev/null
+  if [[ $scenario == good ]]; then
+    roster_request "$(realpath "$record")"
+    printf '%s\n' "$ROSTER_JSON" >sent-roster
+    [[ $(sha256sum <sent-roster | cut -d ' ' -f1) == "$ROSTER_INPUT" ]] || return 1
+  fi
   echo "$scenario" >>accepted
 }
 if [[ $scenario == retained ]]; then

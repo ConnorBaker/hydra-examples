@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from actions import ec2_commands, eks_commands
-from expected import (AUTH, CLAIMANTS, DNS, GROUP, IDENTITY, LIMITS, POLICY, SLOTS, SOURCES,
+from expected import (AUTH, CLAIMANTS, DNS, GROUP, IDENTITY, LIMITS, SLOTS, SOURCES,
                       as_ec2, digest, encode, evaluator, expected, pg, pod_access)
 
 
@@ -197,7 +197,7 @@ def verify(case, shared):
     check('control parity', {k: v for k, v in files['control1'].items() if k != 'host-group.json'},
           as_ec2(eks['configs']))
     hosts(files, manifests(eks))
-    journals = [['--provision-journal', evaluator(slot)] for slot in 'ab']
+    journals = [['journal-' + slot, evaluator(slot)] for slot in 'ab']
     check('action contract', eks['actions'], journals + actions)
     check('action parity', case['ec2']['actions'], as_ec2(eks['actions']))
 
@@ -223,11 +223,11 @@ def mutations(original):
     def reorder(case):
         for platform in ('ec2', 'eks'):
             trace = case[platform]['actions']
-            trace[4], trace[5] = trace[5], trace[4]
+            trace[2], trace[3] = trace[3], trace[2]
 
     def omit_from_full_roster(case):
         for platform in ('ec2', 'eks'):
-            del case[platform]['actions'][-1][1]['managedSuccessorPolicy']
+            del case[platform]['actions'][-1][1]['b']['managedSuccessorPolicy']
 
     def swap_journals(case):
         trace = case['ec2']['actions']
@@ -249,7 +249,7 @@ def mutations(original):
     reject('service privileges', lambda c: c['ec2']['hosts']['worker1'].update(pg=c['ec2']['hosts']['control1']['pg']))
     reject('action contract', reorder)
     reject('action contract', omit_from_full_roster)
-    reject('action parity', lambda c: c['ec2']['actions'][4][1].update(managedSuccessorPolicy=POLICY))
+    reject('action parity', lambda c: c['ec2']['actions'][4][1]['a'].update(managedSuccessorPolicy={}))
     reject('action contract', lambda c: c['eks']['actions'][3][1]['existingManaged'].update(scope='foreign'))
     reject('wire configs', lambda c: c['eks']['configs']['reconcile-b.json']['managedSuccessor'].update(authority=AUTH['a']))
     reject('wire configs', lambda c: c['eks']['configs']['reconcile-a.json']['managedWarmQueue']['rule']['placements'].reverse())
@@ -261,7 +261,7 @@ def mutations(original):
     return count
 
 
-def main(fixture, role, entry):
+def main(fixture, role):
     if not __debug__:
         raise RuntimeError("run contracts without Python optimization")
     cases = json.loads(Path(fixture).read_text())
@@ -270,10 +270,10 @@ def main(fixture, role, entry):
         case = cases[mode]
         shared = mode == 'shared'
         case['ec2']['actions'] = ec2_commands(role, case['ec2'], shared)
-        case['eks']['actions'] = eks_commands(Path(entry).resolve(), case['eks'], shared)
+        case['eks']['actions'] = eks_commands(shared, case['eks']['replies']['receipt_a'])
         verify(case, shared)
         refused = sum(len(part['refused']) for part in case.values())
-        print(f'{mode}: two journals, setup, attach and six ordered roster calls per platform; {refused} refused inputs')
+        print(f'{mode}: two journals, setup, attachment and both roster lanes at the public boundary; {refused} refused inputs')
     print(mutations(cases['shared']), 'seeded mutations detected')
 
 

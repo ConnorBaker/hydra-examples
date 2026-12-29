@@ -27,7 +27,7 @@ nix build --no-link --no-update-lock-file --builders '' --max-jobs 1 --cores 1 \
   .#checks.x86_64-linux.{capacity-election,distributed-ec2,ec2-lifecycle,ec2-receiver,ec2-termination,static-operator,lambda-trigger,replay-guard}
 ```
 
-These exercise the deployed parsers, installer receipts and refusals, credential isolation, controller election and transport, not live IAM or actual worker placement. The [grouped baseline](../tests/baseline/compare.py) covers ten profiles and five projections. Never refresh expected hashes to make a change pass without reviewing the rendered differences.
+These exercise the deployed parsers, installer receipts and refusals, credential isolation, controller election and transport, not live IAM or actual worker placement. `fleet-contracts` captures the requests at the public VM and Pod interfaces, using synthetic replies. It does not extract the upstream image entrypoint or simulate the initializer’s internal commands. Run [Hydra’s checks](#locked-hydra-checks) for provisioning behavior; validate both controller images separately for byte framing, duplicate rejection and termination-log behavior. The [grouped baseline](../tests/baseline/compare.py) covers ten profiles and five projections. Never refresh expected hashes to make a change pass without reviewing the rendered differences.
 
 ## Portable packages
 

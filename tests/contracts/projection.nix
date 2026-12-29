@@ -271,11 +271,6 @@ let
         }
       else
         {
-          attach = eks.setupBConfig {
-            inherit receiptA;
-            authorityB = builtins.elemAt authorities 1;
-          };
-          bootstrap = eks.bootstrapConfig { inherit sources; };
           # Public Nix callers forward declared arguments, including sources and both authorities.
           configs = eks.fleetConfigs (builtins.intersectAttrs (builtins.functionArgs eks.fleetConfigs) args);
           objects = lib.concatMap (list: list.items) [

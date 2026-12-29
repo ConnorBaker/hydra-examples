@@ -42,7 +42,7 @@ def expected(shared, boot):
     """The small, fixed a/b scenario in EKS coordinates, including command payloads."""
     primary = 'aa' if shared else 'ab'
     successors = 'bb' if shared else 'ba'
-    setup, roster, lanes, members = [], [], [], []
+    setup, roster, lanes, members = [], {}, [], []
     schedule = {'admissionBatch': 4, 'realizationBatch': 8, 'interval': 1000,
                 'routes': [{'host': name + DNS, 'claimant': claimant, 'port': 20070, 'timeoutMs': 30000}
                            for name, claimant in SLOTS]}
@@ -62,7 +62,7 @@ def expected(shared, boot):
         queue = receipt['managedWarmQueue']
         evaluation = queue['evaluator']
         attach = {'existingManaged': group} if i else {'realizationResourceLimits': LIMITS}
-        setup.append(['--attach-group' if i else 'setup', {
+        setup.append(['setup-' + lane, {
             **job, **endpoint, **mode, **attach, 'scalerElection': True,
             'source': source, 'ledger': ledger, 'managed': pg('managed'),
             'evaluationPlacement': queue['evaluationPlacement'], 'rule': queue['rule'],
@@ -72,10 +72,8 @@ def expected(shared, boot):
             'managedWarmQueue': queue, 'profiles': [dict(job, profile='lane-' + lane)],
             'evaluator': dict(endpoint, authority=AUTH[primary[i]], iets='/bin/iets'),
             'registry': {'backend': 'postgres', 'executable': '/bin/psql', 'postgres': source}}})
-        select = dict(receipt, managedSuccessor=successor, trustDirectSuccess=True)
-        full = dict(select, managedSuccessorPolicy=POLICY)
-        roster.extend([['--install-managed-successors', select],
-                       ['--install-managed-successor-selection', select], ['--install-roster', full]])
+        full = dict(receipt, managedSuccessor=successor, trustDirectSuccess=True, managedSuccessorPolicy=POLICY)
+        roster[lane] = full
         files[f'lane-{lane}-schedule.json'] = {**receipt, **schedule}
         files[f'reconcile-{lane}.json'] = full
     files['gateway.json'] = {
@@ -84,7 +82,7 @@ def expected(shared, boot):
     files['shared-schedule.json'] = {
         **mode, **schedule, 'lanes': lanes,
         'remotePlanner': {'host': 'highs' + DNS, 'port': 50080, 'timeoutMs': 10000}}
-    return files, setup + roster
+    return files, setup + [['install-rosters', roster]]
 
 
 # Enumerate the allowed adapter differences, rather than stripping every
