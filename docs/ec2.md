@@ -30,6 +30,8 @@ All nine application machines boot initially. The example roots request 776 GiB 
 
 ## Plan and inventory
 
+The roots share [fleet.tf](../examples/nixos-ha/fleet.tf) for inputs, networking, cache and private ingress. Keep the `managed-ec2/fleet.tf` symlink intact. These declarations still live at the root of each separate state; the database, host group, profile and deployment output remain in that recipe’s `main.tf`.
+
 Use Bash from the repository root, Nix flakes, OpenTofu, AWS CLI, private connectivity and a dedicated trusted provisioner. Stop at each failed command or unexplained observation. `nix develop` supplies tools; the `nix run` wrappers bundle their own dependencies. Use a new name, network, database group, cache, queues, private directory and isolated OpenTofu backend/state. Never point fresh commands at an existing installation. Review [the optional backend template](../backend.s3.tf.example) before `init`.
 
 For an authorized installation, replace `private` with an **absolute path outside the checkout**. Verify the account, region, operator identity, workspace, NixOS AMI ID, SSH public key, private DNS name and ACM certificate. Add `"nixos_ami_id": "ami-…"` with the reviewed image ID to the JSON object. Leave `fleet_history` unset. Protect plan files like credentials. Do not continue from a partial install by choosing a new directory.
