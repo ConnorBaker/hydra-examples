@@ -2,7 +2,7 @@
 
 The [grouped recipes on AWS, Azure and Google Cloud](../README.md#choose-a-recipe) answer the same question: **if a machine disappears, which work can another machine safely do?** A gateway can look up another gateway's registration. A listener can serve another listener's committed reports. A worker cannot take over another worker's claim just because the old one stopped answering.
 
-This page describes fresh grouped deployments, not the [two-host greeting](portable.md). Check [release status and compatibility](support.md) first. Use the [EC2](ec2.md), [EKS](../examples/eks-fleet/README.md) or [Azure and Google Cloud](cloud-fleet.md) installation guide for commands.
+Check [release status and compatibility](support.md) first. Use the [EC2](ec2.md), [EKS](../examples/eks-fleet/README.md) or [Azure and Google Cloud](cloud-fleet.md) installation guide for commands.
 
 ## Deployment boundaries
 
@@ -68,7 +68,7 @@ The [nine grouped recipes](../README.md#choose-a-recipe) share the two-jobset po
 | Private cluster ingress | ALB and a [separate DNS root](../examples/eks-fleet/dns/README.md). | Release the [internal TLS overlay and private DNS](cloud-ingress.md#aks-or-gke) separately; `site.ingress` is VM-only. |
 | Signed cache | Native Nix S3 publication. | Blob Storage or Cloud Storage via the [experimental loopback adapter](cloud-fleet.md#prepare-the-signed-cache). Test writer and reader identities and token renewal independently. |
 
-A plan checks resource configuration, a render checks the Kubernetes objects, and a node-free API trial can check Helm ownership. None tests effective cloud permissions, signed reads from provider storage, zone loss or scaling from zero. See the [release gates](cloud-fleet.md#release-gates) before drawing conclusions about live parity. The four disposable [two-host greetings](portable.md) are outside this comparison.
+A plan checks resource configuration, a render checks the Kubernetes objects, and a node-free API trial can check Helm ownership. None tests effective cloud permissions, signed reads from provider storage, zone loss or scaling from zero. See the [release gates](cloud-fleet.md#release-gates) before drawing conclusions about live parity.
 
 ### Deploying the application
 

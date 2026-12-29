@@ -15,14 +15,14 @@ python3 -IB tests/baseline/compare.py
 nix run --no-update-lock-file --builders '' --max-jobs 1 --cores 1 .#test-terraform
 ```
 
-The [plan command](../scripts/test-terraform.sh) initializes providers with backends disabled, validates, runs `tofu test` in nine roots, evaluates all six VM profiles as NixOS systems, renders default, fixed/regular and warm/growing AKS and GKE workloads including private TLS, and runs TFLint. It writes local provider files and needs network access to providers or a prepopulated filesystem mirror (`TF_CLI_CONFIG_FILE`, `registry.terraform.io/hashicorp/{aws,archive,azurerm,google}`). Preserve the shared Azure/Google fleet layout symlink and both EC2 roots' [relative test links](../tests/ec2/shared.tftest.hcl). No cloud account is required. For just one provider, run `tofu init -backend=false`, `tofu validate` and `tofu test` in its directory.
+The [plan command](../scripts/test-terraform.sh) initializes providers with backends disabled, validates, runs `tofu test` in seven roots (five fleet roots, EKS DNS and the EC2 module), evaluates all six VM profiles as NixOS systems, renders default, fixed/regular and warm/growing AKS and GKE workloads including private TLS, and runs TFLint. It writes local provider files and needs network access to providers or a prepopulated filesystem mirror (`TF_CLI_CONFIG_FILE`, `registry.terraform.io/hashicorp/{aws,archive,azurerm,google}`). Preserve the shared Azure/Google fleet layout symlink and both EC2 roots' [relative test links](../tests/ec2/shared.tftest.hcl). No cloud account is required. For just one provider, run `tofu init -backend=false`, `tofu validate` and `tofu test` in its directory.
 
 The [flake checks](../nix/checks.nix) are ordinary Nix derivations, not steps in another runner. `nix flake check` on **aarch64-linux** runs the native checks; **x86_64-linux also includes three large guest tests**. Use `--no-build` for evaluation only. Select checks explicitly on a shared x86_64 builder:
 
 ```sh
 nix flake check --no-build --no-update-lock-file
 nix build --no-link --no-update-lock-file --builders '' --max-jobs 1 --cores 1 \
-  .#checks.x86_64-linux.{architecture,documentation,treefmt,nix-lint,terraform-lint,apps-shellcheck,two-hosts-chart} \
+  .#checks.x86_64-linux.{architecture,documentation,treefmt,nix-lint,terraform-lint,apps-shellcheck,hydra-commands} \
   .#checks.x86_64-linux.{fleet-contracts,bootstrap-contract,eks-fleet-config,eks-fleet-credentials,kubernetes-releases,delivery-units,static-checkpoints} \
   .#checks.x86_64-linux.{capacity-election,distributed-ec2,ec2-lifecycle,ec2-receiver,ec2-termination,static-operator,lambda-trigger,replay-guard}
 ```
@@ -30,19 +30,6 @@ nix build --no-link --no-update-lock-file --builders '' --max-jobs 1 --cores 1 \
 These exercise the deployed parsers, installer receipts and refusals, credential isolation, controller election and transport, not live IAM or actual worker placement. `fleet-contracts` captures the requests at the public VM and Pod interfaces, using synthetic replies. It does not extract the upstream image entrypoint or simulate the initializer’s internal commands. Run [Hydra’s checks](#locked-hydra-checks) for provisioning behavior; validate both controller images separately for byte framing, duplicate rejection and termination-log behavior. The [grouped baseline](../tests/baseline/compare.py) and `eks-fleet-config` check the same ten profiles and five projections. The Nix check also exercises nondefault CPU targets, placement, capacity and invalid settings. Never refresh expected hashes to make a change pass without reviewing the rendered differences.
 
 On Linux, `replay-guard` exercises the pinned Patroni promotion predicate against an isolated PostgreSQL pair. It checks paused replay and an incomplete WAL record before and after losing the writer, not an actual promotion. The [Patroni guest drill](#grouped-aws-guest-checks) checks deployment-specific routing and failover.
-
-## Portable packages
-
-Build on Linux. The [cloud recipes](portable.md) require amd64 artifacts. The same packages can be built for local testing on ARM Linux. A cold Hydra build can require substantial CPU, storage and memory. The chart check uses Helm only, accepts a digest and rejects mutable tags and short registry references. Use a fresh, authorized environment for server-side validation and the actual two-machine build.
-
-```sh
-nix build --no-update-lock-file --out-link result-two-hosts .#two-hosts
-nix build --no-update-lock-file --out-link result-two-hosts-image .#two-hosts-image
-# On x86_64 Linux: also exercise the packaged AWS service commands.
-nix build --no-link --no-update-lock-file .#checks.x86_64-linux.hydra-commands
-```
-
-Verify [the exact greeting](portable.md#check-the-result-and-stop) in the worker store. Check both VM access rules and both Kubernetes policies independently. Confirm the operator can reach the loopback UI and unauthorized clients cannot. A mock plan cannot verify OS Login, NAT, AKS or GKE API behavior, enforcement, or the resulting topology.
 
 ## Locked Hydra checks
 

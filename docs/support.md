@@ -4,11 +4,7 @@
 
 ## What these recipes support
 
-[The small Azure and Google Cloud demos](portable.md) use the upstream two-host scheduled greeting on fresh VMs or disposable Pods. Their purpose is to demonstrate private placement, identity exchange and a worker-local result. No grouped roster, PostgreSQL continuity, signed remote publication, rescheduling, provider failover or in-place migration is implied. Replacing either Pod ends that demonstration. Never transfer grouped receipts into this topology.
-
-The [grouped cloud roots](cloud-fleet.md) target fresh fleets with native provider infrastructure. Their database, IAM, HA and recovery paths require separate live validation. Never reuse the greeting’s state or move an installation between clouds by changing a variable.
-
-All [nine grouped recipes](../README.md#choose-a-recipe) target **new grouped `registration-v2` installations**. The independent EC2 receiver and EKS private DNS root are add-ons, not additional Hydra installations. Use the same locked Hydra services for hosts, images and tests. Never mix binaries from different trials or depend on a neighboring Hydra checkout.
+All [nine grouped recipes](../README.md#choose-a-recipe) target **new grouped `registration-v2` installations**. The independent EC2 receiver and EKS private DNS root are add-ons, not additional Hydra installations. Use the same locked Hydra services for hosts, images and tests. Never mix binaries from different trials or depend on a neighboring Hydra checkout. Do not reuse state across profiles or providers. [Managed services, identity and recovery](cloud-fleet.md#release-gates) require separate live validation.
 
 Start with distinct infrastructure and state, empty application databases, new journal identities, new storage and an empty operator directory. Set routing, worker slots, history bindings and access policy before installation. Record the exact release, lock, deployment inputs and external evidence privately. The following recovery rules apply to all grouped fleets. The examples are pre-release; changing the public interface does not grant permission to change persisted data.
 

@@ -1,6 +1,6 @@
 # Grouped fleets on Azure and Google Cloud
 
-**Development checkpoint, not deployment approval.** Start with [offline tests](testing.md) and the [support policy](support.md). Do not apply a fleet plan over another profile, the two-host demo or an existing installation. Use the locked revision everywhere. Mock providers verify plans, **not** quotas, real identities, failover or service availability.
+**Development checkpoint, not deployment approval.** Start with [offline tests](testing.md) and the [support policy](support.md). Do not apply a fleet plan over another profile or an existing installation. Use the locked revision everywhere. Mock providers verify plans, **not** quotas, real identities, failover or service availability.
 
 | AWS reference | Azure | Google Cloud | What stays the same |
 |---|---|---|---|
@@ -57,7 +57,7 @@ Use [VM cold recovery](cloud-recovery.md) for the two VM profiles. Only after ch
 
 ## Install grouped VMs
 
-Use the `nixos-ha` or `managed` sample. These are NixOS roles, not Ubuntu and not `hydra-init-two-hosts`. Before provisioning, build the boot image on a trusted x86_64 Linux builder from a **clean** checkout. Supply only `cloud` (`azure` or `gcp`) and `pubfile` (one Ed25519 **public** key, also used for `site.ssh_public_key`):
+Use the `nixos-ha` or `managed` NixOS sample. Before provisioning, build the boot image on a trusted x86_64 Linux builder from a **clean** checkout. Supply only `cloud` (`azure` or `gcp`) and `pubfile` (one Ed25519 **public** key, also used for `site.ssh_public_key`):
 
 ```bash
 set -euo pipefail
@@ -97,7 +97,7 @@ Review the inventory. Use one operator, no concurrent edits, mode 0700 directori
 
 Use the same [Helm 4 release and recovery rules](../examples/eks-fleet/README.md#helm-release-ownership) as EKS. Use the `kubernetes` sample and read [pool sizing, listener growth and maintenance](cloud-scaling.md) before planning. Use a private supported cluster (Kubernetes 1.33+ with native sidecars), working metrics and enforced network policies. Use only trusted builds: the sandboxed Nix worker itself is a **privileged Pod**. Require network and admission policies on **every** pool before bootstrap. Block access to the AKS node identity; on GKE use the restricted Pod metadata service. Preserve required DNS, API, PostgreSQL, staging and storage routes. The namespace's ingress policies do not enforce outbound restrictions. Do not mistake GKE Pod identity for per-container isolation.
 
-Use a clean x86_64 Linux builder and the provider's registry guide above. Build **these two archives**, in this order, not `eks-fleet-image` or `two-hosts-image`. Verify the two distinct published digests by role before installation. The portable controller (`--image`) also runs the native cache sidecar; only `--worker-image` runs the sandboxed builder:
+Use a clean x86_64 Linux builder and the provider's registry guide above. Build **these two archives**, in this order, not `eks-fleet-image`. Verify the two distinct published digests by role before installation. The portable controller (`--image`) also runs the native cache sidecar; only `--worker-image` runs the sandboxed builder:
 
 ```bash
 set -euo pipefail
@@ -108,7 +108,7 @@ control_source="docker-archive:$control_image"
 worker_source="oci-archive:$worker_image"
 ```
 
-Publish both, verify both digests and the private API endpoint. The portable controller also provides Pod-local Nix, input staging and the loopback cache sidecar. Pin the image provenance; a capability probe is not authentication. Use the matching checkout and initialized backend; the command reads the current `deployment` output in `examples/$cloud/fleet`, **not** the greeting root. Select `cloud=azure` or `cloud=gcp`, an authenticated `context` and the protected registry `record` containing both digests. From the checkout root:
+Publish both, verify both digests and the private API endpoint. The portable controller also provides Pod-local Nix, input staging and the loopback cache sidecar. Pin the image provenance; a capability probe is not authentication. Use the matching checkout and initialized backend; the command reads the current `deployment` output in `examples/$cloud/fleet`. Select `cloud=azure` or `cloud=gcp`, an authenticated `context` and the protected registry `record` containing both digests. From the checkout root:
 
 ```bash
 set -euo pipefail

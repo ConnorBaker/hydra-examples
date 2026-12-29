@@ -1,4 +1,0 @@
-apiVersion: v2
-name: hydra-two-hosts
-description: Two disposable private hosts for Hydra's scheduled greeting
-version: 0.1.0

@@ -1,6 +1,6 @@
 # Compute Engine checks for the grouped VM profiles
 
-Use [fresh grouped state](../../../docs/cloud-fleet.md#install-grouped-vms), never two-host state. Keep `site.ingress` false through installation, admissions and canary.
+Use [fresh grouped state](../../../docs/cloud-fleet.md#install-grouped-vms). Keep `site.ingress` false through installation, admissions and canary.
 
 ## Before planning
 

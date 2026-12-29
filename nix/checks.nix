@@ -159,17 +159,6 @@ in
     inherit (appsPkg) smoke;
     profiles = render null;
   };
-  two-hosts-chart =
-    pkgs.runCommand "hydra-two-hosts-chart" { nativeBuildInputs = [ pkgs.kubernetes-helm ]; }
-      ''
-        chart=${../examples/two-hosts}
-        digest=registry.invalid/demo@sha256:$(printf '%064d' 0)
-        helm lint --strict "$chart" --set-string image="$digest"
-        helm template demo "$chart" --set-string image="$digest" > "$out"
-        for invalid in registry.invalid/demo:latest "team/''${digest#*/}"; do
-          if helm template demo "$chart" --set-string image="$invalid"; then exit 1; fi
-        done
-      '';
 }
 // lib.optionalAttrs x86 {
   # The guide checks the named x86_64 targets, including images and guests.
@@ -196,14 +185,12 @@ in
         touch "$out"
       '';
   hydra-commands = pkgs.runCommand "hydra-package-commands" { } ''
-    for cmd in hydra hydra-init-two-hosts hydra-evaluator-worker hydra-realization-worker; do
-      ${config.packages.two-hosts}/bin/$cmd --help > /dev/null
-    done
     for cmd in ${
       lib.concatMapStringsSep " " lib.getExe (
         with hydra.packages.${system};
         [
           hydra-fleet-initialize
+          hydra-evaluator-worker
           hydra-managed-warm-scaler-postgres
           hydra-scheduler-postgres
           hydra-evaluation-reconciler-postgres

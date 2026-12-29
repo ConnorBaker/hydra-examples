@@ -1,6 +1,6 @@
 # Hydra deployment recipes for AWS, Azure and Google Cloud
 
-To try Hydra without cloud infrastructure, start with [Hydra’s local example](https://github.com/ConnorBaker/hydra/tree/67d9c6f4e08e9884d8e7da48c15219b19cf3e32a/examples/local). For a scheduled build across two private machines, use the portable recipes below. For grouped jobsets, independent evaluators, and signed output recovery, use a grouped fleet. Start from **fresh state** in every case.
+To try Hydra without cloud infrastructure, start with [Hydra’s local example](https://github.com/ConnorBaker/hydra/tree/67d9c6f4e08e9884d8e7da48c15219b19cf3e32a/examples/local). These recipes cover distributed fleets with two jobsets, PostgreSQL and signed output recovery. Start from **fresh state** on one provider.
 
 > **Development checkout — do not deploy.** The recipes use one [locked](flake.lock), unmodified public Hydra revision (`67d9c6f4e`). Local checks are not release approval. Start with [local testing](docs/testing.md#start-locally); for an existing installation, see [support and compatibility](docs/support.md#if-you-already-operate-a-fleet).
 
@@ -17,15 +17,6 @@ To try Hydra without cloud infrastructure, start with [Hydra’s local example](
 | Kubernetes, elastic services and builders | [EKS](examples/eks-fleet/README.md) | [AKS](examples/azure/fleet/kubernetes.tfvars.json) | [GKE Standard](examples/gcp/fleet/kubernetes.tfvars.json) |
 
 Start with the [Azure and Google Cloud installation guide](docs/cloud-fleet.md) or the AWS guides below. Azure Blob and Google Cloud Storage use provider identities and a local cache adapter. Keep traffic closed through signed recovery. See [where the cloud recipes differ](docs/architecture.md#where-the-cloud-recipes-differ). Provider-specific failover, IAM and live parity have not been verified.
-
-### Scheduled greeting — Azure and Google Cloud
-
-| Provider | Virtual machines | Managed Kubernetes |
-| --- | --- | --- |
-| [Azure](examples/azure/README.md) | [Two private Ubuntu VMs](examples/azure/vm.tfvars.json) | [Two-node AKS](examples/azure/kubernetes.tfvars.json) |
-| [Google Cloud](examples/gcp/README.md) | [Two Compute Engine VMs](examples/gcp/vm.tfvars.json) | [Two-node GKE Standard](examples/gcp/kubernetes.tfvars.json) |
-
-Choose **one mode per state**. OpenTofu provides the machines or cluster; then follow [one shared Hydra procedure](docs/portable.md). The controller runs the UI, gateway, scheduler and launch authority. A second machine evaluates and builds `demo/hello` using its own Nix daemon. No provider-specific scheduler, database or cloud credentials in Hydra. These are trusted, single-use examples, **not** HA or durable caches. Do not use them for untrusted workloads.
 
 ### AWS reference profiles
 

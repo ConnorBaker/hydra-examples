@@ -4,8 +4,7 @@
 
 ## Ownership
 
-- [Portable deployment](portable.md): Azure and GCP each own one OpenTofu root with mutually exclusive VM and Kubernetes inputs. Keep both modes on the same [public tools](../nix/packages.nix). One [Helm chart](../examples/two-hosts/templates/hosts.yaml) supplies disposable hosts, not role orchestration. Do not add a cloud abstraction layer or make admin credentials available to the application.
-- [Grouped deployments](architecture.md) on AWS, [Azure and Google Cloud](cloud-fleet.md): verify the real operator boundary, not internal scheduler or journal transitions. Keep identity, independently retained intent, placement, external evidence of termination, and recovery of signed bytes here. A controller cannot infer these from a queue report.
+- [Grouped deployments](architecture.md) on AWS, [Azure and Google Cloud](cloud-fleet.md): verify the real operator boundary, not internal scheduler or journal transitions. Keep identity, independently retained intent, placement, external evidence of termination, and recovery of signed bytes here. A controller cannot infer these from a queue report. Do not give administrative credentials to the application.
 
 ## What to simplify next
 
