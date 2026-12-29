@@ -9,7 +9,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from static_operator import EC2_TARGET, decode, matches, private, public_key, publish, read, require
+from static_operator import EC2_TARGET, decode, matches, occupied, private, public_key, publish, read, require
 
 
 DB_FILES = ('admin', 'replication', 'server.crt', 'server.key')
@@ -91,14 +91,18 @@ def fresh_disk(root='/var/lib'):
             '; do test ! -e "$path" && test ! -L "$path" || exit 1; done')
 
 
-def stage(io, name):
-    database = name in io.inventory['databases']
-    tx = io.db if database else io
+def check_fresh(io, tx, name):
     target = tx.targets[name]
     if 'provider' in io.inventory:
         require(target == tx.inventory['hosts'][name]['ip'], 'wrong installation address')
     else:
         require(EC2_TARGET.fullmatch(target), 'invalid installation target')
+    require(io.instance(name) == 'running', f"wrong {io.inventory.get('provider', 'EC2')} state: {name}")
+    tx.run(name, fresh_disk())  # Also authenticates this host against its pinned key.
+
+
+def stage(io, name):
+    tx = io.db if name in io.inventory['databases'] else io
     deployment = read(Path(os.environ['HYDRA_SETTINGS']))
     public = decode(deployment)['ssh_public_key'].split()
     key = subprocess.check_output(['ssh-keygen', '-y', '-P', '', '-f', str(tx.state / 'identity')], text=True)
@@ -114,22 +118,16 @@ def stage(io, name):
             env=dict(os.environ, HYDRA_SETTINGS=str(settings), HYDRA_HOST=name, HYDRA_EXPECTED=str(expected))).strip()
     require(re.fullmatch('/nix/store/[a-z0-9]{32}-nixos-system-[a-zA-Z0-9._+-]+', closure), 'unexpected closure')
     kind = io.inventory.get('provider', 'EC2')
-    require(io.instance(name) == 'running', f'wrong {kind} state')
-    tx.run(name, fresh_disk())
+    check_fresh(io, tx, name)
     paths = subprocess.check_output(['nix-store', '--query', '--requisites', closure], text=True).splitlines()
     require(closure in paths, 'incomplete closure')
-    args = tx.ssh.command(target, 'nix-store --import >/dev/null', transfer=True)
+    args = tx.ssh.command(tx.targets[name], 'nix-store --import >/dev/null', transfer=True)
     with subprocess.Popen(['nix-store', '--export', *paths], stdout=subprocess.PIPE) as source:
         subprocess.run(args, cwd=tx.state, stdin=source.stdout, check=True, timeout=3600)
     require(source.returncode == 0, 'export failed')
     tx.run(name, f'nix-store --check-validity {closure}')
     require(io.instance(name) == 'running', f'{kind} host changed during transfer')
     tx.run(name, fresh_disk())
-    if database:
-        command = ('umask 077; mkdir /var/lib/hydra-secrets && '
-                   'tar --no-same-owner -xf - -C /var/lib/hydra-secrets')
-        subprocess.run(tx.ssh.command(target, command, transfer=True), cwd=tx.state,
-                       input=database_bundle(io.state), check=True, timeout=90)
     return closure
 
 
@@ -148,14 +146,27 @@ def install(io, name):
         io.describe(name)
         return
 
-    # A synchronous first switch can wait forever for the other etcd voters.
-    # Keep one operator lock; finish all transfers and rechecks first. A
-    # partial switch is not retryable: staged secrets fence a fresh install.
     members = sorted(io.inventory['databases'])
     require(members == ['db1', 'db2', 'db3'], 'expected a three-member database fleet')
+    started = io.state / 'databases-started.json'
+    require(not occupied(started), 'database installation already started; reconcile before continuing')
+    for member in members:
+        check_fresh(io, io.db, member)
+    # Even an interrupted import can leave effects before any secrets exist.
+    publish(started, io.inventory['databases'])
     closures = {member: stage(io, member) for member in members}
+    # Earlier voters could have changed while later closures were in flight.
+    for member in members:
+        check_fresh(io, io.db, member)
+    bundle = database_bundle(io.state)
+    command = ('umask 077; mkdir /var/lib/hydra-secrets && '
+               'tar --no-same-owner -xf - -C /var/lib/hydra-secrets')
+    for member in members:
+        args = io.db.ssh.command(io.db.targets[member], command, transfer=True)
+        subprocess.run(args, cwd=io.db.state, input=bundle, check=True, timeout=90)
     for member in members:
         require(io.instance(member) == 'running', 'database changed before activation')
+    # A synchronous first switch can wait forever for the other etcd voters.
     with ThreadPoolExecutor(max_workers=3) as pool:
         switches = [pool.submit(switch, io.db, member, closure) for member, closure in closures.items()]
         for job in switches:

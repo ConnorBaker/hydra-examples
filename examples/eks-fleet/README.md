@@ -112,7 +112,7 @@ skopeo copy --digestfile "$fleet/control.digest" "docker-archive:$control_image"
 skopeo copy --digestfile "$fleet/worker.digest" "oci-archive:$worker_image" "docker://$repo:worker-$rev-1"
 ```
 
-Verify the account, selected cluster, writer and both pushed digests against the new deployment. **`rds-bootstrap` writes first**: it creates the namespace, four application logins and **all seven PostgreSQL databases**, and verifies the logins. It is not a dry run. Bootstrap once, withdraw temporary Secret access, generate the artifact signing key once and back up the private files off-host. If bootstrap was interrupted, preserve the password files, reconcile all roles, grants, databases and temporary credentials with the DBA; do not rerun it blindly.
+Verify the account, selected cluster, writer and both pushed digests against the new deployment. **`rds-bootstrap` writes first**: it creates the namespace, waits for its default ServiceAccount, then creates four application logins and **all seven PostgreSQL databases** and verifies the logins. It is not a dry run. Bootstrap once, withdraw temporary Secret access, generate the artifact signing key once and back up the private files off-host. If bootstrap was interrupted, preserve the password files, reconcile all roles, grants, databases and temporary credentials with the DBA; do not rerun it blindly.
 
 ```sh
 nix run .#deploy-eks-fleet -- --context "$cluster" --state-dir "$fleet" rds-bootstrap \

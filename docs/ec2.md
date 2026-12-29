@@ -183,7 +183,7 @@ The private ALB initially has **no targets**. Grouped queue consumption is off. 
 
 ## Controller health
 
-On three- or four-controller layouts, [spare services](../modules/ec2/service-pool.nix) start at activation. `hydra-service-pool` samples `managed` about every five seconds. Missing, duplicate or stale floor monitor sessions, a failed local service, non-primary or sampling error favor running. A second spare also watches the first. One pending selected child or held grant wakes the first spare; two wake both. This is not ingress or pre-selection backlog. Allow peak connections and CPU for all spares.
+On three- or four-controller layouts, [spare services](../modules/ec2/service-pool.nix) start at activation. Each spare uses Hydra’s read-only `inspect-managed-host-group` for one demand snapshot, then separately checks monitor sessions in `pg_stat_activity`. These reads are not atomic together. Inspection probes worker routes; slow or malformed reports forgo standby. An observation must complete in less than five seconds to refresh a hint. Missing, duplicate or stale floor monitor sessions, a failed local service, non-primary or sampling error favor running. A second spare also watches the first. One pending selected child or held grant wakes the first spare; two wake both. This is not ingress or pre-selection backlog. Allow peak connections and CPU for all spares.
 
 Only 60 seconds of healthy quiet permits standby; a stale or missing hint after 15 seconds wakes the [supervisors](../modules/ec2/service_pool.py). A supervisor signals only its child and waits for the pass. The scheduler acknowledges sleep before the planner withdraws. On wake the scheduler waits for the planner. A blocked query can delay drain. An administrative stop still has a systemd kill deadline. The gateway, cache and host timer stay independent. Standby saves polling, **not** instance charges.
 
@@ -191,7 +191,7 @@ Only 60 seconds of healthy quiet permits standby; a stale or missing hint after 
 systemctl status hydra-service-pool hydra-planner hydra-scheduler hydra-reconcile-a hydra-reconcile-b
 ```
 
-Inspect child processes and `Running controller process`, `Finishing last pass` or `Standby`, not just `is-active`. Stopping the monitor can wake the spare. A session name is not authenticated liveness. Two-controller layouts have neither pool monitor nor spare.
+Inspect child processes and `Running controller process`, `Finishing last pass` or `Standby`, not just `is-active`. Stopping the monitor alone can wake the spare. To stop a **controller**, fence input first, stop `hydra-fleet.target`, check the pollers and timer are inactive, and wait for any in-flight `hydra-host-group.service` pass to finish. This is not a worker drain or proof of evaluator exit. A session name is not authenticated liveness. Two-controller layouts have neither pool monitor nor spare.
 
 Replicated evaluator proxies balance TCP connections, not individual HTTP/2 requests. They check each second, mark down after two failures and restore after one success. New connections can use another peer; established sessions are not migrated. Verify each listener's journal, route and application results. A TCP check cannot prove progress, authorize a new attempt or release a charge.
 

@@ -30,11 +30,8 @@ def grant(db):
       SET ROLE hydra_control;
       ALTER DEFAULT PRIVILEGES GRANT ALL ON SCHEMAS TO hydra_managed_owner;
       ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO hydra_managed_owner;
-      CREATE SCHEMA hydra_realization_registration;
-      CREATE TABLE hydra_realization_registration.bindings (request_id int);
       CREATE SCHEMA hydra_resource_reserved;
       CREATE TABLE hydra_resource_reserved.slot_grants (held boolean);
-      CREATE TABLE hydra_resource_reserved.recoverable_requests (request_id int, generation int, state text);
     ''')
     db.execute('RESET ROLE')
     command = [*observer.PSQL, '-U', 'hydra_control', '-d', 'managed', '-1', '-v', 'fleet_database=managed',
@@ -94,26 +91,20 @@ with ExitStack() as stack:
     reader = session('hydra_observer')
     fails(psycopg2.errors.InsufficientPrivilege, lambda: reader.execute('SELECT * FROM hydra_resource_reserved.slot_grants'))
 
-    def sample(pending, charged, *, online=True):
-        timer.execute(service_pool.SAMPLE, (['hydra-pool-first'],))
-        assert timer.fetchone() == (True, pending, charged, ['hydra-pool-first'] if online else [])
+    # Only heartbeat visibility depends on pg_stat_activity. The published
+    # Hydra checks cover demand across absent reservations and generations.
+    def peers(count):
+        timer.execute(service_pool.PEERS, (['hydra-pool-first'],))
+        assert timer.fetchone() == (True, ['hydra-pool-first'] * count)
 
     floor.execute('SELECT 1')
-    sample(0, 0)
-    floor.execute('INSERT INTO hydra_realization_registration.bindings VALUES (9)')
-    sample(1, 0)
-    floor.execute('INSERT INTO hydra_resource_reserved.slot_grants VALUES (true),(false)')
-    sample(1, 1)
+    peers(1)
+    duplicate = session('hydra_control', 'hydra-pool-first')
+    duplicate.execute('SELECT 1')
+    peers(2)
+    disconnect(duplicate.connection)
     disconnect(floor.connection)
-    sample(1, 1, online=False)
-    # Request 9 is selected but unreserved. A terminal generation must not
-    # hide a later pending one.
-    timer.execute("""INSERT INTO hydra_realization_registration.bindings VALUES (2),(3),(4),(5);
-        INSERT INTO hydra_resource_reserved.recoverable_requests VALUES
-          (2,0,'succeeded'),(2,1,'pending'),(3,0,'failed'),(4,0,'cancelled'),(5,0,'succeeded')""")
-    sample(2, 1, online=False)
-    timer.execute("UPDATE hydra_resource_reserved.recoverable_requests SET state='succeeded'")
-    sample(1, 1, online=False)
+    peers(0)
 
     def replica(cur):
         state = Path(stack.enter_context(TemporaryDirectory()))
@@ -121,7 +112,18 @@ with ExitStack() as stack:
         c.publish(progress, {'test': 0})
         return c.Journal(SimpleNamespace(state=state, operator=SimpleNamespace(progress=progress)), cur)
     a, b = replica(ca), replica(cb)
+    # A proof must observe this connection's exact key, not try to obtain it.
+    probe = session()
+    candidate = replica(probe)
+    assert candidate.elect()
+    candidate.prove(force=True)
+    probe.execute('SELECT pg_advisory_unlock(%s), pg_advisory_lock(%s)', (c.OWNER, c.GATE))
+    assert probe.fetchone()[0] is True
+    fails(SystemExit, lambda: candidate.prove(force=True), 'lost capacity election')
     assert a.elect() and not b.elect()
+    fails(SystemExit, lambda: b.prove(force=True), 'lost capacity election')
+    disconnect(probe.connection)
+    a.prove(force=True)
     member = dict(host='cold', port=20070, claimant='19')
     policy = dict(pool='pool', history='history', wireHistory='1' * 64, scope='scope', members=[member])
     actor, new_actor = 'a' * 32, 'b' * 32

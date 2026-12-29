@@ -90,10 +90,24 @@ class Journal:
         self.io, self.cursor = io, cursor
         self.path = io.state / 'capacity.json'
         self.version = None
+        self.last_proof = None
 
     def elect(self):
         self.cursor.execute('SELECT pg_try_advisory_lock(%s)', (OWNER,))
         return self.cursor.fetchone()[0]
+
+    def prove(self, *, force=False):
+        # Never try to re-acquire the lock. Check this backend's original
+        # bigint key (high word 0, low word OWNER, objsubid 1) in place.
+        now = time.monotonic()
+        # Even a 240s SSH timeout starting just below this threshold
+        # leaves 30s of the server's 300s idle limit for local work.
+        if force or self.last_proof is None or now - self.last_proof >= 30:
+            self.cursor.execute("""SELECT EXISTS (SELECT FROM pg_locks
+                WHERE locktype='advisory' AND pid=pg_backend_pid() AND granted
+                  AND mode='ExclusiveLock' AND classid=0 AND objid=%s AND objsubid=1)""", (OWNER,))
+            require(self.cursor.fetchone()[0] is True, 'lost capacity election')
+            self.last_proof = now
 
     def interlock(self):
         # Every deployed managed host-group timer uses the same database and

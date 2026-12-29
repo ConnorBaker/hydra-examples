@@ -1,4 +1,5 @@
 """Offline: one short-lived process at a time. No systemd or cloud access."""
+import json
 import os
 from pathlib import Path
 import select
@@ -72,13 +73,39 @@ class ServicePool(unittest.TestCase):
             run.return_value.stdout = b'active\nactive\n'
             self.assertTrue(pool.healthy(['x', 'y']))
 
+    @staticmethod
+    def report(pending=0, charged=0):
+        return json.dumps(dict(status='ok', mode='inspect', pulse=5, epoch=1,
+                               members=[dict(blockingReasons=[], readyForLaunch=True)],
+                               demand=dict(pending=pending, charged=charged, selected=2, unreserved=0,
+                                           pulse=5, singleStatementSnapshot=True, routes=[])))
+
+    def test_only_timely_native_counts_can_suppress_work(self):
+        cur = Mock()
+        cur.fetchone.return_value = True, FLOOR
+        with patch.object(pool.subprocess, 'check_output') as command, patch.object(pool.time, 'monotonic') as clock:
+            clock.return_value = 2
+            for pending, charged in [(1, 0), (3, 2), (0, 1)]:
+                command.return_value = self.report(pending, charged)
+                self.assertEqual(pool.sample(cur, FLOOR, 0), (True, pending, charged, FLOOR))
+            self.assertEqual(command.call_args.args[0][1:], ['inspect-managed-host-group', '/run/hydra-fleet/host-group.json'])
+            self.assertEqual(command.call_args.kwargs['timeout'], 3)
+            clock.side_effect = [1, pool.PERIOD]
+            with self.assertRaises(TimeoutError):
+                pool.sample(cur, FLOOR, 0)
+            clock.side_effect = None
+            for invalid in ('{}', self.report(False), self.report().replace('"pulse": 5', '"pulse": 2, "pulse": 5')):
+                command.return_value = invalid
+                with self.assertRaises(ValueError):
+                    pool.sample(cur, FLOOR, 0)
+
     def test_observer_disconnect_wakes_spare(self):
         # Run the observer loop with a fake service manager and libpq session.
         env = {'HYDRA_POOL_PREVIOUS': 'control1 control2', 'HYDRA_POOL_OBSERVED': 'x y'}
         pg = MagicMock()
         db = pg.connect.return_value
         cursor = db.cursor.return_value.__enter__.return_value
-        cursor.fetchone.return_value = (True, 0, 0, FLOOR)
+        cursor.fetchone.return_value = (True, FLOOR)
         clock = [0]
 
         def advance(period):
@@ -91,6 +118,7 @@ class ServicePool(unittest.TestCase):
 
         with (patch.dict(sys.modules, psycopg2=pg), patch.dict(os.environ, env),
               patch.object(pool, 'healthy', return_value=True),
+              patch.object(pool.subprocess, 'check_output', return_value=self.report()),
               patch.object(pool, 'Capacity', return_value=self.capacity),
               patch.object(pool.time, 'monotonic', side_effect=lambda: clock[0]),
               patch.object(pool.time, 'sleep', side_effect=advance), patch('builtins.print') as log,
@@ -99,7 +127,7 @@ class ServicePool(unittest.TestCase):
         pg.connect.assert_called_once_with(service='managed', application_name='hydra-pool-control3',
                                            connect_timeout=3, target_session_attrs='read-write')
         db.set_session.assert_called_once_with(readonly=True, autocommit=True)
-        cursor.execute.assert_called_with(pool.SAMPLE, (FLOOR,))
+        cursor.execute.assert_called_with(pool.PEERS, (FLOOR,))
         db.close.assert_called_once()
         log.assert_called_once_with('Overflow observation unavailable:', 'OSError')
 

@@ -309,7 +309,22 @@ assert builtins.all (ip: a.hostMap.${ip} == defaultGroup.summary.hostMap.${ip}) 
   builtins.attrNames a.hostMap
 );
 assert !(control.systemd.services ? hydra-service-pool);
+assert
+  !(worker.systemd.timers ? hydra-host-group) && !(evaluator.systemd.timers ? hydra-host-group);
+assert !(builtins.elem "hydra-fleet.target" worker.systemd.services.hydra-worker.partOf);
 assert (control.environment.etc ? "hydra-fleet/gate-interlock") == !patroni;
+assert builtins.all
+  (
+    cfg:
+    builtins.elem "hydra-fleet.target" cfg.systemd.timers.hydra-host-group.partOf
+    && builtins.all (unit: builtins.elem "hydra-fleet.target" cfg.systemd.services.${unit}.partOf) (
+      pooled ++ [ "hydra-gateway" ]
+    )
+  )
+  [
+    control
+    defaultGroup.applicationSystems.control3.config
+  ];
 assert spare.hydra-service-pool.serviceConfig.User == "hydra-fleet";
 assert spare.hydra-service-pool.environment.HYDRA_POOL_PREVIOUS == "control1 control2";
 assert builtins.all (

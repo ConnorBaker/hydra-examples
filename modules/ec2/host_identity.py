@@ -14,6 +14,24 @@ def unique_object(pairs):
     return result
 
 
+def capacity_demand(report):
+    require(isinstance(report, dict) and report.get('status') == 'ok' and report.get('mode') == 'inspect'
+            and type(report.get('epoch')) is int and report['epoch'] >= 0 and isinstance(report.get('members'), list)
+            and report['members'] and all(isinstance(m, dict) and 'status' not in m and
+                isinstance(m.get('blockingReasons'), list) and m.get('readyForLaunch') is (not m['blockingReasons'])
+                for m in report['members']),
+            'invalid host inspection')
+    view = report.get('demand')
+    counts = {'pending', 'charged', 'selected', 'unreserved', 'pulse'}
+    require(isinstance(view, dict) and view.keys() == counts | {'singleStatementSnapshot', 'routes'}
+            and view['singleStatementSnapshot'] is True and isinstance(view['routes'], list) and len(view['routes']) <= 4096
+            and all(type(view[k]) is int and view[k] >= 0 for k in counts)
+            and type(report.get('pulse')) is int and report['pulse'] == view['pulse']
+            and view['unreserved'] <= view['pending'] and (not view['pending'] or view['selected']),
+            'invalid capacity observation')
+    return view
+
+
 def member(report, claimant):
     require(report["status"] == "ok" and report["mode"] == "inspect", "expected a read-only inspection")
     members = report["members"]

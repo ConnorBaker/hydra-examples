@@ -260,7 +260,16 @@ in
   );
   systemd = {
     tmpfiles.rules = [ "d ${dir} 0755 root root -" ];
+    # Stopping a controller target must also stop polling, not merely
+    # remove the monitor's standby hint. A running one-shot finishes its
+    # current pass. Neither workers nor evaluator producers are drained here.
+    timers = lib.optionalAttrs control { hydra-host-group.partOf = [ "hydra-fleet.target" ]; };
     services = lib.mkMerge [
+      (lib.mkIf control (
+        lib.genAttrs services (_: {
+          partOf = [ "hydra-fleet.target" ];
+        })
+      ))
       (
         lib.genAttrs (services ++ lib.optional control "hydra-host-group") (_: depends [ configUnit ])
         // {

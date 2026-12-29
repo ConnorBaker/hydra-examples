@@ -4,7 +4,9 @@ Use this root only for a **new** installation. Start both VM profiles with
 `site.ingress = false`. Reserve the planned private VM addresses and host
 **10** of `site.subnet_cidr` for the internal Standard Load Balancer. Require a
 region supporting all three frontend zones, even for two-zone VM placement.
-Check quota and availability in each selected zone:
+Check the subscription’s [regional quotas](https://learn.microsoft.com/azure/virtual-machines/quotas)
+for VM count, total vCPUs and each size family, including deallocated workers.
+Separately check size availability and capacity in each selected zone:
 
 | Role | Size | vCPU / GiB |
 | --- | --- | --- |
@@ -26,7 +28,9 @@ Azure [forbids `root` as the provisioning account](https://learn.microsoft.com/a
 `hydraops` gets `site.ssh_public_key` through Azure; this alone does **not**
 guarantee root access. The sealed guest must explicitly authorize that same
 public key for root, with password and interactive authentication disabled.
-Verify root SSH from `admin_cidr` before installing roles. No private keys,
+Verify root SSH from `admin_cidr` before installing roles. For `managed`,
+reserve the two `site.supervisors` private source IPs outside the fleet subnet
+and check SSH paths from both to all application VMs. No private keys,
 shared SSH host keys, credentials, Hydra state or database contents in the image.
 Only workers receive the cache writer identity; isolate builds from its token
 endpoint. VM extensions are disabled.

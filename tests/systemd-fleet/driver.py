@@ -103,10 +103,13 @@ def challenge(controller, worker, claimant, invocation):
 def start_workers(nodes, data):
     control, peer = nodes["control"], nodes["peer"]
     for vm in (control, peer):
-        vm.succeed("systemctl stop hydra-gateway hydra-scheduler hydra-host-group.timer")
-        vm.wait_until_succeeds(
-            'test "$(systemctl is-active hydra-host-group)" = inactive', timeout=timedelta(seconds=90)
-        )
+        vm.succeed("systemctl stop hydra-fleet.target")
+        # PartOf propagates the stop; target completion need not wait for
+        # every poller. Wait also for any independent in-flight host pass.
+        for unit in ("planner", "gateway", "scheduler", "host-group.timer", "reconcile-a", "reconcile-b", "host-group"):
+            vm.wait_until_succeeds(
+                f'test "$(systemctl is-active hydra-{unit})" = inactive', timeout=timedelta(seconds=90)
+            )
     actors = {}
     for route in data["workers"].values():
         vm = nodes[route["host"]]
@@ -133,7 +136,7 @@ def start_workers(nodes, data):
     )
     nodes["admin"].succeed(OPERATOR + "checkpoint")
     for vm in (control, peer):
-        vm.succeed("systemctl start hydra-host-group.timer hydra-scheduler hydra-gateway", "hydra-fleet-ready")
+        vm.succeed("systemctl start hydra-fleet.target", "hydra-fleet-ready")
 
 
 def request(host, path, payload):

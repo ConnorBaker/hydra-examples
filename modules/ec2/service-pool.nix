@@ -38,7 +38,7 @@ let
       serviceConfig = {
         Type = lib.mkForce "notify";
         NotifyAccess = "main";
-        ExecStart = lib.mkForce "${pkgs.python3}/bin/python3 -I -u ${./service_pool.py} supervise ${unit} ${hydraCommand}";
+        ExecStart = lib.mkForce "${pkgs.python3}/bin/python3 -I -u ${monitor} supervise ${unit} ${hydraCommand}";
       }
       // lib.optionalAttrs (builtins.elem unit coordinated) {
         RuntimeDirectory = "${unit}-pool";
@@ -48,6 +48,10 @@ let
         KillMode = "mixed";
       };
     };
+  monitor = pkgs.linkFarm "hydra-service-pool" {
+    "__main__.py" = ./service_pool.py;
+    "host_identity.py" = ./host_identity.py;
+  };
   controller = pkgs.python3.withPackages (p: [ p.psycopg2 ]);
   dir = "/run/hydra-fleet";
 in
@@ -62,6 +66,7 @@ in
       unitConfig.ConditionPathExists = armed;
       path = [ pkgs.systemd ];
       environment = {
+        LEAN_NUM_THREADS = "2";
         PGSERVICEFILE = "${dir}/pg.conf";
         HYDRA_POOL_PREVIOUS = lib.concatStringsSep " " previous;
         HYDRA_POOL_OBSERVED = lib.concatStringsSep " " observed;
@@ -71,7 +76,7 @@ in
         Group = "hydra-fleet";
         BindReadOnlyPaths = [ "${dir}/private/pg.conf:${dir}/pg.conf" ];
         Type = "exec";
-        ExecStart = "${controller}/bin/python3 -I -u ${./service_pool.py} observe ${name}";
+        ExecStart = "${controller}/bin/python3 -I -u ${monitor} observe ${name}";
         Restart = "always";
         RestartSec = 5;
         NoNewPrivileges = true;

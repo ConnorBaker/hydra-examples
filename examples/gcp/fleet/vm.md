@@ -11,7 +11,9 @@ state. Check the [support and recovery rules](../../../docs/support.md). Leave
   Cloud NAT, private DNS and routes. Reserve the inventory addresses and host
   offset 10 (the HTTPS VIP); never reassign them to another workload. Use a
   separate routed administrator `/32` and a trusted private client range as
-  seen at the VMs. No public NIC, bastion, certificate or NAT is created here.
+  seen at the VMs. For `managed`, reserve two private source IPs outside the
+  fleet subnet in `site.supervisors`; verify SSH paths to all application VMs
+  from both. No public NIC, bastion, certificate or NAT is created here.
 - Check effective hierarchical policies and VPC rules. Priority 0 allows only
   the declared TCP flows to the appropriate tagged roles and destination IPs;
   priority 1 denies other IPv4 ingress to the dedicated range. Reject competing
@@ -27,9 +29,12 @@ state. Check the [support and recovery rules](../../../docs/support.md). Leave
   agent, OS Login and project startup scripts and installs the VIP route itself. Do not use a
   project enforcing OS Login. Keep secrets and guest configuration out of state.
 - Budget for 3 controls (2 vCPU / 8 GB each), 4 evaluators (2 / 16), 2 workers
-  (8 / 16) and, for `nixos-ha`, 3 database VMs (2 / 8). Check zonal N2 quota
-  and availability, balanced Persistent Disk size/performance, backups,
-  inter-zone traffic and load balancing. Only workers attach the cache writer;
+  (8 / 16) and, for `nixos-ha`, 3 database VMs (2 / 8). Check [regional
+  quotas](https://docs.cloud.google.com/compute/resource-usage) for N2 CPUs,
+  VM count and disks, plus any all-regions CPU limit. Check machine type
+  availability and capacity in each selected zone separately. Include balanced
+  Persistent Disk size/performance, backups, inter-zone traffic and load
+  balancing. Only workers attach the cache writer;
   `cloud-platform` scope leaves permissions to IAM. Isolate build jobs from
   the metadata server and protect the attached identity.
 

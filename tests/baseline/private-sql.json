@@ -1,9 +1,4 @@
 {
-  "modules/ec2/service_pool.py": {
-    "hydra_realization_registration.bindings": 1,
-    "hydra_resource_reserved.recoverable_requests": 1,
-    "hydra_resource_reserved.slot_grants": 1
-  },
   "modules/hydra/observe.sh": {
     "hydra_evaluation_journal.attempts": 1,
     "hydra_evaluation_journal.authority": 1,

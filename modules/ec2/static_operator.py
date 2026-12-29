@@ -242,6 +242,14 @@ def require_native_vm(io, name):
 
 
 class Transport:
+    # Set only for the initial elected tracking pass. A single SSH command
+    # can take 240s, so bound the idle time *before* each remote operation.
+    tracking = None
+
+    def check_session(self):
+        if self.tracking is not None:
+            self.tracking.prove()
+
     def __init__(self, inventory, state, fixture, *, direct=False):
         # Only the grouped operator validates a native-provider inventory.
         require(direct == ('provider' in inventory) and not (direct and fixture), 'unexpected transport')
@@ -295,6 +303,7 @@ class Transport:
         self.observe('fresh')
 
     def run(self, name, command, payload=None):
+        self.check_session()
         args = self.ssh.command(self.targets[name], command)
         result = subprocess.run(args, cwd=self.state, text=True, input='' if payload is None else json.dumps(payload, allow_nan=False),
                                 stdout=subprocess.PIPE, timeout=240)
@@ -302,6 +311,7 @@ class Transport:
         return result.stdout.strip()
 
     def observer_query(self, db, sql):
+        self.check_session()
         env = dict(self.database_env(), PGPASSWORD=password(self.state / 'inputs/observer-password'))
         return read_only(env, ['-U', 'hydra_observer', '-d', db], sql)
 
@@ -545,7 +555,7 @@ class Operator:
         saved, live = self.verified(completed, renderer=renderer, advance=advance)
         return dict(saved=saved, live=live)
 
-    def projections(self, names, payload):
+    def projections(self, names, payload, *, renderer=None):
         # A good primary does not prove the last replacement was built
         # against the same model. Force every role's own pure renderer
         # before sending *any* credentials, even on a blank machine.
@@ -553,7 +563,7 @@ class Operator:
         remote = [n for n in names if self.hosts[n]['role'] != 'control']
         expected = {}
         if remote:
-            expected = self.plan(self.primary, 'expected', dict(names=remote, **payload))
+            expected = self.plan(renderer or self.primary, 'expected', dict(names=remote, **payload))
             require(isinstance(expected, dict) and set(expected) == set(remote), 'incomplete reference projections')
         reference = None
         for name in names:
@@ -575,6 +585,7 @@ class Operator:
             else:
                 require(matches(files, expected[name]),
                         f'{name}: {role} projection disagrees with provisioning controller')
+        return expected
 
     def require_released(self):
         # Count charges independently of terminal requests: an acknowledged
@@ -774,10 +785,17 @@ class Operator:
     def admission(self, worker, renderer):
         # Read only. Never infer a lost invocation from a replacement route.
         account, model, _ = self.worker_context(worker, renderer)
-        first = self.actor(worker)
+        return self.capture_admissions({worker: model}, renderer, account)[worker]
+
+    def capture_admissions(self, models, renderer, account):
+        # Bracket the same read-only group inspection for every invocation.
+        first = {name: self.actor(name) for name in models}
         report = self.inspect(renderer)
-        require(first == self.actor(worker), 'worker restarted during inspection')
-        return capture(self.io.inventory, worker, model, account, first, report)
+        proofs = {}
+        for name, model in models.items():
+            require(first[name] == self.actor(name), 'worker restarted during inspection')
+            proofs[name] = capture(self.io.inventory, name, model, account, first[name], report)
+        return proofs
 
     def register_initial(self, worker, renderer, invocation):
         # An operator-supplied ID plus a pinned SSH observation, never an

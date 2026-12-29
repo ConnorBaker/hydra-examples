@@ -303,7 +303,11 @@ done
       '-n hydra-fleet get secret hydra-postgres-receiver -o json')
         echo '{"metadata":{"uid":"replacement"},"immutable":true,"type":"Opaque","data":{"ca.pem":"YQ==","pg_service.conf":"YQ=="}}'; return ;;
       'get namespace hydra-fleet -o json')
-        if [[ $dbcase == swapped ]]; then NS_UID=changed namespace; else namespace; fi; return ;;
+        if [[ $dbcase == changed || ( $dbcase == swapped && $(tail -1 actions) == Pod ) ]]; then
+          NS_UID=changed namespace
+        else
+          namespace
+        fi; return ;;
       'create namespace hydra-fleet -o json')
         echo namespace >>actions
         if [[ $dbcase == namespace ]]; then echo 'Namespace already exists' >&2; return 1; fi
@@ -312,6 +316,9 @@ done
     [[ $1 == -n && $2 == hydra-fleet ]] || return 1
     shift 2
     case "$*" in
+      'wait --for=create serviceaccount/default --timeout=60s')
+        echo account >>actions
+        [[ $dbcase != timeout ]] ;;
       'delete pod hydra-fleet-portable --ignore-not-found') ;;
       'run hydra-fleet-portable '*)
         jq -e '(.spec.volumes | all(has("secret") | not)) and
@@ -357,7 +364,7 @@ done
   }
   aws() { [[ $dbcase != azure ]] && echo '{"password":"mock-admin-only"}'; }
   export -f kubectl aws tofu
-  for dbcase in namespace swapped pod secret replacement failed lost cleanup success wrong-image azure; do
+  for dbcase in namespace timeout changed swapped pod secret replacement failed lost cleanup success wrong-image azure; do
     state="$PWD/db-$dbcase"
     mkdir "$state"
     cp ca.pem "$state/ca.pem"
@@ -380,12 +387,15 @@ done
     case $dbcase in
       wrong-image) reason='Expected cloud-fleet-image'; expected='namespace capability' ;;
       namespace) reason='Namespace already exists'; expected='namespace' ;;
+      timeout) reason='Default ServiceAccount unavailable'; expected='namespace' ;;
+      changed) reason='changed fleet namespace'; expected='namespace' ;;
       swapped) reason='changed fleet namespace'; expected='namespace Pod pod-uid' ;;
       pod) reason='Bootstrap Pod creation unconfirmed'; expected='namespace Pod' ;;
       secret) reason='Bootstrap Secret creation unconfirmed'; expected='namespace Pod Secret pod-uid' ;;
       *) reason='Database bootstrap failed or unconfirmed'; expected='namespace Pod Secret wait secret-uid pod-uid' ;;
     esac
     if [[ $dbcase == azure ]]; then expected="${expected/namespace/namespace capability}"; fi
+    if [[ $dbcase != namespace ]]; then expected="${expected/namespace/namespace account}"; fi
     if [[ $dbcase == cleanup ]]; then reason='Unconfirmed bootstrap cleanup'; fi
     if [[ $dbcase == success || $dbcase == azure ]]; then
       "${bootstrap[@]}" >out 2>err || { cat err >&2; exit 1; }

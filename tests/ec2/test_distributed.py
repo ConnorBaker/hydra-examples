@@ -14,6 +14,7 @@ import ec2_boot
 import grouped
 import ingress
 import observer
+from static_operator import DATABASES, empty_progress, progress_witness
 
 
 WIRE = 'b' * 64
@@ -240,7 +241,7 @@ class Native(unittest.TestCase):
         if provider == GCP:
             self.assertEqual(pins['source_image_id'], native(provider)['source_image_id'])
         policy = dict(wireHistory=WIRE, members=[dict(host='worker')])
-        with patch.object(fleet, 'checked', return_value=policy), patch.object(fleet.operator, 'admission') as admit:
+        with patch.object(fleet, 'checked', return_value=policy), patch.object(fleet.operator, 'capture_admissions') as admit:
             ctrl = d.Capacity(fleet, Mock())
             for obj, change in alterations:
                 with self.subTest(change=change), patch.dict(obj, change):
@@ -493,19 +494,28 @@ class ClosureTransfer(unittest.TestCase):
         self.source.returncode = 0
         self.enterContext(patch('sys.stdout', io.StringIO()))
 
-    def assert_stream(self, tx, name, closure):
-        self.sp.Popen.assert_called_once_with(['nix-store', '--export', self.dependency, closure], stdout=self.sp.PIPE)
+    def assert_stream(self, tx, name, closure, index=0):
+        self.assertEqual(self.sp.Popen.call_args_list[index],
+                         call(['nix-store', '--export', self.dependency, closure], stdout=self.sp.PIPE))
         args = tx.ssh.command(tx.targets[name], 'nix-store --import >/dev/null', transfer=True)
-        self.assertEqual(self.sp.run.call_args_list[0],
+        self.assertEqual(self.sp.run.call_args_list[index],
                          call(args, cwd=tx.state, stdin=self.source.stdout, check=True, timeout=3600))
-        self.assertEqual(self.sp.check_output.call_args_list[0].args[0][-1], str(tx.state / 'identity'))
-        self.assertEqual(self.sp.check_output.call_args_list[1].kwargs['env']['HYDRA_HOST'], name)
+        key, build, _ = self.sp.check_output.call_args_list[3 * index:3 * index + 3]
+        self.assertEqual(key.args[0][-1], str(tx.state / 'identity'))
+        self.assertEqual(build.kwargs['env']['HYDRA_HOST'], name)
 
     def assert_application_attempt(self, *commands):
+        self.sp.Popen.assert_called_once()
         self.assert_stream(self.io, 'control1', self.closure)
         self.sp.run.assert_called_once()
         self.assertEqual(self.io.run.call_args_list,
                          [call('control1', cmd) for cmd in (ec2_boot.fresh_disk(), *commands)])
+
+    def run_install(self, fleet, target):
+        argv = ['operator', 'ec2', str(self.state), 'install', target]
+        with patch.multiple(d.sys, argv=argv, stdin=io.StringIO('{}')), patch.object(d.os, 'umask'), \
+                patch.object(d, 'Fleet', return_value=fleet):
+            d.main()
 
     def test_install_stream_before_revalidation_and_one_switch(self):
         def transfer(*args, **kwargs):
@@ -513,10 +523,7 @@ class ClosureTransfer(unittest.TestCase):
             self.io.run.assert_called_once_with('control1', ec2_boot.fresh_disk())
 
         self.sp.run.side_effect = transfer
-        argv = ['operator', 'ec2', str(self.state), 'install', 'control1']
-        with patch.multiple(d.sys, argv=argv, stdin=io.StringIO('{}')), patch.object(d.os, 'umask'), \
-                patch.object(d, 'Fleet', return_value=self.io):
-            d.main()
+        self.run_install(self.io, 'control1')
         self.assertEqual(self.io.provider.call_args_list, [call('describe-instances', self.target)] * 2)
         self.assert_application_attempt(self.validity, ec2_boot.fresh_disk(), self.switch,
                                         'readlink -f /run/current-system', 'hydra-fleet-install describe')
@@ -524,20 +531,29 @@ class ClosureTransfer(unittest.TestCase):
     def database(self):
         db = self.state / 'database'
         db.mkdir(mode=0o700)
-        target = 'i-' + '2' * 17
+        self.members = ('db1', 'db2', 'db3')
+        self.disks, self.hosts, reservations, nodes = {}, {}, {}, {}
+        for i, name in enumerate(self.members, 2):
+            target = 'i-' + str(i) * 17
+            disk, host, reservation = instance_description(target, self.io.owner, 'zone')
+            disk['VolumeId'] = 'vol-' + str(i)
+            host['PrivateIpAddress'] = '10.42.0.3' + str(i)
+            self.disks[name], self.hosts[name], reservations[target] = disk, host, reservation
+            nodes[name] = dict(instance_id=target, ip=host['PrivateIpAddress'], az='zone', root_volume=disk['VolumeId'])
         (db / 'identity').touch(mode=0o600)
-        (db / 'known_hosts').write_text(f'{target} ssh-ed25519 other')
+        (db / 'known_hosts').write_text(''.join(f'{target} ssh-ed25519 pin{i}\n' for i, target in enumerate(reservations)))
         (db / 'known_hosts').chmod(0o600)
-        inventory = dict(self.io.inventory, profile='nixos-ha', databases={'db1': dict(instance_id=target)})
-        fleet = d.Fleet(inventory, self.state)
-        fleet.instance = Mock(return_value='running')
+        fleet = d.Fleet(dict(self.io.inventory, profile='nixos-ha', databases=nodes), self.state)
+        fleet.provider = lambda _, target: dict(Reservations=[reservations[target]])
         fleet.run = Mock(side_effect=AssertionError('unexpected application transport'))
-        closure = self.closure.replace('control1', 'db1')
-        self.sp.check_output.side_effect = ['ssh-ed25519 synthetic', closure, f'{self.dependency}\n{closure}\n']
-        fleet.db.run = Mock(side_effect=['', '', '', '', closure])
-        return fleet, closure
+        fleet.db.run = Mock(return_value='')
+        self.closures = {name: self.closure.replace('control1', name) for name in self.members}
+        self.sp.check_output.side_effect = [value for closure in self.closures.values() for value in
+                                            ('ssh-ed25519 synthetic', closure, f'{self.dependency}\n{closure}\n')]
+        self.bundle = self.enterContext(patch.object(ec2_boot, 'database_bundle', return_value=b'bundle'))
+        return fleet
 
-    def test_native_ha_install_rechecks_vm_before_database_bundle(self):
+    def test_native_ha_rechecks_vm_after_import(self):
         db = self.state / 'database'
         db.mkdir(mode=0o700)
         (db / 'identity').touch(mode=0o600)
@@ -554,12 +570,13 @@ class ClosureTransfer(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'power scaling'), fleet.coordinate():
             self.fail('self-managed database cannot use automatic scaling')
         with patch.object(d.cloud_vm, 'instance', side_effect=['running', SystemExit('VM changed')]) as observe, \
-                patch.object(ec2_boot, 'database_bundle') as bundle, patch.object(fleet.db, 'run') as command, \
+                patch.object(fleet.db, 'run') as command, \
                 self.assertRaisesRegex(SystemExit, 'VM changed'):
             ec2_boot.stage(fleet, 'db1')
         self.assertEqual(observe.call_args_list, [call(inventory, node)] * 2)
         self.assertEqual(command.call_args_list, [call('db1', ec2_boot.fresh_disk()), call('db1', self.validity)])
-        bundle.assert_not_called()
+        self.sp.Popen.assert_called_once()
+        self.sp.run.assert_called_once()
         self.assert_stream(fleet.db, 'db1', self.closure)
         args = self.sp.run.call_args.args[0]
         self.assertEqual(args[-2], 'root@10.11.0.43')
@@ -568,65 +585,108 @@ class ClosureTransfer(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'reused SSH'):
             d.Fleet(inventory, self.state)
 
-    def test_database_stream_and_bundle_use_separate_transport(self):
-        fleet, closure = self.database()
-
-        def bundle(state):
-            self.assertEqual(state, self.state)
-            self.sp.run.assert_called_once()
-            self.assertEqual(fleet.instance.call_args_list, [call('db1')] * 2)
-            self.assertEqual(fleet.db.run.call_args_list, [
-                call('db1', ec2_boot.fresh_disk()), call('db1', f'nix-store --check-validity {closure}'),
-                call('db1', ec2_boot.fresh_disk())])
-            return b'bundle'
-
-        with patch.object(ec2_boot, 'database_bundle', bundle):
-            ec2_boot.stage(fleet, 'db1')
-        self.assert_stream(fleet.db, 'db1', closure)
-        self.assertEqual(self.sp.run.call_count, 2)
-        args = self.sp.run.call_args.args[0]
-        self.assertEqual(args[0], 'ssh')
-        self.assertEqual(args[-2], 'root@' + fleet.db.targets['db1'])
-        self.assertEqual(self.sp.run.call_args.kwargs, dict(cwd=fleet.db.state, input=b'bundle', check=True, timeout=90))
-        self.assertNotIn('switch-to-configuration', str(fleet.db.run.call_args_list))
+    def test_late_voter_failure_blocks_all_writes(self):
+        fleet = self.database()
+        for resource, change, reason in (
+                (self.hosts['db3'], dict(InstanceId=self.target), 'unexpected EC2 host'),
+                (self.disks['db3'], dict(VolumeId='vol-other'), 'unexpected EC2 host'),
+                (self.hosts['db3'], dict(State=dict(Name='stopped')), 'wrong EC2 state'),
+                ({}, {}, 'host key mismatch'), ({}, {}, 'disk no longer fresh')):
+            with self.subTest(change=change, reason=reason), patch.dict(resource, change):
+                fleet.db.run.side_effect = None if change else ['', '', SystemExit(reason)]
+                with self.assertRaisesRegex(SystemExit, reason):
+                    ec2_boot.install(fleet, 'databases')
+                expected = self.members[:2] if change else self.members
+                self.assertEqual(fleet.db.run.call_args_list, [call(n, ec2_boot.fresh_disk()) for n in expected])
+                fleet.db.run.reset_mock()
+                self.sp.check_output.assert_not_called()
+                self.sp.Popen.assert_not_called()
+                self.sp.run.assert_not_called()
+                self.bundle.assert_not_called()
+                self.assertFalse((self.state / 'databases-started.json').exists())
 
     def test_database_cohort(self):
         import threading
-        fleet, closure = self.database()
-        for target in ['db1', 'databases']:
-            with self.assertRaisesRegex(SystemExit, 'application host|three-member'):
-                ec2_boot.install(fleet, target)
-        members = ['db1', 'db2', 'db3']
-        fleet.inventory['databases'] = dict.fromkeys(members)
+        fleet = self.database()
+        with self.assertRaisesRegex(SystemExit, 'application host'):
+            ec2_boot.install(fleet, 'db1')
+        with patch.dict(fleet.inventory, databases={'db1': {}}), self.assertRaisesRegex(SystemExit, 'three-member'):
+            ec2_boot.install(fleet, 'databases')
         quorum = threading.Barrier(3, timeout=5)
-        with patch.object(ec2_boot, 'stage', return_value=closure) as stage, patch.object(ec2_boot, 'switch') as switch:
-            def activate(tx, name, value):
-                self.assertIs(tx, fleet.db)
-                self.assertEqual(value, closure)
-                self.assertEqual(stage.call_args_list, [call(fleet, n) for n in members])
-                quorum.wait()  # A serial switch cannot get past the first voter.
-                if name == 'db3':
-                    raise ValueError('lost switch reply')
-            switch.side_effect = activate
-            with self.assertRaisesRegex(ValueError, 'lost switch reply'):
-                ec2_boot.install(fleet, 'databases')
-            self.assertEqual(switch.call_count, 3)
-            switch.reset_mock()
-            fleet.instance.side_effect = ['running', 'stopped']
-            with self.assertRaisesRegex(SystemExit, 'changed before activation'):
-                ec2_boot.install(fleet, 'databases')
-            switch.assert_not_called()
+        tx = fleet.db
 
-    def test_failed_validity_blocks_bundle_and_switch(self):
-        fleet, closure = self.database()
-        fleet.db.run.side_effect = ['', SystemExit('invalid closure')]
-        with patch.object(ec2_boot, 'database_bundle') as bundle, self.assertRaisesRegex(SystemExit, 'invalid closure'):
-            ec2_boot.stage(fleet, 'db1')
-        bundle.assert_not_called()
-        self.assert_stream(fleet.db, 'db1', closure)
-        self.sp.run.assert_called_once()
-        self.assertEqual(fleet.db.run.call_args_list, [
-            call('db1', ec2_boot.fresh_disk()), call('db1', f'nix-store --check-validity {closure}')])
+        def activate(transport, name, value):
+            self.assertIs(transport, tx)
+            self.assertEqual(value, self.closures[name])
+            self.assertEqual(self.sp.run.call_count, 6)
+            quorum.wait()  # A serial switch cannot get past the first voter.
+            if name == 'db3':
+                raise ValueError('lost switch reply')
+
+        with patch.object(ec2_boot, 'switch', side_effect=activate) as switch, \
+                patch.object(d, 'locked', wraps=d.locked) as lock, self.assertRaisesRegex(ValueError, 'lost switch reply'):
+            self.run_install(fleet, 'databases')
+        lock.assert_called_once_with(self.state)
+        self.assertEqual(switch.call_count, 3)
+        self.assertEqual(self.sp.Popen.call_count, 3)
+        self.bundle.assert_called_once_with(self.state)
+        for i, name in enumerate(self.members):
+            self.assert_stream(tx, name, self.closures[name], i)
+            send = self.sp.run.call_args_list[i + 3]
+            self.assertEqual(send.args[0][-2], 'root@' + tx.targets[name])
+            self.assertEqual(send.kwargs, dict(cwd=tx.state, input=b'bundle', check=True, timeout=90))
+
+    def test_late_invalid_closure_blocks_all_bundles_and_switches(self):
+        fleet = self.database()
+
+        def check(name, command):
+            if command == 'nix-store --check-validity ' + self.closures['db3']:
+                raise SystemExit('invalid closure')
+
+        fleet.db.run.side_effect = check
+        with patch.object(ec2_boot, 'switch') as switch, self.assertRaisesRegex(SystemExit, 'invalid closure'):
+            ec2_boot.install(fleet, 'databases')
+        self.bundle.assert_not_called()
+        self.assertEqual(self.sp.run.call_count, 3)
+        switch.assert_not_called()
+        with self.assertRaisesRegex(SystemExit, 'already started'):
+            ec2_boot.install(fleet, 'databases')
+        self.assertEqual(self.sp.run.call_count, 3)
+
+    def test_first_voter_changed_during_last_import_blocks_all_secrets(self):
+        fleet = self.database()
+
+        def transfer(*args, **kwargs):
+            if self.sp.run.call_count == 3:
+                self.disks['db1']['VolumeId'] = 'vol-other'
+
+        self.sp.run.side_effect = transfer
+        with self.assertRaisesRegex(SystemExit, 'unexpected EC2 host: db1'):
+            ec2_boot.install(fleet, 'databases')
+        self.bundle.assert_not_called()
+        self.assertEqual(self.sp.run.call_count, 3)
+
+    def test_interrupted_bundle_never_retries_or_switches(self):
+        fleet = self.database()
+        self.sp.run.side_effect = [None] * 4 + [subprocess.TimeoutExpired('db2', 90)]
+        with patch.object(ec2_boot, 'switch') as switch, self.assertRaises(subprocess.TimeoutExpired):
+            ec2_boot.install(fleet, 'databases')
+        switch.assert_not_called()
+        with self.assertRaisesRegex(SystemExit, 'already started'):
+            ec2_boot.install(fleet, 'databases')
+        self.assertEqual(self.sp.run.call_count, 5)
+
+    def test_database_changed_before_activation(self):
+        fleet = self.database()
+
+        def transfer(*args, **kwargs):
+            if self.sp.run.call_count == 6:
+                self.hosts['db2']['State']['Name'] = 'stopped'
+
+        self.sp.run.side_effect = transfer
+        with patch.object(ec2_boot, 'switch') as switch, self.assertRaisesRegex(SystemExit, 'changed before activation'):
+            ec2_boot.install(fleet, 'databases')
+        switch.assert_not_called()
 
     def test_wrong_instance_stops_before_transfer(self):
         self.host['InstanceId'] = 'i-' + '2' * 17
@@ -865,6 +925,149 @@ class Power(unittest.TestCase):
     def restart_step(self):
         # Resume only from the durable journal, not the previous controller's memory.
         return d.Capacity(self.io, self.journal).step()
+
+    def test_slow_tracking_proves_one_session_and_one_roster(self):
+        state = self.io.state
+        self.journal.path.unlink()
+        policy = self.io.checked()
+        policy.update(allowReopen=False, allowDrain=True)
+        report = self.io.operator.inspect.return_value
+        names = [f'w{i}' for i in range(32)]
+        actors = {name: f'{i:032x}' for i, name in enumerate(names, 1)}
+        hosts, endpoints, models = {}, {}, {}
+        policy['members'], report['members'], self.view['routes'] = [], [], []
+        claimants = [str(i) for i in range(1, 33)]
+        for i, (name, who) in enumerate(zip(names, claimants), 1):
+            actor = actors[name]
+            hosts[name] = dict(native(AZURE), slot=name, ip=f'10.11.0.{i}')
+            endpoints[name] = dict(host=name, port=20070)
+            policy['members'].append(dict(endpoints[name], claimant=who, drainRequested=False))
+            report['members'].append(dict(self.gate, host=name, directoryHost=name, claimant=who,
+                                          live=actor, admitted=actor, directoryWorker=actor))
+            self.view['routes'].append([who, '1', actor, name, 20070, False])
+            models[name] = dict(pool='pool', history='history', scope='scope', wireHistory=WIRE,
+                                claimant=who, claimants=claimants, port=20070)
+            d.publish(state / f'register-{who}.json', dict(worker=name, invocation=actor))
+        (state / 'expected-account').touch(mode=0o600)
+        (state / 'expected-account').write_text(SUBSCRIPTION)
+        fleet = d.Fleet.__new__(d.Fleet)
+        fleet.inventory = dict(AZURE, hosts=hosts | {'ctl': native(AZURE, 'control')}, databases={},
+                               endpoints=dict(workers=endpoints), warm_workers=1)
+        fleet.state, fleet.owner, fleet.pins = state, SUBSCRIPTION, []
+        fleet.managed, fleet.control, fleet.controls = True, 'ctl', ['ctl']
+        fleet.targets = {n: h['ip'] for n, h in fleet.inventory['hosts'].items()}
+        fleet.select = Mock()
+        fleet.ssh = Mock(command=lambda target, cmd: (target, cmd))
+        fleet.database_env = Mock(return_value={})
+        fleet.operator = d.Operator(fleet, state)
+        (state / 'inputs').mkdir(mode=0o700)
+        d.publish(state / 'inputs/observer-password', 'independent')
+        d.publish(state / 'public.json', {})
+        completed = dict(record={}, roster=[dict(lane=k, scope=k) for k in 'ab'])
+        d.publish(fleet.operator.completed, completed)
+        d.publish(fleet.operator.progress, progress_witness(completed, empty_progress()))
+        projections = {n: {'worker.json': m} for n, m in models.items()}
+        files = projections | {'ctl': {'host-group.json': policy}}
+        fleet.operator.plan = Mock(side_effect=lambda n, phase, payload: {
+            'installation': {}, 'expected': projections, 'files': files[n]}[phase])
+        events, proofs = [], []
+        now = 0
+        restart = False
+
+        def query(cmd, *, timeout, **kwargs):
+            nonlocal now
+            now += timeout - 1
+            db, _, sql = cmd[-3:]
+            if 'observer.progress' in sql:
+                return json.dumps(dict(facts=[], directory={}))
+            return json.dumps(dict(db=db, kind=db.split('_')[0], oid=DATABASES.index(db) + 1,
+                                   sysId='123', scope=db[-1]))
+
+        def instance(inventory, node):
+            nonlocal now
+            now += 135  # three serial 45s ARM reads
+            return 'running'
+
+        def ssh(args, **kwargs):
+            nonlocal now
+            now += kwargs['timeout'] - 1
+            ip, cmd = args
+            name = next(n for n in names + ['ctl'] if fleet.targets[n] == ip)
+            if 'gate-interlock' in cmd or cmd == 'cat /run/hydra-fleet/host-group.json':
+                raw = json.dumps(policy)
+            elif cmd.endswith('worker.json'):
+                raw = json.dumps(models[name])
+            else:
+                events.append(name)
+                raw = json.dumps(report) if name == 'ctl' else actors[name]
+                if restart and name == names[-1] and 'ctl' in events:
+                    raw = 'c' * 32
+            return subprocess.CompletedProcess(args, 0, raw)
+
+        cursor = Mock()
+        cursor.execute.side_effect = lambda *args: proofs.append(now)
+        cursor.fetchone.return_value = (True,)
+        journal = d.coordination.Journal(fleet, cursor)
+        journal.interlock, journal.save = Mock(), Mock()
+        elected = self.enterContext(patch.object(d.coordination, 'elected', return_value=nullcontext(journal)))
+        self.enterContext(patch.object(d.time, 'monotonic', side_effect=lambda: now))
+        provider = self.enterContext(patch.object(d.cloud_vm, 'instance', side_effect=instance))
+        self.enterContext(patch.object(subprocess, 'run', side_effect=ssh))
+        observer_reads = self.enterContext(patch.object(subprocess, 'check_output', side_effect=query))
+        self.enterContext(patch.object(d.Transport, 'describe'))
+        result = d.capacity_round(fleet, 'track')
+        self.assertEqual(list(result['admissions']), names)
+        self.assertEqual(events, [*names, 'ctl', *names, 'ctl'])
+        # One controller policy, one worker batch and one final checkpoint.
+        self.assertEqual(provider.call_count, 32 + 3)
+        self.assertEqual(observer_reads.call_count, 3 * 16)
+        self.assertEqual(fleet.operator.plan.call_count, 32 + 5)
+        self.assertEqual(proofs[0], 0)
+        self.assertLessEqual(max(b - a for a, b in zip(proofs, proofs[1:] + [now])), 270)
+        journal.save.assert_called_once()
+        journal.save.reset_mock()
+        journal.interlock.reset_mock()
+        for lost, error in [((False,), SystemExit), (ConnectionError(), ConnectionError)]:
+            cursor.fetchone.side_effect = [(True,), (True,), lost]
+            with self.assertRaises(error):
+                d.capacity_round(fleet, 'track')
+            self.assertIsNone(fleet.tracking)
+            journal.interlock.assert_not_called()
+            journal.save.assert_not_called()
+        self.assertEqual(elected.call_count, 3)
+        cursor.fetchone.side_effect = None
+        events.clear()
+        with patch.dict(files[names[-1]], {'worker.json': {'wrong': True}}), \
+                self.assertRaisesRegex(SystemExit, 'configuration differs'):
+            d.capacity_round(fleet, 'track')
+        self.assertEqual(events, [])
+        # Even the last actor has to be the same after the shared inspection.
+        restart = True
+        with self.assertRaisesRegex(SystemExit, 'worker restarted'):
+            d.capacity_round(fleet, 'track')
+        journal.save.assert_not_called()
+
+    def test_tracking_lost_proof_or_insert_never_reconnects(self):
+        self.journal.path.unlink()
+        self.io.operator.progress = self.io.state / 'progress.json'
+        d.publish(self.io.operator.progress, {})
+        connect = self.enterContext(patch.object(d.coordination, 'connect'))
+        self.enterContext(patch.object(d.coordination, 'forward', return_value=nullcontext()))
+        db = connect.return_value
+        cursor = db.cursor.return_value.__enter__.return_value
+        for replies in [[(True,), ConnectionError()], [(True,), (True,), ConnectionError()]]:
+            connect.reset_mock()
+            cursor.fetchone.side_effect = replies
+            with self.assertRaises(ConnectionError), d.coordination.elected(self.io) as journal:
+                journal.prove()
+                journal.interlock()
+                journal.save(dict(binding=WIRE), initial=True)
+            connect.assert_called_once_with(self.io)
+            db.close.assert_called_once()
+            sql = [cmd.args[0] for cmd in cursor.execute.call_args_list]
+            self.assertEqual(sum('pg_try_advisory_lock' in q for q in sql), 1)
+            self.assertEqual(sum('INSERT' in q for q in sql), len(replies) - 2)
+            self.assertFalse(self.journal.path.exists())
 
     def test_replica_is_minimal_and_never_overwrites_a_witness(self):
         source = self.io.state

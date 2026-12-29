@@ -1,8 +1,9 @@
-"""Local, unprivileged overflow for grouped EC2. No distributed authority.
+"""Local, unprivileged overflow for grouped VMs. No distributed authority.
 
 Only a fresh *standby* hint suppresses work. Loss of a process, database
 route, observation or file must not strand a spare in standby.
 """
+import json
 import os
 from pathlib import Path
 import signal
@@ -11,6 +12,8 @@ import subprocess
 import sys
 import time
 
+from host_identity import capacity_demand, unique_object
+
 
 RUN = Path('/run')
 HINT = Path('hydra-service-pool/standby')
@@ -18,21 +21,30 @@ PERIOD = 5
 MAX_AGE = 15
 COOLDOWN = 60
 
-# Match Hydra’s all-generation inspection, including selected but not
-# yet reserved work. The control role owns these objects on both profiles;
-# no observer grant, extra database or shared writable table is needed.
-SAMPLE = f"""
-SELECT NOT pg_catalog.pg_is_in_recovery(),
-       (SELECT count(*) FROM hydra_realization_registration.bindings b
-        LEFT JOIN hydra_resource_reserved.recoverable_requests r USING (request_id)
-        WHERE r.state IS NULL OR r.state NOT IN ('succeeded','failed','cancelled')) AS pending,
-       (SELECT count(*) FROM hydra_resource_reserved.slot_grants WHERE held) AS held,
-       ARRAY(SELECT application_name FROM pg_catalog.pg_stat_activity
-             WHERE datname = current_database() AND usename = current_user
-               AND backend_type = 'client backend' AND application_name = ANY(%s)
-               AND state IN ('idle','active')
-               AND state_change > statement_timestamp() - interval '{MAX_AGE} seconds')
+# Only peer liveness belongs to this deployment. Hydra, not a second
+# interpretation of its tables, counts pending selections and charges.
+PEERS = f"""
+SELECT NOT pg_catalog.pg_is_in_recovery(), ARRAY(
+    SELECT application_name FROM pg_catalog.pg_stat_activity
+    WHERE datname = current_database() AND usename = current_user
+      AND backend_type = 'client backend' AND application_name = ANY(%s)
+      AND state IN ('idle','active')
+      AND state_change > statement_timestamp() - interval '{MAX_AGE} seconds')
 """
+
+
+def sample(cur, previous, started):
+    # The bounded inspection may probe slow workers. A missing or late
+    # observation can forgo standby, never justify parking a spare.
+    raw = subprocess.check_output(['/run/current-system/sw/bin/hydra-scheduler-postgres',
+                                   'inspect-managed-host-group', '/run/hydra-fleet/host-group.json'],
+                                  timeout=max(0, started + PERIOD - time.monotonic()), stderr=subprocess.DEVNULL)
+    view = capacity_demand(json.loads(raw, object_pairs_hook=unique_object))
+    cur.execute(PEERS, (previous,))
+    primary, seen = cur.fetchone()
+    if time.monotonic() - started >= PERIOD:
+        raise TimeoutError('stale sample')
+    return primary, view['pending'], view['charged'], seen
 
 
 def standby(path, now):
@@ -104,10 +116,7 @@ def observe(name):
                     cur.execute("SET statement_timeout = '3s'")
             with db.cursor() as cur:
                 if previous:
-                    cur.execute(SAMPLE, (previous,))
-                    if time.monotonic() - started >= PERIOD:
-                        raise TimeoutError('stale sample')
-                    capacity.update(cur.fetchone(), started)
+                    capacity.update(sample(cur, previous, started), started)
                 else:
                     cur.execute('SELECT 1')  # refresh this floor member's state_change
             if failure:
@@ -122,7 +131,7 @@ def observe(name):
             if type(exc).__name__ != failure:
                 failure = type(exc).__name__
                 print('Overflow observation unavailable:', failure)
-        time.sleep(PERIOD)
+        time.sleep(max(0, started + PERIOD - time.monotonic()))
 
 
 def notify(status):

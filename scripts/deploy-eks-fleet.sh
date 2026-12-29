@@ -452,6 +452,11 @@ case "$CMD" in
     # waiting for our Secret). Never apply over a restored namespace.
     DB_BINDING=$(kubectl --context "$CONTEXT" create namespace "$NS" -o json | namespace_binding)
     roster_publish "$STATE_DIR/database.started" "$DB_BINDING"
+    # The namespace controller creates the account asynchronously. Admission
+    # requires it even for Pods which never mount an API token.
+    "${KCTL[@]}" wait --for=create serviceaccount/default --timeout=60s >/dev/null || {
+      echo 'Default ServiceAccount unavailable. Preserve the namespace and bootstrap intent.' >&2; exit 1; }
+    check_namespace
     check_portable_image
     prepare_db_passwords bootstrap
     ensure_ca

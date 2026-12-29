@@ -13,7 +13,7 @@ import time
 
 import cloud_vm
 import coordination
-from host_identity import member, checked_route, check_lost_route, machine
+from host_identity import member, checked_route, check_lost_route, machine, capacity_demand
 from static_operator import (LEDGERS, Operator, Transport, canonical, check_worker, decode, digest, expected_account,
                              fingerprint, locked, matches, one_shot, password, private, publish, read, require,
                              require_native_vm)
@@ -51,7 +51,11 @@ class Fleet(Transport):
         self.select()
         require(not initial or self.controls == self.operator.controls, 'initial tracking requires all controllers')
         with coordination.elected(self) as journal:
-            yield journal
+            self.tracking = journal if initial else None
+            try:
+                yield journal
+            finally:
+                self.tracking = None
 
     def database_env(self):
         # A separate, long-lived foreground forward. Never change PGHOST to
@@ -99,6 +103,7 @@ class Fleet(Transport):
         return result['Status'] == 'connected'
 
     def instance(self, name):
+        self.check_session()
         node = (self.inventory['hosts'] | self.inventory['databases'])[name]
         if 'provider' in self.inventory:
             tx = self.db if name in self.inventory['databases'] else self
@@ -227,37 +232,30 @@ class Fleet(Transport):
         return dict(provider=pins['provider'], instanceId=pins['instanceId'], claimant=binding['claimant'],
                     invocation=binding['invocation'], deletionRecord=cloud_vm.deleted(pins, evidence))
 
-    def admissions(self):
-        policy = self.checked()
+    def admissions(self, policy=None):
+        policy = self.checked() if policy is None else policy
         wire = policy['wireHistory']
         require(digest(wire), 'invalid executor history')
-        result = {}
-        for m in policy['members']:
-            name = m['host']
-            require(self.instance(name) == 'running', 'worker not running')
-            proof = self.operator.admission(name, self.control)
-            require(proof['admission']['wireHistory'] == wire, 'foreign admission')
-            result[name] = proof
-        self.operator.apply('checkpoint', renderer=self.control)
+        account = expected_account(read(self.state / 'expected-account'), self.inventory)
+        require(account == self.owner, 'changed VM owner')
+        names = [m['host'] for m in policy['members']]
+        require(names and len(set(names)) == len(names) and
+                all(self.inventory['hosts'][n]['role'] == 'worker' for n in names), 'invalid worker roster')
+        for name in names:
+            # describe already verifies native VM, disk and NIC before SSH.
+            if 'provider' not in self.inventory:
+                require(self.instance(name) == 'running', 'worker not running')
+            self.describe(name)
+        op = self.operator
+        payload = op.verify_hosts([self.control], renderer=self.control)
+        files = op.projections(names, payload, renderer=self.control)
+        models = {name: files[name]['worker.json'] for name in names}
+        for name, model in models.items():
+            check_worker(self, name, model, 'running worker configuration differs from projection')
+        result = op.capture_admissions(models, self.control, account)
+        require(all(proof['admission']['wireHistory'] == wire for proof in result.values()), 'foreign admission')
+        op.apply('checkpoint', renderer=self.control)
         return dict(wireHistory=wire, admissions=result)
-
-
-def capacity_demand(report):
-    require(isinstance(report, dict) and report.get('status') == 'ok' and report.get('mode') == 'inspect'
-            and type(report.get('epoch')) is int and report['epoch'] >= 0 and isinstance(report.get('members'), list)
-            and report['members'] and all(isinstance(m, dict) and 'status' not in m and
-                isinstance(m.get('blockingReasons'), list) and m.get('readyForLaunch') is (not m['blockingReasons'])
-                for m in report['members']),
-            'invalid host inspection')
-    view = report.get('demand')
-    counts = {'pending', 'charged', 'selected', 'unreserved', 'pulse'}
-    require(isinstance(view, dict) and view.keys() == counts | {'singleStatementSnapshot', 'routes'}
-            and view['singleStatementSnapshot'] is True and isinstance(view['routes'], list) and len(view['routes']) <= 4096
-            and all(type(view[k]) is int and view[k] >= 0 for k in counts)
-            and type(report.get('pulse')) is int and report['pulse'] == view['pulse']
-            and view['unreserved'] <= view['pending'] and (not view['pending'] or view['selected']),
-            'invalid capacity observation')
-    return view
 
 
 class Capacity:
@@ -278,7 +276,7 @@ class Capacity:
 
     def initialize(self):
         require(not self.journal.path.exists(), 'already tracking worker capacity')
-        result = self.io.admissions()
+        result = self.io.admissions(self.policy)
         self.slots = {}
         for name, m in self.workers.items():
             proof = result['admissions'][name]
@@ -293,6 +291,7 @@ class Capacity:
         require(not self.unreachable, 'initial tracking requires all workers')
         # Drain the initial advertisement timer before switching it to
         # inspection-only. Subsequent registrations advertise in one pass.
+        self.journal.prove(force=True)
         self.journal.interlock()
         self.save(initial=True)
         return result
@@ -305,7 +304,10 @@ class Capacity:
         # Retry only charge disagreement, never malformed evidence or a write.
         for _ in range(3):
             report = self.io.operator.inspect(self.io.control)
-            view = capacity_demand(report)
+            try:
+                view = capacity_demand(report)
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from None
             result = validate(report, view['routes'])
             if sum(row['held'] for row in report['members']) == view['charged']:
                 return result, view
