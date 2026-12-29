@@ -62,10 +62,11 @@ def install(io):
     if io.managed:
         checks += f" AND to_regnamespace('fleet_capacity') IS NULL AND {unprivileged('hydra_capacity')}"
     # Preflight every login, view namespace and observer before the first write.
-    # Hydra includes fleet-delivery.sql relative to fleet-observer.sql. Keep
+    # Hydra includes both projections relative to fleet-observer.sql. Keep
     # CONNECT and any capacity grants in that same owner transaction.
     here = Path(__file__).parent
     installer = grant_file(here / 'postgres/fleet-observer.sql')
+    grant_file(here / 'postgres/fleet-binding.sql')
     grant_file(here / 'postgres/fleet-delivery.sql')
     capacity = grant_file(here / 'grant-capacity.sql') if io.managed else None
     prepare = r"""SELECT true AS target WHERE current_database() = :'fleet_database' \gset

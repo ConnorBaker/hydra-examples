@@ -207,6 +207,13 @@ class Checkpoints(unittest.TestCase):
         login.assert_called_with(spec, {k: v.encode() for k, v in creds.items()}, {})
         self.assertEqual((self.state / 'config/record.json').read_bytes(), b'{"bindings": {"keys": {}}}')
         role.systemctl.assert_called_with('start', 'hydra-fleet-config.service')
+        login.reset_mock()
+        with self.assertRaisesRegex(SystemExit, 'live observation'):
+            receive('config', cfg | {'live.json': 'null'})
+        with patch.object(role, 'install'):
+            for phase in ('credentials', 'config'):
+                role.main(spec, 'restore', phase)
+        login.assert_not_called()
 
     def test_probe_on_blank_host_then_partial_and_incompatible_state(self):
         spec = dict(self.evaluator, credentials=['ca.pem', 'password'], pg='user=test',
@@ -346,25 +353,107 @@ class Checkpoints(unittest.TestCase):
             login.assert_not_called()
             role.systemctl.assert_not_called()
 
+    def test_controller_checks_each_binding_and_stops_on_failed_read(self):
+        lanes = {k: dict(source=dict(ledgerHistory=k * 32, first=i), ledger=dict(lineage=k * 32, policy=[k]))
+                 for i, k in enumerate('ab', 1)}
+        managed = dict(ledgerHistory='c' * 32, scope='group', lineage='c' * 32)
+        live = dict(lanes=lanes, managed=managed)
+        bindings = {f'{kind}_{k}': row for k in lanes for kind, row in lanes[k].items()} | {'managed': managed}
+        spec = dict(self.controller, pg='user=hydra_control', databases=list(bindings), psql='/psql',
+                    inspect='/trusted/fleet-inspect.sql')
+        creds = {'password': b'fixture', 'ca.pem': b'ca'}
+        replies = list(map(json.dumps, bindings.values()))
+        with patch.object(role.subprocess, 'check_output', side_effect=replies) as login:
+            role.check_login(spec, creds, live)
+            for db, call in zip(bindings, login.call_args_list, strict=True):
+                self.assertEqual(call.args[0], [
+                    '/psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-d', f'service={db}',
+                    '-v', 'fleet_login=hydra_control', '-v', f'fleet_database={db}', '-v', 'fleet_kind=' + db.split('_')[0],
+                    '-v', 'fleet_check=binding', '-f', spec['inspect']])
+        for i, (db, row) in enumerate(bindings.items()):
+            for key in row:
+                wrong = json.dumps(row | {key: 'f' * 32})
+                with self.subTest(db=db, key=key), self.assertRaisesRegex(SystemExit, db), \
+                        patch.object(role.subprocess, 'check_output', side_effect=replies[:i] + [wrong]):
+                    role.check_login(spec, creds, live)
+        error = role.subprocess.CalledProcessError(1, '/psql', output=replies[0])
+        with patch.object(role.subprocess, 'check_output', side_effect=error) as login:
+            with self.assertRaises(type(error)):
+                role.check_login(spec, creds, live)
+            login.assert_called_once()
+
+    def test_worker_probes_only_proposed_managed_service_and_ca(self):
+        for name in ('ca.pem', 'pg.conf'):
+            (role.RUN / name).write_text('installed')
+        live = {'managed': {'ledgerHistory': 'c' * 32, 'lineage': 'c' * 32}}
+        creds = {'password': b'proposed', 'ca.pem': b'new cert'}
+        pg = '[managed]\nuser=hydra_worker\npassword=@PASSWORD@\nsslrootcert=' + str(role.RUN / 'ca.pem')
+        spec = dict(role='worker', pg=pg, databases=['managed'], psql='psql', inspect='/trusted/fleet-inspect.sql')
+
+        def inspect(command, *, env, **kwargs):
+            conf = Path(env['PGSERVICEFILE'])
+            ca = conf.with_name('ca.pem')
+            self.assertNotEqual(conf.parent, role.RUN)
+            self.assertEqual(ca.read_bytes(), creds['ca.pem'])
+            self.assertEqual(conf.read_text(), f'[managed]\nuser=hydra_worker\npassword=proposed\nsslrootcert={ca}')
+            self.assertNotIn('proposed', str((command, env)))
+            self.assertIn('service=managed', command)
+            if '-f' in command:
+                self.assertIn('fleet_login=hydra_worker', command)
+            return '1\n' if '-c' in command else json.dumps(live['managed'])
+
+        with patch.object(role.subprocess, 'check_output', side_effect=inspect) as login:
+            role.check_login(spec, creds)
+            login.assert_called_once()
+            self.assertEqual(login.call_args.args[0][-2:], ['-c', 'SELECT 1'])
+            role.check_login(spec, creds, live)
+            self.assertEqual(login.call_count, 2)
+            self.assertIn('fleet_check=binding', login.call_args.args[0])
+            # No substitute for ledgerHistory, even with matching lineage.
+            del live['managed']['ledgerHistory']
+            with self.assertRaisesRegex(SystemExit, 'managed'):
+                role.check_login(spec, creds, live)
+            self.assertFalse(Path(login.call_args.kwargs['env']['PGSERVICEFILE']).exists())
+
     def test_shared_replacement_pins_physical_standby_and_refuses_mixed_routes(self):
         creds = {'password': 'fixture', 'ca.pem': '-----BEGIN CERTIFICATE-----'}
-        live = {'lanes': {slot: {'journal': {'authority': authority}}
-                          for slot, authority in self.authorities.items()}}
+        live = {'lanes': {k: {'journal': dict(authority=v, target=['journal_' + k, '/pg'], epoch=0)}
+                          for k, v in self.authorities.items()}}
+        standby = live['lanes']['b']['journal']
         record = {'evaluationRouting': 'shared-v1', 'authorities': list(self.authorities.values())}
         spec = dict(self.evaluator, descriptor={'shared_evaluation': True}, credentials=list(creds),
-                    pg='user=test', config=['record.json', 'live.json'], databases=['journal_b'], psql='psql')
+                    pg='user=hydra_eval_b', config=['record.json', 'live.json'], databases=['journal_b'],
+                    psql='psql', inspect='/trusted/fleet-inspect.sql')
 
         def check(host, saved):
             cfg = {'live.json': json.dumps(live), 'record.json': json.dumps(saved)}
             role.check_inputs(host, dict(credentials=creds, config=cfg))
 
-        with patch.object(role.subprocess, 'check_output', return_value=self.authorities['b']) as login:
+        with patch.object(role.subprocess, 'check_output', return_value=json.dumps(standby)) as login:
             check(spec, record)
             login.assert_called_once()
             self.assertIn('service=journal_b', login.call_args.args[0])
-            login.return_value = self.authorities['a']
+            self.assertIn('fleet_kind=journal', login.call_args.args[0])
+            self.assertIn('fleet_login=hydra_eval_b', login.call_args.args[0])
+            foreign = 'hydra-journal-v1:' + 'c' * 64
+            with patch.dict(standby, authority=foreign), self.assertRaisesRegex(SystemExit, 'journal_b'):
+                check(spec, dict(record, authorities=[self.authorities['a'], foreign]))
+            login.return_value = json.dumps(dict(standby, authority=self.authorities['a']))
             with self.assertRaisesRegex(SystemExit, 'live database pin mismatch: journal_b'):
                 check(spec, record)
+            for epoch in (1, False, 0.0, None):
+                with patch.dict(standby, epoch=epoch), self.assertRaisesRegex(SystemExit, 'journal_b'):
+                    login.return_value = json.dumps(standby)
+                    check(spec, record)
+            row = json.dumps(standby)
+            for bad in ('', row + '\n' + row, '{"epoch":1,' + row[1:]):
+                login.return_value = bad
+                with self.assertRaises(ValueError):
+                    check(spec, record)
+            for bad in ('null', '[]', '{}', '{"epoch":0}'):
+                login.return_value = bad
+                with self.assertRaisesRegex(SystemExit, 'journal_b'):
+                    check(spec, record)
             login.reset_mock()
             for saved in ({}, dict(record, evaluationRouting=None), dict(record, evaluationRouting='unknown')):
                 with self.assertRaisesRegex(SystemExit, 'evaluation routing'):

@@ -47,9 +47,11 @@ class FakeRoles:
         if phase in ('journal-a', 'journal-b', 'setup-a', 'setup-b'):
             if self.issued[-1] != phase:
                 raise SystemExit('unexpected DB prefix')
+            if phase == 'setup-b':
+                if self.receipt or any(self.facts.values()):
+                    raise SystemExit('expected unused lanes and absence of roster')
+                return {'live': True}
             return {'verified': not self.diverged}
-        if phase == 'unrostered':
-            return {'unrostered': self.receipt is None}
         if phase == 'delivery':
             return self.delivery
         if phase == 'balances':
@@ -552,6 +554,15 @@ class OperatorTests(unittest.TestCase):
         self.assertFalse(self.io.alive)
         self.assertEqual(self.operator.progress.read_bytes(), seed)
         self.assertTrue(all(cmd in ('describe', 'installation') for _, cmd in self.io.calls))
+
+    def test_existing_work_before_first_roster_write(self):
+        self.operator.apply('prepare')
+        self.io.calls.clear()
+        self.io.facts['managed'] = ['unexpected enrollment']
+        for action in ('configure', 'finalize'):
+            self.refuse(action, 'unused lanes')
+        self.assert_inspections_only()
+        self.assertFalse(self.operator.started.exists())
 
     def test_stale_backup_cannot_repeat_partial_installation(self):
         self.pending()

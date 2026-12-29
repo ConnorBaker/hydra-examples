@@ -2,7 +2,7 @@
   pkgs,
   fixture ? null,
   fleetSource ? null,
-  fleetObserver ? null,
+  fleetObserver,
 }:
 let
   grouped = fleetSource != null;
@@ -49,12 +49,15 @@ let
       pkgs.postgresql
       pkgs.jq
     ];
-    text = builtins.readFile ../hydra/observe.sh;
+    text = ''
+      readonly FLEET_INSPECT=${fleetObserver}/fleet-inspect.sql
+    ''
+    + builtins.readFile ../hydra/observe.sh;
   };
 in
-assert pkgs.lib.assertMsg (
-  !grouped || fleetObserver != null
-) "Grouped operator requires the pinned Hydra input";
+assert pkgs.lib.assertMsg (builtins.pathExists (
+  fleetObserver + "/fleet-inspect.sql"
+)) "The pinned Hydra release must provide fleet inspection";
 pkgs.writeShellApplication {
   passthru = { inherit bootstrap; };
   name = if grouped then "hydra-fleet-operator" else "hydra-static-operator";

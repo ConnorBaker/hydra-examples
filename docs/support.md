@@ -1,6 +1,6 @@
 # Support and compatibility
 
-**Development status:** not a deployment release. The [flake](../flake.nix) and [lock](../flake.lock) pin [public Hydra](https://github.com/ConnorBaker/hydra/tree/bba84fb592373b26eb50b32f4ca4da512c039ebe) directly. Do not substitute a local override, patch or unpublished build. Before release, verify [acceptance evidence](testing.md) for the exact recipes commit and lock, including the guest drills. Live operations need separate approval.
+**Development status:** not a deployment release. The [flake](../flake.nix) and [lock](../flake.lock) pin [public Hydra](https://github.com/ConnorBaker/hydra/tree/ad5e5220f5a84dde7cd0cbfcdbaf73dbe7c65920) directly. Do not substitute a local override, patch or unpublished build. Before release, verify [acceptance evidence](testing.md) for the exact recipes commit and lock, including the guest drills. Live operations need separate approval.
 
 ## What these recipes support
 
@@ -30,6 +30,6 @@ The [plan](../PLAN.md) and [progress ledger](https://github.com/ConnorBaker/hydr
 
 ## Before adding an interface
 
-Hydra owns protocol decisions, service commands and native regression tests. The recipes own the [grouped configuration, roster and systemd roles](architecture.md#what-the-platforms-share), provider infrastructure, operator steps and independent platform evidence. Check the recipe’s [read-only observations](../modules/hydra/observe.sh) against the exact schema at each pin change. Use existing Hydra commands and ecosystem tools first. For a new controller, renderer, private schema dependency or compatibility path, record the existing alternative, the missing behavior, its owner, a counterexample and when to remove it. See the [maintainer map](upstream.md).
+Hydra owns protocol decisions, service commands and native regression tests. The recipes own the [grouped configuration, roster and systemd roles](architecture.md#what-the-platforms-share), provider infrastructure, operator steps and independent platform evidence. Check the recipe’s [phase and service mapping](../modules/hydra/observe.sh) against the published inspection contract at each pin change. Do not query private Hydra tables from deployment code. Use existing Hydra commands and ecosystem tools first. For a new controller, renderer, private schema dependency or compatibility path, record the existing alternative, the missing behavior, its owner, a counterexample and when to remove it. See the [maintainer map](upstream.md).
 
 Do not extract private Lean source, edit it in a derivation or add another project revision for comparison. Test the packaged application at the recipe boundary. Keep independent failure tests: a mocked plan does not run Hydra, a successful retry does not establish the outcome of an earlier writer, and a published output does not prove release of charges.

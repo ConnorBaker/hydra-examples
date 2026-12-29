@@ -57,7 +57,7 @@ if [[ $# == 2 ]]; then
         if [[ $failure != get ]]; then echo Succeeded; return; fi
         if [[ ! -e $d/seen ]]; then touch "$d/seen"; echo Succeeded; return 19; fi
         echo Failed ;;
-      logs) echo '{"unrostered":true}'; [[ $failure != logs ]] ;;
+      logs) echo '{"scope":"aa"}'; [[ $failure != logs ]] ;;
       delete) : ;;
       *) return 1 ;;
     esac
@@ -65,8 +65,8 @@ if [[ $# == 2 ]]; then
   KCTL=(transport)
   for failure in logs create get none; do
     rc=0
-    out=$(run_helper probe image '' nonroot nostdin pg observe-fleet unrostered) || rc=$?
-    if [[ $failure == none ]]; then [[ $rc == 0 && $out == '{"unrostered":true}' ]]; else [[ $rc != 0 ]]; fi
+    out=$(run_helper probe image '' nonroot nostdin pg observe-fleet roster) || rc=$?
+    if [[ $failure == none ]]; then [[ $rc == 0 && $out == '{"scope":"aa"}' ]]; else [[ $rc != 0 ]]; fi
   done
   echo 'Roster: 1 uncertain write, 12 refusals, recovery, compatible upgrade, 3 restore refusals, legacy and transport controls'
   exit 0
@@ -100,9 +100,9 @@ run_helper() {
       exit 68 ;;
     observe-fleet)
       case ${8:-} in
-        unrostered)
+        setup-b)
           [[ $scenario == lost || $scenario == existing || $scenario == race ]] || { echo 'check partial roster' >&2; exit 1; }
-          echo '{"unrostered":true}' ;;
+          echo '{}' ;;
         roster)
           case $scenario in
             error) echo "$observed_scopes"; return 19 ;;

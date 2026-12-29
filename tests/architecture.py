@@ -1,7 +1,5 @@
 """Repository boundary checks. Run on the Git-filtered flake source, never a live deployment."""
 import ast
-from collections import Counter
-import json
 from pathlib import Path
 import re
 import runpy
@@ -105,10 +103,8 @@ def hydra_source(path, text, revision=None):
         raise ValueError('Hydra source extraction')
 
 
-# Transitional, literal schema.object references only. These belong in
-# Hydra's grouped PostgreSQL adapter. Shrink the allowance as consumers
-# move; never refresh it from the checkout being tested. Test oracles are
-# independent and may inspect tables directly.
+# Runtime adapters may name published views, not private schema objects.
+# Test oracles are independent and may inspect tables directly.
 _PRIVATE_OBJECT = re.compile(r'(?<![./])\b(hydra_[a-z_]\w*)\b"?\s*\.\s*"?([a-z_]\w*)', re.I)
 
 
@@ -116,19 +112,12 @@ _PRIVATE_OBJECT = re.compile(r'(?<![./])\b(hydra_[a-z_]\w*)\b"?\s*\.\s*"?([a-z_]
 _PUBLIC_VIEWS = {f'hydra_fleet_observer.{name}' for name in ('installation', 'progress', 'balances', 'snapshot')}
 
 
-def private_sql(files, limits):
-    # Quoted names also occur inside Python, shell and Nix string literals.
-    # Keep the per-file inventory exact so deleted reads leave no allowance.
-    for path in sorted(files.keys() | limits.keys()):
-        text = files.get(path, '').replace(r'\"', '"')
-        actual = Counter(f'{schema}.{name}'.lower() for schema, name in _PRIVATE_OBJECT.findall(text))
-        for view in _PUBLIC_VIEWS:
-            actual.pop(view, None)
-        allowed = Counter(limits.get(path, {}))
-        if extra := actual - allowed:
-            raise ValueError(f'new private Hydra SQL references in {path}: {dict(extra)}')
-        if stale := allowed - actual:
-            raise ValueError(f'remove obsolete private SQL allowance for {path}: {dict(stale)}')
+def private_sql(files):
+    for path, text in files.items():
+        # Quoted names also occur inside Python, shell and Nix string literals.
+        names = {f'{schema}.{name}'.lower() for schema, name in _PRIVATE_OBJECT.findall(text.replace(r'\"', '"'))}
+        if private := names - _PUBLIC_VIEWS:
+            raise ValueError(f'private Hydra SQL references in {path}: {sorted(private)}')
 
 
 def dependencies(path, text):
@@ -222,19 +211,11 @@ def negative_controls():
     hydra_source('flake.nix', f'hydra.url = "{url}";', '7' * 40)
     hydra_source('tests/driver.py', 'cmd = lab.lean("client")')
     reader = 'modules/reader.sql'
-    allowance = {reader: {'hydra_resource_reserved.slot_grants': 1}}
-    query = 'SELECT * FROM hydra_resource_reserved.slot_grants;'
-    private_sql({reader: query}, allowance)
-    private_sql({reader: 'SELECT * FROM hydra_fleet_observer.balances'}, {})
-    refuse('new private', private_sql, {reader: 'SELECT * FROM hydra_fleet_observer._delivery'}, {})
-    private_sql({'site.tf': 'aws_instance.hydra_worker.id', 'site.nix': './hydra_boot.py'}, {})
-    refuse('remove obsolete', private_sql, {}, allowance)
-    refuse('remove obsolete', private_sql, {reader: ''}, allowance)
-    refuse('new private', private_sql, {reader: query * 2}, allowance)
-    refuse('new private', private_sql, {reader: query.replace('slot_grants', 'pool')}, allowance)
-    refuse('new private', private_sql, {reader: query, 'modules/copy.py': 'sql = "' + query + '"'}, allowance)
-    refuse('new private', private_sql, {'scripts/extra.sh': 'SELECT * FROM "HYDRA_NEW" . "table"'}, {})
-    refuse('new private', private_sql, {'reader.py': r'query = "SELECT * FROM \"hydra_new\".\"tasks\""'}, {})
+    private_sql({reader: 'SELECT * FROM hydra_fleet_observer.balances'})
+    private_sql({'site.tf': 'aws_instance.hydra_worker.id', 'site.nix': './hydra_boot.py'})
+    for name in ('hydra_resource_reserved.slot_grants', 'hydra_fleet_observer._delivery',
+                 '"HYDRA_NEW" . "table"', r'\"hydra_new\".\"tasks\"'):
+        refuse('private Hydra SQL', private_sql, {reader: f'SELECT * FROM {name}'})
     refuse('runtime depends', dependencies, 'nix/new.nix', 'cp -r ${../tests} $out')
     for stmt in ('python3 -m tests.fleet.smoke', "python3 -c 'from tests.runner import run'"):
         refuse('runtime depends', dependencies, 'scripts/deploy.sh', stmt)
@@ -280,7 +261,7 @@ def main():
     code = {'.py', '.sh', '.nix', '.sql', '.tf', '.jq', '.hcl'}
     runtime = {str(p): p.read_text() for p in paths if p.parts[0] != 'tests' and p.suffix in code
                and str(p) != 'nix/checks.nix'}
-    private_sql(runtime, json.loads(Path('tests/baseline/private-sql.json').read_text()))
+    private_sql(runtime)
     for name, text in runtime.items():
         try:
             dependencies(name, text)

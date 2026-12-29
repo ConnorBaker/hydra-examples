@@ -101,6 +101,7 @@ let
   spec = {
     inherit name role;
     inherit (settings) psql;
+    inspect = "${hydra.lib.fleetObserver}/fleet-inspect.sql";
     descriptor = identity // {
       inherit endpoints staging;
     };

@@ -275,7 +275,7 @@ bootstrap_fresh() {
 }
 
 prepare_fleet() {
-  local live mode input next proof witness
+  local live mode input next proof witness phase=live
   RECEIPTS=$STATE_DIR/fleet-receipts.json
   PENDING=$STATE_DIR/fleet-receipts.pending.json
   # There is exactly one installation in this namespace. Its create-only
@@ -294,12 +294,15 @@ prepare_fleet() {
     mode=saved; input=$RECEIPTS
   elif [[ -e $PENDING ]]; then
     mode=saved; input=$PENDING
+    # Recheck both unused lanes after a pause, but never confuse a started
+    # roster with a fresh installation. Its original witness is mandatory.
+    if [[ ! -e $ROSTER_START ]]; then phase=setup-b; fi
   else
     bootstrap_fresh || return
-    mode=boot; input=$tmp/boot.json
+    mode=boot; input=$tmp/boot.json; phase=setup-b
   fi
   jq -es 'length == 1 and (.[0] | type == "object")' "$input" >/dev/null || return 1
-  live=$(fleet_observation) || return 1
+  live=$(fleet_observation "$phase") || return 1
   # EKS v2 adds an obligation to retain both roster checkpoints. Do not
   # infer the older format from the absence of these files. The shared
   # receipt, sources and bindings are otherwise identical to v1.
@@ -403,12 +406,10 @@ roster_preflight() {
   fi
   if [[ ! -e $ROSTER_START ]]; then
     local writer next
-    # A pre-intent backup alone cannot exclude an earlier, still running
-    # helper. Also check both ledgers for any previously committed DDL.
+    # setup-b already checked both ledgers. Also exclude a still running
+    # writer that has not committed any DDL yet.
     writer=$("${KCTL[@]}" get pod "$ROSTER_POD" --ignore-not-found -o name) || return 1
     [[ -z $writer ]] || { echo 'Outstanding roster helper; restore its original intent.' >&2; return 1; }
-    run_helper hydra-fleet-empty "$IMAGE" '' nonroot nostdin hydra-postgres-bootstrap observe-fleet unrostered |
-      jq -es 'length == 1 and .[0] == {unrostered:true}' >/dev/null || return 1
     if jq -e '.version == 1' "$PENDING" >/dev/null; then
       # Unstarted v1 pending record, not a completed installation. Use
       # the same JSON renderer as bootstrap (including large IDs).

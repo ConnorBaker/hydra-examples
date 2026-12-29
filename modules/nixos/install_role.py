@@ -19,6 +19,7 @@ import tempfile
 
 STATE = Path('/var/lib/hydra-fleet-install')
 RUN = Path('/run/hydra-fleet')
+AUTHORITY = re.compile('hydra-journal-v1:[a-f0-9]{64}')
 
 
 def decode(raw):
@@ -116,35 +117,42 @@ def check_login(spec, data, live=None):
         template = spec['pg'].replace(str(RUN / 'ca.pem'), str(ca))
         conf.write_bytes(template.encode().replace(b'@PASSWORD@', data['password']))
         for database in spec['databases']:
-            query, expected = ('SELECT 1', '1') if live is None else local_pin(database, live)
+            kind, _, slot = database.partition('_')
+            login = 'eval_' + slot if kind == 'journal' else spec['role']
+            probe = ['-c', 'SELECT 1'] if live is None else [
+                '-v', f'fleet_login=hydra_{login}', '-v', f'fleet_database={database}', '-v', f'fleet_kind={kind}',
+                '-v', 'fleet_check=binding', '-f', spec['inspect']]
             actual = subprocess.check_output(
-                [spec['psql'], '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-d', f'service={database}', '-c', query],
+                [spec['psql'], '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-d', f'service={database}', *probe],
                 env={'PGSERVICEFILE': str(conf), 'PGCONNECT_TIMEOUT': '5',
+                     'PGSYSCONFDIR': '/dev/null', 'PGPASSFILE': '/dev/null',
                      'PGOPTIONS': '-c default_transaction_read_only=on -c statement_timeout=10000'},
                 stderr=subprocess.PIPE, timeout=15, text=True)
-            require(actual.splitlines() == [expected], f'live database pin mismatch: {database}')
+            if live is None:
+                require(actual.splitlines() == ['1'], f'login failed: {database}')
+                continue
+            # A foreign record and its own snapshot can agree. Compare this
+            # database's entire binding through the role login instead.
+            row = decode(actual)
+            expected = live['managed'] if database == 'managed' else live['lanes'][slot][kind]
+            require(isinstance(row, dict) and canonical(row) == canonical(expected) and valid_pin(kind, row),
+                    f'live database pin mismatch: {database}')
 
 
-def local_pin(database, live):
-    # Independent positive check, even for a matching *pair* of foreign
-    # record and observation files. Not a test of within-history rollback.
-    kind, _, lane = database.partition('_')
+def valid_pin(kind, row):
     if kind == 'journal':
-        # Physical journal slot, not the initial authority in a jobset receipt.
-        return ("SELECT convert_from(identity,'UTF8') FROM hydra_evaluation_journal.authority WHERE epoch=0",
-                live['lanes'][lane]['journal']['authority'])
-    if kind == 'ledger':
-        return ("SELECT replace(lineage::text,'-','') FROM hydra_resource_reserved.pool",
-                live['lanes'][lane]['ledger']['lineage'])
-    origin = live['managed'] if database == 'managed' else live['lanes'][lane]['source']
-    return ("SELECT encode(ledger,'hex') FROM hydra_jobset_run_registry.queue_origin",
-            origin['ledgerHistory'])
+        return (type(row.get('epoch')) is int and row['epoch'] == 0
+                and isinstance(row.get('authority'), str) and AUTHORITY.fullmatch(row['authority']))
+    history = row.get('lineage' if kind == 'ledger' else 'ledgerHistory')
+    return isinstance(history, str) and re.fullmatch('[a-f0-9]{32}', history)
 
 
 def check_snapshot(spec, data):
     saved = bundle(STATE / 'credentials', [*spec['credentials'], 'identity'])
     require(saved.pop('identity') == spec['identity'].encode(), 'credentials belong to another host')
-    check_login(spec, saved, decode(data['live.json']))
+    live = decode(data['live.json'])
+    require(isinstance(live, dict), 'expected a live observation')
+    check_login(spec, saved, live)
 
 
 def credentials(spec, data):
@@ -239,7 +247,7 @@ def journal(spec, *, readonly=False):
         require(not (STATE / 'config').exists(), 'restore the existing journal, do not reprovision')
         systemctl('start', 'hydra-fleet-credentials.service')
     authority = staged('journal', request, issue, readonly=readonly)
-    require(re.fullmatch('hydra-journal-v1:[a-f0-9]{64}', authority), 'invalid journal receipt')
+    require(AUTHORITY.fullmatch(authority), 'invalid journal receipt')
     print(authority)
 
 
@@ -261,7 +269,7 @@ def provision(spec, lane, *, readonly=False):
     require(spec['role'] == 'control' and lane in ('a', 'b'), 'setup requires a controller and a lane')
     authorities = decode(sys.stdin.read())
     require(isinstance(authorities, dict) and set(authorities) == {'a', 'b'}
-            and all(re.fullmatch('hydra-journal-v1:[a-f0-9]{64}', v) for v in authorities.values())
+            and all(AUTHORITY.fullmatch(v) for v in authorities.values())
             and authorities['a'] != authorities['b'], 'expected two distinct journal authorities')
     if not readonly:
         require(not (STATE / 'config').exists(), 'provision only on the original, unconfigured controller')
@@ -350,7 +358,9 @@ def check_provisioning(spec, present, config):
     if spec['role'] == 'evaluator':
         require(retained == {'journal-started', 'journal'}, 'incomplete or unexpected journal checkpoints')
         database, = spec['databases']
-        _, authority = local_pin(database, decode(config['live.json']))
+        # The physical journal, even if both jobsets initially use A.
+        slot = database.removeprefix('journal_')
+        authority = decode(config['live.json'])['lanes'][slot]['journal']['authority']
         match('journal-started', {'identity': identity, 'request': JOURNAL.read_bytes()})
         match('journal', {'receipt': canonical(authority)})
         return

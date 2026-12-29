@@ -321,7 +321,7 @@ class Transport:
         inputs = self.state / 'inputs'
         observer = inputs / 'observer-password'
         if phase not in ('fresh', 'journal-a', 'journal-b', 'setup-a', 'setup-b',
-                          'unrostered', 'owner-live', 'owner-roster'):
+                          'owner-live', 'owner-roster'):
             check = 'verification of installation and progress' if phase == 'live' else phase
             require(occupied(observer), f'{check} requires the independent observer')
             return observation(self.observer_query, phase)
@@ -541,7 +541,10 @@ class Operator:
         data = decode(read(self.completed if completed else self.pending))
         saved = data['record'] if completed else data
         keys = decode(read(self.state / 'public.json'))
-        live = self.io.observe('live' if completed else 'owner-live')
+        # Before first roster intent, even a valid pending receipt must still
+        # refer to two unused lanes. After intent, recover only from evidence.
+        phase = 'live' if completed else ('owner-live' if occupied(self.started) else 'setup-b')
+        live = self.io.observe(phase)
         checked = self.plan(renderer or self.primary, 'installation', dict(saved=saved, live=live, keys=keys))
         require(matches(checked, saved), 'record differs from live installation')
         if completed:
@@ -724,10 +727,6 @@ class Operator:
             require(matches(decode(read(self.started)), saved), 'changed pending installation')
             result = self.io.run(self.primary, 'hydra-fleet-install receipt')
         else:
-            if not configured:
-                # An old operator backup may lack the intent even after a
-                # partial commit. Check both live ledgers before any transfer.
-                require(self.io.observe('unrostered') == {'unrostered': True}, 'cannot confirm absence of roster')
             self.projections(names, payload)
             config = {'record.json': json.dumps(saved), 'live.json': json.dumps(payload['live'])}
             self.check_inputs(roles, config)
@@ -737,8 +736,9 @@ class Operator:
             if action == 'finalize':
                 if not reserved:
                     publish(self.progress, initial_progress(saved))
+                require(matches(self.io.observe('setup-b'), payload['live']), 'changed installation before roster')
                 publish(self.started, saved)
-                result = self.io.run(self.primary, 'hydra-fleet-install roster', self.io.observe('owner-live'))
+                result = self.io.run(self.primary, 'hydra-fleet-install roster', payload['live'])
         if not configured:
             if action == 'finalize':
                 require(matches(decode(result), saved), 'unexpected roster result')

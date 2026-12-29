@@ -1,4 +1,4 @@
-{ lib }:
+{ lib, hydra }:
 let
   writer = "writer.invalid";
   cache = {
@@ -104,7 +104,10 @@ let
               {
                 inherit writer cache;
                 inherit (grouped) fleet inventory;
-                hydra.inputs.iets.packages.x86_64-linux.default = "";
+                hydra = {
+                  inherit (hydra) lib;
+                  inputs.iets.packages.x86_64-linux.default = "";
+                };
               }
               name
               {
@@ -125,6 +128,8 @@ let
           journal = module.environment.etc."hydra-fleet/journal.json".text or null;
         in
         assert installer.name == "hydra-fleet-install";
+        assert
+          spec.inspect == builtins.unsafeDiscardStringContext "${hydra.lib.fleetObserver}/fleet-inspect.sql";
         spec // lib.optionalAttrs (journal != null) { journal = builtins.fromJSON journal; };
       eks = import renderer {
         inherit lib;

@@ -111,6 +111,13 @@ staged_receipt() {
     then . else error("Missing or conflicting setup receipt") end' "$2"
 }
 
+# No ambient libpq route (including PGHOSTADDR) may shadow the mounted services.
+observe() (
+  unset "${!PG@}"
+  export PGSERVICEFILE=/run/hydra/postgres/pg_service.conf
+  exec /bin/bash "$OBSERVE" "$@"
+)
+
 case "${1:-}" in
   sources-v2)
     if [[ $# == 2 && $2 == cloud-store-v1 ]]; then
@@ -160,7 +167,7 @@ case "${1:-}" in
     ;;
   observe-fleet)
     shift
-    exec /bin/bash "$OBSERVE" "$@"
+    observe "$@"
     ;;
   bootstrap-fleet-a-v1)
     staged_request "$@" || exit 1
@@ -213,7 +220,7 @@ case "${1:-}" in
       fi
       hydra-evaluation-reconciler-postgres "$flag" "$config"
     done
-    scopes=$(/bin/bash "$OBSERVE" roster | sha256sum | cut -d ' ' -f1)
+    scopes=$(observe roster | sha256sum | cut -d ' ' -f1)
     printf '%s:%s' "$input" "$scopes" > /dev/termination-log
     ;;
   recover-cache)

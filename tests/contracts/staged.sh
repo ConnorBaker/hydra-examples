@@ -8,7 +8,7 @@ if [[ $# == 5 ]]; then
   export FIXTURE=$1 INSTALLER=$2 RENDERER=$3 LIB=$4 ENTRY=$5
   for shared in false true; do
     export shared
-    for scenario in good conflict wrong-host mixed-authority duplicate repeated-field repeated-receipt transport lost-a lost-b bad-b false-result; do
+    for scenario in good conflict wrong-host mixed-authority duplicate repeated-field repeated-receipt transport lost-a lost-b bad-b unexpected-work false-result; do
       dir=$(mktemp -d)
       run() { bash "$0" "$dir" "$1" >"$dir/log" 2>&1; }
       if [[ $scenario == good ]]; then
@@ -23,6 +23,7 @@ if [[ $# == 5 ]]; then
         reject orphan 'Operator state exists without an installation record'
         rm "$dir/fleet-receipts.legacy.json"
         run good || { cat "$dir/log" >&2; exit 1; }
+        reject pending-work 'Work appeared before roster'
         run pending || { cat "$dir/log" >&2; exit 1; }
         # A successful original roster command may remain after a lost
         # response. Bind it to the exact pending record, input and image.
@@ -69,7 +70,7 @@ if [[ $# == 5 ]]; then
         if run "$scenario"; then echo "Accepted $scenario" >&2; exit 1; fi
         if [[ $scenario == repeated-* ]]; then grep -q 'Repeated fleet field' "$dir/log"; fi
         n=3
-        if [[ $scenario == lost-b || $scenario == bad-b ]]; then n=4; fi
+        if [[ $scenario == lost-b || $scenario == bad-b || $scenario == unexpected-work ]]; then n=4; fi
         [[ $(wc -l <"$dir/trace") == "$n" && -s $dir/fleet-bootstrap-a.started ]]
         if [[ $n == 3 ]]; then [[ ! -e $dir/fleet-bootstrap-b.started ]]; else [[ -s $dir/fleet-bootstrap-b.started ]]; fi
         # Fresh writer Pod may have vanished. A surviving intent alone must
@@ -81,7 +82,7 @@ if [[ $# == 5 ]]; then
       rm -r "$dir"
     done
   done
-  echo 'Staged EKS: both routes, fresh + pending + saved, eleven interrupted or rejected setups each, no repeated writer'
+  echo 'Staged EKS: both routes, fresh + pending + saved, twelve interrupted or rejected setups each, no repeated writer'
   exit 0
 fi
 
@@ -143,12 +144,15 @@ run_helper() {
     observe-fleet)
       case ${8:-live} in
         fresh) : ;;
-        unrostered) [[ $scenario == legacy-pending ]] || return 1; echo '{"unrostered":true}' ;;
         roster) [[ $scenario == legacy-saved ]] || return 1; echo '[{"lane":"a","scope":"aa"},{"lane":"b","scope":"bb"}]' ;;
         setup-a)
           jq -c '.live | del(.lanes.b.source, .lanes.b.ledger)' case.json
           case $scenario in duplicate) echo '{}' ;; transport) return 71 ;; esac ;;
-        live|setup-b) jq -c .live case.json ;;
+        setup-b)
+          if [[ $scenario == pending-work ]]; then echo 'Work appeared before roster' >&2; return 1; fi
+          [[ $scenario != unexpected-work ]] || return 1
+          jq -c .live case.json ;;
+        live) jq -c .live case.json ;;
         *) return 1 ;;
       esac ;;
     bootstrap-fleet-?-v1)

@@ -32,14 +32,16 @@ hydra-evaluation-reconciler-postgres() {
   if [[ -e interrupt && $1 == --install-managed-successor-selection ]]; then return 42; fi
 }
 psql() {
-  [[ $PGOPTIONS == *default_transaction_read_only=on* ]] || return 1
+  [[ $PGOPTIONS == *default_transaction_read_only=on* && -r $FLEET_INSPECT && ! -v PGHOSTADDR &&
+     $PGSERVICEFILE == /run/hydra/postgres/pg_service.conf && $PGSYSCONFDIR == /dev/null ]] || return 1
   case "$*" in
-    *service=ledger_a*) echo '{"lane":"a","scope":"aa"}' ;;
-    *service=ledger_b*) echo '{"lane":"b","scope":"bb"}' ;;
+    *'service=ledger_a -v fleet_database=ledger_a -v fleet_login=hydra_control -v fleet_kind=ledger -v fleet_check=roster -f '*'/fleet-inspect.sql') echo '{"scope":"aa"}' ;;
+    *'service=ledger_b -v fleet_database=ledger_b -v fleet_login=hydra_control -v fleet_kind=ledger -v fleet_check=roster -f '*'/fleet-inspect.sql') echo '{"scope":"bb"}' ;;
     *) exit 1 ;;
   esac
 }
 export -f psql
+export PGHOSTADDR=192.0.2.1 PGSERVICEFILE=/unexpected
 entry=$1
 shift
 # shellcheck source=/dev/null

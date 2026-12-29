@@ -760,7 +760,7 @@ class Grants(unittest.TestCase):
         self.state = state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(observer, '__file__', str(state / 'observer.py')))
         (state / 'postgres').mkdir()
-        for name in ('postgres/fleet-observer.sql', 'postgres/fleet-delivery.sql', 'grant-capacity.sql'):
+        for name in ('postgres/fleet-observer.sql', 'postgres/fleet-binding.sql', 'postgres/fleet-delivery.sql', 'grant-capacity.sql'):
             (state / name).touch()
         self.io = Mock(state=state, managed=True)
         self.io.database_env.return_value = dict(PGSSLMODE='verify-full', PGHOSTADDR='127.0.0.1', PGPORT='15432')
@@ -846,7 +846,7 @@ class Grants(unittest.TestCase):
     def test_all_grants_readable_before_writes(self):
         with patch.object(observer.subprocess, 'check_output', return_value='t'), \
                 patch.object(observer.subprocess, 'run') as write:
-            for name in ('fleet-observer.sql', 'fleet-delivery.sql'):
+            for name in ('fleet-observer.sql', 'fleet-binding.sql', 'fleet-delivery.sql'):
                 path = self.state / 'postgres' / name
                 path.unlink()
                 with self.assertRaisesRegex(SystemExit, 'missing grant file: ' + name):

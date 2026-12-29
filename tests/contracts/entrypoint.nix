@@ -2,10 +2,10 @@
 # a second implementation of the jq pipeline. Capture writeShellScriptBin's
 # argument so the shell entry point and readonly bindings are tested together.
 # Replace only packaging and container-local paths.
-{ lib }:
+{ lib, hydra }:
 let
   entry = import ../../examples/eks-fleet/image.nix {
-    hydra = { };
+    inherit hydra;
     pkgs = {
       inherit lib;
       bash = "/unused";

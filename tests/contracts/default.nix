@@ -1,11 +1,15 @@
-{ pkgs, apps }:
+{
+  pkgs,
+  apps,
+  hydra,
+}:
 let
   inherit (pkgs) lib;
   inherit (import ../../nix/eks-renderer.nix { inherit lib; }) renderer;
   fixture = pkgs.writeText "fleet-contract.json" (
-    builtins.toJSON (import ./projection.nix { inherit lib; })
+    builtins.toJSON (import ./projection.nix { inherit lib hydra; })
   );
-  entry = pkgs.writeText "fleet-image-entrypoint" (import ./entrypoint.nix { inherit lib; });
+  entry = pkgs.writeText "fleet-image-entrypoint" (import ./entrypoint.nix { inherit lib hydra; });
 in
 pkgs.runCommand "hydra-fleet-contracts"
   {

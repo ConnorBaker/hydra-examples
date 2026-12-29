@@ -28,6 +28,7 @@ let
   };
   operator = import ../../modules/ec2/static-operator.nix {
     inherit pkgs;
+    inherit (hydra.lib) fleetObserver;
     fixture = {
       inherit cache writer;
       inherit (inventory) hosts endpoints staging;

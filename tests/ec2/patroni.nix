@@ -58,6 +58,7 @@ pkgs.testers.runNixOSTest (
     };
     operator = import ../../modules/ec2/static-operator.nix {
       inherit pkgs;
+      inherit (hydra.lib) fleetObserver;
       fixture = {
         inherit writer;
         hosts = clients;

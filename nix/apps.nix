@@ -11,7 +11,7 @@ let
     inherit pkgs fleetObserver;
     fleetSource = source;
   };
-  staticOperator = import ../modules/ec2/static-operator.nix { inherit pkgs; };
+  staticOperator = import ../modules/ec2/static-operator.nix { inherit pkgs fleetObserver; };
   inherit (import ./eks-renderer.nix { inherit lib; }) renderer;
   # Only include the operator client, not diagnostic SQL and test injectors.
   smoke = pkgs.runCommand "hydra-eks-smoke" { } ''
