@@ -90,8 +90,8 @@ def check_argv(argv, targets, apps, *, profile=None):
                 assert args[i+1] == '--', argv
                 params = args[i+2:]
                 if label == 'deploy-eks-fleet':
-                    digest = 'example.invalid/worker@sha256:' + 'a' * 64
-                    sample = {f'$repo@$(cat $fleet/{role}.digest)': digest for role in ('control', 'worker')}
+                    sample = {f'$repo@$(cat $fleet/{role}.digest)': 'example.invalid/hydra@sha256:' + digit * 64
+                              for role, digit in (('control', 'a'), ('worker', 'b'))}
                     subprocess.run(['bash', '--noprofile', '--norc', '-ec',
                                     'source scripts/deploy-eks-fleet.sh; parse_eks "$@"', 'guide',
                                     *(sample.get(v, v) for v in params)], check=True, timeout=10)

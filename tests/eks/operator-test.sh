@@ -142,6 +142,31 @@ nix --extra-experimental-features nix-command key generate-secret --key-name fix
 image="example.invalid/hydra@sha256:$(printf '%064d' 0)"
 worker_image="example.invalid/hydra@sha256:$(printf '%064d' 1)"
 
+# Follow the parsed CLI options through the actual packaged worker renderer.
+# Check against expected roles in both orders, not merely that the digests differ.
+(
+  # shellcheck source=scripts/deploy-eks-fleet.sh
+  source "$installer"
+  # shellcheck source=examples/eks-fleet/deploy.sh
+  source "$EKS_FILES/deploy.sh"
+  jq '{receipt_a:.receiptA}' "$TEST_RECEIPTS" > worker-record
+  export HYDRA_RECORD=$PWD/worker-record HYDRA_WARM='[]' HYDRA_STAGING='{"url":"","key":"fixture","netrc":null,"ca":null}'
+  export HYDRA_RENDER='{"cache_bucket":"fixture","region":"us-east1","builder_pools":null,"shared_evaluation":false,"cache":{
+    "provider":"gcp","bucket":"fixture","account":"example-project","region":"us-east1","tenant":"",
+    "reader":"reader@example-project.iam.gserviceaccount.com","writer":"writer@example-project.iam.gserviceaccount.com"}}'
+  check_images() {
+    parse_eks --context fixture --cloud gcp --state-dir . install --image "$1" --worker-image "$2" --signing-key signing-key
+    export IMAGE WORKER_IMAGE
+    render_workers > rendered-workers
+    jq -e --arg worker "$2" --arg control "$1" '
+      [.items[] | select(.kind == "Deployment") | .spec.template.spec] |
+      length == 2 and all(.[]; [.containers[] | select(.name=="worker").image]==[$worker] and
+        [.initContainers[] | select(.name=="object-cache").image]==[$control])' rendered-workers >/dev/null
+  }
+  check_images "$image" "$worker_image"
+  check_images "$worker_image" "$image"
+)
+
 namespace() {
   jq -nc --arg uid "${NS_UID-fixture-uid}" --arg phase "${NS_PHASE-Active}" '
     {kind:"Namespace",metadata:{name:"hydra-fleet",uid:$uid},status:{phase:$phase}}'

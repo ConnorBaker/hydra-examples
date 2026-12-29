@@ -86,6 +86,9 @@ parse_eks() {
   for option in ${EKS_REQUIRED[$CMD]}; do [[ -n ${seen[$option]-} ]] || usage >&2; done
   CONTEXT=${seen[--context]} STATE_DIR=${seen[--state-dir]-.aws-local/eks-fleet}
   IMAGE=${seen[--image]-} WORKER_IMAGE=${seen[--worker-image]-}
+  if [[ $CMD == install && ${IMAGE##*@} == "${WORKER_IMAGE##*@}" ]]; then
+    echo 'Control and worker images require distinct digests.' >&2; exit 1
+  fi
   CLOUD=${seen[--cloud]-}
   if [[ -n $CLOUD ]]; then
     [[ $CLOUD =~ ^(azure|gcp)$ && -n ${seen[--state-dir]-} && $CMD != rds-bootstrap ]] || usage >&2
@@ -114,6 +117,23 @@ parse_eks() {
     echo 'Supply --staging-public-key with --staging-cache-url.' >&2; exit 1
   fi
   [[ -n $STAGING_URL || -z $STAGING_PUB$STAGING_NETRC$STAGING_CA ]] || usage >&2
+}
+
+render_workers() {
+  nix_eval '
+    let staging = json "HYDRA_STAGING";
+    in f.mkBuilders {
+      workerImage = getEnv "WORKER_IMAGE";
+      nativeCache = cfg.cache; cacheImage = image;
+      receiptA = r.receipt_a;
+      cacheBucket = cfg.cache_bucket;
+      inherit (cfg) region;
+      inherit warmWorkers;
+      advertisedDerivationCaches.builder = if staging.url == "" then f.stagingUrl else staging.url;
+      trustedPublicKeys = [ staging.key ];
+      inputCacheSecret = staging.netrc;
+      inputCacheCaSecret = staging.ca;
+    }'
 }
 
 install_chart() {
@@ -519,20 +539,7 @@ case "$CMD" in
     HYDRA_WARM=$(jq -c .baseline <<< "$INVENTORY")
     HYDRA_STAGING=$(jq -ce .staging <<< "$BINDINGS")
     export HYDRA_RECORD HYDRA_WARM HYDRA_STAGING IMAGE WORKER_IMAGE
-    WORKERS_JSON=$(nix_eval '
-      let staging = json "HYDRA_STAGING";
-      in f.mkBuilders {
-        workerImage = getEnv "WORKER_IMAGE";
-        nativeCache = cfg.cache; cacheImage = image;
-        receiptA = r.receipt_a;
-        cacheBucket = cfg.cache_bucket;
-        inherit (cfg) region;
-        inherit warmWorkers;
-        advertisedDerivationCaches.builder = if staging.url == "" then f.stagingUrl else staging.url;
-        trustedPublicKeys = [ staging.key ];
-        inputCacheSecret = staging.netrc;
-        inputCacheCaSecret = staging.ca;
-      }')
+    WORKERS_JSON=$(render_workers)
     install_rosters
     if [[ $STOP_AFTER_ROSTER == true ]]; then
       confirm_staged_fleet

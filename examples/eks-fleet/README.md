@@ -92,7 +92,7 @@ tofu -chdir=examples/eks-fleet plan -var-file="$fleet/deployment.tfvars.json" -o
 tofu -chdir=examples/eks-fleet show "$fleet/deployment.tfplan"
 ```
 
-Review the saved plan and costs before authorizing `apply`. Use a clean reviewed source and unique image tags. Push both images and preserve their digests. Never put real credentials under version control or use a Nix path input that includes private state.
+Review the saved plan and costs before authorizing `apply`. Use a clean reviewed source and unique image tags. Push both images and preserve their **distinct** digests. Verify the role of each digest against the archive you published: `--image` is the controller and `--worker-image` is the sandboxed builder. The installer rejects duplicate digests; it cannot tell whether an operator swapped two different digests. Never put real credentials under version control or use a Nix path input that includes private state.
 
 ```sh
 tofu -chdir=examples/eks-fleet apply "$fleet/deployment.tfplan" || exit 1

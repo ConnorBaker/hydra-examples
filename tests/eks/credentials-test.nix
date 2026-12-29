@@ -23,6 +23,7 @@ pkgs.runCommand "hydra-eks-fleet-credentials" {
   ROSTER_TEST = ./roster-test.sh;
   INSTALLATION_SCRIPT = ../../examples/eks-fleet/installation.sh;
   HELPER_SCRIPT = ../../examples/eks-fleet/helper.sh;
+  TEST_RECEIPTS = ../baseline/receipts.json;
   OPERATOR_TEST = ./operator-test.sh;
   DEPLOY_EKS_FLEET = pkgs.lib.getExe deployEksFleet;
   nativeBuildInputs = with pkgs; [

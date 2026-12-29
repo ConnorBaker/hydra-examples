@@ -87,7 +87,8 @@ refuse 2 "$usage" "$eks" --context fixture --cloud azure status
 refuse 2 "$usage" "${op[@]}" --cloud gcp smoke --signing-key key
 refuse 2 "$usage" "${op[@]}" --cloud gcp rds-bootstrap --image "$image"
 refuse 2 "$usage" "${op[@]}" db-bootstrap --image "$image"
-install=("${op[@]}" install --image "$image" --worker-image "$image" --signing-key path)
+refuse 1 'distinct digests' "${op[@]}" install --image "$image" --worker-image "$image" --signing-key path
+install=("${op[@]}" install --image "$image" --worker-image "${image%0}1" --signing-key path)
 refuse 2 'cannot adopt legacy workloads' "${install[@]}" --adopt-legacy
 refuse 2 'Legacy password repair' "${op[@]}" rds-bootstrap --image "$image" --repair-legacy-passwords
 refuse 2 'at most one --stop-after-roster' "${install[@]}" --stop-after-roster --stop-after-roster
