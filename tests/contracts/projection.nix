@@ -133,16 +133,15 @@ let
         sharedEvaluation = shared;
         installer = true;
       };
-      bindings = {
-        cluster = "fixture";
-      };
+      bindings.cluster = "fixture";
       install =
         args:
         if ec2 then
           plan.installation (args // { inherit keys; })
         else
           eks.installation ({ inherit bindings sources; } // args);
-      saved = install { inherit boot live; };
+      fresh = { inherit boot live; };
+      saved = install fresh;
       prefix = {
         inherit sources bindings;
         boot = removeAttrs boot [ "receipt_b" ];
@@ -152,14 +151,16 @@ let
           };
         };
       };
-      invalidPrefix =
-        patch:
-        rejected (
-          assert eks.preparing (lib.recursiveUpdate prefix patch);
-          true
-        );
+      # preparing can either return false or fail an assertion.
+      invalidPrefix = patch: !(builtins.tryEval (eks.preparing (lib.recursiveUpdate prefix patch))).value;
+      invalid = patch: rejected (install (lib.recursiveUpdate fresh patch));
+      invalidRecord =
+        record:
+        rejected (install {
+          inherit live;
+          saved = record;
+        });
       qa = boot.receipt_a.managedWarmQueue;
-      invalid = patch: rejected (install (lib.recursiveUpdate { inherit boot live; } patch));
       receipt = patch: invalid { boot.receipt_b.managedWarmQueue = patch; };
       oldLimits = [
         {
@@ -167,6 +168,7 @@ let
           maximum = 1;
         }
       ];
+      # Exercise agreement on obsolete limits, not just mismatched receipts.
       old = lib.recursiveUpdate saved {
         receipt_b.managedWarmQueue.evaluator.resourceLimits = oldLimits;
       };
@@ -176,15 +178,11 @@ let
           oldLimits
         ];
       };
+      shortArgs = lib.mapAttrs (_: s: s // { evaluationArgs = lib.take 6 s.evaluationArgs; }) sources;
       receiptA = saved.receipt_a;
-      receiptB = saved.receipt_b;
       args = {
-        inherit
-          sources
-          receiptA
-          receiptB
-          authorities
-          ;
+        inherit sources receiptA authorities;
+        receiptB = saved.receipt_b;
       };
     in
     {
@@ -197,14 +195,8 @@ let
         bootstrapPort = invalid { boot.receipt_a.port = 1; };
         nonIntegerPort = invalid { boot.receipt_b.port = 20060.0; };
         bootstrapHost = invalid { boot.receipt_b.host = "other.invalid"; };
-        replayHost = rejected (install {
-          inherit live;
-          saved = lib.recursiveUpdate saved { receipt_a.host = "other.invalid"; };
-        });
-        replayPort = rejected (install {
-          inherit live;
-          saved = lib.recursiveUpdate saved { receipt_b.port = 1; };
-        });
+        replayHost = invalidRecord (lib.recursiveUpdate saved { receipt_a.host = "other.invalid"; });
+        replayPort = invalidRecord (lib.recursiveUpdate saved { receipt_b.port = 1; });
         group = receipt { scope = "foreign"; };
         wire = receipt { wireHistory = "foreign"; };
         election = invalid { boot.receipt_b.scalerElection = false; };
@@ -221,18 +213,8 @@ let
         wrongJournal = invalid { live.lanes.b.journal.target = live.lanes.a.journal.target; };
         overlappingRange = invalid { live.lanes.b.source.first = 1000; };
         alteredPolicy = invalid { live.lanes.b.ledger.policy = live.lanes.a.ledger.policy; };
-        changedBindings = rejected (install {
-          inherit live;
-          saved = saved // {
-            bindings = { };
-          };
-        });
-        changedConfigHash = rejected (install {
-          inherit live;
-          saved = saved // {
-            safety_fingerprint = "invalid";
-          };
-        });
+        changedBindings = invalidRecord (saved // { bindings = { }; });
+        changedConfigHash = invalidRecord (saved // { safety_fingerprint = "invalid"; });
       }
       // lib.optionalAttrs (!ec2) {
         firstHost = invalidPrefix { boot.receipt_a.host = "foreign"; };
@@ -254,20 +236,14 @@ let
           live = oldLive;
           saved = old;
         });
-        missingBindings = rejected (install {
-          inherit live;
-          saved = removeAttrs saved [
+        missingBindings = invalidRecord (
+          removeAttrs saved [
             "version"
             "bindings"
             "successors"
-          ];
-        });
-        changedArgs = rejected (install {
-          inherit live;
-          saved = saved // {
-            sources = lib.mapAttrs (_: s: s // { evaluationArgs = lib.take 6 s.evaluationArgs; }) sources;
-          };
-        });
+          ]
+        );
+        changedArgs = invalidRecord (saved // { sources = shortArgs; });
         changedSource = rejected (install {
           inherit live saved;
           sources = lib.recursiveUpdate sources { a.source = "other.nix"; };
@@ -310,7 +286,8 @@ let
             authorityB = builtins.elemAt authorities 1;
           };
           bootstrap = eks.bootstrapConfig { inherit sources; };
-          configs = eks.fleetConfigs args;
+          # Public Nix callers forward declared arguments, including sources and both authorities.
+          configs = eks.fleetConfigs (builtins.intersectAttrs (builtins.functionArgs eks.fleetConfigs) args);
           objects = lib.concatMap (list: list.items) [
             (eks.mkFoundation { inherit image; })
             (eks.mkEvaluators {

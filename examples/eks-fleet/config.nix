@@ -72,22 +72,8 @@ let
     elastic = true;
     scalerElection = true;
   };
-  inherit (fleet)
-    profiles
-    profileKeys
-    claimants
-    workerNames
-    evaluatorNames
-    evaluatorServices
-    fleetDatabases
-    slots
-    installationFingerprint
-    installation
-    evaluatorConfig
-    bootstrapConfig
-    ;
+  inherit (fleet) slots workerNames;
   validWarm = names: fleet.validWarm names && (builderPools == null || names == inventory.baseline);
-  inherit (fleet.postgres pgCaPath) pgServiceConf roleServiceConf;
   setupAConfig =
     { authorityA }:
     fleet.setup {
@@ -158,7 +144,7 @@ let
     assert lib.assertMsg (
       builtins.isAttrs deploymentUids
       && builtins.attrNames deploymentUids == builtins.sort builtins.lessThan workerNames
-      && builtins.length (lib.unique values) == builtins.length workerNames
+      && lib.allUnique values
       && lib.all (uid: builtins.isString uid && builtins.match "[a-zA-Z0-9-]+" uid != null) values
     ) "Invalid worker Deployment UIDs";
     fleet.poolConfig receiptA
@@ -180,6 +166,21 @@ let
 
 in
 {
+  inherit (fleet.postgres pgCaPath) pgServiceConf roleServiceConf;
+  inherit (fleet)
+    profiles
+    profileKeys
+    claimants
+    workerNames
+    evaluatorNames
+    evaluatorServices
+    fleetDatabases
+    slots
+    installationFingerprint
+    installation
+    evaluatorConfig
+    bootstrapConfig
+    ;
   inherit (inventory) poolFor baseline;
   inherit
     namespace
@@ -192,16 +193,7 @@ in
     workerPort
     plannerPort
     stagingPort
-    slots
     validWarm
-    bootstrapConfig
-    profiles
-    profileKeys
-    claimants
-    workerNames
-    evaluatorNames
-    evaluatorServices
-    fleetDatabases
     pgSecretControl
     pgSecretWorker
     pgSecretEvalA
@@ -216,17 +208,12 @@ in
     dnsHost
     plannerHost
     stagingUrl
-    pgServiceConf
-    roleServiceConf
-    evaluatorConfig
-    installation
     setupAConfig
     setupBConfig
     fleetConfigs
     workerConfig
     scalerConfig
     recoveryConfig
-    installationFingerprint
     ;
 }
 // lib.optionalAttrs installer {

@@ -5,29 +5,6 @@
   networking,
   daemon,
 }:
-let
-  inherit (cfg)
-    namespace
-    workerNames
-    plannerName
-    plannerPort
-    stagingName
-    stagingPort
-    stagingKeySecret
-    ;
-  inherit (constructors)
-    k8sList
-    labels
-    res
-    mkDep
-    mkPod
-    mkContainer
-    mkPdb
-    tmp
-    mount
-    privateSecret
-    ;
-in
 {
   image,
   albVpcCidr ? null,
@@ -35,9 +12,16 @@ in
   nativeCache ? null,
 }:
 let
+  k = constructors;
+  inherit (k) scalerAccount;
+  scalerRole = {
+    apiGroup = "rbac.authorization.k8s.io";
+    kind = "Role";
+    inherit (scalerAccount) name;
+  };
   cacheAccount =
     role:
-    res {
+    k.res {
       kind = "ServiceAccount";
       name = "hydra-cache-${role}";
       annotations =
@@ -51,30 +35,52 @@ let
         else
           { "iam.gke.io/gcp-service-account" = nativeCache.${role}; };
     };
-  stagingKey = mount "staging-key" "/run/hydra-staging" { secret = privateSecret stagingKeySecret; };
+  # Both single-container services mount all their volumes, in order.
+  service = name: bindings: container: [
+    (k.mkDep {
+      inherit name;
+      replicas = 2;
+      rolling = true;
+      pod = k.mkPod {
+        nonRoot = container.nonRoot or false;
+        spreadLabel = k.labels name;
+        volumes = map (b: b.volume) bindings;
+        containers = [
+          (k.mkContainer (
+            container
+            // {
+              inherit image;
+              volumeMounts = map (b: b.mount) bindings;
+            }
+          ))
+        ];
+      };
+    })
+    (k.mkPdb name)
+  ];
+  stagingMounts = daemon.bindings ++ [
+    (k.mount "staging-key" "/run/hydra-staging" { secret = k.privateSecret cfg.stagingKeySecret; })
+    k.tmp
+  ];
 in
-k8sList (
+k.k8sList (
   [
-    (res {
+    (k.res {
       kind = "Namespace";
-      name = namespace;
+      name = cfg.namespace;
       namespaced = false;
     })
-    (res {
-      kind = "ServiceAccount";
-      name = "hydra-scaler";
-    })
+    (k.res scalerAccount)
     (cacheAccount "writer")
     (cacheAccount "reader")
-    (res {
-      apiVersion = "rbac.authorization.k8s.io/v1";
-      kind = "Role";
-      name = "hydra-scaler";
+    (k.res {
+      apiVersion = "${scalerRole.apiGroup}/v1";
+      inherit (scalerRole) kind name;
       extra.rules = [
         {
           apiGroups = [ "apps" ];
           resources = [ "deployments" ];
-          resourceNames = workerNames;
+          resourceNames = cfg.workerNames;
           verbs = [
             "get"
             "patch"
@@ -92,83 +98,34 @@ k8sList (
         }
       ];
     })
-    (res {
-      apiVersion = "rbac.authorization.k8s.io/v1";
+    (k.res {
+      apiVersion = "${scalerRole.apiGroup}/v1";
       kind = "RoleBinding";
-      name = "hydra-scaler";
+      inherit (scalerRole) name;
       extra = {
-        subjects = [
-          {
-            kind = "ServiceAccount";
-            name = "hydra-scaler";
-            inherit namespace;
-          }
-        ];
-        roleRef = {
-          apiGroup = "rbac.authorization.k8s.io";
-          kind = "Role";
-          name = "hydra-scaler";
-        };
+        subjects = [ (scalerAccount // { inherit (cfg) namespace; }) ];
+        roleRef = scalerRole;
       };
     })
   ]
   ++ networking.core albVpcCidr
-  ++ [
-    (mkDep {
-      name = plannerName;
-      replicas = 2;
-      rolling = true;
-      pod = mkPod {
-        nonRoot = true;
-        spreadLabel = labels plannerName;
-        volumes = [ tmp.volume ];
-        containers = [
-          (mkContainer {
-            inherit image;
-            name = "planner";
-            command = [ "/bin/hydra-scheduler-highs" ];
-            args = [ "0.0.0.0:${toString plannerPort}" ];
-            volumeMounts = [ tmp.mount ];
-            nonRoot = true;
-            extra.readinessProbe.grpc.port = plannerPort;
-          })
-        ];
-      };
-    })
-    (mkPdb plannerName)
-  ]
+  ++ service cfg.plannerName [ k.tmp ] {
+    name = "planner";
+    command = [ "/bin/hydra-scheduler-highs" ];
+    args = [ "0.0.0.0:${toString cfg.plannerPort}" ];
+    nonRoot = true;
+    extra.readinessProbe.grpc.port = cfg.plannerPort;
+  }
   ++ lib.optionals includeBuiltInStaging (
     networking.staging
-    ++ [
-      (mkDep {
-        name = stagingName;
-        replicas = 2;
-        rolling = true;
-        pod = mkPod {
-          spreadLabel = labels stagingName;
-          volumes = daemon.volumes ++ [
-            stagingKey.volume
-            tmp.volume
-          ];
-          containers = [
-            (mkContainer {
-              inherit image;
-              name = "staging";
-              args = [ "staging-cache" ];
-              volumeMounts = daemon.mounts ++ [
-                stagingKey.mount
-                tmp.mount
-              ];
-              extra.readinessProbe.httpGet = {
-                path = "/nix-cache-info";
-                port = stagingPort;
-              };
-            })
-          ];
-        };
-      })
-      (mkPdb stagingName)
-    ]
+    ++ service cfg.stagingName stagingMounts {
+      name = "staging";
+      args = [ "staging-cache" ];
+      extra.readinessProbe.httpGet = {
+        path = "/nix-cache-info";
+        port = cfg.stagingPort;
+      };
+    }
   )
   ++ networking.evaluators
   ++ networking.builders

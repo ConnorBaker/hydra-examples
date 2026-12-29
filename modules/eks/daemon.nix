@@ -25,7 +25,7 @@ let
       ];
 in
 {
-  inherit portable;
+  inherit portable bindings;
   volumes = map (b: b.volume) bindings;
   mounts = map (b: b.mount) bindings;
 }

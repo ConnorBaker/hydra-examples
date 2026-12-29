@@ -6,99 +6,102 @@
   constructors,
 }:
 let
-  inherit (cfg)
-    plannerName
-    gatewayName
-    coordinatorName
-    stagingName
-    evalPort
-    workerPort
-    plannerPort
-    stagingPort
-    slots
-    workerNames
-    evaluatorNames
-    ;
+  inherit (cfg) gatewayName;
   inherit (constructors)
     labels
-    workerSel
     res
-    mkSvc
     mkNetPol
-    podRule
+    workerSel
     ;
-  workerSelector = name: workerSel name slots.${name}.claimant;
-in
-{
-  core =
-    albVpcCidr:
+  workerSelector = name: workerSel name cfg.slots.${name}.claimant;
+  coordinator = labels cfg.coordinatorName;
+  # One listener per Service. Its policy must match the same Pods and port.
+  listener =
+    {
+      name,
+      port,
+      peers,
+      selector ? labels name,
+      grpc ? true,
+      cidr ? null,
+    }:
     let
-      gwRules = [
-        (podRule [ { "hydra.io/submitter" = "true"; } ] [ 8080 ])
-      ]
-      ++ lib.optional (albVpcCidr != null) {
-        from = [ { ipBlock.cidr = albVpcCidr; } ];
+      servicePort = {
+        name = if grpc then "grpc" else "http";
+        inherit port;
+        targetPort = port;
+      }
+      // lib.optionalAttrs grpc { appProtocol = "kubernetes.io/h2c"; };
+      allow = from: {
+        inherit from;
         ports = [
           {
             protocol = "TCP";
-            port = 8080;
+            inherit port;
           }
         ];
       };
     in
     [
-      (mkNetPol "default-deny" { } [ ])
-      (mkSvc {
-        name = plannerName;
-        ports.grpc = plannerPort;
-        h2c = true;
+      (res {
+        kind = "Service";
+        inherit name;
+        extra.spec = {
+          inherit selector;
+          ports = [ servicePort ];
+        };
       })
-      (mkNetPol plannerName (labels plannerName) [
-        (podRule [ (labels coordinatorName) ] [ plannerPort ])
-      ])
-      (mkSvc {
-        name = gatewayName;
-        ports.http = 8080;
-      })
-      (mkNetPol gatewayName (labels gatewayName) gwRules)
+      (mkNetPol name selector (
+        [ (allow (map (p: { podSelector.matchLabels = p; }) peers)) ]
+        ++ lib.optional (cidr != null) (allow [ { ipBlock.cidr = cidr; } ])
+      ))
     ];
+in
+{
+  core =
+    albVpcCidr:
+    [ (mkNetPol "default-deny" { } [ ]) ]
+    ++ listener {
+      name = cfg.plannerName;
+      port = cfg.plannerPort;
+      peers = [ coordinator ];
+    }
+    ++ listener {
+      name = gatewayName;
+      port = 8080;
+      grpc = false;
+      peers = [ { "hydra.io/submitter" = "true"; } ];
+      cidr = albVpcCidr;
+    };
 
-  staging = [
-    (mkSvc {
-      name = stagingName;
-      ports.http = stagingPort;
-    })
-    (mkNetPol stagingName (labels stagingName) [
-      (podRule (map workerSelector workerNames) [ stagingPort ])
-    ])
-  ];
+  staging = listener {
+    name = cfg.stagingName;
+    port = cfg.stagingPort;
+    grpc = false;
+    peers = map workerSelector cfg.workerNames;
+  };
 
-  evaluators = lib.concatMap (name: [
-    (mkSvc {
+  evaluators = lib.concatMap (
+    name:
+    listener {
       inherit name;
-      ports.grpc = evalPort;
-      h2c = true;
-    })
-    (mkNetPol name (labels name) [
-      (podRule [ (labels gatewayName) (labels coordinatorName) ] [ evalPort ])
-    ])
-  ]) evaluatorNames;
+      port = cfg.evalPort;
+      peers = [
+        (labels gatewayName)
+        coordinator
+      ];
+    }
+  ) cfg.evaluatorNames;
 
   builders = lib.concatMap (
     name:
-    let
-      sel = workerSelector name;
-    in
-    [
-      (mkSvc {
-        inherit name;
-        ports.grpc = workerPort;
-        selector = sel;
-        h2c = true;
-      })
-      (mkNetPol name sel [ (podRule [ (labels coordinatorName) ] [ workerPort ]) ])
-    ]
-  ) workerNames;
+    listener {
+      inherit name;
+      selector = workerSelector name;
+      port = cfg.workerPort;
+      peers = [ coordinator ];
+    }
+  ) cfg.workerNames;
 
   ingress =
     {

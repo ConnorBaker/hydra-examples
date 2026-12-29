@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from actions import ec2_commands, eks_commands
-from expected import (AUTH, DEST, DNS, GROUP, LIMITS, POLICY, SLOTS, SOURCES,
+from expected import (AUTH, CLAIMANTS, DEST, DNS, GROUP, LIMITS, POLICY, SLOTS, SOURCES,
                       as_ec2, digest, encode, evaluator, expected, pg, pod_access)
 
 
@@ -53,6 +53,7 @@ def privileges(case):
         login(host['pg'], role, '/run/hydra-fleet/ca.pem', '@PASSWORD@', options if role == 'control' else None)
         journal = case['ec2']['journals'][role[-1]] if role.startswith('eval-') else None
         check('host journal', host.get('journal'), journal)
+        check('controller-only roster', 'rosterPlan' in host, role == 'control')
 
 
 def resources(objects, kind):
@@ -92,9 +93,10 @@ def manifests(eks):
     deployments = resources(objects, 'Deployment')
     check('service names', sorted(deployments), sorted(names))
     maps = resources(objects, 'ConfigMap')
-    configs = {}
+    configs, map_names = {}, {}
     for name, cm in maps.items():
         service = name.rsplit('-', 1)[0]
+        map_names[service] = name
         check('config hash', name, service + '-' + digest(cm['data'])[:10])
         assert cm['immutable'] is True
         configs[service] = {k: json.loads(v) for k, v in cm['data'].items()}
@@ -106,21 +108,20 @@ def manifests(eks):
     # and new projected sources cannot bypass the role's declared access.
     scheduling = {'terminationGracePeriodSeconds', 'topologySpreadConstraints', 'affinity', 'nodeSelector', 'tolerations'}
     program = {'image', 'command', 'args', 'ports', 'resources', 'readinessProbe'}
+
+    def container_access(container):
+        # Keep the command that sets the effective secret mode, not merely
+        # the requested mode of the projected fsGroup volume.
+        ignored = program - {'command', 'args'} if container['name'] == 'prepare-postgres' else program
+        return {k: v for k, v in container.items() if k not in ignored}
+
     for service, dep in deployments.items():
         spec = dep['spec']['template']['spec']
         access = {k: v for k, v in spec.items() if k not in scheduling}
         for kind in ('initContainers', 'containers'):
             if kind in spec:
-                access[kind] = []
-                for container in spec[kind]:
-                    # This command sets the effective secret mode, not merely
-                    # the requested mode of the projected fsGroup volume.
-                    ignored = program
-                    if container['name'] == 'prepare-postgres':
-                        ignored = program - {'command', 'args'}
-                    access[kind].append({k: v for k, v in container.items() if k not in ignored})
-        config = next((n for n in maps if n.rsplit('-', 1)[0] == service), None)
-        check('pod access: ' + service, access, pod_access(service, config))
+                access[kind] = [container_access(c) for c in spec[kind]]
+        check('pod access: ' + service, access, pod_access(service, map_names.get(service)))
     check('gateway map', configs['gateway'], {'gateway.json': eks['configs']['gateway.json']})
     check('coordinator map', configs['coordinator'],
           {k: v for k, v in eks['configs'].items() if k != 'gateway.json'})
@@ -142,7 +143,7 @@ def hosts(files, maps):
         listener = {'evaluator.json': dict(evaluator(lane), prelaunchAuthority=AUTH[lane])}
         check('listener slot', maps['eval-' + lane], listener)
         check('static listener', files[f'evaluator{i}'], as_ec2(listener))
-        worker = {'worker.json': dict(pool, claimant=claimant, claimants=['19', '20'],
+        worker = {'worker.json': dict(pool, claimant=claimant, claimants=CLAIMANTS,
                   directory='/execution', host='0.0.0.0', port=20070, importAdvertisedSignatures=True,
                   launchScopes=[{'key': 'builder', 'systems': ['x86_64-linux']}],
                   advertisedDerivationCaches={'builder': 'http://staging-cache' + DNS + ':8081'},
@@ -153,7 +154,7 @@ def hosts(files, maps):
         members.append(dict(host=f'worker{i}', port=20070, claimant=claimant, drainRequested=False, timeoutMs=3000))
         workers.append(dict(name=name, uid='uid-' + lane, claimant=claimant, baseline=False))
     check('fixed hosts', files['control1']['host-group.json'],
-          dict(as_ec2(pool), allowDrain=True, allowReopen=False, quietMs=2000, claimants=['19', '20'], members=members))
+          dict(as_ec2(pool), allowDrain=True, allowReopen=False, quietMs=2000, claimants=CLAIMANTS, members=members))
     check('scaler', maps['scaler']['scaler.json'], dict(pool, workers=workers, electionQuietMs=10000,
           graceMs=30000, intervalMs=1000, parallelism=2, kubernetes={'kubectl': '/bin/kubectl',
           'namespace': 'hydra-fleet', 'kubeconfig': '/run/hydra/scaler/kubeconfig'}))
@@ -162,8 +163,6 @@ def hosts(files, maps):
 def verify(case, shared):
     configs, actions, identity = expected(shared)
     privileges(case)
-    for host in case['ec2']['hosts'].values():
-        check('controller-only roster', 'rosterPlan' in host, host['role'] == 'control')
     for platform in ('ec2', 'eks'):
         candidate = case[platform]
         refusals = ['group', 'history', 'wire', 'election', 'cold', 'wrongProfile', 'wrongLedger',

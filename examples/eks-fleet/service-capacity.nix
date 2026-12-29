@@ -1,13 +1,11 @@
 # Per-node budget: on loss of an AZ the other service node must accommodate
-# every non-builder replica and a rolling update of the largest service.
+# every non-builder replica and the profile's rollout allowance.
 {
   lib,
   elastic ? lib.importJSON ./control-capacity.json,
 }:
 let
   budget = lib.importJSON ./service-capacity.json;
-  inherit (budget) node reserve;
-  deployments = items: builtins.filter (o: o.kind == "Deployment") items;
   cpuMillis =
     v: if lib.hasSuffix "m" v then lib.toInt (lib.removeSuffix "m" v) else 1000 * lib.toInt v;
   memoryMiB =
@@ -28,62 +26,57 @@ let
     in
     assert !(pod ? overhead) && lib.all (c: !(c ? restartPolicy)) init;
     lib.max (sum (map request pod.containers)) (max (map request init));
-  # The opt-in profile can be fully saturated on all three controllers.
-  # Count one surge AND one additional terminating Pod per rolling role,
-  # not just a single global surge. Unbounded terminating Pods are not a
-  # scheduling guarantee: the installer also serializes the rollouts.
-  elasticPeak =
-    quantity: items:
+  requests =
+    scaled: items:
     let
-      hpas = builtins.filter (o: o.kind == "HorizontalPodAutoscaler") items;
+      services = lib.filter (o: o.kind == "Deployment") items;
+      hpas = lib.filter (o: o.kind == "HorizontalPodAutoscaler") items;
+      rolling = dep: dep.spec.strategy.type == "RollingUpdate";
+      rollout = {
+        maxSurge = 1;
+        maxUnavailable = 0;
+      };
       count =
         dep:
         let
-          rolling = dep.spec.strategy.type == "RollingUpdate";
+          inherit (dep.spec) replicas strategy;
           hpa = lib.findFirst (o: o.spec.scaleTargetRef.name == dep.metadata.name) null hpas;
-          ceiling = if hpa == null then dep.spec.replicas else hpa.spec.maxReplicas;
+          ceiling = if hpa == null then replicas else hpa.spec.maxReplicas;
         in
-        assert
-          !rolling
-          ||
-            dep.spec.strategy.rollingUpdate == {
-              maxSurge = 1;
-              maxUnavailable = 0;
-            };
-        ceiling + (if rolling then 2 else 0);
+        if !scaled then
+          assert !(rolling dep) || (replicas == 2 && strategy.rollingUpdate.maxSurge == 1);
+          replicas
+        else
+          # At all ceilings, add one surge AND one terminating Pod per
+          # rolling role. The installer must still serialize the rollouts.
+          assert !(rolling dep) || strategy.rollingUpdate == rollout;
+          ceiling + (if rolling dep then 2 else 0);
+      # Fixed fleets instead reserve one global surge of the largest role.
+      peak =
+        quantity:
+        sum (map (dep: count dep * quantity dep) services)
+        + (if scaled then 0 else max (map quantity (lib.filter rolling services)));
     in
-    sum (map (dep: count dep * quantity dep) (deployments items));
-  elasticRequests = items: {
-    cpuMillis = elasticPeak (podRequest (r: cpuMillis r.cpu)) items;
-    memoryMiB = elasticPeak (podRequest (r: memoryMiB r.memory)) items;
-    pods = elasticPeak (_: 1) items;
-  };
-  peak =
-    quantity: services:
-    let
-      rolling = builtins.filter (dep: dep.spec.strategy.type == "RollingUpdate") services;
-    in
-    assert lib.all (
-      dep: dep.spec.replicas == 2 && dep.spec.strategy.rollingUpdate.maxSurge == 1
-    ) rolling;
-    sum (map (dep: dep.spec.replicas * podRequest quantity dep) services)
-    + max (map (podRequest quantity) rolling);
+    {
+      cpuMillis = peak (podRequest (r: cpuMillis r.cpu));
+      memoryMiB = peak (podRequest (r: memoryMiB r.memory));
+      pods = peak (_: 1);
+    };
+  withinBudget =
+    { node, reserve, ... }:
+    peak:
+    peak.cpuMillis + reserve.cpuMillis <= node.vcpus * 1000
+    && peak.memoryMiB + reserve.memoryMiB <= node.memoryMiB;
+  elasticRequests = requests true;
 in
 {
-  inherit node elasticRequests;
+  inherit (budget) node;
+  inherit elasticRequests;
+  fits = items: withinBudget budget (requests false items);
   fitsElastic =
     items:
     let
       peak = elasticRequests items;
     in
-    peak.cpuMillis + elastic.reserve.cpuMillis <= elastic.node.vcpus * 1000
-    && peak.memoryMiB + elastic.reserve.memoryMiB <= elastic.node.memoryMiB
-    && peak.pods <= elastic.pods;
-  fits =
-    items:
-    let
-      services = deployments items;
-    in
-    peak (r: cpuMillis r.cpu) services + reserve.cpuMillis <= node.vcpus * 1000
-    && peak (r: memoryMiB r.memory) services + reserve.memoryMiB <= node.memoryMiB;
+    withinBudget elastic peak && peak.pods <= elastic.pods;
 }

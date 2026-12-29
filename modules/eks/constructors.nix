@@ -39,6 +39,10 @@ let
 in
 {
   inherit labels res mount;
+  scalerAccount = {
+    kind = "ServiceAccount";
+    name = "hydra-scaler";
+  };
   tmp = mount "tmp" "/tmp" { emptyDir = { }; };
   privateSecret = secretName: {
     inherit secretName;
@@ -56,30 +60,6 @@ in
     kind = "List";
     inherit items;
   };
-
-  mkSvc =
-    {
-      name,
-      ports,
-      selector ? labels name,
-      h2c ? false,
-    }:
-    res {
-      kind = "Service";
-      inherit name;
-      extra.spec = {
-        inherit selector;
-        ports = lib.mapAttrsToList (
-          k: p:
-          {
-            name = k;
-            port = p;
-            targetPort = p;
-          }
-          // lib.optionalAttrs h2c { appProtocol = "kubernetes.io/h2c"; }
-        ) ports;
-      };
-    };
 
   # Hash the serialized files, exactly as they are mounted by the Pods.
   mkCm =
@@ -122,14 +102,6 @@ in
       policyTypes = [ "Ingress" ];
       inherit ingress;
     };
-  };
-
-  podRule = peers: ports: {
-    from = map (p: { podSelector.matchLabels = p; }) peers;
-    ports = map (port: {
-      protocol = "TCP";
-      inherit port;
-    }) ports;
   };
 
   mkContainer =

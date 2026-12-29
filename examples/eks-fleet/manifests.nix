@@ -18,7 +18,8 @@ let
     inherit lib;
     inherit (cfg) namespace;
   };
-  networking = import ../../modules/eks/networking.nix { inherit lib cfg constructors; };
+  common = { inherit lib cfg constructors; };
+  networking = import ../../modules/eks/networking.nix common;
   daemon = import ../../modules/eks/daemon.nix { inherit constructors portable; };
 in
 cfg
@@ -29,27 +30,9 @@ cfg
       inherit lib cache image;
       reader = true;
     };
-  mkFoundation = import ../../modules/eks/foundation.nix {
-    inherit
-      lib
-      cfg
-      constructors
-      networking
-      daemon
-      ;
-  };
-  mkEvaluators = import ../../modules/eks/evaluators.nix {
-    inherit
-      lib
-      cfg
-      constructors
-      daemon
-      ;
-  };
-  mkBuilders = import ../../modules/eks/builders.nix {
-    inherit lib cfg constructors;
-    pooled = builderPools != null;
-  };
+  mkFoundation = import ../../modules/eks/foundation.nix (common // { inherit networking daemon; });
+  mkEvaluators = import ../../modules/eks/evaluators.nix (common // { inherit daemon; });
+  mkBuilders = import ../../modules/eks/builders.nix (common // { pooled = builderPools != null; });
   mkControlPlane = import ../../modules/eks/control-plane.nix {
     inherit cfg constructors networking;
     privatePostgres = import ./private-postgres.nix;

@@ -6,47 +6,39 @@
   ec2,
 }:
 let
-  inherit (builtins.fromJSON (builtins.readFile ../baseline/receipts.json)) receiptA receiptB;
+  inherit (lib.importJSON ../baseline/receipts.json) receiptA receiptB;
   authorities = map (r: r.managedWarmQueue.rule.authority) [
     receiptA
     receiptB
   ];
-  serviceFile = if ec2 then "/run/hydra-fleet/pg.conf" else "/run/hydra/postgres/pg_service.conf";
-  hosts =
-    if ec2 then
-      [
-        "evaluator1"
-        "evaluator2"
-      ]
-    else
-      [
-        "eval-a.hydra-fleet.svc.cluster.local"
-        "eval-b.hydra-fleet.svc.cluster.local"
-      ];
+  serviceFile =
+    if ec2 then "/run/hydra-fleet/pg.conf" else receiptA.managedWarmQueue.evaluator.ledger.serviceFile;
+  pool = name: {
+    pool = name;
+    registry = { inherit serviceFile; };
+    ledger = { inherit serviceFile; };
+  };
   receipt =
     r:
     let
-      first = r.jobset == "a" || shared;
-      pg = { inherit serviceFile; };
+      # Shared routing changes the listener, never the physical journals.
+      listener = if shared then receiptA else r;
+      hosts = {
+        a = "evaluator1";
+        b = "evaluator2";
+      };
     in
     lib.recursiveUpdate (removeAttrs r (lib.optional ec2 "reserveWhileCold")) {
-      host = builtins.elemAt hosts (if first then 0 else 1);
+      host = if ec2 then hosts.${listener.jobset} else listener.host;
       managedWarmQueue = {
-        rule.authority = builtins.elemAt authorities (if first then 0 else 1);
-        destination = {
-          registry = pg;
-          ledger = pg;
-          pool = "warm";
-        };
-        evaluator = {
-          registry = pg;
-          ledger = pg;
-          pool = "evaluation";
-        }
-        // lib.optionalAttrs (r.jobset == "b") {
-          evaluationOrigin = lib.concatStrings (lib.replicate 64 "5");
-          realizationOrigin = lib.concatStrings (lib.replicate 64 "6");
-        };
+        rule.authority = listener.managedWarmQueue.rule.authority;
+        destination = pool "warm";
+        evaluator =
+          pool "evaluation"
+          // lib.optionalAttrs (r.jobset == "b") {
+            evaluationOrigin = lib.concatStrings (lib.replicate 64 "5");
+            realizationOrigin = lib.concatStrings (lib.replicate 64 "6");
+          };
       };
     };
   boot = {
@@ -56,6 +48,10 @@ let
   };
   q = boot.receipt_a.managedWarmQueue;
   target = q.destination;
+  claimants = [
+    "19"
+    "20"
+  ];
   binding = [
     "managed-warm"
     [
@@ -150,14 +146,8 @@ in
       fleetHistory = target.ledgerHistory;
       activation = q.scope;
       history = q.wireHistory;
-      workers = [
-        "19"
-        "20"
-      ];
-      claimants = [
-        "19"
-        "20"
-      ];
+      workers = claimants;
+      inherit claimants;
       scalerElection = true;
     };
   };

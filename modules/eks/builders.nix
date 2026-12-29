@@ -4,25 +4,6 @@
   constructors,
   pooled,
 }:
-let
-  inherit (cfg)
-    slots
-    workerNames
-    pgSecretWorker
-    pgDir
-    cacheKeySecret
-    workerPort
-    ;
-  inherit (constructors)
-    k8sList
-    workerSel
-    mkCm
-    mkDep
-    mkPod
-    mount
-    privateSecret
-    ;
-in
 {
   workerImage,
   nativeCache ? null,
@@ -41,6 +22,8 @@ in
 }:
 assert lib.assertMsg (cfg.validWarm warmWorkers) "Invalid warm baseline";
 let
+  k = constructors;
+  inherit (cfg) workerPort;
   qa = receiptA.managedWarmQueue;
   native = nativeCache != null;
   gateway =
@@ -62,25 +45,38 @@ let
       }
     ];
   };
+  nixLines = [
+    "substitute = false"
+    "substituters ="
+    "require-sigs = true"
+    "narinfo-cache-negative-ttl = 0"
+    "narinfo-cache-positive-ttl = 0"
+  ]
+  ++ lib.optional (trustedPublicKeys != [ ]) (
+    "trusted-public-keys = " + lib.concatStringsSep " " trustedPublicKeys
+  )
+  ++ lib.optional (inputCacheSecret != null) "netrc-file = /run/hydra/input-cache/netrc"
+  ++ lib.optional (inputCacheCaSecret != null) "ssl-cert-file = /run/hydra/input-cache-ca/ca.crt";
+  env = name: value: { inherit name value; };
   shared = [
-    (mount "postgres" pgDir { secret = privateSecret pgSecretWorker; })
-    (mount "cache-key" "/run/hydra-cache" { secret = privateSecret cacheKeySecret; })
-    (mount "execution" "/execution" { emptyDir = { }; })
+    (k.mount "postgres" cfg.pgDir { secret = k.privateSecret cfg.pgSecretWorker; })
+    (k.mount "cache-key" "/run/hydra-cache" { secret = k.privateSecret cfg.cacheKeySecret; })
+    (k.mount "execution" "/execution" { emptyDir = { }; })
   ]
   ++ lib.optional (inputCacheSecret != null) (
-    mount "input-cache" "/run/hydra/input-cache" {
+    k.mount "input-cache" "/run/hydra/input-cache" {
       secret = keyed inputCacheSecret "netrc" // {
         defaultMode = 256;
       };
     }
   )
   ++ lib.optional (inputCacheCaSecret != null) (
-    mount "input-cache-ca" "/run/hydra/input-cache-ca" {
+    k.mount "input-cache-ca" "/run/hydra/input-cache-ca" {
       secret = keyed inputCacheCaSecret "ca.crt";
     }
   )
   ++ lib.optional (cacheCredentialsSecret != null) (
-    mount "s3-credentials" "/run/hydra/s3-credentials" {
+    k.mount "s3-credentials" "/run/hydra/s3-credentials" {
       secret = keyed cacheCredentialsSecret "credentials" // {
         defaultMode = 256;
       };
@@ -92,13 +88,14 @@ assert
   || (
     cacheCredentialsSecret == null && nativeCache.bucket == cacheBucket && nativeCache.region == region
   );
-k8sList (
+k.k8sList (
   lib.concatMap (
     name:
     let
-      inherit (slots.${name}) claimant;
-      sel = workerSel name claimant;
-      cm = mkCm {
+      inherit (cfg.slots.${name}) claimant;
+      pool = cfg.poolFor.${name};
+      sel = k.workerSel name claimant;
+      cm = k.mkCm {
         inherit name;
         data."worker.json" = cfg.workerConfig {
           cacheUrl = if native then "http://127.0.0.1:18082/cache" else null;
@@ -113,23 +110,12 @@ k8sList (
             ;
         };
       };
-      mounts = [ (mount "worker" "/run/hydra/worker" { configMap.name = cm.name; }) ] ++ shared;
-      nixLines = [
-        "substitute = false"
-        "substituters ="
-        "require-sigs = true"
-        "narinfo-cache-negative-ttl = 0"
-        "narinfo-cache-positive-ttl = 0"
-      ]
-      ++ lib.optional (trustedPublicKeys != [ ]) (
-        "trusted-public-keys = " + lib.concatStringsSep " " trustedPublicKeys
-      )
-      ++ lib.optional (inputCacheSecret != null) "netrc-file = /run/hydra/input-cache/netrc"
-      ++ lib.optional (inputCacheCaSecret != null) "ssl-cert-file = /run/hydra/input-cache-ca/ca.crt";
+      mounts = [ (k.mount "worker" "/run/hydra/worker" { configMap.name = cm.name; }) ] ++ shared;
+
     in
     [
       cm.object
-      (mkDep {
+      (k.mkDep {
         inherit name;
         selector = sel;
         replicas = if builtins.elem name warmWorkers then 1 else 0;
@@ -139,7 +125,7 @@ k8sList (
           "hydra.io/history" = qa.wireHistory;
           "hydra.io/scope" = qa.scope;
         };
-        pod = mkPod {
+        pod = k.mkPod {
           seccomp = false;
           volumes = map (v: v.volume) mounts ++ gateway.volumes;
           containers = [
@@ -178,43 +164,30 @@ k8sList (
                   };
                 }
               ]
-              ++ lib.optional (!native) {
-                name = "AWS_CA_BUNDLE";
-                value = "/etc/ssl/certs/ca-bundle.crt";
-              }
-              ++ lib.optional (advertisedDerivationCaches != null) {
-                name = "NIX_CONFIG";
-                value = lib.concatStringsSep "\n" nixLines + "\n";
-              }
+              ++ lib.optional (!native) (env "AWS_CA_BUNDLE" "/etc/ssl/certs/ca-bundle.crt")
+              ++ lib.optional (advertisedDerivationCaches != null) (
+                env "NIX_CONFIG" (lib.concatStringsSep "\n" nixLines + "\n")
+              )
               ++ lib.optionals (cacheCredentialsSecret != null) [
-                {
-                  name = "AWS_SHARED_CREDENTIALS_FILE";
-                  value = "/run/hydra/s3-credentials/credentials";
-                }
-                {
-                  name = "AWS_CONFIG_FILE";
-                  value = "/dev/null";
-                }
-                {
-                  name = "AWS_EC2_METADATA_DISABLED";
-                  value = "true";
-                }
+                (env "AWS_SHARED_CREDENTIALS_FILE" "/run/hydra/s3-credentials/credentials")
+                (env "AWS_CONFIG_FILE" "/dev/null")
+                (env "AWS_EC2_METADATA_DISABLED" "true")
               ];
               volumeMounts = map (v: v.mount) mounts;
             }
           ];
           extra = {
             serviceAccountName = "hydra-cache-writer";
-            nodeSelector."hydra.io/builder" = cfg.poolFor.${name};
+            nodeSelector."hydra.io/builder" = pool;
             tolerations = [
               {
                 key = "hydra.io/builder";
                 operator = "Equal";
-                value = cfg.poolFor.${name};
+                value = pool;
                 effect = "NoSchedule";
               }
             ]
-            ++ lib.optional (native && nativeCache.provider == "azure" && cfg.poolFor.${name} == "burst") {
+            ++ lib.optional (native && nativeCache.provider == "azure" && pool == "burst") {
               key = "kubernetes.azure.com/scalesetpriority";
               operator = "Equal";
               value = "spot";
@@ -233,5 +206,5 @@ k8sList (
         };
       })
     ]
-  ) workerNames
+  ) cfg.workerNames
 )

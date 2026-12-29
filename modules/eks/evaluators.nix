@@ -4,67 +4,63 @@
   constructors,
   daemon,
 }:
-let
-  inherit (cfg)
-    evaluatorNames
-    evaluatorServices
-    pgSecretEvalA
-    pgSecretEvalB
-    pgDir
-    evalPort
-    ;
-  inherit (constructors)
-    k8sList
-    labels
-    mkCm
-    mkDep
-    mkPod
-    mkContainer
-    mount
-    privateSecret
-    tmp
-    ;
-in
 {
   image,
   authorities,
   sources,
   zones,
 }:
-k8sList (
+let
+  k = constructors;
+  prepMounts = daemon.mounts ++ [ k.tmp.mount ];
+  # Withdraw a broken listener, not a potentially active producer.
+  # The generic gRPC health check cannot observe the Pod-local store.
+  readinessProbe =
+    if daemon.portable then
+      {
+        exec.command = [
+          "/bin/sh"
+          "-ec"
+          "/bin/nix --store daemon store info >/dev/null && exec /bin/grpc-health-probe -addr=127.0.0.1:${toString cfg.evalPort}"
+        ];
+        failureThreshold = 1;
+        timeoutSeconds = 5;
+      }
+    else
+      { grpc.port = cfg.evalPort; };
+in
+k.k8sList (
   lib.concatLists (
     lib.imap0 (
       i: name:
       let
-        peer = builtins.elemAt evaluatorNames (1 - i);
+        peer = builtins.elemAt cfg.evaluatorNames (1 - i);
         zone = builtins.elemAt zones i;
-        cm = mkCm {
+        cm = k.mkCm {
           inherit name;
           data."evaluator.json" = cfg.evaluatorConfig {
-            journalService = builtins.elemAt evaluatorServices i;
+            journalService = builtins.elemAt cfg.evaluatorServices i;
             inherit sources;
             authority = builtins.elemAt authorities i;
           };
         };
-        config = mount "config" "/run/hydra/evaluator" { configMap.name = cm.name; };
-        postgres = mount "postgres" pgDir {
-          secret = privateSecret (if i == 0 then pgSecretEvalA else pgSecretEvalB);
+        config = k.mount "config" "/run/hydra/evaluator" { configMap.name = cm.name; };
+        postgres = k.mount "postgres" cfg.pgDir {
+          secret = k.privateSecret (if i == 0 then cfg.pgSecretEvalA else cfg.pgSecretEvalB);
         };
-        prepMounts = daemon.mounts ++ [ tmp.mount ];
       in
       [
         cm.object
-        (mkDep {
+        (k.mkDep {
           inherit name;
-          replicas = 1;
-          pod = mkPod {
+          pod = k.mkPod {
             volumes = daemon.volumes ++ [
               config.volume
               postgres.volume
-              tmp.volume
+              k.tmp.volume
             ];
             containers = [
-              (mkContainer {
+              (k.mkContainer {
                 inherit image;
                 name = "evaluator";
                 args = [ "evaluator" ];
@@ -75,41 +71,23 @@ k8sList (
                   postgres.mount
                 ];
                 extra = {
-                  # Withdraw a broken listener, not a potentially active producer.
-                  # The generic gRPC health check cannot observe the Pod-local store.
-                  readinessProbe =
-                    if daemon.portable then
-                      {
-                        exec.command = [
-                          "/bin/sh"
-                          "-ec"
-                          "/bin/nix --store daemon store info >/dev/null && exec /bin/grpc-health-probe -addr=127.0.0.1:${toString evalPort}"
-                        ];
-                        failureThreshold = 1;
-                        timeoutSeconds = 5;
-                      }
-                    else
-                      { grpc.port = evalPort; };
+                  inherit readinessProbe;
                   env = [
-                    {
-                      name = "IETS_CACHE";
-                      value = "false";
-                    }
-                    {
-                      name = "HYDRA_EVALUATOR_CONFIG";
-                      value = "/run/hydra/evaluator/evaluator.json";
-                    }
+                    (lib.nameValuePair "IETS_CACHE" "false")
+                    (lib.nameValuePair "HYDRA_EVALUATOR_CONFIG" "${config.mount.mountPath}/evaluator.json")
                   ];
                 };
               })
             ];
             extra = {
-              initContainers = lib.optional (!daemon.portable) (mkContainer {
-                inherit image;
-                name = "prepare";
-                args = [ "prepare-store" ];
-                volumeMounts = prepMounts;
-              });
+              initContainers = lib.optional (!daemon.portable) (
+                k.mkContainer {
+                  inherit image;
+                  name = "prepare";
+                  args = [ "prepare-store" ];
+                  volumeMounts = prepMounts;
+                }
+              );
               affinity = {
                 nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution = [
                   {
@@ -128,7 +106,7 @@ k8sList (
                     weight = 100;
                     podAffinityTerm = {
                       topologyKey = "topology.kubernetes.io/zone";
-                      labelSelector.matchLabels = labels peer;
+                      labelSelector.matchLabels = k.labels peer;
                     };
                   }
                 ];
@@ -137,6 +115,6 @@ k8sList (
           };
         })
       ]
-    ) evaluatorNames
+    ) cfg.evaluatorNames
   )
 )

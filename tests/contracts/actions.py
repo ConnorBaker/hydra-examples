@@ -11,7 +11,10 @@ from operator import getitem
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest import TestCase
 from unittest.mock import patch
+
+from expected import encode
 
 
 def ec2_commands(install_role, case, shared):
@@ -78,35 +81,30 @@ def ec2_commands(install_role, case, shared):
         role.checkpoint(role.STATE / 'credentials', {'input-key': b'fixture'})
         role.checkpoint(role.STATE / 'config', {'record.json': role.canonical(saved),
                         'live.json': role.canonical(live), 'identity': spec['identity'].encode()})
+
+        def roster():
+            with patch.object(sys, 'stdin', StringIO(json.dumps(live))):
+                role.roster(spec)
+
         # A valid A must not be installed before B has been parsed.
         start = len(trace)
         with patch.dict(case['files']['control1'], {'reconcile-b.json': None}), \
-                patch.object(sys, 'stdin', StringIO(json.dumps(live))):
-            try:
-                role.roster(spec)
-            except SystemExit as exc:
-                assert str(exc) == 'invalid roster configuration'
-            else:
-                raise AssertionError('accepted malformed B')
+                TestCase().assertRaises(SystemExit) as error:
+            roster()
+        assert str(error.exception) == 'invalid roster configuration'
         assert len(trace) == start and not (role.STATE / 'roster').exists()
         # Losing the first selection reply must not issue the next step or
         # checkpoint the whole plan. Exercise this separately from replay.
         interrupt = True
-        with patch.object(sys, 'stdin', StringIO(json.dumps(live))):
-            try:
-                role.roster(spec)
-            except subprocess.CalledProcessError as exc:
-                assert exc.returncode == 42
-            else:
-                raise AssertionError('interrupted EC2 roster reported success')
-        assert not (role.STATE / 'roster').exists()
+        with TestCase().assertRaises(subprocess.CalledProcessError) as error:
+            roster()
+        assert error.exception.returncode == 42 and not (role.STATE / 'roster').exists()
         partial = trace[start:]
         del trace[start:]
         interrupt = False
         # A second call with the original checkpoint must not do DDL again.
-        for _ in range(2):
-            with patch.object(sys, 'stdin', StringIO(json.dumps(live))):
-                role.roster(spec)
+        roster()
+        roster()
         assert len(partial) == 2 and trace[start:start + 2] == partial
     return trace
 
@@ -178,12 +176,12 @@ def eks_commands(entry, case, shared):
                 projected = dict(template, existingManaged=bindings,
                                  rule=dict(template['rule'], authority=authority))
                 # Python equality alone would silently equate true with 1.
-                assert json.dumps(case['attach'], sort_keys=True) == json.dumps(projected, sort_keys=True)
+                assert encode(case['attach']) == encode(projected)
             else:
                 assert reply == saved['receipt_b']
                 assert len(trace.read_bytes().splitlines()) == 4
         configs = {l: case['configs'][f'reconcile-{l}.json'] for l in 'ab'}
-        payload = (json.dumps(configs, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        payload = (encode(configs) + '\n').encode()
         digest = sha256(payload).hexdigest()
         run('install-rosters', digest, payload=payload[:-1], refused=True)
         log.unlink()

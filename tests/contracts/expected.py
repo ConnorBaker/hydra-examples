@@ -9,7 +9,8 @@ AUTH = {lane: 'hydra-journal-v1:' + lane * 64 for lane in 'ab'}
 ARGS = ['--impure', '--workers', '1', '--force-recurse', '--eval-store', 'daemon', '--max-memory-size', '0']
 SOURCES = {lane: {'source': f'/run/hydra-fleet/sources/{lane}.nix', 'evaluationArgs': ARGS} for lane in 'ab'}
 SLOTS = [('worker-a', '19', '81'), ('worker-b', '20', '82')]
-LIMITS = [{'name': 'worker-a', 'maximum': 1}, {'name': 'worker-b', 'maximum': 1}]
+CLAIMANTS = [claimant for _, claimant, _ in SLOTS]
+LIMITS = [{'name': name, 'maximum': 1} for name, _, _ in SLOTS]
 ALLOCATION = [{'authority': 'lane-a', 'first': 1, 'last': 1000},
               {'authority': 'lane-b', 'first': 1001, 'last': 2000}]
 SELECTION = {'name': ['ci', 'job'], 'output': 'out'}
@@ -140,11 +141,8 @@ def pod_access(service, config):
             pod['securityContext']['fsGroup'] = 1000
             context = dict(restricted, runAsUser=1000, runAsGroup=1000, runAsNonRoot=True)
 
-    def container(name, mounts, env=None):
-        fields = dict(name=name, securityContext=context, volumeMounts=mounts)
-        if env:
-            fields['env'] = env
-        return fields
+    def container(name, mounts, **fields):
+        return dict(name=name, securityContext=context, volumeMounts=mounts, **fields)
 
     def secret(name, key, mode=0o400):
         return {'name': name, 'secret': {'secretName': 'hydra-' + key, 'defaultMode': mode}}
@@ -161,7 +159,7 @@ def pod_access(service, config):
                           secret('cache-key', 'cache-key'), {'name': 'execution', 'emptyDir': {}}]
         mounts = [ro('worker', '/run/hydra/worker'), pg, ro('cache-key', '/run/hydra-cache'),
                   {'name': 'execution', 'mountPath': '/execution'}]
-        pod['containers'] = [container('worker', mounts, [
+        pod['containers'] = [container('worker', mounts, env=[
             {'name': 'HYDRA_WORKER_INSTANCE', 'valueFrom': {'fieldRef': {'apiVersion': 'v1', 'fieldPath': 'metadata.uid'}}},
             {'name': 'AWS_CA_BUNDLE', 'value': '/etc/ssl/certs/ca-bundle.crt'},
             {'name': 'NIX_CONFIG', 'value': 'substitute = false\nsubstituters =\nrequire-sigs = true\n'
@@ -177,7 +175,7 @@ def pod_access(service, config):
         else:
             pod['volumes'] = host + [cm, secret('postgres', 'postgres-' + service), tmp]
             pod['initContainers'] = [container('prepare', mounts + [scratch])]
-            pod['containers'] = [container('evaluator', mounts + [scratch, ro('config', '/run/hydra/evaluator'), pg], [
+            pod['containers'] = [container('evaluator', mounts + [scratch, ro('config', '/run/hydra/evaluator'), pg], env=[
                 {'name': 'IETS_CACHE', 'value': 'false'},
                 {'name': 'HYDRA_EVALUATOR_CONFIG', 'value': '/run/hydra/evaluator/evaluator.json'}])]
     elif service == 'highs':
@@ -195,14 +193,13 @@ def pod_access(service, config):
                 {'serviceAccountToken': {'expirationSeconds': 3600, 'path': 'token'}}]}}
         pod['volumes'] = [cm, tmp, secret('postgres', 'postgres-' + role, 0o440),
                           {'name': 'pg-private', 'emptyDir': {'medium': 'Memory', 'sizeLimit': '1Mi'}}]
-        pod['initContainers'] = [container('prepare-postgres', [ro('postgres', '/source'),
-                                              {'name': 'pg-private', 'mountPath': '/target'}])]
-        pod['initContainers'][0]['command'] = [
-            '/bin/install', '-m', '0400', '/source/pg_service.conf', '/source/ca.pem', '/target/']
+        prepare = [ro('postgres', '/source'), {'name': 'pg-private', 'mountPath': '/target'}]
+        pod['initContainers'] = [container('prepare-postgres', prepare, command=[
+            '/bin/install', '-m', '0400', '/source/pg_service.conf', '/source/ca.pem', '/target/'])]
         mounts = [mount, ro('pg-private', '/run/hydra/postgres'), scratch]
         env = [{'name': 'LEAN_NUM_THREADS', 'value': '2'}, {'name': 'HOME', 'value': '/tmp'}]
         roles = ['scheduler', 'observer', 'reconciler-a', 'reconciler-b'] if service == 'coordinator' else [service]
-        pod['containers'] = [container(name, mounts, env) for name in roles]
+        pod['containers'] = [container(name, mounts, env=env) for name in roles]
         if service == 'gateway':
             pod['containers'].append(container('proxy', [scratch]))
     return pod
