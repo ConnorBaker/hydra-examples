@@ -676,6 +676,9 @@ class Verification(Operator):
         self.limits = limits
         bundle = services('eval-a', 'eval-b', 'scaler', 'coordinator', 'gateway', 'highs', limits=limits)
         workers = self.workers()
+        account = resource('hydra-cache-writer', 'ServiceAccount')
+        account['metadata']['annotations'] = {'azure.workload.identity/client-id': 'writer'}
+        bundle['items'].append(account)
         for obj in bundle['items'] + workers:
             name = obj['metadata']['name']
             if obj['kind'] == 'Deployment' and name not in ('scaler', 'coordinator'):
@@ -734,6 +737,15 @@ class Verification(Operator):
         with (patch.dict(self.k.history['hydra-coordinator'][0], status='failed'),
               self.assertRaisesRegex(ValueError, 'history')):
             self.verify()
+
+    def test_provider_bindings_are_live(self):
+        annotations = self.k.objects['ServiceAccount', 'hydra-cache-writer']['metadata']['annotations']
+        with patch.dict(annotations, {'azure.workload.identity/client-id': 'reader'}):
+            self.assertRaisesRegex(ValueError, 'service account', self.verify)
+        self.k.admission = True
+        sidecar = self.pods['worker-a']['initContainers'][0]
+        with patch.dict(sidecar, env=[{'name': 'AZURE_CLIENT_ID', 'value': 'reader'}]):
+            self.assertRaisesRegex(ValueError, 'mounts', self.verify)
 
     def test_routing_and_mounted_identity(self):
         spec = self.k.objects['Service', 'eval-a']['spec']

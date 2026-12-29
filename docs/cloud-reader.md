@@ -1,6 +1,6 @@
-# A separate recovery login for AKS and GKE
+# A separate recovery login for EKS, AKS and GKE
 
-**After `install` completes both rosters and before `smoke`**, provision this reader once for a fresh [AKS or GKE fleet](cloud-fleet.md). Keep ingress fenced. This separately authorized step also enables standalone `recover-cache`. For VMs use [VM recovery](cloud-recovery.md).
+**After `install` and before any cold read**, provision this reader once. It is required for `smoke --image` and `recover-cache` on [EKS](../examples/eks-fleet/README.md), [AKS and GKE](cloud-fleet.md). EKS `smoke` without an image does not start a reader. Keep ingress fenced. This separately authorized step also enables standalone `recover-cache`. For VMs use [VM recovery](cloud-recovery.md).
 
 The [pinned](support.md) `hydra-managed-warm-issuer-postgres --recover-published-from-cache` reads sensitive raw history through the installed [service references](../examples/eks-fleet/config.nix). The `hydra-cache-reader` service account authorizes object reads, not database access. Never give the issuer controller or observer credentials or a signing key.
 
@@ -10,10 +10,11 @@ On the trusted private admin host, match the deployment’s `writer` to `binding
 
 | Cluster | Writer and trust | `dba` |
 |---|---|---|
+| [EKS](../examples/eks-fleet/README.md) | RDS writer FQDN and verified RDS CA bundle; use an approved private network path | authorized RDS administrator (`hydra_admin` in the sample) |
 | [AKS](../examples/azure/fleet/kube.md) | [Flexible Server](../examples/azure/fleet/db.md) returned FQDN, Azure root bundle; confirm `PUBLIC` cannot create in `public` | `fleetdba` |
 | [GKE](../examples/gcp/fleet/kube.md) | [Cloud SQL](../examples/gcp/fleet/db.md) `PRIVATE_SERVICES_ACCESS` instance DNS name without trailing dot, global and regional shared CA bundle | `postgres` |
 
-Use Bash and PostgreSQL 18 `psql` in the reviewed checkout. Never use an IP, alias, public endpoint, retired bootstrap login or Cloud SQL users API (it can grant admin membership). Disable tracing and recording; keep passwords out of arguments, logs, Git, Nix and OpenTofu.
+Use Bash and PostgreSQL 18 `psql` in the reviewed checkout. Never use an IP, alias, public endpoint, retired temporary login or Cloud SQL users API (it can grant admin membership). Disable tracing and recording; keep passwords out of arguments, logs, Git, Nix and OpenTofu.
 
 ```bash
 set -euo pipefail
@@ -76,7 +77,7 @@ for db in source_a ledger_a source_b ledger_b managed; do
 done
 ```
 
-Export the private `KUBECONFIG`. Set `context`, `state` (private installer directory) and `deployment` (path to the original deployment JSON). Verify the account, cluster, namespace UID and writer independently. Require Secret encryption at rest, restrict Pod creation, exec and Secret access, and exclude Secret bodies from logs. Create only; never overwrite.
+Export the private `KUBECONFIG`. Set `context`, `state` (private installer directory) and `deployment` (path to the original OpenTofu output: `$fleet/aws.json` on EKS or `$record/deployment.json` on AKS/GKE). On EKS use `context=$cluster` and `state=$fleet`. Verify the account, cluster, namespace UID and writer independently. Require Secret encryption at rest, restrict Pod creation, exec and Secret access, and exclude Secret bodies from logs. Create only; never overwrite.
 
 ```bash
 set -euo pipefail
@@ -84,8 +85,8 @@ umask 077
 k=(kubectl --context "${context:?}" -n hydra-fleet)
 server=$("${k[@]}" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
 jq -e --arg server "${server:?}" '
-  (.provider == "azure" or .provider == "gcp") and .profile == "kubernetes" and
-  .ingress == false and (.endpoint | test("^https://[a-zA-Z0-9.-]+$")) and
+  (if .provider == null then (.rds_admin_secret_arn != null and .cache == null)
+   else (.provider == "azure" or .provider == "gcp") and .profile == "kubernetes" and .ingress == false end) and (.endpoint | test("^https://[a-zA-Z0-9.-]+$")) and
   .endpoint == ($server | rtrimstr(":443"))' "${deployment:?}" >/dev/null
 cmp "${state:?}/database.started" "$state/database.complete"
 kubectl --context "$context" get namespace hydra-fleet -o json |

@@ -193,7 +193,7 @@ in
   replay-guard = import ../tests/ec2/replay.nix { inherit hydra pkgs; };
   systemd-fleet = import ../tests/systemd-fleet { inherit hydra pkgs; };
   eks-fleet-k3s = import ../tests/eks/k3s-test.nix {
-    inherit pkgs;
+    inherit pkgs hydra eksFleet;
     inherit (appsPkg) deployEksFleet;
     eksFleetImage = config.packages.eks-fleet-image;
     eksFleetWorkerImage = config.packages.eks-fleet-worker-image;

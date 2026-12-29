@@ -286,18 +286,10 @@ bootstrap_fresh() {
     f.bootstrapConfig { sources = builtins.fromJSON (builtins.getEnv "HYDRA_SOURCES"); }' |
     fleet_object > "$tmp/request-a.json" || return 1
   bootstrap_stage a '' || return
-  boot=$(jq -ces --slurpfile request "$tmp/request-a.json" '
-    $request[0].setup_a as $s |
-    if length == 1 and (.[0] | keys == ["authorities","receipt_a"] and
-        (.authorities | type == "array" and length == 2 and .[0] != .[1] and
-          all(.[]; type == "string" and test("^hydra-journal-v1:[0-9a-f]{64}\\z"))) and
-        .receipt_a.jobset == "a" and [.receipt_a.host,.receipt_a.port] == [$s.host,$s.port] and
-        .receipt_a.managedWarmQueue.rule == ($s.rule + {authority:.authorities[0]}))
-    then .[0] else error("Invalid first setup response") end' "$tmp/reply-a.json") || return 1
-  # setup-a also proves B source/ledger freshness, no work and no roster.
-  # Do not synthesize a dummy B or accept a successful evaluation of false.
+  # bootstrap_stage already required one strict JSON object. Hydra's
+  # firstSetup checks the complete A receipt and the journal-only B prefix.
+  boot=$(<"$tmp/reply-a.json") || return 1
   live=$(fleet_observation setup-a) || return 1
-  jq -e '(.lanes.b | keys) == ["journal"]' <<< "$live" >/dev/null || return 1
   HYDRA_BOOT="$boot" HYDRA_LIVE="$live" HYDRA_SOURCES="$SOURCES" HYDRA_BINDINGS="$BINDINGS" nix_eval '
     let json = name: builtins.fromJSON (builtins.getEnv name);
     in f.preparing {
@@ -318,11 +310,9 @@ bootstrap_fresh() {
     del(.existingManaged) == ($r.setup_b | .rule.authority = $authority | del(.existingManaged))' \
     "$tmp/request-b.json" >/dev/null || return 1
   bootstrap_stage b "$boot" || return
-  jq -ces --argjson boot "$boot" --slurpfile setup "$tmp/request-b.json" '
-    $setup[0] as $s | if length == 1 and (.[0] | .jobset == "b" and
-      .host == $s.host and .port == $s.port and .managedWarmQueue.rule == $s.rule)
-    then $boot + {receipt_b:.[0]} else error("Invalid attachment response") end' \
-    "$tmp/reply-b.json" > "$tmp/boot.json"
+  # The same public model validates both complete receipts and fresh
+  # histories below, before the first pending record can be written.
+  jq -ce --argjson boot "$boot" '$boot + {receipt_b:.}' "$tmp/reply-b.json" > "$tmp/boot.json"
 }
 
 prepare_fleet() {

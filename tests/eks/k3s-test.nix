@@ -2,14 +2,16 @@
 # staging and evaluators, isolated builder nodes have no host daemon.
 {
   pkgs,
+  hydra,
+  eksFleet,
   eksFleetImage,
   eksFleetWorkerImage,
   deployEksFleet,
 }:
 let
   inherit (pkgs) lib;
-  inherit (import ../fleet/infra.nix { inherit pkgs; })
-    infra
+  storage = import ../fleet/infra.nix { inherit pkgs; };
+  inherit (storage)
     garagePort
     garageBucket
     garageRegion
@@ -17,6 +19,12 @@ let
     writer
     passwords
     ;
+  reader = storage.receiver {
+    inherit writer;
+    grant = hydra.lib.fleetReceiverGrants;
+    databases = lib.filter (n: !(lib.hasPrefix "journal_" n)) eksFleet.fleetDatabases;
+    inherit (eksFleet) pgServiceConf;
+  };
   capacity = (lib.importJSON ../../examples/eks-fleet/service-capacity.json).node;
   imageRef = image: "docker.io/library/${image.imageName}:${image.imageTag}";
   workerRef = imageRef eksFleetWorkerImage;
@@ -45,6 +53,7 @@ let
       IMAGE = fleetRef;
       WORKER_IMAGE = workerRef;
       WRITER = writer;
+      RECEIVER_CONF = pkgs.writeText "guest-receiver.conf" reader.service;
       TLS_CA = "${tlsCerts}/ca.pem";
     };
     text =
@@ -178,7 +187,10 @@ in
 pkgs.testers.runNixOSTest {
   name = "hydra-eks-fleet-k3s";
   nodes = {
-    inherit infra;
+    infra = {
+      imports = [ storage.infra ];
+      environment.etc."receiver-grants.sql".text = reader.grants;
+    };
     kube1 = node {
       zone = "az-a";
       server = true;

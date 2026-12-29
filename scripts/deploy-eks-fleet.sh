@@ -136,15 +136,21 @@ render_workers() {
     }'
 }
 
+# A recovery Pod gets a database login. A repository match alone does not
+# authorize another digest, even for a historical trigger.
+release_images() {
+  jq -ce --arg rev "$HYDRA_REVISION" --arg image "$IMAGE" --arg repo "$REPO" '
+    .bindings.release | select(.revision==$rev and (.controller==$image or $image=="") and
+      .worker != .controller and all((.worker,.controller); startswith($repo+"@") and
+        (ltrimstr($repo+"@") | test("^sha256:[a-f0-9]{64}\\z"))))' "$RECEIPTS" || {
+      echo 'Missing or changed original Hydra revision or image pair.' >&2; exit 1; }
+}
+
 # Reuse the same render as installation, including the pinned sidecar and
 # template defaults. Omitting --image still means no *recovery* after smoke.
 verify_submission() {
   local pair
-  pair=$(jq -ce --arg rev "$HYDRA_REVISION" --arg image "$IMAGE" --arg repo "$REPO" '
-    .bindings.release | select(.revision==$rev and (.controller==$image or $image=="") and
-      .worker != .controller and all((.worker,.controller); startswith($repo+"@") and
-        (ltrimstr($repo+"@") | test("^sha256:[a-f0-9]{64}\\z"))))' "$RECEIPTS") || {
-      echo 'Missing or changed original Hydra revision or image pair.' >&2; exit 1; }
+  pair=$(release_images)
   local IMAGE WORKER_IMAGE HYDRA_RECORD HYDRA_WARM HYDRA_STAGING ROSTER_START ROSTER_DONE
   IMAGE=$(jq -r .controller <<< "$pair")
   WORKER_IMAGE=$(jq -r .worker <<< "$pair")
@@ -359,12 +365,10 @@ esac
 
 # Check the immutable reader before either new submission or recovery. A
 # replacement Secret with the same name does not identify the original login.
-READER_DB=hydra-postgres-control
-if [[ -n $CLOUD && ( $CMD == smoke || $CMD == recover-cache ) ]]; then
-  READER_DB=hydra-postgres-receiver
+if [[ $CMD == recover-cache || ( $CMD == smoke && -n $IMAGE ) ]]; then
   pin=$STATE_DIR/receiver.uid
   if [[ ! -f $pin || -L $pin || ! $(<"$pin") =~ ^[a-zA-Z0-9-]+$ ]] ||
-      ! "${KCTL[@]}" get secret "$READER_DB" -o json |
+      ! "${KCTL[@]}" get secret hydra-postgres-receiver -o json |
       jq -es --arg uid "$(<"$pin")" 'length == 1 and (.[0] |
         .metadata.uid == $uid and .metadata.deletionTimestamp == null and .immutable == true and
         .type == "Opaque" and (.data | keys) == ["ca.pem","pg_service.conf"])' >/dev/null; then
@@ -393,7 +397,7 @@ recover_cache() {
       directory = \"/tmp/recovery\";
     }")
   # A complete-looking line followed by a transport error is not a receipt.
-  reply=$(run_helper hydra-cache-recover "$IMAGE" hydra-cache-reader root stdin "$READER_DB" recover-cache "$tid" <<< "$profile")
+  reply=$(run_helper hydra-cache-recover "$IMAGE" hydra-cache-reader root stdin hydra-postgres-receiver recover-cache "$tid" <<< "$profile")
   python3 "$SMOKE_CLIENT" recover "$history" "$@" <<< "$reply"
 }
 
@@ -621,6 +625,9 @@ case "$CMD" in
       echo 'Workers are not at the configured idle baseline or differ from saved identities.' >&2; exit 1; }
     fleet_list nodes -l hydra.io/builder | jq -e --argjson cfg "$SETTINGS" '
       [.items[].metadata.labels["hydra.io/builder"]] as $nodes |
+      all(.items[]; .metadata.deletionTimestamp == null and .spec.unschedulable != true and
+        (.metadata.labels["hydra.io/builder"] as $pool | $cfg.worker_capacity | has($pool)) and
+        ([.status.conditions[] | select(.type=="Ready").status] == ["True"])) and
       all($cfg.worker_capacity | to_entries[]; .key as $p |
         ([$nodes[] | select(. == $p)] | length) == ([.value.min_size, (.value.warm_workers // 0)] | max))' >/dev/null || {
           echo 'Builder nodes are not at the configured idle baseline.' >&2; exit 1; }
@@ -681,13 +688,23 @@ case "$CMD" in
     ;;
 
   recover-cache)
-    receipts="$STATE_DIR/fleet-receipts.json"
-    [[ -r $receipts ]] || { echo "Run install first so $receipts exists." >&2; exit 1; }
-    if [[ -n $CLOUD ]]; then
-      jq -e --arg key "$PUB" '.bindings.cacheKey == $key' "$receipts" >/dev/null || {
-        echo 'Unrecognized signing key for this deployment.' >&2; exit 1; }
-    fi
-    RECOVERY_INPUTS=$(python3 "$SMOKE_CLIENT" recovery-inputs < "$receipts")
+    RECEIPTS=$STATE_DIR/fleet-receipts.json
+    [[ -f $RECEIPTS && ! -L $RECEIPTS ]] || { echo 'Restore the original fleet receipts.' >&2; exit 1; }
+    RECOVERY_INPUTS=$(python3 "$SMOKE_CLIENT" recovery-inputs < "$RECEIPTS")
+    release_images >/dev/null
+    # Historical recovery needs only the original reader, not active workers
+    # or a running Helm control plane. Derive its identity from the same site.
+    expected=$(IMAGE="$IMAGE" nix_eval 'f.readerAnnotations cfg.cache')
+    "${KCTL[@]}" get serviceaccount hydra-cache-reader -o json | fleet_object |
+      jq -e --argjson expected "$expected" '
+        .kind == "ServiceAccount" and .metadata.name == "hydra-cache-reader" and
+        .metadata.namespace == "hydra-fleet" and .metadata.deletionTimestamp == null and
+        ((.metadata.annotations // {}) | with_entries(select(.key | startswith("meta.helm.sh/") | not))) == $expected
+      ' >/dev/null || { echo 'Missing or changed cache reader identity.' >&2; exit 1; }
+    jq -e --arg key "$PUB" --argjson site "$SETTINGS" '
+      .bindings as $b | $b.cacheKey == $key and $b.nativeCache == $site.cache and
+      all(("cluster","endpoint","writer","region","cache_bucket"); $b[.] == $site[.])' "$RECEIPTS" >/dev/null || {
+        echo 'Different recovery site or signing key.' >&2; exit 1; }
     recover_cache "$LANE" "$TID"
     ;;
 

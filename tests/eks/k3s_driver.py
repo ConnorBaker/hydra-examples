@@ -223,6 +223,7 @@ def run(data, nodes, subtest, retry):
         return confirmed["path"]
 
     with subtest("Recover both signed outputs in new, read-only cache reader Pods"):
+        infra.succeed("su - postgres -c 'psql -Xq -v ON_ERROR_STOP=1 -f /etc/receiver-grants.sql'")
         infra.succeed("hydra-k3s-garage check-receiver-write")
         for run, output in zip(runs, outputs, strict=True):
             narinfo = Path(output).name[:32] + ".narinfo"

@@ -484,7 +484,7 @@ cp db-success/database.{started,complete} .
 source "$HELPER_SCRIPT"
 KCTL=(kubectl --context fixture -n hydra-fleet)
 if PG_PRIVATE=invalid run_helper hydra-cache-recover "$image" hydra-cache-reader root stdin \
-    hydra-postgres-control recover-cache first 2>operator.log; then exit 1; fi
+    hydra-postgres-receiver recover-cache first 2>operator.log; then exit 1; fi
 [[ ! -e unexpected-operation ]]
 
 # Exercise the packaged overlay import, including a good sample followed by
@@ -592,8 +592,13 @@ kubectl() {
   case "$*" in
     'config view '*) echo https://example.invalid ;;
     'get namespace hydra-fleet -o json') namespace ;;
+    '-n hydra-fleet get secret hydra-postgres-receiver -o json')
+      echo '{"metadata":{"uid":"reader"},"immutable":true,"type":"Opaque","data":{"ca.pem":"YQ==","pg_service.conf":"YQ=="}}' ;;
+    '-n hydra-fleet get serviceaccount hydra-cache-reader -o json')
+      jq -nc '{kind:"ServiceAccount", metadata:{name:"hydra-cache-reader",namespace:"hydra-fleet"}}'"${ACCOUNT_FILTER:-}" ;;
     '-n hydra-fleet get nodes -l hydra.io/builder -o json')
-      jq -n '{items:[("steady", "burst") | {metadata:{labels:{"hydra.io/builder":.}}}]}' ;;
+      jq -n '{items:[("steady", "burst") | {metadata:{labels:{"hydra.io/builder":.}},
+        status:{conditions:[{type:"Ready",status:"True"}]}}]}'"${NODE_FILTER:-}" ;;
     '-n hydra-fleet get deployments -o json') cat deployments.json ;;
     '-n hydra-fleet get pods -o json') cat writers.json ;;
     '-n hydra-fleet exec deployment/coordinator -c scheduler -- /bin/hydra-fleet observe-fleet roster')
@@ -605,7 +610,7 @@ kubectl() {
       local tid="${FIRST_TRIGGER:-first}" lane
       lane=$(jq -er --arg first "$tid" 'select(.spec.serviceAccountName == "hydra-cache-reader" and
         (.spec.containers[0] | .stdin == true and .stdinOnce == true) and
-        (.spec.volumes | any(.secret.secretName == "hydra-postgres-control"))) |
+        ([.spec.volumes[].secret.secretName? | select(.!=null)] == ["hydra-postgres-receiver"])) |
         .spec.containers[0].args |
         if . == ["recover-cache", $first] then "a"
         elif . == ["recover-cache", "second"] then "b"
@@ -613,7 +618,7 @@ kubectl() {
       if [[ $lane == b ]]; then tid=second; fi
       jq -e --arg lane "$lane" '.jobset == $lane and .project == "demo" and .directory == "/tmp/recovery" and
         .managedWarmQueue.wireHistory == ("a" * 64) and .receiver == "eks-fleet-receiver" and
-        (.trustedPublicKey == "fixture-public" or (.trustedPublicKey | startswith("fixture-1:")))' >/dev/null || return 1
+        (.trustedPublicKey | startswith("fixture-1:"))' >/dev/null || return 1
       echo "$tid" >> recovered
       cat "issued-$lane"
       if [[ ${LOST_REPLY:-} == "$tid" ]]; then return 1; fi ;;
@@ -955,12 +960,21 @@ history=$(printf 'a%.0s' {1..64})
 command python3 "$reader" recover "$history" "$path" <<<"$receipt" | jq -e --argjson r "$receipt" '. == $r' >/dev/null
 refuse 'recovered output differs' command python3 "$reader" recover "$history" "$path-other" <<<"$receipt"
 [[ ! -s out ]]
-recover_cmd=("${op[@]}" recover-cache --image "$image" --lane a --trigger-id first --signing-public-key fixture-public)
+recover_cmd=("${op[@]}" recover-cache --image "$image" --lane a --trigger-id first --signing-public-key "$pub")
 refuse_recovery() {
   refuse "$1" "${recover_cmd[@]}"
   [[ ! -s out ]]
 }
 printf '%s\n' "$receipt" >issued-a
+for pin in missing changed; do
+  if [[ $pin == changed ]]; then echo changed >receiver.uid; fi
+  refuse_recovery 'Missing or changed immutable recovery'
+done
+echo reader >receiver.uid
+ACCOUNT_FILTER=' | .metadata.annotations["iam.gke.io/gcp-service-account"]="wrong"' refuse_recovery 'changed cache reader identity'
+refuse 'original Hydra revision' "${recover_cmd[@]/$image/$worker_image}"
+refuse 'Different recovery site or signing key' "${recover_cmd[@]:0:${#recover_cmd[@]}-1}" wrong-key
+[[ ! -e recovered ]]
 "${recover_cmd[@]}" | jq -e --argjson r "$receipt" '. == $r' >/dev/null
 [[ $(<recovered) == first ]]
 if LOST_REPLY=first "${recover_cmd[@]}" >out 2>err || [[ -s out ]]; then exit 1; fi
@@ -968,7 +982,7 @@ if LOST_REPLY=first "${recover_cmd[@]}" >out 2>err || [[ -s out ]]; then exit 1;
 # Compare the whole argv in the Pod override, including trailing newlines.
 for id in $'first\nsecond' $'-e\t"quoted" \\ id\n'; do
   FIRST_TRIGGER=$id "${op[@]}" recover-cache --image "$image" --lane a --trigger-id "$id" \
-    --signing-public-key fixture-public | jq -e --argjson r "$receipt" '. == $r' >/dev/null
+    --signing-public-key "$pub" | jq -e --argjson r "$receipt" '. == $r' >/dev/null
 done
 for bad in '' "$receipt"$'\n'"$receipt"; do
   printf '%s\n' "$bad" >issued-a
@@ -1040,6 +1054,9 @@ for bad in '.authorities |= reverse' '.successors.a="a"'; do
 done
 cp good-record fleet-receipts.json
 witness
+for bad in '.status.conditions[0].status="False"' '.spec.unschedulable=true' '.metadata.deletionTimestamp="now"'; do
+  NODE_FILTER=" | .items[0] |= ($bad)" refuse_submission 'Builder nodes'
+done
 DRIFT=1 refuse_submission 'Live template drift'
 SCOPE_FILTER=reverse refuse_submission 'Roster checkpoint|scope'
 SCOPE_FILTER='.[1].scope="ef"' refuse_submission 'Roster checkpoint'

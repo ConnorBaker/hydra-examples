@@ -182,3 +182,8 @@ run "refuse_missing_pool" {
   }
   expect_failures = [var.site]
 }
+run "refuse_vm_ingress_for_kubernetes" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { ingress = true }) }
+  expect_failures = [var.site]
+}

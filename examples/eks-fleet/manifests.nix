@@ -19,6 +19,17 @@ let
   };
   app = import groupedKubernetes;
   cacheGateway = args: import ../../modules/eks/cloud-cache.nix (args // { inherit lib; });
+  accountAnnotations =
+    cache: role:
+    if cache == null then
+      null
+    else if cache.provider == "azure" then
+      {
+        "azure.workload.identity/client-id" = cache.${role};
+        "azure.workload.identity/tenant-id" = cache.tenant;
+      }
+    else
+      { "iam.gke.io/gcp-service-account" = cache.${role}; };
   inherit (cfg) gatewayName;
   inherit
     (app.constructors {
@@ -35,19 +46,9 @@ cfg
     cfg
     portable
     cacheGateway
+    accountAnnotations
     ;
   pooled = builderPools != null;
-  accountAnnotations =
-    cache: role:
-    if cache == null then
-      null
-    else if cache.provider == "azure" then
-      {
-        "azure.workload.identity/client-id" = cache.${role};
-        "azure.workload.identity/tenant-id" = cache.tenant;
-      }
-    else
-      { "iam.gke.io/gcp-service-account" = cache.${role}; };
   spotTolerations =
     cache: pool:
     lib.optional (cache != null && cache.provider == "azure" && pool == "burst") {
@@ -107,4 +108,7 @@ cfg
       inherit cache image;
       reader = true;
     };
+}
+// lib.optionalAttrs installer {
+  readerAnnotations = cache: if cache == null then { } else accountAnnotations cache "reader";
 }

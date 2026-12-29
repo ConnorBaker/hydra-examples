@@ -35,7 +35,7 @@ let
   plannerHost = dnsHost plannerName;
   stagingUrl = "http://${dnsHost stagingName}:${toString stagingPort}";
 
-  demo = (import groupedPostgres).exampleSpec;
+  demo = model.exampleSpec;
   inventory =
     if builderPools == null then
       {

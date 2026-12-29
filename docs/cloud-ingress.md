@@ -50,14 +50,34 @@ The root-only marker persists across boots. Verify `ss -ltn`, the effective fire
 
 Use the fleet's verified `context` and **matching provider only**. A provider can ignore the other provider's annotation and default to a **public** LB. Require cloud policy denying public frontends before applying. Verify the controller can create the internal LB and security rules, a private subnet IP is available, NetworkPolicy is enforced and `gateway:8080` has Ready endpoints. Keep the gateway's default-deny and submitter policy (`albVpcCidr = null`); reserve `hydra.io/submitter=true` for authorized Pods. Restrict Secret readers, Pod creation, exec and logging; require Secret encryption at rest.
 
-Render [cloud-ingress.nix](../modules/eks/cloud-ingress.nix) as a v1 `List` with the pinned `lib`, `provider` (`azure` for AKS, `gcp` for GKE), `image` (the fleet control repository **@sha256:digest**, not the worker), `hostname` and `clientCidr`. Set `overlay` to the reviewed JSON file, **not** a Secret. Allow for the internal LB and two additional Pods (total requests 500m CPU and 1 GiB memory, plus a third Pod during rollout). Check for collisions before first application. Only after release approval:
+Render the [overlay](../modules/eks/cloud-ingress.nix) with both libraries from the public lock. Use `$control`, `$cloud`, `$record` and `$context` from the [installation guide](cloud-fleet.md#install-aks-or-gke). Verify the provider, control digest, hostname and client CIDR against the installation records; `site.ingress` must stay false. Review the JSON **before** authorizing a release. It contains no Secret.
 
 ```bash
-set -eu
+set -euo pipefail
+overlay="$record/gateway-tls.json"
+SITE="$record/deployment.json" CLOUD="$cloud" IMAGE="$control" nix eval --impure --json --no-update-lock-file --expr '
+  let repo = builtins.getFlake ("git+file://" + toString ./.);
+      site = builtins.fromJSON (builtins.readFile (builtins.getEnv "SITE"));
+      image = builtins.getEnv "IMAGE";
+  in assert site.provider == builtins.getEnv "CLOUD" && site.profile == "kubernetes" && !site.ingress;
+     assert repo.inputs.nixpkgs.lib.hasPrefix (site.repository + "@") image;
+     import (repo.outPath + "/modules/eks/cloud-ingress.nix") {
+       inherit (repo.inputs.nixpkgs) lib;
+       inherit (repo.inputs.hydra.lib) groupedKubernetes;
+       inherit (site) provider hostname;
+       inherit image;
+       clientCidr = site.client_cidr;
+     }' > "$overlay"
+```
+
+Allow for the internal LB, two Pods (total requests 500m CPU and 1 GiB memory) and one extra Pod during rollout. **First release only:** verify no objects exist under these names. Use create, never apply over an existing resource. A partial create must be reconciled independently; do not retry the list blindly.
+
+```bash
+set -euo pipefail
 k=(kubectl --context "$context" -n hydra-fleet)
-"${k[@]}" apply --dry-run=server -f "$overlay" -o yaml
+"${k[@]}" create --dry-run=server -f "$overlay" -o yaml
 "${k[@]}" create secret tls gateway-tls --cert="$chain" --key="$key"
-"${k[@]}" apply -f "$overlay"
+"${k[@]}" create -f "$overlay"
 "${k[@]}" rollout status deployment/gateway-tls --timeout=5m
 "${k[@]}" get pods -l app.kubernetes.io/name=gateway-tls -o wide
 "${k[@]}" get service gateway-tls -o yaml

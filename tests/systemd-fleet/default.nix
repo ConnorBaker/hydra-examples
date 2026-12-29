@@ -53,7 +53,6 @@ let
     })
   '';
   # Disposable VM identities. Grant only the documented observer and reader roles.
-  receiverPassword = "receiver-vm-test";
   observerPassword = "observer-vm-test";
   observerGrants = ''
     CREATE ROLE hydra_observer LOGIN PASSWORD '${observerPassword}';
@@ -75,13 +74,12 @@ let
       COMMIT;
     ''
   ) fleet.fleetDatabases;
-  receiverGrants = ''
-    CREATE ROLE hydra_receiver LOGIN NOINHERIT PASSWORD '${receiverPassword}';
-  ''
-  + lib.concatMapStrings (db: ''
-    \connect ${db}
-    \i ${hydra.lib.fleetReceiverGrants}
-  '') fleet.roleDatabases.control;
+  reader = storage.receiver {
+    inherit writer;
+    grant = hydra.lib.fleetReceiverGrants;
+    databases = fleet.roleDatabases.control;
+    inherit (fleet.postgres (toString ca)) pgServiceConf;
+  };
   ca = pkgs.runCommand "hydra-test-ca.pem" { } "cp ${storage.tlsCerts}/ca.pem $out";
   awsEnv = {
     AWS_SHARED_CREDENTIALS_FILE = "/run/hydra-fleet/aws";
@@ -154,7 +152,7 @@ pkgs.testers.runNixOSTest {
       infra = {
         imports = [ storage.infra ];
         environment.etc."observer-grants.sql".text = observerGrants;
-        environment.etc."receiver-grants.sql".text = receiverGrants;
+        environment.etc."receiver-grants.sql".text = reader.grants;
         # PostgreSQL must detect the lost controller even on an idle connection.
         services.postgresql.settings = {
           tcp_keepalives_idle = 5;
@@ -178,12 +176,7 @@ pkgs.testers.runNixOSTest {
         environment = {
           etc."hydra-receiver.conf" = {
             mode = "0400";
-            text = (fleet.postgres (toString ca)).pgServiceConf {
-              inherit writer;
-              user = "hydra_receiver";
-              databases = fleet.roleDatabases.control;
-              password = receiverPassword;
-            };
+            text = reader.service;
           };
           variables = awsEnv;
           systemPackages = [

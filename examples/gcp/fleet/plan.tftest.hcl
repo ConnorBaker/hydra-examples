@@ -182,3 +182,8 @@ run "refuse_one_listener_target" {
   variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { listener_cpu_targets = { eval-a = 60 } }) }
   expect_failures = [var.site]
 }
+run "refuse_vm_ingress_for_kubernetes" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { ingress = true }) }
+  expect_failures = [var.site]
+}

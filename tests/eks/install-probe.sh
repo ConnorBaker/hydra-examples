@@ -31,7 +31,7 @@ if [[ $1 == recover ]]; then
       directory = "/tmp/recovery";
     })')
   name=hydra-recover-$2
-  ov=$(helper_overrides "$name" "$IMAGE" hydra-cache-reader root stdin hydra-postgres-control recover-cache "$3" |
+  ov=$(helper_overrides "$name" "$IMAGE" hydra-cache-reader root stdin hydra-postgres-receiver recover-cache "$3" |
     jq -ce '.spec.volumes += [{name:"s3-reader",secret:{secretName:"hydra-cache-reader-credentials",
       defaultMode:256,items:[{key:"credentials",path:"credentials"}]}}] |
       .spec.containers[0] |= (.volumeMounts += [{name:"s3-reader",mountPath:"/run/hydra/s3-reader",readOnly:true}] |
@@ -57,6 +57,7 @@ BINDINGS=$(jq -cn --argjson cache "$CACHE" --arg writer "$WRITER" \
   {cache:$cache,writer:$writer,cacheKey:$cacheKey,stagingKey:$stagingKey,release:{$revision,$controller,$worker}}')
 
 stage_credentials
+stage_secret hydra-postgres-receiver "--from-file=pg_service.conf=$RECEIVER_CONF" "--from-file=ca.pem=$TLS_CA"
 stage_secret hydra-staging-key "--from-file=signing-key=$STATE_DIR/staging-key"
 stage_secret hydra-cache-credentials "--from-file=credentials=$STATE_DIR/publisher"
 stage_secret hydra-cache-reader-credentials "--from-file=credentials=$STATE_DIR/receiver"

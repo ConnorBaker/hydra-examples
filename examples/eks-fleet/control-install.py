@@ -502,7 +502,7 @@ def role_bindings(dep):
     pod = dep['spec']['template']['spec']
     volumes = [(v['name'], source, {'defaultMode': 420, **v[source]}) for v in pod.get('volumes', [])
                for source in ('configMap', 'secret', 'projected') if source in v]
-    containers = [(role, c['name'], c['image'], c.get('command'), c.get('args'),
+    containers = [(role, c['name'], c['image'], c.get('command'), c.get('args'), c.get('env', []),
                    [{'readOnly': False, **m} for m in c.get('volumeMounts', [])])
                   for role in ('containers', 'initContainers') for c in pod.get(role, [])]
     return pod.get('serviceAccountName', 'default'), volumes, containers
@@ -511,7 +511,15 @@ def role_bindings(dep):
 def verify_routes(kube, wanted, live, deps):
     # kubectl exec also selects by labels; neither coordinator nor scaler
     # has a Service to expose a competing Deployment in the usual check.
-    routes = objects(listing(kube, 'service'), 'Service')
+    network = objects(listing(kube, 'service,serviceaccount'))
+    routes = by_kind(network, 'Service')
+    # Helm stores the intended account. Also check its live provider binding.
+    for name, account in by_kind(wanted, 'ServiceAccount').items():
+        current = network['ServiceAccount', name]
+        owner(current, 'network')
+        annotations = current['metadata']['annotations']
+        identities = {k: v for k, v in annotations.items() if not k.startswith('meta.helm.sh/')}
+        require(identities == account['metadata'].get('annotations', {}), f'Changed service account: {name}')
     for name, dep in deps.items():
         selector = dep['spec']['selector']['matchLabels']
         selected = {n for n, d in live.items()

@@ -93,6 +93,10 @@ variable "site" {
     error_message = "Kubernetes CPU targets must be integer percentages 40–90 for all controls (coordinator, gateway, highs) or both listeners (eval-a, eval-b). Listener growth requires external staging at install."
   }
   validation {
+    condition     = var.site.profile != "kubernetes" || !var.site.ingress
+    error_message = "site.ingress controls VM load balancers only. For Kubernetes, release the private TLS overlay separately."
+  }
+  validation {
     condition     = var.site.delivery ? (var.site.profile == "managed" && var.site.ingress && can(regex("^[a-f0-9]{64}$", var.site.history)) && can(regex(local.sender_pattern, var.site.sender))) : var.site.sender == "" && var.site.history == ""
     error_message = "Delivery is only for managed VMs after private ingress, with an independent sender ID and a verified 64-hex wire history. Omit both when closed."
   }

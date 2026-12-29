@@ -78,6 +78,31 @@ in
     garageBucket
     tlsCerts
     ;
+  # Same restricted role and published grant for both disposable receivers.
+  receiver =
+    {
+      grant,
+      databases,
+      writer,
+      pgServiceConf,
+    }:
+    let
+      password = "receiver-vm-test";
+    in
+    {
+      grants = ''
+        CREATE ROLE hydra_receiver LOGIN NOINHERIT PASSWORD '${password}';
+        ALTER ROLE hydra_receiver SET default_transaction_read_only = on;
+      ''
+      + lib.concatMapStrings (db: ''
+        \connect ${db}
+        \i ${grant}
+      '') databases;
+      service = pgServiceConf {
+        inherit writer databases password;
+        user = "hydra_receiver";
+      };
+    };
   writer = "rds.hydra.internal"; # SAN on the disposable certificate
   passwords = {
     control = "ctrl-pass\\with'chars-k3s";
