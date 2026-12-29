@@ -33,11 +33,12 @@ SET password_encryption = 'scram-sha-256';
 \q
 ```
 
-Have the authorized owner review [the shared grants](../examples/ec2-receiver/grants.sql). Confirm `hydra_control` owns both sources and ledgers and inherits `hydra_managed_owner` on `managed` as [bootstrapped](../modules/hydra/bootstrap-rds.sql). Supply its password only at the prompt here.
+Have the authorized owner review [the shared grants](https://github.com/ConnorBaker/hydra/blob/d52739c93777eebab59ad249d904dd67cfc22eaf/deploy/postgres/grant-grouped-receiver.sql). Confirm `hydra_control` owns both sources and ledgers and inherits `hydra_managed_owner` on `managed` as [bootstrapped](https://github.com/ConnorBaker/hydra/blob/d52739c93777eebab59ad249d904dd67cfc22eaf/deploy/postgres/bootstrap-grouped.sql). Supply its password only at the prompt here.
 
 ```bash
+grants=$(nix build --no-link --print-out-paths .#receiver-grants) || exit 1
 for db in source_a ledger_a source_b ledger_b managed; do
-  "${owner[@]}" -U hydra_control -1 -d "$db" -f examples/ec2-receiver/grants.sql
+  "${owner[@]}" -U hydra_control -1 -d "$db" -f "$grants"
 done
 ```
 

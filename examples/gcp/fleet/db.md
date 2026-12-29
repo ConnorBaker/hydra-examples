@@ -32,7 +32,7 @@ CREATE ROLE hydra_admin NOLOGIN CREATEDB CREATEROLE;
 SELECT format('ALTER ROLE hydra_admin LOGIN VALID UNTIL %L', now() + interval '30 minutes') \gexec
 ```
 
-Use the temporary login, never `postgres`, and the verified CA for the profile's bootstrap. Keep password files mode 0600 without trailing newlines. Run it once as `hydra_admin` on `postgres`; [shared SQL](../../../modules/hydra/bootstrap-rds.sql) creates all seven databases and separates application logins. **Even on failure**, stop the installer, revoke temporary access as `postgres` (`ALTER ROLE hydra_admin NOLOGIN NOCREATEDB NOCREATEROLE PASSWORD NULL;`), check no `hydra_admin` sessions remain and remove the temporary password. Reconcile partial writes; never bootstrap over a restore.
+Use the temporary login, never `postgres`, and the verified CA for the profile's bootstrap. Keep password files mode 0600 without trailing newlines. Run it once as `hydra_admin` on `postgres`; [shared SQL](https://github.com/ConnorBaker/hydra/blob/d52739c93777eebab59ad249d904dd67cfc22eaf/deploy/postgres/bootstrap-grouped.sql) creates all seven databases and separates application logins. **Even on failure**, stop the installer, revoke temporary access as `postgres` (`ALTER ROLE hydra_admin NOLOGIN NOCREATEDB NOCREATEROLE PASSWORD NULL;`), check no `hydra_admin` sessions remain and remove the temporary password. Reconcile partial writes; never bootstrap over a restore.
 
 ## Operations
 

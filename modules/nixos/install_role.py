@@ -241,7 +241,8 @@ def journal(spec, *, readonly=False):
     request = {'identity': spec['identity'].encode(), 'request': JOURNAL.read_bytes()}
 
     def issue():
-        return subprocess.check_output(['hydra-evaluator-worker', '--provision-journal', str(JOURNAL)]).decode().strip()
+        slot = spec['databases'][0].removeprefix('journal_')
+        return subprocess.check_output(['hydra-fleet-initialize', 'journal-' + slot, str(JOURNAL)]).decode().strip()
 
     if not readonly:
         require(not (STATE / 'config').exists(), 'restore the existing journal, do not reprovision')
@@ -282,8 +283,7 @@ def provision(spec, lane, *, readonly=False):
             with tempfile.NamedTemporaryFile(dir=RUN) as f:
                 f.write(request['request'])
                 f.flush()
-                attach = [] if which == 'a' else ['--attach-group']
-                result = subprocess.check_output(['hydra-managed-warm-setup-postgres', *attach, f.name])
+                result = subprocess.check_output(['hydra-fleet-initialize', 'setup-' + which, f.name])
             return decode(result)
 
         return staged('setup-' + which, request, issue, readonly=readonly or lane != which)
@@ -292,6 +292,15 @@ def provision(spec, lane, *, readonly=False):
     # independently inspect A and the managed group between the two calls.
     first = setup('a')
     print(json.dumps(first if lane == 'a' else setup('b', first)))
+
+
+def roster_receipt(spec):
+    data = bundle(STATE / 'roster', ['identity', 'record.json'])
+    require(data['identity'] == spec['identity'].encode(), 'foreign roster receipt')
+    intent = STATE / 'roster-started'
+    if intent.exists() or intent.is_symlink():
+        require(not intent.is_symlink() and bundle(intent, data) == data, 'conflicting roster intent')
+    return data
 
 
 def roster(spec):
@@ -305,27 +314,22 @@ def roster(spec):
     check_snapshot(spec, data)
     done = STATE / 'roster'
     receipt = {'identity': data['identity'], 'record.json': data['record.json']}
-    if not done.exists():
+    if done.exists() or done.is_symlink():
+        require(roster_receipt(spec) == receipt, 'incompatible roster receipt')
+    else:
         require(not (STATE / 'armed').exists(), 'do not reinstall the roster on an active controller')
         systemctl('start', 'hydra-fleet-config.service')
-        roster_plan = spec['rosterPlan']
-        lanes, steps = roster_plan['lanes'], roster_plan['steps']
-        require(isinstance(lanes, list) and lanes and isinstance(steps, list) and steps, 'invalid roster plan')
-        for step in steps:
-            require(isinstance(step['flag'], str) and step['flag'].startswith('--install-')
-                    and isinstance(step['omit'], list) and all(isinstance(k, str) for k in step['omit']),
-                    'invalid roster step')
-        configs = {lane: decode(files[f'reconcile-{lane}.json']) for lane in lanes}
+        configs = {lane: decode(files[f'reconcile-{lane}.json']) for lane in 'ab'}
         require(all(isinstance(cfg, dict) for cfg in configs.values()), 'invalid roster configuration')
-        for lane in lanes:
-            for step in steps:
-                cfg = {k: v for k, v in configs[lane].items() if k not in step['omit']}
-                with tempfile.NamedTemporaryFile(dir=RUN) as f:
-                    f.write(canonical(cfg))
-                    f.flush()
-                    subprocess.run(['hydra-evaluation-reconciler-postgres', step['flag'], f.name],
-                                   stdout=subprocess.DEVNULL, check=True)
-    checkpoint(done, receipt)
+        # Retain the local no-replay barrier even if the operator loses its copy.
+        intent = STATE / 'roster-started'
+        require(not (intent.exists() or intent.is_symlink()), 'uncertain roster; recover the original receipt')
+        checkpoint(intent, receipt)
+        with tempfile.NamedTemporaryFile(dir=RUN) as f:
+            f.write(canonical(configs))
+            f.flush()
+            subprocess.check_output(['hydra-fleet-initialize', 'install-rosters', f.name])
+        checkpoint(done, receipt)
     print(data['record.json'].decode())
 
 
@@ -365,7 +369,7 @@ def check_provisioning(spec, present, config):
         match('journal', {'receipt': canonical(authority)})
         return
     setup = {'setup-a-started', 'setup-a', 'setup-b-started', 'setup-b'}
-    require(spec['role'] == 'control' and retained in (setup, setup | {'roster'}),
+    require(spec['role'] == 'control' and retained in (setup, setup | {'roster'}, setup | {'roster', 'roster-started'}),
             'incomplete or unexpected setup checkpoints')
     authorities = dict(zip('ab', record['authorities'], strict=True))
     for lane in 'ab':
@@ -374,7 +378,8 @@ def check_provisioning(spec, present, config):
         match('setup-' + lane, {'receipt': canonical(record['receipt_' + lane])})
     if 'roster' in retained:
         require('config' in present, 'roster without configuration checkpoint')
-        match('roster', {'identity': identity, 'record.json': config['record.json']})
+        for name in retained - setup:
+            match(name, {'identity': identity, 'record.json': config['record.json']})
 
 
 def check_inputs(spec, request):
@@ -443,9 +448,7 @@ def main(spec, action='', *args):
         return provision(spec, args[0], readonly=True)
     if action == 'receipt' and not args:
         # No mutation, including when the operator has lost an SSH reply.
-        data = bundle(STATE / 'roster', ['identity', 'record.json'])
-        require(data['identity'] == spec['identity'].encode(), 'foreign roster receipt')
-        print(data['record.json'].decode())
+        print(roster_receipt(spec)['record.json'].decode())
         return
     require(action not in ('credentials', 'config'), 'use receive with validated stdin')
     data = None

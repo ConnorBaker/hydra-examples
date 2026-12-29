@@ -1,11 +1,12 @@
 {
   lib,
+  groupedPostgres,
   builderPools ? null,
   sharedEvaluation ? false,
   installer ? false,
 }:
 let
-  model = import ../../modules/hydra/grouped;
+  model = import groupedPostgres;
   namespace = "hydra-fleet";
   plannerName = "highs";
   gatewayName = "gateway";
@@ -34,7 +35,7 @@ let
   plannerHost = dnsHost plannerName;
   stagingUrl = "http://${dnsHost stagingName}:${toString stagingPort}";
 
-  demo = import ../../modules/hydra/demo.nix;
+  demo = (import groupedPostgres).exampleSpec;
   inventory =
     if builderPools == null then
       {
@@ -113,8 +114,16 @@ let
         intervalMs
         ;
     };
+  # Only the provider-authenticated sidecar may use HTTP publication here.
+  validCache =
+    args:
+    builtins.elem (args.cacheUrl or null) [
+      null
+      "http://127.0.0.1:18082/cache"
+    ];
   workerConfig =
     args:
+    assert validCache args;
     fleet.workerConfig (
       {
         receipt = args.receiptA;
@@ -124,7 +133,10 @@ let
       }
       // removeAttrs args [ "receiptA" ]
     );
-  recoveryConfig = args: fleet.recoveryConfig ({ receiver = "eks-fleet-receiver"; } // args);
+  recoveryConfig =
+    args:
+    assert validCache args;
+    fleet.recoveryConfig ({ receiver = "eks-fleet-receiver"; } // args);
   scalerConfig =
     {
       receiptA,
@@ -217,6 +229,7 @@ in
     ;
 }
 // lib.optionalAttrs installer {
+  inherit (fleet) validCacheSelector;
   # Only the deployment helper needs the A-only validator. A full or
   # partially written B must never be mistaken for a clean prefix.
   preparing =

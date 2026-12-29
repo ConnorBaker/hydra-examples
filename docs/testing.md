@@ -52,6 +52,9 @@ nix build --no-link --no-update-lock-file --max-jobs 1 --cores 1 --builders '' -
     recipes = builtins.getFlake ("git+file://" + toString ./.);
     checks = recipes.inputs.hydra.checks.${builtins.currentSystem};
   in [
+    checks.grouped-installation
+    checks.grouped-fleet
+    checks.grouped-helm
     checks.managed-warm-worker-service
     checks.lean-laws.shards.postgres-core
     checks.lean-laws.shards.postgres-named
@@ -59,6 +62,12 @@ nix build --no-link --no-update-lock-file --max-jobs 1 --cores 1 --builders '' -
 ```
 
 Check exit status and the derivation logs, including whether the outputs were reused. A passing fixture is not a proof of database implementation correspondence, deployed failover or actual cloud storage durability.
+
+## Cluster verification
+
+Build `.#grouped-chart` for the versioned Helm archive. Verify serial releases with the [operator](../examples/eks-fleet/README.md#helm-release-ownership), not an unguarded upgrade. On a separately authorized disposable cluster, use the same pooled and elastic configuration as the deployment. Check that a three-replica HPA target stays at three across a no-change reinstall, that changing a live evaluator stops before mutation and that the worker image differs from the control image used for the native cache sidecar. A node-free API test can check release ownership and admission but not actual rollout, autoscaling or node loss.
+
+**Test design credit:** the production-profile overlay and image-role controls were informed by [Rio Build’s K3s fixture](https://github.com/lovesegfault/rio-build/blob/59e832144d67c1b1973272ef394ffc6ef2629f4b/nix/tests/fixtures/k3s-prod-parity.nix#L30-L52) and [image publication checks](https://github.com/lovesegfault/rio-build/blob/59e832144d67c1b1973272ef394ffc6ef2629f4b/xtask/src/k8s/eks/push.rs#L182-L205), Bernardo Meurer, Jörg Thalheim and the Rio Contributors. Design inspiration only; no Rio source, binaries or runtime dependency.
 
 ## Grouped AWS guest checks
 

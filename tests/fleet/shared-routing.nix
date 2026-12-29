@@ -3,12 +3,21 @@
 {
   lib,
   groupedPostgres,
+  groupedKubernetes,
   receiptA,
   receiptB,
 }:
 let
   renderer =
-    sharedEvaluation: import ../../examples/eks-fleet/manifests.nix { inherit lib sharedEvaluation; };
+    sharedEvaluation:
+    import ../../examples/eks-fleet/manifests.nix {
+      inherit
+        lib
+        groupedPostgres
+        groupedKubernetes
+        sharedEvaluation
+        ;
+    };
   shared = renderer true;
   paired = renderer false;
   rejected = v: !(builtins.tryEval (builtins.deepSeq v true)).success;
@@ -53,7 +62,7 @@ let
   # Pure rendering proof: a third source needs its own history and range,
   # not an evaluator service, database login or a third authority. This is
   # intentionally not a claim that the two-jobset installers provision it.
-  demo = import ../../modules/hydra/demo.nix;
+  demo = (import groupedPostgres).exampleSpec;
   catalogs =
     lastStart:
     demo

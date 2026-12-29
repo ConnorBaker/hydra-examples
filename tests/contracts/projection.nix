@@ -15,8 +15,11 @@ let
     };
   };
   # Use the same allowlisted renderer as deploy-eks-fleet, not a flake lookup.
-  inherit (import ../../nix/eks-renderer.nix { inherit lib; }) renderer;
-  demo = import ../../modules/hydra/demo.nix;
+  inherit (hydra.lib) groupedPostgres groupedKubernetes;
+  inherit (import ../../nix/eks-renderer.nix { inherit lib groupedPostgres groupedKubernetes; })
+    renderer
+    ;
+  demo = (import groupedPostgres).exampleSpec;
   sources = lib.genAttrs [ "a" "b" ] (lane: {
     source = "/run/hydra-fleet/sources/${lane}.nix";
     inherit (demo) evaluationArgs;
@@ -67,7 +70,7 @@ let
   inventory =
     d:
     import ../../modules/ec2/inventory.nix {
-      inherit lib;
+      inherit lib groupedPostgres;
       deployment = d;
     };
   platform =
@@ -79,10 +82,10 @@ let
       plan = import ../../modules/nixos/static-plan.nix {
         inherit
           lib
+          groupedPostgres
           writer
           cache
           ;
-        groupedPostgres = ../../modules/hydra/grouped;
         inherit (grouped.inventory) settings hosts staging;
         inputs = {
           a = "input-a";
@@ -103,7 +106,8 @@ let
                 inherit (grouped) fleet inventory;
                 hydra = {
                   inherit (hydra) lib;
-                  inputs.iets.packages.x86_64-linux.default = "";
+                  nixosModules.grouped-fleet = { };
+                  packages.x86_64-linux.hydra-iets = "";
                 };
               }
               name

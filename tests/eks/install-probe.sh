@@ -5,6 +5,7 @@ umask 077
 : "${WRITER:?}" "${IMAGE:?}"
 STATE_DIR=/run/installation
 NS=hydra-fleet
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 KUBE=(k3s kubectl)
 KCTL=("${KUBE[@]}" -n "$NS")
 source "$EKS_FILES/deploy.sh"

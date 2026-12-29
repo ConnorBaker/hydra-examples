@@ -1,4 +1,5 @@
 {
+  hydra,
   pkgs,
   eksFleet,
   receiptA,
@@ -11,9 +12,9 @@ let
   jsonFile = (pkgs.formats.json { }).generate;
   receiptFile = jsonFile "fleet-receipts.json" { receipt_a = receiptA; };
   objectFile = jsonFile "fleet-objects.json" objects;
-  spec = import ../../modules/hydra/demo.nix;
+  spec = (import groupedPostgres).exampleSpec;
   staticHosts = import ../systemd-fleet/hosts.nix;
-  groupedPostgres = ../../modules/hydra/grouped;
+  inherit (hydra.lib) groupedPostgres groupedKubernetes;
   inventory =
     hosts:
     import ../../modules/nixos/fleet-inventory.nix {
@@ -131,9 +132,18 @@ let
       };
     })."shared-schedule.json";
   inherit (schedule (withRoster receiptA) (withRoster receiptB)) routes;
-  inherit (import ../../nix/eks-renderer.nix { inherit lib; }) source renderer;
+  inherit (import ../../nix/eks-renderer.nix { inherit lib groupedPostgres groupedKubernetes; })
+    source
+    renderer
+    ;
   fixture = {
-    inherit lib receiptA receiptB;
+    inherit
+      lib
+      groupedPostgres
+      groupedKubernetes
+      receiptA
+      receiptB
+      ;
   };
 in
 assert (inventory swappedHosts).endpoints.workers.worker-a.host == "worker2";
@@ -175,7 +185,7 @@ assert lib.all (hosts: rejected (inventory hosts)) [
     }
   )
 ];
-assert import ./shared-routing.nix (fixture // { inherit groupedPostgres; });
+assert import ./shared-routing.nix fixture;
 assert import ./pools.nix fixture;
 # Keep the paired installation fingerprint stable across renderer changes.
 assert
@@ -324,6 +334,39 @@ assert rejected (
     "worker-a"
   ]
 );
+# Resolve the roster through Hydra's public model. Only the example
+# configuration and cloud adapter belong in the local renderer source.
+assert (import groupedPostgres).rosterPlan.lanes == fleet.profiles;
+assert
+  let
+    bad = {
+      cacheBucket = "bucket";
+      region = "region";
+      cacheUrl = "http://unapproved.invalid/cache";
+    };
+  in
+  rejected (
+    eksFleet.workerConfig (
+      bad
+      // {
+        inherit receiptA;
+        claimant = "19";
+      }
+    )
+  )
+  && rejected (
+    eksFleet.recoveryConfig (
+      bad
+      // {
+        receipt = receiptA;
+        trustedPublicKey = "key";
+      }
+    )
+  );
+assert
+  builtins.attrNames (builtins.readDir "${source}/modules/hydra") == [
+    "cache-gateway.nix"
+  ];
 pkgs.runCommand "hydra-fleet-contract"
   {
     nativeBuildInputs = [
@@ -335,8 +378,7 @@ pkgs.runCommand "hydra-fleet-contract"
     test ! -e ${source}/.aws-local
     test ! -e ${source}/flake.nix
     test ! -e ${source}/modules/hydra/demo-job.nix
-    test -f ${source}/modules/hydra/demo.nix
-    test -f ${source}/modules/hydra/grouped/roster-plan.json
+    test ! -e ${source}/modules/hydra/demo.nix
     test ! -e ${source}/modules/hydra/runner.py
     test -f ${renderer}
     bash ${./worker-identity.sh} ${../../examples/eks-fleet/installation.sh} ${receiptFile} ${objectFile}

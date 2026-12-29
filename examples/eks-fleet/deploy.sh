@@ -1,7 +1,6 @@
 # shellcheck shell=bash
 # Shared by the grouped cluster operator and its air-gapped K3s drill.
 # Run under errexit and pipefail; never call a deployment step as a condition.
-readonly FLEET_OBJECT=$EKS_FILES/fleet-object.jq
 source "$EKS_FILES/db-credentials.sh"
 source "$EKS_FILES/helper.sh"
 source "$EKS_FILES/installation.sh"

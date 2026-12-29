@@ -451,6 +451,11 @@ case "$CMD" in
       fi
       HYDRA_STAGING_URL="$STAGING_URL" HYDRA_STAGING_PUB="$STAGING_PUB" control_install check-staging
     fi
+    if [[ -n $STAGING_URL ]]; then
+      HYDRA_INPUT_URL="$STAGING_URL" nix_eval 'f.validCacheSelector (getEnv "HYDRA_INPUT_URL")' |
+        jq -es 'length == 1 and .[0] == true' >/dev/null || {
+          echo 'Unsupported staging cache selector; check the URL before setup.' >&2; exit 1; }
+    fi
     if jq -e '.control_cpu_targets != null' <<< "$HYDRA_CONTROL" >/dev/null; then
       # Check the overlay and metrics API before bootstrap can create a
       # history. A node sample isn't proof that an HPA has Pod metrics;

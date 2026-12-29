@@ -1,5 +1,6 @@
 """Capture the wire requests issued by the two production installers."""
 import json
+import os
 import subprocess
 import sys
 from contextlib import redirect_stdout
@@ -9,6 +10,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 from io import StringIO
 from operator import getitem
 from pathlib import Path
+from shutil import copytree
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
@@ -16,15 +18,25 @@ from unittest.mock import patch
 
 from expected import encode
 
+COMMANDS = Path(__file__).with_name('commands.sh')
+
+
+def prepare(directory, saved):
+    subprocess.run(['bash', COMMANDS, '--prepare', directory], check=True)
+    (directory / 'saved').write_text(json.dumps(saved))
+    trace = directory / 'trace'
+    trace.touch()
+    return trace
+
 
 def ec2_commands(install_role, case, shared):
-    """Use real journal/provision/staged/roster, replacing host and process boundaries."""
+    """Run the host installer and initializer, replacing systemd, login and DB clients."""
     module = spec_from_file_location('role', install_role)
     role = module_from_spec(module)
     module.loader.exec_module(role)
     saved, live = case['saved'], case['live']
     authorities = {}
-    trace = []
+    issued = []
 
     def plan(phase, request):
         if phase == 'files':
@@ -37,36 +49,35 @@ def ec2_commands(install_role, case, shared):
         return case['setup'][lane]
 
     def issue(argv):
-        if argv[0] == 'hydra-evaluator-worker':
-            assert argv[1:] == ['--provision-journal', str(role.JOURNAL)]
-            trace.append([argv[1], json.loads(role.JOURNAL.read_text())])
-            return live['lanes'][slot]['journal']['authority'].encode()
-
-        assert argv[0] == 'hydra-managed-warm-setup-postgres'
-        assert argv[1:-1] in ([], ['--attach-group'])
-        trace.append([argv[1] if len(argv) == 3 else 'setup', json.loads(Path(argv[-1]).read_text())])
-        return role.canonical(saved['receipt_b' if len(argv) == 3 else 'receipt_a'])
-
-    def reconciler(argv, *, stdout, check):
-        assert len(argv) == 3 and argv[0] == 'hydra-evaluation-reconciler-postgres' and check
-        trace.append([argv[1], json.loads(Path(argv[2]).read_text())])
-        if interrupt and argv[1] == '--install-managed-successor-selection':
-            raise subprocess.CalledProcessError(42, argv)
+        command, stage, path = argv
+        assert command == 'hydra-fleet-initialize'
+        if stage.startswith('journal-'):
+            assert path == str(role.JOURNAL)
+        if stage == 'install-rosters':
+            assert role.bundle(role.STATE / 'roster-started', receipt) == receipt
+            configs = {lane: case['files']['control1'][f'reconcile-{lane}.json'] for lane in 'ab'}
+            assert encode(json.loads(Path(path).read_bytes())) == encode(configs)
+        issued.append(stage)
+        return subprocess.check_output(argv, cwd=directory, env=env, timeout=10)
 
     spec = case['hosts']['control1']
+    receipt = {'identity': spec['identity'].encode(), 'record.json': role.canonical(saved)}
     with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
-        role.STATE = role.RUN = Path(tmp)
+        directory = role.RUN = Path(tmp)
+        env = dict(os.environ, PATH=f"{directory}/bin:{os.environ['PATH']}")
+        replies = dict(saved, authorities=[live['lanes'][slot]['journal']['authority'] for slot in 'ab'])
+        trace = prepare(directory, replies)
         role.plan = plan
         role.systemctl = lambda *args: None
         role.check_snapshot = lambda *args: None
         role.private = lambda *args, **kwargs: None  # not a root-owned host
-        role.subprocess = SimpleNamespace(check_output=issue, run=reconciler, DEVNULL=subprocess.DEVNULL)
+        role.subprocess = SimpleNamespace(check_output=issue)
         role.public_key = lambda _: saved['bindings']['keys']['staging']['control1']
         # Each physical evaluator provisions its own journal even when both
         # jobsets initially use A. Feed the actual replies to provision().
         for slot, name in [('a', 'evaluator1'), ('b', 'evaluator2')]:
             host = case['hosts'][name]
-            role.STATE = Path(tmp) / name
+            role.STATE = directory / name
             role.STATE.mkdir()
             role.JOURNAL = role.STATE / 'journal.json'
             role.JOURNAL.write_bytes(role.canonical(host['journal']))
@@ -74,54 +85,66 @@ def ec2_commands(install_role, case, shared):
                 role.journal(host)
             authorities[slot] = reply.getvalue().strip()
         assert list(authorities.values()) == saved['authorities']
-        role.STATE = Path(tmp)
+        role.STATE = directory / 'control1'
+        role.STATE.mkdir()
         for lane in 'ab':
             with patch.object(sys, 'stdin', StringIO(json.dumps(authorities))):
                 role.provision(spec, lane)
         role.checkpoint(role.STATE / 'credentials', {'input-key': b'fixture'})
-        role.checkpoint(role.STATE / 'config', {'record.json': role.canonical(saved),
-                        'live.json': role.canonical(live), 'identity': spec['identity'].encode()})
+        role.checkpoint(role.STATE / 'config', {**receipt, 'live.json': role.canonical(live)})
 
         def roster():
             with patch.object(sys, 'stdin', StringIO(json.dumps(live))):
                 role.roster(spec)
 
+        # Only controllers may send roster requests, even with valid inputs.
+        for host in case['hosts'].values():
+            if host['role'] != 'control':
+                with TestCase().assertRaisesRegex(SystemExit, 'roster requires a controller'):
+                    role.roster(host)
         # A valid A must not be installed before B has been parsed.
-        start = len(trace)
+        before = trace.read_bytes()
         with patch.dict(case['files']['control1'], {'reconcile-b.json': None}), \
-                TestCase().assertRaises(SystemExit) as error:
+                TestCase().assertRaisesRegex(SystemExit, '^invalid roster configuration$'):
             roster()
-        assert str(error.exception) == 'invalid roster configuration'
-        assert len(trace) == start and not (role.STATE / 'roster').exists()
-        # Losing the first selection reply must not issue the next step or
-        # checkpoint the whole plan. Exercise this separately from replay.
-        interrupt = True
-        with TestCase().assertRaises(subprocess.CalledProcessError) as error:
-            roster()
-        assert error.exception.returncode == 42 and not (role.STATE / 'roster').exists()
-        partial = trace[start:]
-        del trace[start:]
-        interrupt = False
-        # A second call with the original checkpoint must not do DDL again.
+        assert trace.read_bytes() == before and not (role.STATE / 'roster').exists()
+        assert not (role.STATE / 'roster-started').exists()
+        assert issued == ['journal-a', 'journal-b', 'setup-a', 'setup-b']
+        # Keep a separate pristine installation. A lost selection reply may
+        # not advance, checkpoint, or authorize another roster attempt.
+        with patch.object(role, 'STATE', copytree(role.STATE, directory / 'interrupted')):
+            flag = directory / 'interrupt'
+            flag.touch()
+            with TestCase().assertRaises(subprocess.CalledProcessError) as error:
+                roster()
+            assert error.exception.returncode == 42 and not (role.STATE / 'roster').exists()
+            failed = trace.read_bytes()
+            partial = failed[len(before):].splitlines()
+            assert len(partial) == 2
+            flag.unlink()
+            with TestCase().assertRaisesRegex(SystemExit, 'uncertain roster'):
+                roster()
+            assert trace.read_bytes() == failed and not (role.STATE / 'roster').exists()
+        trace.write_bytes(before)
+        # On the clean host a second call with a receipt must not repeat DDL.
         roster()
+        assert role.bundle(role.STATE / 'roster', receipt) == receipt
         roster()
-        assert len(partial) == 2 and trace[start:start + 2] == partial
-    return trace
+        assert issued[4:] == ['install-rosters', 'install-rosters']
+        assert trace.read_bytes()[len(before):].splitlines()[:2] == partial
+        return [json.loads(line) for line in trace.read_text().splitlines()]
 
 
 def eks_commands(entry, case, shared):
-    wrapper = Path(__file__).with_name('commands.sh')
     with TemporaryDirectory() as tmp:
         directory = Path(tmp)
-        (directory / 'saved').write_text(json.dumps(case['saved']))
-        trace = directory / 'trace'
-        trace.touch()
+        trace = prepare(directory, case['saved'])
         log = directory / 'termination-log'
         log.touch()
 
         def run(*args, payload, refused=False):
             before = trace.read_bytes()
-            result = subprocess.run(['bash', wrapper, entry, *args], check=False, cwd=tmp, input=payload,
+            result = subprocess.run(['bash', COMMANDS, entry, *args], check=False, cwd=tmp, input=payload,
                                     capture_output=True, timeout=10)
             if refused:
                 assert result.returncode > 0 and not result.stdout and trace.read_bytes() == before, args
@@ -140,18 +163,21 @@ def eks_commands(entry, case, shared):
         capability = run('sources-v2', 'bootstrap-staged-v1', payload=b'')
         assert json.loads(capability.stdout) == {'bootstrap': 'staged-v1'} and not trace.read_bytes()
 
-        def reject_routing(config, diagnostic):
+        def reject_bootstrap(config, diagnostic):
             data = (json.dumps(config) + '\n').encode()
             result = run('bootstrap-fleet-a-v1', sha256(data).hexdigest(), payload=data, refused=True)
             assert diagnostic in result.stderr, result.stderr
 
+        # The initializer validates B even before provisioning A's journal.
+        ungrouped = dict(boot, setup_b=dict(boot['setup_b'], groupedManaged=False))
+        reject_bootstrap(ungrouped, b'Invalid grouped setup')
         for invalid in (None, 'paired'):
-            reject_routing(dict(boot, evaluationRouting=invalid), b'Invalid evaluation routing')
+            reject_bootstrap(dict(boot, evaluationRouting=invalid), b'Invalid evaluation routing')
         if shared:
             assert boot.get('evaluationRouting') == 'shared-v1'
             for change in ({'host': 'foreign'}, {'port': 1}):
                 split = dict(boot, setup_b=dict(boot['setup_b'], **change))
-                reject_routing(split, b'Shared evaluation requires one primary endpoint')
+                reject_bootstrap(split, b'Shared evaluation requires one primary endpoint')
         else:
             assert 'evaluationRouting' not in boot
 
@@ -188,13 +214,16 @@ def eks_commands(entry, case, shared):
         run('install-rosters', digest, payload=payload, refused=True)
         assert not log.exists()
         log.touch()
-        for invalid in (payload + payload, json.dumps(dict(configs, b=None)).encode()):
+        # An object without a policy is also invalid, before any A writes.
+        no_policy = {k: v for k, v in configs['b'].items() if k != 'managedSuccessorPolicy'}
+        for invalid in (payload + payload, json.dumps(dict(configs, b=None)).encode(),
+                        json.dumps(dict(configs, b=no_policy)).encode()):
             run('install-rosters', sha256(invalid).hexdigest(), payload=invalid, refused=True)
         assert not log.read_bytes()
         before = trace.read_bytes()
         flag = directory / 'interrupt'
         flag.touch()
-        result = subprocess.run(['bash', wrapper, entry, 'install-rosters', digest], check=False, cwd=tmp,
+        result = subprocess.run(['bash', COMMANDS, entry, 'install-rosters', digest], check=False, cwd=tmp,
                                 input=payload, capture_output=True, timeout=10)
         assert result.returncode == 42 and not result.stdout and not log.read_bytes()
         partial = trace.read_bytes()[len(before):].splitlines()

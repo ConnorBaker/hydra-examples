@@ -2,7 +2,7 @@
   description = "Hydra deployment recipes for AWS, Azure and Google Cloud";
 
   inputs = {
-    hydra.url = "github:ConnorBaker/hydra/ad5e5220f5a84dde7cd0cbfcdbaf73dbe7c65920";
+    hydra.url = "github:ConnorBaker/hydra/d52739c93777eebab59ad249d904dd67cfc22eaf";
     nixpkgs.follows = "hydra/nixpkgs";
     flake-parts.url = "github:hercules-ci/flake-parts";
     flake-parts.inputs.nixpkgs-lib.follows = "nixpkgs";
@@ -15,10 +15,11 @@
       let
         inherit (inputs) hydra nixpkgs;
         inherit (nixpkgs) lib;
+        inherit (hydra.lib) groupedPostgres groupedKubernetes;
         groupedSystems =
           deployment:
           let
-            group = import ./modules/ec2/inventory.nix { inherit lib deployment; };
+            group = import ./modules/ec2/inventory.nix { inherit lib deployment groupedPostgres; };
           in
           group
           // {
@@ -47,7 +48,9 @@
                 ;
             };
           };
-        eksFleet = import ./examples/eks-fleet/manifests.nix { inherit lib; };
+        eksFleet = import ./examples/eks-fleet/manifests.nix {
+          inherit lib groupedPostgres groupedKubernetes;
+        };
       in
       {
         systems = [
@@ -59,7 +62,7 @@
 
         flake = {
           nixosModules.ec2-capacity = import ./modules/ec2/capacity-service.nix {
-            inherit (hydra.lib) fleetObserver;
+            inherit (hydra.lib) fleetObserver fleetObservation fleetBootstrap;
           };
           lib = {
             inherit eksFleet;
@@ -112,8 +115,14 @@
             # containing local state. EKS deploys from nix/eks-renderer.nix.
             source = inputs.self.outPath;
             appsPkg = import ./nix/apps.nix {
-              inherit pkgs source;
-              inherit (hydra.lib) fleetObserver;
+              inherit
+                pkgs
+                source
+                groupedPostgres
+                groupedKubernetes
+                ;
+              inherit (hydra.lib) groupedChart groupedJSON;
+              inherit (hydra.lib) fleetObserver fleetObservation fleetBootstrap;
             };
             commands = import ./nix/commands.nix { inherit pkgs appsPkg lib; };
           in

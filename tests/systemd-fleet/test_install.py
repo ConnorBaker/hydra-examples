@@ -24,19 +24,18 @@ class Checkpoints(unittest.TestCase):
         self.authorities = {k: 'hydra-journal-v1:' + k * 64 for k in 'ab'}
         self.controller = {'role': 'control', 'identity': 'control1'}
         self.calls = []
-        self.evaluator = {'role': 'evaluator', 'identity': 'evaluator1'}
+        self.evaluator = {'role': 'evaluator', 'identity': 'evaluator1', 'databases': ['journal_a']}
         self.journal_config = root / 'journal.json'
         self.journal_config.write_text('{"target":"a"}')
         self.enterContext(patch.object(role, 'JOURNAL', self.journal_config))
 
     def setup_call(self, command):
         request = json.loads(Path(command[-1]).read_bytes())
+        self.assertEqual(command[:-1], ['hydra-fleet-initialize', 'setup-' + request['lane']])
         self.calls.append(request['lane'])
         if request['lane'] == 'a':
             self.assertIsNone(request['firstReceipt'])
-            self.assertNotIn('--attach-group', command)
             return b'{"group":"original"}'
-        self.assertIn('--attach-group', command)
         self.assertEqual(request['firstReceipt'], {'group': 'original'})
         return b'{"attached":"original"}'
 
@@ -178,7 +177,7 @@ class Checkpoints(unittest.TestCase):
             self.journal_config.write_text('{"target":"b"}')
             with self.assertRaisesRegex(SystemExit, 'missing or changed'):
                 role.journal(self.evaluator, readonly=True)
-        self.assertEqual(run.call_count, 1)
+        run.assert_called_once_with(['hydra-fleet-initialize', 'journal-a', str(self.journal_config)])
 
     def test_receive_checks_before_writing_and_skips_temporary_transfer_files(self):
         self.state.rmdir()
@@ -273,7 +272,7 @@ class Checkpoints(unittest.TestCase):
             role.check_inputs(spec, request)
             login.assert_called_once()
             login.reset_mock()
-            for prior in ('journal-started', 'journal', 'setup-a-started', 'setup-b', 'roster'):
+            for prior in ('journal-started', 'journal', 'setup-a-started', 'setup-b', 'roster-started', 'roster'):
                 with self.subTest(prior=prior):
                     path = self.state / prior
                     path.mkdir(mode=0o700)
@@ -307,12 +306,13 @@ class Checkpoints(unittest.TestCase):
             role.check_inputs(spec, request)
             role.checkpoint(self.state / 'config', dict(identity=identity,
                             **{k: role.canonical(json.loads(v)) for k, v in cfg.items()}))
-            role.checkpoint(self.state / 'roster', {'identity': identity, 'record.json': role.canonical(record)})
+            evidence = {'identity': identity, 'record.json': role.canonical(record)}
+            role.checkpoint(self.state / 'roster', evidence)
             role.check_inputs(spec, request)
             login.reset_mock()
             role.systemctl.reset_mock()
-            for name in ('setup-a/receipt', 'setup-b/receipt', 'setup-b-started/lanes',
-                         'setup-a-started/request', 'roster/record.json', 'roster/identity'):
+
+            def reject_changed(name):
                 with self.subTest(checkpoint=name):
                     path = self.state / name
                     old = path.read_bytes()
@@ -323,8 +323,55 @@ class Checkpoints(unittest.TestCase):
                         self.assertEqual(path.read_bytes(), b'{}')
                     finally:
                         path.write_bytes(old)
+
+            for name in ('setup-a/receipt', 'setup-b/receipt', 'setup-b-started/lanes',
+                         'setup-a-started/request', 'roster/record.json', 'roster/identity'):
+                reject_changed(name)
+            # An intent without a receipt cannot authorize a restore.
+            (self.state / 'roster').rename(self.state / 'roster-started')
+            with self.assertRaises(SystemExit):
+                role.check_inputs(spec, request)
+            login.assert_not_called()
+            role.checkpoint(self.state / 'roster', evidence)
+            role.check_inputs(spec, request)
+            login.reset_mock()
+            for name in ('roster-started/record.json', 'roster-started/identity'):
+                reject_changed(name)
             self.assertEqual(self.calls, ['a', 'b'])
             login.assert_not_called()
+            role.systemctl.assert_not_called()
+
+    def test_lost_roster_reply_checks_original_intent_on_both_read_paths(self):
+        receipt = {'identity': b'control1', 'record.json': b'{}'}
+        spec = dict(self.controller, config=['live.json', 'record.json'])
+        role.checkpoint(self.state / 'config', dict(receipt, **{'live.json': b'{}'}))
+        role.checkpoint(self.state / 'roster', receipt)
+        intent = self.state / 'roster-started'
+        role.checkpoint(intent, receipt)
+        with patch.object(role.os, 'geteuid', return_value=0), patch.object(role, 'configuration', return_value=[]), \
+                patch.object(role, 'check_snapshot'), patch.object(role.subprocess, 'check_output') as write:
+            for mutation in ('none', 'different', 'symlink'):
+                if mutation == 'different':
+                    (intent / 'identity').write_bytes(b'control2')
+                if mutation == 'symlink':
+                    intent.rename(self.state / 'original')
+                    intent.symlink_to(self.state / 'roster', target_is_directory=True)
+                for action in ('receipt', 'roster'):
+                    with self.subTest(action=action, mutation=mutation), patch('sys.stdin', StringIO('{}')), \
+                            redirect_stdout(StringIO()) as output:
+                        def read():
+                            if action == 'receipt':
+                                role.main(spec, action)
+                            else:
+                                role.roster(spec)
+                        if mutation == 'none':
+                            read()
+                            self.assertEqual(output.getvalue(), '{}\n')
+                        else:
+                            with self.assertRaisesRegex(SystemExit, 'conflicting roster intent'):
+                                read()
+                            self.assertFalse(output.getvalue())
+            write.assert_not_called()
             role.systemctl.assert_not_called()
 
     def test_restore_compares_optional_local_journal_before_login(self):
@@ -335,9 +382,10 @@ class Checkpoints(unittest.TestCase):
         request = dict(credentials=creds, config=cfg)
         role.checkpoint(self.state / 'credentials', dict(identity=spec['identity'].encode(),
                         **{k: v.encode() for k, v in creds.items()}))
-        with patch.object(role.subprocess, 'check_output', return_value=self.authorities['b'].encode()), \
+        with patch.object(role.subprocess, 'check_output', return_value=self.authorities['b'].encode()) as run, \
                 redirect_stdout(StringIO()):
             role.journal(spec)
+        run.assert_called_once_with(['hydra-fleet-initialize', 'journal-b', str(self.journal_config)])
         with patch.object(role, 'check_login') as login:
             role.check_inputs(spec, request)
             login.reset_mock()

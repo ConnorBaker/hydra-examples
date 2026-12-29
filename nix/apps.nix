@@ -2,16 +2,27 @@
   pkgs,
   source,
   fleetObserver,
+  fleetObservation,
+  fleetBootstrap,
+  groupedPostgres,
+  groupedKubernetes,
+  groupedChart,
+  groupedJSON,
 }:
 let
   inherit (pkgs) lib;
   # EC2 queries embed a quoted Nix string inside a shell argument.
   flakeLiteral = lib.escapeShellArg (lib.strings.escapeNixString source);
   fleetOperator = import ../modules/ec2/static-operator.nix {
-    inherit pkgs fleetObserver;
+    inherit
+      pkgs
+      fleetObserver
+      fleetObservation
+      fleetBootstrap
+      ;
     fleetSource = source;
   };
-  inherit (import ./eks-renderer.nix { inherit lib; }) renderer;
+  inherit (import ./eks-renderer.nix { inherit lib groupedPostgres groupedKubernetes; }) renderer;
   # Only include the operator client, not diagnostic SQL and test injectors.
   smoke = pkgs.runCommand "hydra-eks-smoke" { } ''
     mkdir "$out"
@@ -32,7 +43,6 @@ let
       ../examples/eks-fleet/control-scaling.nix
       ../examples/eks-fleet/db-credentials.sh
       ../examples/eks-fleet/deploy.sh
-      ../examples/eks-fleet/fleet-object.jq
       ../examples/eks-fleet/helper.sh
       ../examples/eks-fleet/installation.sh
       ../examples/eks-fleet/replan.py
@@ -44,11 +54,13 @@ let
     "--source-path=${eksFiles}"
   ];
   eksBindings = ''
+    readonly FLEET_OBJECT=${lib.escapeShellArg "${groupedJSON}"}
     readonly EKS_FILES=${lib.escapeShellArg "${eksFiles}"}
     readonly EKS_RENDERER=${lib.escapeShellArg renderer}
     readonly NIX_LIB=${lib.escapeShellArg "${pkgs.path}/lib"}
-    readonly PG_PRIVATE=${lib.escapeShellArg (builtins.toJSON (import ../examples/eks-fleet/private-postgres.nix))}
-    readonly EVALUATION_ARGS=${lib.escapeShellArg (builtins.toJSON (import ../modules/hydra/demo.nix).evaluationArgs)}
+    export HYDRA_GROUPED_CHART=${lib.escapeShellArg "${groupedChart}"}
+    readonly PG_PRIVATE=${lib.escapeShellArg (builtins.toJSON (import groupedKubernetes).privatePostgres)}
+    readonly EVALUATION_ARGS=${lib.escapeShellArg (builtins.toJSON (import groupedPostgres).exampleSpec.evaluationArgs)}
   '';
   deployEksFleet = pkgs.writeShellApplication {
     name = "hydra-deploy-eks-fleet";

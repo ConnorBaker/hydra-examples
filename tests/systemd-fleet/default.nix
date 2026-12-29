@@ -1,7 +1,7 @@
 { hydra, pkgs }:
 let
   inherit (pkgs) lib;
-  groupedPostgres = ../../modules/hydra/grouped;
+  inherit (hydra.lib) groupedPostgres;
   inventory = import ../../modules/nixos/fleet-inventory.nix {
     inherit lib groupedPostgres;
     hosts = import ./hosts.nix;
@@ -28,7 +28,7 @@ let
   };
   operator = import ../../modules/ec2/static-operator.nix {
     inherit pkgs;
-    inherit (hydra.lib) fleetObserver;
+    inherit (hydra.lib) fleetObserver fleetObservation fleetBootstrap;
     fixture = {
       inherit cache writer;
       inherit (inventory) hosts endpoints staging;
@@ -80,7 +80,7 @@ let
   ''
   + lib.concatMapStrings (db: ''
     \connect ${db}
-    \i ${../../examples/ec2-receiver/grants.sql}
+    \i ${hydra.lib.fleetReceiverGrants}
   '') fleet.roleDatabases.control;
   ca = pkgs.runCommand "hydra-test-ca.pem" { } "cp ${storage.tlsCerts}/ca.pem $out";
   awsEnv = {
@@ -124,7 +124,7 @@ let
       garage_port = storage.garagePort;
       rds_host = writer;
       tls_ca = "${storage.tlsCerts}/ca.pem";
-      bootstrap_sql = builtins.readFile ../../modules/hydra/bootstrap-rds.sql;
+      bootstrap_sql = builtins.readFile hydra.lib.fleetBootstrap;
       admin_pw = "admin-pass-k3s-01";
       ctrl_pw = storage.passwords.control;
       work_pw = storage.passwords.worker;

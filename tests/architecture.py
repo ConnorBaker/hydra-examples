@@ -10,7 +10,6 @@ import subprocess
 # expressions (not lines of Nix or lines in external programs). Keep exceptions
 # local and shrink them as wrappers go away. Each allowance can be used once.
 LIMITS = {
-    'examples/eks-fleet/image.nix': [21],                # nginx data
     'modules/nixos/patroni.nix': [42],                   # health and promotion probes
     'modules/nixos/static-role.nix': [17],               # systemd phase dispatch
     'tests/ec2/replay.nix': [29],                        # substitutions and fixture assembly

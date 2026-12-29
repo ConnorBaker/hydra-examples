@@ -20,6 +20,7 @@ require_unstarted_fleet() {
   if [[ -e $pin || -L $pin ]] || ! fleet_list deployments | jq -e '.items == []' >/dev/null; then
     echo "${1:-Roster-only staging requires an empty deployment namespace and no worker checkpoint.}" >&2; return 1
   fi
+  control_install unstarted || return 1
 }
 
 confirm_staged_fleet() {

@@ -116,15 +116,16 @@ in
       }
       ''
         timeout 90 python3 -IB ${../tests/ec2/bootstrap_contract.py} \
-          ${appsPkg.fleetOperator.bootstrap} ${../examples/ec2-receiver/grants.sql}
+          ${appsPkg.fleetOperator.bootstrap} ${hydra.lib.fleetReceiverGrants}
         touch "$out"
       '';
   eks-fleet-credentials = import ../tests/eks/credentials-test.nix {
-    inherit pkgs;
+    inherit pkgs hydra;
     inherit (appsPkg) deployEksFleet;
   };
   eks-fleet-config = import ../tests/eks/config.nix {
     inherit
+      hydra
       lib
       pkgs
       eksFleet
@@ -175,6 +176,7 @@ in
       lib.concatMapStringsSep " " lib.getExe (
         with hydra.packages.${system};
         [
+          hydra-fleet-initialize
           hydra-managed-warm-scaler-postgres
           hydra-scheduler-postgres
           hydra-evaluation-reconciler-postgres

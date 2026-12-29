@@ -1,11 +1,15 @@
 # Test the shared projection on the actual provider plan (with distinct test
 # incarnation IDs). Call once per Azure/GCP profile after remapping mock IDs.
-{ lib, deployment }:
+{
+  lib,
+  deployment,
+  groupedPostgres,
+}:
 let
   project =
     d:
     (import ../../modules/ec2/inventory.nix {
-      inherit lib;
+      inherit lib groupedPostgres;
       deployment = d;
     }).summary;
   rejected =

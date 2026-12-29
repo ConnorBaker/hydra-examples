@@ -24,6 +24,10 @@ let
 in
 {
   inherit two-hosts;
+  grouped-chart = services.hydra-grouped-chart;
+  receiver-grants = pkgs.writeText "hydra-receiver-grants.sql" (
+    builtins.readFile hydra.lib.fleetReceiverGrants
+  );
   cloud-cache = import ./cloud-cache.nix { inherit pkgs; };
   cloud-recover = pkgs.writeShellApplication {
     name = "cloud-recover";
@@ -45,10 +49,7 @@ in
   two-hosts-image = import ../examples/two-hosts/image.nix { inherit pkgs two-hosts; };
 }
 // lib.optionalAttrs (system == "x86_64-linux") {
-  cloud-fleet-image = import ../examples/eks-fleet/image.nix {
-    inherit hydra pkgs;
-    portable = true;
-  };
-  eks-fleet-image = import ../examples/eks-fleet/image.nix { inherit hydra pkgs; };
-  eks-fleet-worker-image = services.hydra-managed-warm-worker-postgres-pod-image;
+  cloud-fleet-image = services.hydra-portable-fleet-controller-image;
+  eks-fleet-image = services.hydra-fleet-controller-image;
+  eks-fleet-worker-image = services.hydra-fleet-worker-image;
 }

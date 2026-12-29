@@ -3,6 +3,7 @@
 {
   lib,
   deployment,
+  groupedPostgres,
 }:
 let
   inherit (deployment) profile region;
@@ -27,7 +28,7 @@ let
     builtins.isInt n && n >= 2 && n <= max && (!native || names pools.${role} == [ "count" ]);
   # Persisted IDs follow the slot number, not lexical order (worker10 sorts
   # before worker2), the provider's instance ID, the address or AZ.
-  demo = import ../hydra/demo.nix;
+  demo = (import groupedPostgres).exampleSpec;
   slot =
     i: if i <= 2 then builtins.elemAt demo.placementOrder (i - 1) else "slot-worker${toString i}";
   spec = demo // {
@@ -44,7 +45,6 @@ let
         ) (lib.range 3 pools.worker.count)
       );
   };
-  groupedPostgres = ../hydra/grouped;
   journalSlots = (import groupedPostgres).journalSlots { inherit lib spec sharedEvaluation; };
   # Reconcile requested sizes against actual role membership. Never accept a
   # truncated inventory as a request to provision a smaller worker group.

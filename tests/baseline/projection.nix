@@ -2,6 +2,7 @@
 f:
 let
   inherit (f.inputs.nixpkgs) lib;
+  inherit (f.inputs.hydra.lib) groupedPostgres groupedKubernetes;
   eksFleet = f.lib.eksFleet;
   inherit (import ./paired.nix { inherit lib eksFleet; })
     sources
@@ -12,7 +13,12 @@ let
   renderer =
     sharedEvaluation:
     import (f.outPath + "/examples/eks-fleet/manifests.nix") {
-      inherit lib sharedEvaluation;
+      inherit
+        lib
+        groupedPostgres
+        groupedKubernetes
+        sharedEvaluation
+        ;
     };
   shared = renderer true;
   paired = renderer false;
@@ -84,7 +90,10 @@ let
       saved.receipt_a.managedWarmQueue.wireHistory = "foreign";
     });
     saved;
-  rendererPath = (import (f.outPath + "/nix/eks-renderer.nix") { inherit lib; }).renderer;
+  rendererPath =
+    (import (f.outPath + "/nix/eks-renderer.nix") {
+      inherit lib groupedPostgres groupedKubernetes;
+    }).renderer;
 in
 {
   paired = {

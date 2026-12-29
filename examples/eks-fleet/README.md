@@ -131,13 +131,19 @@ nix run .#deploy-eks-fleet -- --context "$cluster" --state-dir "$fleet" install 
   --signing-key "$fleet/signing-key"
 ```
 
+### Helm release ownership
+
+The installer invokes Helm 4 with the [chart from the locked Hydra revision](https://github.com/ConnorBaker/hydra/blob/d52739c93777eebab59ad249d904dd67cfc22eaf/deploy/helm/hydra-grouped/README.md). It installs the network first, then individual services and, where configured, separate `-scale` releases after their targets are ready. It checks history, revision, manifest, live ownership and rollout separately. An HPA becoming active does not mean the requested Pods are ready. The same process applies to AKS and GKE. The image archives are the upstream application builds; publishing them does not provision any state.
+
+Use a dedicated namespace and context with permission for Helm release storage and reads. Permit the privileged worker only on reviewed, isolated builder nodes. Protect release Secrets: they contain public runtime configuration including schedule receipts and worker UIDs, **not** private keys, database passwords or the independent operator journal. Keep immutable ConfigMaps from prior releases until all references can be excluded. A pending, unknown, ambiguous or failed release requires reconciliation. Never force, uninstall, roll back, reset history or take ownership as a retry. A missing scaler requires the original release, retained configuration and independently pinned live workers. A missing HPA requires its verified release and surviving target.
+
 ### Reinstall, upgrade and restore
 
 **No in-place upgrade.** Keep `database.started` and `database.complete` together. They bind the UID returned by namespace creation, writer, cluster and endpoint. Commands other than status and fresh bootstrap require these receipts and the original active namespace; never create them from a later lookup. Exclude concurrent changes to the namespace throughout deployment. For historical installations see [support](../../docs/support.md). A restore needs the original installation, not just matching cluster or jobset names. Verify the database backups, keys, receipts and [worker checkpoints](#receipts-and-worker-checkpoints) independently. Never run fresh bootstrap over a restore.
 
 ### Staged bootstrap
 
-**Optional pause before activation:** append `--stop-after-roster` to the first `install` on a fresh, fenced namespace with no Deployments or worker checkpoint. The databases already exist. This still provisions journals and both lanes, writes immutable Secrets and completes the receipt and roster witnesses using helper Pods. It returns before runtime Deployments, charts, Ingress or workers. Keep writers fenced, verify both witnesses and the unused group, back up the files, then repeat the identical install without the pause to activate. Never try to pause a running fleet this way.
+**Optional pause before activation:** append `--stop-after-roster` to the first `install` on a fresh, fenced namespace with no Helm history, Deployments or worker checkpoint. The databases already exist. This still provisions journals and both lanes, writes immutable Secrets and completes the receipt and roster witnesses using helper Pods. It returns before runtime Deployments, charts, Ingress or workers. Keep writers fenced, verify both witnesses and the unused group, back up the files, then repeat the identical install without the pause to activate. Never try to pause a running fleet this way.
 
 Use the staged control image built above. Before granting temporary database access the installer checks worker bindings, existing writers and the credential-free `sources-v2 bootstrap-staged-v1` capability. It [checks](deploy.sh) for separate demo sources `a.nix` and `b.nix` in the same store directory with the expected evaluator arguments. This does not establish worker image provenance. Use matching, trusted digests for both images.
 
@@ -161,7 +167,7 @@ The fixed and elastic profiles both wait for one service Deployment to roll out 
 
 ### Database credentials
 
-`fsGroup` can make a projected Secret group-readable. Non-root service Pods use a [non-root init container](private-postgres.nix) to copy the service file and CA into a memory-backed volume with mode `0400`, mounted read-only for the client. The [privileged worker](../../modules/eks/builders.nix) and [root recovery helper](helper.sh) instead mount database Secrets directly, read-only with mode `0400`. The recovery helper uses `hydra-postgres-control`: a read-only **cache** role does not make the database login read-only. Trust the exact image and restrict Pod creation and Secret access. Plan controlled Pod replacement for credential changes; do not weaken file permissions or TLS validation.
+`fsGroup` can make a projected Secret group-readable. Non-root service Pods use a [non-root init container](https://github.com/ConnorBaker/hydra/blob/d52739c93777eebab59ad249d904dd67cfc22eaf/deploy/grouped/kubernetes/private-postgres.nix) to copy the service file and CA into a memory-backed volume with mode `0400`, mounted read-only for the client. The [privileged worker](https://github.com/ConnorBaker/hydra/blob/d52739c93777eebab59ad249d904dd67cfc22eaf/deploy/grouped/kubernetes/builders.nix) and [root recovery helper](helper.sh) instead mount database Secrets directly, read-only with mode `0400`. The recovery helper uses `hydra-postgres-control`: a read-only **cache** role does not make the database login read-only. Trust the exact image and restrict Pod creation and Secret access. Plan controlled Pod replacement for credential changes; do not weaken file permissions or TLS validation.
 
 `rds-bootstrap` creates four private password files (64 hexadecimal characters **without** a final newline). `install` does not generate replacement passwords and rejects immutable database Secrets that disagree with rendered service files. Restore missing files, not a new set of credentials.
 
@@ -169,7 +175,7 @@ The fixed and elastic profiles both wait for one service Deployment to roll out 
 
 These actions create work or affect infrastructure. Use only on a separately authorized installation. The replan examples below are **alternatives**, not a sequence; inspect the exact assignment and its evidence first.
 
-[`smoke`](smoke.py) generates random IDs for **new work**. It is not a retry tool. Record stderr (the IDs before submission) and stdout securely. On a lost response reconcile the original lane, token and `force: false` with the same history; never rerun a burst to identify prior work. The [gateway proxy](../../modules/eks/control-plane.nix) forwards TCP; enforce the caller and history boundary externally.
+[`smoke`](smoke.py) generates random IDs for **new work**. It is not a retry tool. Record stderr (the IDs before submission) and stdout securely. On a lost response reconcile the original lane, token and `force: false` with the same history; never rerun a burst to identify prior work. The [gateway proxy](https://github.com/ConnorBaker/hydra/blob/d52739c93777eebab59ad249d904dd67cfc22eaf/deploy/grouped/kubernetes/control-plane.nix) forwards TCP; enforce the caller and history boundary externally.
 
 ```sh
 # Inspect fleet health, worker Pod UIDs (for replan-lost), and aggregate and per-jobset readiness

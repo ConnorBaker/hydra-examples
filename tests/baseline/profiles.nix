@@ -13,7 +13,13 @@ let
     loadPools
     freshPools
     ;
-  inherit (import (repo.outPath + "/nix/eks-renderer.nix") { inherit lib; }) renderer;
+  inherit
+    (import (repo.outPath + "/nix/eks-renderer.nix") {
+      inherit lib;
+      inherit (repo.inputs.hydra.lib) groupedPostgres groupedKubernetes;
+    })
+    renderer
+    ;
   run =
     sharedEvaluation: builderPools: external:
     let

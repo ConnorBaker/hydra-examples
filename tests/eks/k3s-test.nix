@@ -38,6 +38,7 @@ let
       jq
       nix
       python3
+      kubernetes-helm
     ];
     inherit (deployEksFleet) extraShellCheckFlags;
     runtimeEnv = {
@@ -171,7 +172,7 @@ let
       workerRef
       ;
     tlsCa = "${tlsCerts}/ca.pem";
-    bootstrapSql = ../../modules/hydra/bootstrap-rds.sql;
+    bootstrapSql = deployEksFleet.bootstrap;
   };
 in
 pkgs.testers.runNixOSTest {

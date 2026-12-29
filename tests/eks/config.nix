@@ -1,5 +1,6 @@
 {
   lib,
+  hydra,
   pkgs,
   eksFleet,
   appsPkg,
@@ -145,6 +146,7 @@ import ../fleet/model.nix {
   inherit (appsPkg) smoke;
   objects = blds.items ++ cp.items;
   inherit
+    hydra
     pkgs
     eksFleet
     receiptA

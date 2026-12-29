@@ -53,7 +53,8 @@ def privileges(case):
         login(host['pg'], role, '/run/hydra-fleet/ca.pem', '@PASSWORD@', options if role == 'control' else None)
         journal = case['ec2']['journals'][role[-1]] if role.startswith('eval-') else None
         check('host journal', host.get('journal'), journal)
-        check('controller-only roster', 'rosterPlan' in host, role == 'control')
+        check('controller-only roster', sorted(k for k in case['ec2']['files'][name] if k.startswith('reconcile-')),
+              ['reconcile-a.json', 'reconcile-b.json'] if role == 'control' else [])
 
 
 def resources(objects, kind):

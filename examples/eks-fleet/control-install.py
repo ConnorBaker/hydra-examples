@@ -1,4 +1,4 @@
-"""Install fixed or elastic service Deployments. One trusted installer per namespace.
+"""Serial Helm 4 service releases. One trusted installer per dedicated namespace.
 
 Do not apply a previous fixed-size Deployment with spec.replicas removed:
 three-way apply can reset it to the API default of one. Seed on CREATE only,
@@ -9,17 +9,22 @@ create-only: changing an active listener can kill a charged producer.
 import base64
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
+from pathlib import Path
 from urllib.parse import urlsplit
-
 
 LABEL = 'hydra.io/control-scaling'
 PROFILE = 'cpu-v1'
+NS = 'hydra-fleet'
+CHART = 'hydra-grouped'
+VERSION = '0.1.0'
+NETWORK = {'ServiceAccount', 'Role', 'RoleBinding', 'NetworkPolicy', 'Service'}
+KEEP = 'helm.sh/resource-policy'
 LISTENERS = {'eval-a', 'eval-b'}
 SERVICES = LISTENERS | {'scaler', 'staging-cache', 'highs', 'coordinator', 'gateway'}
+COMPONENTS = SERVICES | {'network'} | {name + '-scale' for name in SERVICES - {'staging-cache', 'scaler'}}
 
 
 def floor(name, limits):
@@ -81,46 +86,294 @@ def check_hpa(name, obj, limits):
                 f'Unsafe evaluator scale-down policy on {name}')
 
 
+def uid(obj):
+    value = obj['metadata'].get('uid')
+    require(isinstance(value, str) and re.fullmatch(r'[a-zA-Z0-9-]+', value), 'Missing or invalid live UID')
+    return value
+
+
+def owner(obj, component):
+    meta = obj['metadata']
+    notes = meta.get('annotations', {})
+    identity = (meta.get('labels', {}).get('app.kubernetes.io/managed-by'),
+                notes.get('meta.helm.sh/release-name'), notes.get('meta.helm.sh/release-namespace'))
+    expected = ('Helm', 'hydra-' + component, NS) if component else (None, None, None)
+    require(identity == expected and meta['namespace'] == NS and not meta.get('deletionTimestamp'),
+            f"Unexpected ownership of {obj['kind']}/{meta['name']}")
+
+
 def inventory(kube, limits):
     # Check the *whole* dedicated namespace: even a differently named HPA
     # can compete for the same Deployment, including a worker or listener.
     deployments = indexed(listing(kube, 'deployments'), 'Deployment')
     if LISTENERS & limits.keys():
         require('staging-cache' not in deployments, 'Listener growth requires external staging')
-    for name, obj in indexed(listing(kube, 'hpa'), 'HorizontalPodAutoscaler').items():
+    hpas = indexed(listing(kube, 'hpa'), 'HorizontalPodAutoscaler')
+    for name, obj in hpas.items():
         check_hpa(name, obj, limits)
         require(name in deployments, f'Orphaned autoscaler {name}')
+        owner(obj, name + '-scale')
+        uid(obj)
     for name, dep in deployments.items():
         if not limits:
             require(LABEL not in dep['metadata'].get('labels', {}), 'Cannot revert an elastic fleet')
         if name in SERVICES:
             spec = dep['spec']
             minimum = floor(name, limits)
-            repairable = not limits and name not in LISTENERS
+            fixed = name not in LISTENERS and name not in limits
             require((not limits or owned(dep)) and not dep['metadata'].get('deletionTimestamp') and
                     not spec.get('paused') and
-                    (repairable or minimum <= spec['replicas'] <= limits.get(name, minimum)),
+                    ((fixed and not limits) or minimum <= spec['replicas'] <= limits.get(name, minimum)),
                     f'Unexpected ownership or scale for {name}; do not convert a running fleet')
-    return deployments
+            owner(dep, name if fixed else None)
+            uid(dep)
+    return deployments, hpas
 
 
-def template_patch(name, live, want, limits):
+def template_patch(name, live, want):
     spec, target = live['spec'], want['spec']
     require(spec['selector'] == target['selector'] and spec['strategy'] == target['strategy'] and
             spec.get('minReadySeconds', 0) == target.get('minReadySeconds', 0),
             f'Unexpected deployment policy for {name}')
     # A concurrent HPA scale changes resourceVersion, not UID. Do not
     # reassert the old replica count, even on the first interrupted install.
-    patch = [{'op': 'test', 'path': '/metadata/uid', 'value': live['metadata']['uid']},
-             {'op': 'replace', 'path': '/spec/template', 'value': target['template']}]
-    if not limits and name not in LISTENERS and spec['replicas'] != target['replicas']:
-        patch.extend([{'op': 'test', 'path': '/spec/replicas', 'value': spec['replicas']},
-                      {'op': 'replace', 'path': '/spec/replicas', 'value': target['replicas']}])
-    return json.dumps(patch)
+    return [{'op': 'test', 'path': '/metadata/uid', 'value': uid(live)},
+            {'op': 'replace', 'path': '/spec/template', 'value': target['template']}]
 
 
-def install(kube, bundle, limits, preflight):
-    live = inventory(kube, limits)
+def check_template(kube, name, live, want):
+    # Compare after API defaulting. No live write on mismatch or agreement.
+    patch = template_patch(name, live, want)
+    preview = kube('patch', 'deployment', name, '--type=json', '-p', json.dumps(patch),
+                   '--dry-run=server', '-o', 'json')
+    require(preview['spec']['template'] == live['spec']['template'],
+            f'Changing {name} requires separate fenced evaluator maintenance' if name in LISTENERS
+            else f'Unexpected live template for {name}')
+
+
+def objects(items):
+    by_key = {(o['kind'], o['metadata']['name']): o for o in items}
+    require(len(by_key) == len(items), 'Ambiguous resource inventory')
+    return by_key
+
+
+def components(items, deps, live, limits):
+    # The checked chart validates the complete role-specific object sets.
+    # Never pass even an unused Secret or a worker to Helm: values persist.
+    values = {name: {'component': name, 'resources': []} for name in deps}
+    for name in deps:
+        if name in limits or name in LISTENERS:
+            values[name]['externalScale'] = True
+    for (kind, name), obj in objects(items).items():
+        if kind == 'Namespace':
+            require(obj == {'apiVersion': 'v1', 'kind': kind, 'metadata': {'name': NS}}, 'Unexpected Namespace')
+            continue
+        owner(obj, None)
+        require('uid' not in obj['metadata'], 'Unexpected rendered UID')
+        if kind in NETWORK:
+            component = 'network'
+        elif kind == 'HorizontalPodAutoscaler':
+            component = name + '-scale'
+        else:
+            component = name.rpartition('-')[0] if kind == 'ConfigMap' else name
+            require(kind in {'Deployment', 'PodDisruptionBudget', 'Ingress', 'ConfigMap'} and component in deps,
+                    f'Unexpected {kind} in service render')
+            if kind == 'Deployment':
+                if values[name].get('externalScale'):
+                    continue
+                if name in live:
+                    obj = obj | {'metadata': obj['metadata'] | {'uid': uid(live[name])}}
+        values.setdefault(component, {'component': component, 'resources': []})['resources'].append(obj)
+    require(values and all(v['resources'] for v in values.values()), 'Empty service release')
+    return values
+
+
+def history(helm, name, revision):
+    # Helm 4 list hides some states and history --max 0 returns []. One
+    # more than the expected latest number exposes duplicates as well.
+    rows = helm('history', name, '--max', str(revision + 1), '-o', 'json')
+    if not revision:
+        require(rows is None, f'Unexpected Helm history for {name}')
+        return
+    # Upgrades retain ten revisions by default. Reject holes or a second
+    # active/failed/pending revision even if status shows a healthy latest.
+    message = f'Unconfirmed Helm history for {name}'
+    require(isinstance(rows, list) and min(10, revision) <= len(rows) <= revision, message)
+    for number, row in enumerate(rows, revision - len(rows) + 1):
+        require(type(row['revision']) is int and row['revision'] == number and
+                row['chart'] == f'{CHART}-{VERSION}' and
+                row['status'] == ('deployed' if number == revision else 'superseded'), message)
+
+
+def recorded(helm, values, revision, *, after=False):
+    component = values['component']
+    name = 'hydra-' + component
+    message = f'Unconfirmed Helm release {name} revision {revision}; stop and reconcile'
+    history(helm, name, revision)
+    meta = helm('get', 'metadata', name, '-o', 'json')
+    require(meta['name'] == name and meta['namespace'] == NS and meta['chart'] == CHART and
+            meta['version'] == VERSION and meta['status'] == 'deployed' and
+            type(meta['revision']) is int and meta['revision'] == revision, message)
+    status = helm('status', name, '-o', 'json')
+    config = status['config']
+    require(status['name'] == name and status['namespace'] == NS and status['apply_method'] == 'ssa' and
+            type(status['version']) is int and status['version'] == revision and
+            status['info']['status'] == 'deployed' and config['component'] == component and
+            config.get('externalScale') == values.get('externalScale') and (not after or config == values), message)
+    # The chart emits exactly one compact JSON object per document. Check
+    # the *stored manifest* too: Helm deletes omitted objects on upgrade.
+    docs = objects([json.loads(line) for line in status['manifest'].split('\n')
+                    if line and line != '---' and not line.startswith('# Source: ')])
+    expected = objects(config['resources'])
+    for key, obj in expected.items():
+        owner(obj, None)
+        if key[0] == 'ConfigMap':
+            require(key[1].rpartition('-')[0] == component and obj.get('immutable') is True, message)
+            expected[key] = obj | {'metadata': obj['metadata'] | {'annotations': {KEEP: 'keep'}}}
+    require(docs == expected and docs, message)
+    return docs
+
+
+def scaler_binding(docs):
+    volumes = docs['Deployment', 'scaler']['spec']['template']['spec']['volumes']
+    volume, = [v for v in volumes if v['name'] == 'scaler']
+    name = volume['projected']['sources'][0]['configMap']['name']
+    config = json.loads(docs['ConfigMap', name]['data']['scaler.json'])
+    for setting in ('intervalMs', 'graceMs', 'electionQuietMs', 'parallelism'):
+        config.pop(setting, None)
+    for worker in config['workers']:
+        worker.pop('baseline', None)
+    return config
+
+
+def scaler_repair(previous, desired, live):
+    # The shell checked this original checkpoint against the receipt and
+    # rendered the new scaler from the verified worker UIDs. Recheck them
+    # against both the lost scaler's retained projection and this inventory.
+    pin = Path(os.environ['HYDRA_RECORD']).with_name('worker-deployments.json')
+    message = 'Lost scaler requires original worker pins and matching release configuration'
+    require(not pin.is_symlink() and pin.is_file(), message)
+    original = scaler_binding(previous)
+    workers = original['workers']
+    pins = {w['name']: w['uid'] for w in workers}
+    actual = {n: uid(d) for n, d in live.items()
+              if d['metadata'].get('labels', {}).get('hydra.io/autoscale') == 'true'}
+    require(len(workers) >= 2 and len(pins) == len(workers) == len(set(pins.values())) and
+            pins == json.loads(pin.read_text()) == actual and original == scaler_binding(desired) and
+            all(live[w['name']]['metadata']['labels']['hydra.io/claimant'] == w['claimant'] for w in workers), message)
+
+
+def observed(kube, component, desired, previous, *, repair=None, after=False):
+    # Require the old set and its owner. Only content-addressed ConfigMaps
+    # may disappear from a manifest; their live keep annotation is critical.
+    require(all(kind == 'ConfigMap' for kind, _ in previous.keys() - desired.keys()) and
+            (not previous or all(kind != 'Deployment' for kind, _ in desired.keys() - previous.keys())),
+            f'Refusing ownership changes in hydra-{component}')
+    keys = previous.keys() | desired.keys()
+    kinds = ','.join(sorted({kind.lower() for kind, _ in keys}))
+    current = objects(listing(kube, kinds))
+    for key in keys:
+        kind, name = key
+        message = f'Unexpected release membership or contents for {kind}/{name}'
+        if key not in previous:
+            if key not in current:
+                continue
+            require(previous and kind == 'ConfigMap', message)  # retained from this same release
+        if key == repair:
+            require(key not in current, message)
+            continue
+        require(key in current, message)
+        obj = current[key]
+        owner(obj, component)
+        identity = uid(obj)
+        if kind == 'Deployment' and not after:
+            require(desired[key]['metadata'].get('uid') == identity, message)
+        for resource in (previous.get(key), desired.get(key)):
+            if resource:
+                require(resource['metadata'].get('uid', identity) == identity and
+                        resource['apiVersion'] == obj['apiVersion'], message)
+                if kind == 'ConfigMap':
+                    require(obj['metadata']['annotations'].get(KEEP) == 'keep' and obj.get('immutable') is True and
+                            obj['data'] == resource['data'] and not obj.get('binaryData'), message)
+    return {key: current[key] for key in keys if key in current}
+
+
+def releases(kube, helm, values, live, hpas, limits, preflight):
+    # List includes pending and uninstalled releases, but Helm 4.3.2 can
+    # omit an unknown/deleted status. Check history by name independently.
+    rows = helm('list', '--max', '0', '-o', 'json')
+    require(isinstance(rows, list), 'Incomplete Helm listing')
+    revisions = {}
+    scales = {name + '-scale' for name in hpas}
+    targets = {name + '-scale' for name in limits.keys() & live.keys()}
+    allowed = {'hydra-' + component for component in SERVICES | {'network'} | targets}
+    for row in rows:
+        name = row['name']
+        require(name in allowed and name not in revisions and
+                row['namespace'] == NS and row['status'] == 'deployed' and
+                row['chart'] == f'{CHART}-{VERSION}' and re.fullmatch(r'[1-9][0-9]*', row['revision']),
+                f'Unexpected or incomplete Helm release {name}')
+        revisions[name] = int(row['revision'])
+    for component in (SERVICES & live.keys()) | scales:
+        require('hydra-' + component in revisions, f'Missing Helm release for {component}')
+    if preflight:
+        for component in sorted(COMPONENTS - values.keys()):
+            name = 'hydra-' + component
+            history(helm, name, revisions.get(name, 0))
+    previous, before = {}, {}
+    for component, config in values.items():
+        revision = revisions.get('hydra-' + component, 0)
+        repair = None
+        desired = objects(config['resources'])
+        if revision:
+            previous[component] = recorded(helm, config, revision)
+            if component in SERVICES and component not in live:
+                require(component == 'scaler', f'Missing deployment membership for {component}')
+                scaler_repair(previous[component], desired, live)
+                repair = ('Deployment', 'scaler')
+            elif component.endswith('-scale'):
+                target = component.removesuffix('-scale')
+                key = ('HorizontalPodAutoscaler', target)
+                check_hpa(target, previous[component][key], limits)
+                if target not in hpas:
+                    repair = key
+        else:
+            history(helm, 'hydra-' + component, 0)
+            previous[component] = {}
+        before[component] = observed(kube, component, desired, previous[component], repair=repair)
+
+    def release(component):
+        name = 'hydra-' + component
+        config = values[component]
+        revision = revisions.get(name, 0)
+        command = ['upgrade' if revision else 'install', name, os.environ['HYDRA_GROUPED_CHART']]
+        if revision:
+            command.append('--reset-values')
+        helm(*command, '--server-side=true', '--no-hooks', '--wait=hookOnly', '--timeout=600s', '--values', '-',
+             obj=config)
+        docs = recorded(helm, config, revision + 1, after=True)
+        current = observed(kube, component, docs, previous[component] | docs, after=True)
+        require(all(uid(current[key]) == uid(obj) for key, obj in before[component].items()),
+                f'Unexpected replacement of an object in {name}')
+        return current
+
+    return release
+
+
+def rollout(kube, dep, identity, limits, autoscaler=None):
+    name = dep['metadata']['name']
+    kube('rollout', 'status', f'deployment/{name}', '--timeout=600s')
+    deployments, hpas = inventory(kube, limits)
+    deployed = deployments[name]
+    require(uid(deployed) == identity and (name in limits or deployed['spec']['replicas'] == dep['spec']['replicas']),
+            f'Unexpected deployment identity or scale for {name}')
+    if autoscaler:
+        require(uid(hpas[name]) == uid(autoscaler), f'Unexpected replacement of HPA {name}')
+    check_template(kube, name, deployed, dep)
+
+
+def install(kube, bundle, limits, preflight, helm):
+    live, autoscalers = inventory(kube, limits)
 
     items = bundle['items']
     deps = indexed([d for d in items if d['kind'] == 'Deployment'], 'Deployment')
@@ -144,49 +397,49 @@ def install(kube, bundle, limits, preflight):
             matching = listing(kube, 'replicasets,pods', '-l', f'app.kubernetes.io/name={name}')
             require(not matching, f'Refusing to adopt orphaned resources for {name}')
         if name in live:
-            patch = template_patch(name, live[name], dep, limits)
             if name in LISTENERS:
-                # Compare after API defaulting. No live write on either
-                # mismatch or agreement, including during reinstallation.
-                preview = kube('patch', 'deployment', name, '--type=json', '-p', patch,
-                               '--dry-run=server', '-o', 'json')
-                require(preview['spec']['template'] == live[name]['spec']['template'],
-                        f'Changing {name} requires separate fenced evaluator maintenance')
+                check_template(kube, name, live[name], dep)
             else:
-                patches[name] = patch
+                patches[name] = template_patch(name, live[name], dep)
+    values = components(items, deps, live, limits)
+    release = releases(kube, helm, values, live, autoscalers, limits, preflight)
     if preflight:
         return
-
-    other = [o for o in items if o['kind'] not in {'Deployment', 'HorizontalPodAutoscaler'}]
-    if other:
-        kube('apply', '-f', '-', obj={**bundle, 'items': other})
+    if 'network' in values:
+        release('network')
     for name, dep in deps.items():
-        if name not in live:
-            spec = dict(dep['spec'], replicas=floor(name, limits))
-            kube('create', '-f', '-', obj={**dep, 'spec': spec})
-        elif name in patches:
-            kube('patch', 'deployment', name, '--type=json', '-p', patches[name])
-        rollout = ('rollout', 'status', f'deployment/{name}', '--timeout=600s')
-        kube(*rollout)
+        external = values[name].get('externalScale')
+        if not external and name in live and live[name]['spec']['replicas'] != 2:
+            # Correct only fixed drift, without forcing Helm SSA conflicts.
+            scale = [patches[name][0],
+                     {'op': 'test', 'path': '/spec/replicas', 'value': live[name]['spec']['replicas']},
+                     {'op': 'replace', 'path': '/spec/replicas', 'value': 2}]
+            kube('patch', 'deployment', name, '--type=json', '-p', json.dumps(scale))
+        current = release(name)
+        if external:
+            if name not in live:
+                spec = dict(dep['spec'], replicas=floor(name, limits))
+                live[name] = kube('create', '-f', '-', '-o', 'json', obj={**dep, 'spec': spec})
+            elif name in patches:
+                kube('patch', 'deployment', name, '--type=json', '-p', json.dumps(patches[name]))
+        else:
+            live[name] = current['Deployment', name]
+        identity = uid(live[name])
+        rollout(kube, dep, identity, limits)
         if name in limits:
-            kube('apply', '-f', '-', obj=hpas[name])
+            current = release(name + '-scale')
+            autoscaler = current['HorizontalPodAutoscaler', name]
+            check_hpa(name, autoscaler, limits)
             kube('wait', '--for=condition=ScalingActive', f'hpa/{name}', '--timeout=300s')
             # The HPA can already have requested more replicas than are ready.
-            kube(*rollout)
+            rollout(kube, dep, identity, limits, autoscaler)
 
 
 def main():
     action, budget, *command = sys.argv[1:]
     if action == 'check-staging':
         return external_staging(os.environ['HYDRA_STAGING_URL'], os.environ['HYDRA_STAGING_PUB'])
-    require(action in ('preflight', 'apply'), 'Unexpected control install phase')
-    settings = json.loads(os.environ['HYDRA_CONTROL'])
-    resources = json.loads(Path(budget).read_text())
-    limits = {} if settings['control_cpu_targets'] is None else resources['maxReplicas']
-    if settings.get('listener_cpu_targets') is not None:
-        require(limits and settings['listener_cpu_targets'].keys() == LISTENERS,
-                'Listener growth requires elastic controls and both pools')
-        limits = limits | resources['listenerMax']
+    require(action in ('preflight', 'apply', 'unstarted'), 'Unexpected control install phase')
 
     def kube(*args, obj=None):
         read = args[-2:] == ('-o', 'json')
@@ -196,11 +449,56 @@ def main():
         if read:
             return json.loads(response.stdout)
 
-    install(kube, json.load(sys.stdin), limits, action == 'preflight')
+    if command == ['k3s', 'kubectl', '-n', NS]:
+        require(os.environ.get('KUBECONFIG') == '/etc/rancher/k3s/k3s.yaml', 'Missing K3s kubeconfig')
+        context = []
+    else:
+        require(len(command) == 5 and command[:2] == ['kubectl', '--context'] and command[2] and
+                command[3:] == ['-n', NS], 'Unexpected Kubernetes context')
+        context = ['--kube-context', command[2]]
+    require(not any(key.startswith('HELM_KUBE') for key in os.environ), 'Unexpected Helm Kubernetes override')
+
+    def helm(*args, obj=None):
+        require(Path(os.environ['HYDRA_GROUPED_CHART']).is_absolute(), 'Expected grouped chart path')
+        # Neither manifests nor diagnostics containing values go to the terminal.
+        try:
+            response = subprocess.run(['helm', *context, '-n', NS, *args], env=dict(os.environ, HELM_DRIVER='secret'),
+                                      input=json.dumps(obj) if obj is not None else None,
+                                      text=True, check=True, capture_output=True)
+        except subprocess.CalledProcessError as error:
+            if (args[0] == 'history' and error.returncode == 1 and error.stdout == '' and
+                    error.stderr == 'Error: release: not found\n'):
+                return None
+            raise
+        if obj is None:
+            result = json.loads(response.stdout)
+            require(result is not None, 'Incomplete Helm response')
+            return result
+
+    if action == 'unstarted':
+        require(helm('list', '--max', '0', '-o', 'json') == [], 'Expected no Helm releases before staging')
+        # Also catch unknown/legacy statuses masked by `helm list`, even
+        # for foreign names. Server-side filter for Helm's storage type
+        # only, not application Secrets; never infer absence on API failure.
+        require(not listing(kube, 'secrets', '--field-selector=type=helm.sh/release.v1'),
+                'Unexpected Helm history before staging')
+        return
+
+    settings = json.loads(os.environ['HYDRA_CONTROL'])
+    resources = json.loads(Path(budget).read_text())
+    limits = {} if settings['control_cpu_targets'] is None else resources['maxReplicas']
+    if settings.get('listener_cpu_targets') is not None:
+        require(limits and settings['listener_cpu_targets'].keys() == LISTENERS,
+                'Listener growth requires elastic controls and both pools')
+        limits = limits | resources['listenerMax']
+
+    install(kube, json.load(sys.stdin), limits, action == 'preflight', helm)
 
 
 if __name__ == '__main__':
     try:
         main()
-    except (KeyError, ValueError, subprocess.CalledProcessError) as error:
+    except subprocess.CalledProcessError as error:
+        sys.exit(f'Control installation stopped: {error.cmd[0]} exited {error.returncode}; check release and live state')
+    except (KeyError, ValueError, TypeError, IndexError) as error:
         sys.exit(f'Control installation stopped: {error}')

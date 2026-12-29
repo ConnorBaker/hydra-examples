@@ -6,7 +6,7 @@
   groupedPostgres,
   hosts,
   sharedEvaluation ? false,
-  spec ? import ../hydra/demo.nix,
+  spec ? (import groupedPostgres).exampleSpec,
 }:
 let
   journalSlots = (import groupedPostgres).journalSlots { inherit lib spec sharedEvaluation; };

@@ -1,6 +1,10 @@
 # Deploy on two independent trusted operator machines, NOT on application
 # roles. No secret, installation record or deployment value in the Nix store.
-{ fleetObserver }:
+{
+  fleetObserver,
+  fleetObservation,
+  fleetBootstrap,
+}:
 {
   config,
   lib,
@@ -18,7 +22,12 @@ in
     package = lib.mkOption {
       type = lib.types.package;
       default = import ./static-operator.nix {
-        inherit pkgs fleetObserver;
+        inherit
+          pkgs
+          fleetObserver
+          fleetObservation
+          fleetBootstrap
+          ;
         fleetSource = "/no-install-on-capacity-replica";
       };
       description = "Grouped fleet operator; provision its protected runtime directory with fleet replica.";

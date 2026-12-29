@@ -3,7 +3,7 @@
 { hydra, pkgs }:
 let
   inherit (pkgs) lib;
-  groupedPostgres = ../../modules/hydra/grouped;
+  inherit (hydra.lib) groupedPostgres;
   inherit (import ../fleet/infra.nix { inherit pkgs; }) writer tlsCerts;
   # Provision and reopen journals through the same evaluator used by the hosts.
   system = pkgs.stdenv.hostPlatform.system;
@@ -19,11 +19,11 @@ let
         fleet.evaluatorConfig {
           journalService = "journal_${lane}";
           sources = lib.genAttrs fleet.profiles (profile: {
-            source = toString (import ../../modules/hydra/demo-job.nix { inherit pkgs; } profile);
+            source = toString (hydra.lib.groupedJob { inherit pkgs; } profile);
             inherit (inventory.settings.spec) evaluationArgs;
           });
           psql = "${pkgs.postgresql}/bin/psql";
-          iets = "${hydra.inputs.iets.packages.${system}.default}/bin/iets";
+          iets = "${hydra.packages.${system}.hydra-iets}/bin/iets";
         }
       )
     );
@@ -58,7 +58,7 @@ pkgs.testers.runNixOSTest (
     };
     operator = import ../../modules/ec2/static-operator.nix {
       inherit pkgs;
-      inherit (hydra.lib) fleetObserver;
+      inherit (hydra.lib) fleetObserver fleetObservation fleetBootstrap;
       fixture = {
         inherit writer;
         hosts = clients;

@@ -15,8 +15,12 @@ let
   ) services;
   azure = provider == "azure";
   image = "${plan.repository}@sha256:${lib.concatStrings (lib.replicate 64 "0")}";
+  # Distinct role wiring, inspired by Rio Build 59e832144. The control
+  # image provides the native storage sidecar, never the worker executable.
+  workerImage = "${plan.repository}@sha256:${lib.concatStrings (lib.replicate 64 "1")}";
   ingress = import ../../modules/eks/cloud-ingress.nix {
     inherit lib provider image;
+    inherit (repo.inputs.hydra.lib) groupedKubernetes;
     inherit (plan) hostname;
     clientCidr = plan.client_cidr;
   };
@@ -77,6 +81,7 @@ assert lib.all (
   o.spec.replicas == (if builtins.elem o.metadata.name limits.baseline then 1 else 0)
   && pod.serviceAccountName == "hydra-cache-writer"
   && side.restartPolicy == "Always"
+  && (lib.head pod.containers).image == workerImage
   && side.image == image
   && !(builtins.elem "--read-only" side.args)
   && !hasToken pod.containers

@@ -1,15 +1,18 @@
 # shellcheck shell=bash
 # Exercise the real installation shell, filtered Nix renderer and image commands.
-# Replace the Pod transport, read-only observations and Hydra services, not the
-# preparation decision or request generation. Each attempt has its own shell.
+# Replace Pod transport, read-only observations and initializer children, not
+# the preparation decision or request generation. Each attempt has its own shell.
 set -euo pipefail
 umask 077
 if [[ $# == 5 ]]; then
   export FIXTURE=$1 INSTALLER=$2 RENDERER=$3 LIB=$4 ENTRY=$5
+  COMMANDS=$(realpath "${0%/*}/commands.sh")
+  export COMMANDS
   for shared in false true; do
     export shared
     for scenario in good conflict wrong-host mixed-authority duplicate repeated-field repeated-receipt transport lost-a lost-b bad-b unexpected-work false-result; do
       dir=$(mktemp -d)
+      bash "$COMMANDS" --prepare "$dir"
       run() { bash "$0" "$dir" "$1" >"$dir/log" 2>&1; }
       if [[ $scenario == good ]]; then
         reject() {
@@ -87,6 +90,8 @@ cd "$1"
 scenario=$2
 # shellcheck disable=SC1090
 source "$INSTALLER"
+# Only the namespace lacks releases. Control installation has its own API tests.
+control_install() { [[ $1 == unstarted ]]; }
 # shellcheck disable=SC2034  # Variables referenced by the sourced installer.
 {
   STATE_DIR=$PWD tmp=$PWD IMAGE=pinned
@@ -138,7 +143,7 @@ run_helper() {
     sources-v2)
       [[ $scenario != saved && $scenario != pending && $scenario != retained ]] || return 1
       [[ $5 == nostdin && -z $6 && $8 == bootstrap-staged-v1 ]] || return 1
-      bash "${0%/*}/commands.sh" "$ENTRY" "$7" "$8" ;;
+      bash "$COMMANDS" "$ENTRY" "$7" "$8" ;;
     observe-fleet)
       case ${8:-live} in
         fresh) : ;;
@@ -160,7 +165,7 @@ run_helper() {
           containers:[{name:$name,image:$image,args:[$cmd,$digest]}]},
           status:{phase:"Succeeded",containerStatuses:[{name:$name,restartCount:0,
             state:{terminated:{exitCode:0}}}]}}' >>writers || return 1
-      result=$(bash "${0%/*}/commands.sh" "$ENTRY" "$7" "$8") || return 1
+      result=$(bash "$COMMANDS" "$ENTRY" "$7" "$8") || return 1
       case "$scenario:$7" in
         repeated-field:*a-v1) printf '{"receipt_a":false,%s\n' "${result#\{}" ;;
         conflict:*a-v1) jq '.receipt_a.managedWarmQueue.scope="foreign"' <<<"$result" ;;

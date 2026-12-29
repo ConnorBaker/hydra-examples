@@ -15,6 +15,7 @@ let
     if settings ? provider then
       (import ../ec2/inventory.nix {
         inherit lib;
+        inherit (hydra.lib) groupedPostgres;
         deployment = settings;
       }).inventory.hosts
     else
@@ -34,7 +35,7 @@ let
       role = "receiver";
       ip = settings.receiver_ipv4;
     };
-  db = import (hydra + "/examples/nixos-ha/automatic") (
+  db = hydra.lib.groupedHA (
     members
     // {
       inherit hydra interface;

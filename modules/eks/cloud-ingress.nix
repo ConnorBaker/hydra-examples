@@ -1,13 +1,14 @@
 # Optional overlay for the grouped gateway, after installation and release.
 {
   lib,
+  groupedKubernetes,
   provider,
   image,
   hostname,
   clientCidr,
 }:
 let
-  k = import ./constructors.nix {
+  k = (import groupedKubernetes).constructors {
     inherit lib;
     namespace = "hydra-fleet";
   };

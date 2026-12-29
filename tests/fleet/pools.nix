@@ -2,11 +2,15 @@
 # the larger example. The physical bounds and baseline must not affect history.
 {
   lib,
+  groupedPostgres,
+  groupedKubernetes,
   receiptA,
   receiptB,
 }:
 let
-  inherit (import ../../nix/eks-renderer.nix { inherit lib; }) renderer;
+  inherit (import ../../nix/eks-renderer.nix { inherit lib groupedPostgres groupedKubernetes; })
+    renderer
+    ;
   load =
     (builtins.fromJSON (builtins.readFile ../../examples/eks-fleet/load.tfvars.json)).builder_pools;
   render = builderPools: import renderer { inherit lib builderPools; };

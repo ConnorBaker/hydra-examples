@@ -19,7 +19,7 @@
           timeout client 30s
           timeout server 30s
       '')
-      (import (hydra + "/examples/nixos-ha/automatic/writer-proxy.nix") {
+      (hydra.lib.groupedWriterProxy {
         inherit lib;
         members = lib.mapAttrs (_: h: h.ip) databases;
       })

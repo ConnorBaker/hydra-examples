@@ -137,7 +137,10 @@ installer=$1
 mkdir -p examples/eks-fleet
 touch examples/eks-fleet/main.tf
 nix --extra-experimental-features nix-command key generate-secret --key-name fixture-1 > signing-key
+# Role-distinct digest control inspired by Rio Build 59e832144 (Bernardo
+# Meurer, Jörg Thalheim and the Rio Contributors); no Rio code is used.
 image="example.invalid/hydra@sha256:$(printf '%064d' 0)"
+worker_image="example.invalid/hydra@sha256:$(printf '%064d' 1)"
 
 namespace() {
   jq -nc --arg uid "${NS_UID-fixture-uid}" --arg phase "${NS_PHASE-Active}" '
@@ -145,8 +148,9 @@ namespace() {
   [[ ${NS_FAILED:-} != true ]]
 }
 export -f namespace
+export EXPECTED_CONTROL=$image
 op=("$installer" --context fixture --state-dir "$PWD")
-install=("${op[@]}" install --image "$image" --worker-image "$image" --signing-key signing-key)
+install=("${op[@]}" install --image "$image" --worker-image "$worker_image" --signing-key signing-key)
 # Require the intended refusal, not just a nonzero exit due to bad fixtures.
 refuse() {
   local reason=$1; shift
@@ -244,6 +248,7 @@ kubectl() {
     'run hydra-fleet-fresh '*)
       jq -e '.spec.containers[0].args == ["observe-fleet","fresh"]' <<< "${5#--overrides=}" >/dev/null ;;
     'run hydra-fleet-bootstrap-a -i --quiet --restart=Never '*)
+      [[ $6 == "--image=$EXPECTED_CONTROL" ]] || return 1
       jq -cer '.spec.containers[0].args' <<< "${7#--overrides=}" > bootstrap-command || return 1
       cat > bootstrap-request
       echo 'Fixture stopped at journal provisioning' >&2
@@ -253,7 +258,16 @@ kubectl() {
     *) echo "Unmocked action: $1 $2 $3" >>unexpected-operation; return 1 ;;
   esac
 }
-export -f tofu kubectl
+# subprocesses cannot inherit the kubectl shell fixture. The real Python
+# release tests check both Helm and the independent API listing.
+python3() {
+  if [[ ${2:-} == */control-install.py && ${3:-} == unstarted ]]; then
+    if [[ ${PRIOR_RELEASE:-} == true ]]; then echo 'Prior release' >&2; return 1; fi
+    return 0
+  fi
+  command python3 "$@"
+}
+export -f tofu kubectl python3
 
 # Matching stdout cannot authorize a failed context read. Stop before even
 # creating the operator directory, just as for a different endpoint.
@@ -398,7 +412,7 @@ done
       "${bootstrap[@]}" >out 2>err || { cat err >&2; exit 1; }
       cmp "$state/database.started" "$state/database.complete"
       for bad in NS_UID=other NS_UID= NS_PHASE=Terminating NS_FAILED=true; do
-        refuse 'changed fleet namespace' env "$bad" "${dbop[@]}" install --image "$image" --worker-image "$image" --signing-key signing-key
+        refuse 'changed fleet namespace' env "$bad" "${dbop[@]}" install --image "$image" --worker-image "$worker_image" --signing-key signing-key
       done
       if [[ $dbcase == azure ]]; then
         refuse 'Missing or changed immutable recovery' "${dbop[@]}" smoke --image "$image" --signing-key signing-key
@@ -409,7 +423,7 @@ done
       refuse "$reason" "${bootstrap[@]}"
       [[ ! -e $state/database.complete ]]
       if [[ $dbcase != namespace ]]; then
-        refuse 'Unconfirmed database bootstrap' "${dbop[@]}" install --image "$image" --worker-image "$image" --signing-key signing-key
+        refuse 'Unconfirmed database bootstrap' "${dbop[@]}" install --image "$image" --worker-image "$worker_image" --signing-key signing-key
       fi
     fi
     if [[ $dbcase != namespace ]]; then refuse 'Existing installation evidence' "${bootstrap[@]}"; fi
@@ -431,7 +445,7 @@ cp db-success/database.{started,complete} .
     extra=()
     if [[ $phase == install ]]; then
       cp database.{started,complete} incomplete/
-      extra=(--worker-image "$image" --signing-key signing-key)
+      extra=(--worker-image "$worker_image" --signing-key signing-key)
     fi
     : >context-requests
     CONTEXT_EXIT=0 refuse 'db-password-worker' "$installer" --context fixture --state-dir incomplete "$phase" --image "$image" "${extra[@]}"
@@ -459,6 +473,12 @@ refuse_install() {
 source_error='Expected a registration-v2 control image before bootstrap'
 CONTROL_CASE=grow refuse_install 'Listener growth requires elastic controls and external staging'
 pub=$(nix --extra-experimental-features nix-command key convert-secret-to-public < signing-key)
+for url in https://cache.example.org./nix https://cache.example.org/nix//cache; do
+  for profile in fixed grow; do
+    CONTROL_CASE=$profile refuse_install 'Unsupported staging cache selector' \
+      --staging-public-key "$pub" --staging-cache-url "$url"
+  done
+done
 for host in staging-cache staging-cache.hydra-fleet staging-cache.hydra-fleet.svc \
             STAGING-CACHE.hydra-fleet.svc.cluster.local. staging-cache.hydra-fleet.svc.private; do
   CONTROL_CASE=grow refuse_install 'Listener growth requires an independent HTTPS staging endpoint' \
@@ -487,6 +507,8 @@ refuse_install 'restore the original installation record'
 
 # Exercise the packaged Terraform -> renderer -> create-only helper boundary.
 # Independent simulated namespaces: discard only the synthetic intents here.
+PRIOR_RELEASE=true BOOTSTRAP_CASE=paired refuse_install 'Prior release'
+PRIOR_RELEASE=true BOOTSTRAP_CASE=paired refuse_install 'Prior release' --stop-after-roster
 for routing in paired shared; do
   rm -f bootstrap-command bootstrap-request cleanup-confirmed fleet-bootstrap-a.started
   BOOTSTRAP_CASE=$routing refuse 'Fixture stopped at journal provisioning' "${install[@]}"

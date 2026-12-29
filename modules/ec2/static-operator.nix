@@ -3,6 +3,8 @@
   fixture ? null,
   fleetSource ? null,
   fleetObserver,
+  fleetObservation,
+  fleetBootstrap,
 }:
 let
   guest = fixture != null;
@@ -21,7 +23,7 @@ let
     "grant-capacity.sql" = ./grant-capacity.sql;
     "runner.py" = ../hydra/runner.py;
   };
-  bootstrap = ../hydra/bootstrap-rds.sql;
+  bootstrap = fleetBootstrap;
   observer = pkgs.writeShellApplication {
     name = "observe-static-fleet";
     runtimeInputs = [
@@ -31,7 +33,7 @@ let
     text = ''
       readonly FLEET_INSPECT=${fleetObserver}/fleet-inspect.sql
     ''
-    + builtins.readFile ../hydra/observe.sh;
+    + builtins.readFile fleetObservation;
   };
 in
 assert pkgs.lib.assertMsg (builtins.pathExists (

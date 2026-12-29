@@ -1,6 +1,6 @@
 # Support and compatibility
 
-**Development status:** not a deployment release. The [flake](../flake.nix) and [lock](../flake.lock) pin [public Hydra](https://github.com/ConnorBaker/hydra/tree/ad5e5220f5a84dde7cd0cbfcdbaf73dbe7c65920) directly. Do not substitute a local override, patch or unpublished build. Before release, verify [acceptance evidence](testing.md) for the exact recipes commit and lock, including the guest drills. Live operations need separate approval.
+**Development status:** not a deployment release. The [flake](../flake.nix) and [lock](../flake.lock) pin [public Hydra](https://github.com/ConnorBaker/hydra/tree/d52739c93777eebab59ad249d904dd67cfc22eaf) directly. Do not substitute a local override, patch or unpublished build. Before release, verify [acceptance evidence](testing.md) for the exact recipes commit and lock, including the guest drills. Live operations need separate approval.
 
 ## What these recipes support
 
@@ -17,6 +17,8 @@ Start with distinct infrastructure and state, empty application databases, new j
 - **Changing routing, roster identity or registration history** is not a restart. Do not rebind a saved receipt to the new configuration or use a fresh setup to repair missing evidence. Stop on a mismatch. There is no automatic adoption, conversion or two-binary upgrade guarantee.
 - **Retirement** needs separate authorization. Stop submissions, retries and redrive, account for outstanding work, verify delivery, settlement and signed recovery, and preserve backups and witnesses before reviewing teardown. Follow the [EC2](ec2.md#retiring-a-grouped-deployment), [EKS](../examples/eks-fleet/README.md) or [Azure and Google Cloud](cloud-fleet.md#release-gates) procedure for that installation. A fresh checkout must not be applied to an old infrastructure state.
 
+**This is not an in-place transition from kubectl-managed service objects.** Keep previous installations on their original revision, including the exact evaluator executable and checkpoint paths. Do not use Helm ownership adoption, change the evaluator selection or rewrite role or worker pins.
+
 ## If you already operate a fleet
 
 Use the exact release and operator records that created it. The [last two-input tree](https://github.com/ConnorBaker/hydra-examples/tree/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a) preserves the former procedures; it is not a replacement for your own version or records.
@@ -31,6 +33,6 @@ The [plan](../PLAN.md) and [progress ledger](https://github.com/ConnorBaker/hydr
 
 ## Before adding an interface
 
-Hydra owns protocol decisions, service commands and native regression tests. The recipes own the [grouped configuration, roster and systemd roles](architecture.md#what-the-platforms-share), provider infrastructure, operator steps and independent platform evidence. Check the recipe’s [phase and service mapping](../modules/hydra/observe.sh) against the published inspection contract at each pin change. Do not query private Hydra tables from deployment code. Use existing Hydra commands and ecosystem tools first. For a new controller, renderer, private schema dependency or compatibility path, record the existing alternative, the missing behavior, its owner, a counterexample and when to remove it. See the [maintainer map](upstream.md).
+Hydra owns the [grouped deployment model, roster writer, service roles, images and chart](architecture.md#what-the-platforms-share) as well as protocol decisions and native regressions. The recipes own provider infrastructure, site-specific settings, credential transport and independent platform evidence. Check Hydra’s [phase and service mapping](https://github.com/ConnorBaker/hydra/blob/d52739c93777eebab59ad249d904dd67cfc22eaf/deploy/grouped/observe.sh) against the published inspection contract at each pin change. Do not query private Hydra tables from deployment code. Use existing Hydra commands and ecosystem tools first. For a new controller, renderer, private schema dependency or compatibility path, record the existing alternative, the missing behavior, its owner, a counterexample and when to remove it. See the [maintainer map](upstream.md).
 
 Do not extract private Lean source, edit it in a derivation or add another project revision for comparison. Test the packaged application at the recipe boundary. Keep independent failure tests: a mocked plan does not run Hydra, a successful retry does not establish the outcome of an earlier writer, and a published output does not prove release of charges.

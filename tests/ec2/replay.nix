@@ -2,7 +2,7 @@
 # predicate. Relocate just its Unix socket for this disposable PG pair.
 { hydra, pkgs }:
 let
-  modules = import (hydra + "/examples/nixos-ha/automatic") {
+  modules = hydra.lib.groupedHA {
     inherit hydra;
     db1 = "10.42.0.30";
     db2 = "10.42.1.30";

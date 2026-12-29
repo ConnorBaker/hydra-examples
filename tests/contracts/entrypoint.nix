@@ -4,7 +4,7 @@
 # Replace only packaging and container-local paths.
 { lib, hydra }:
 let
-  entry = import ../../examples/eks-fleet/image.nix {
+  entry = import hydra.lib.fleetImage {
     inherit hydra;
     pkgs = {
       inherit lib;

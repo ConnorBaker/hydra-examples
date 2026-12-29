@@ -39,7 +39,10 @@ let
   worker = all.worker1.config;
   fails = v: !(builtins.tryEval (builtins.deepSeq v true)).success;
 in
-assert import ./cloud-inventory.nix { inherit lib deployment; };
+assert import ./cloud-inventory.nix {
+  inherit lib deployment;
+  inherit (repo.inputs.hydra.lib) groupedPostgres;
+};
 assert fails (repo.lib.mkStaticEc2 deployment).summary;
 assert
   controller.systemd.services.hydra-cloud-tls.unitConfig.ConditionPathExists

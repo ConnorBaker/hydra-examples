@@ -10,7 +10,7 @@ import time
 from urllib.request import HTTPRedirectHandler, Request
 
 SELECTION = {"name": ["ci", "job"], "output": "out"}
-# Fixed by demo.nix, not by a range supplied in a saved profile.
+# Fixed by the public exampleSpec, not by a range supplied in a saved profile.
 DEMO_RANGES = {"a": {"authority": "lane-a", "first": 1, "last": 1000},
                "b": {"authority": "lane-b", "first": 1001, "last": 2000}}
 
