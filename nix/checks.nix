@@ -117,6 +117,7 @@ in
         touch "$out"
       '';
   fleet-contracts = import ../tests/contracts {
+    profiles = render null;
     inherit pkgs hydra;
     inherit (config) apps;
   };

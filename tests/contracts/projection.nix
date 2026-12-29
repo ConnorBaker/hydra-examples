@@ -9,7 +9,8 @@ let
     bucket = "fixture-cache";
     region = "us-east-2";
   };
-  image = "example.invalid/fleet@sha256:${lib.concatStrings (lib.replicate 64 "0")}";
+  image = "example.invalid/hydra@sha256:${lib.concatStrings (lib.replicate 64 "0")}";
+  workerImage = "example.invalid/hydra@sha256:${lib.concatStrings (lib.replicate 64 "1")}";
   key = c: "${c}:${lib.concatStrings (lib.replicate 43 c)}=";
   keys = {
     artifact = key "a";
@@ -283,10 +284,9 @@ let
               ];
             })
             (eks.mkBuilders {
-              inherit receiptA;
+              inherit receiptA workerImage;
               inherit (cache) region;
               cacheBucket = cache.bucket;
-              workerImage = image;
               advertisedDerivationCaches.builder = eks.stagingUrl;
               trustedPublicKeys = [ "fixture:AAAA" ];
             })

@@ -1,6 +1,7 @@
 {
   pkgs,
   apps,
+  profiles,
   hydra,
 }:
 let
@@ -12,8 +13,29 @@ let
     })
     renderer
     ;
+  # The two original profiles are independent of these installation replies.
+  # Check their frozen hashes here even when building only fleet-contracts.
+  hashes = lib.importJSON ../baseline/profiles.json;
+  frozen =
+    name:
+    let
+      profile = profiles.${name};
+    in
+    assert builtins.hashString "sha256" (builtins.toJSON profile) == hashes.${name};
+    lib.concatMap (part: profile.${part}.items) [
+      "foundation"
+      "evals"
+      "builders"
+      "control"
+    ];
   fixture = pkgs.writeText "fleet-contract.json" (
-    builtins.toJSON (import ./projection.nix { inherit lib hydra renderer; })
+    builtins.toJSON (
+      (import ./projection.nix { inherit lib hydra renderer; })
+      // {
+        reference.paired = frozen "noexternal-noload-noshared";
+        reference.shared = frozen "noexternal-noload-shared";
+      }
+    )
   );
 in
 pkgs.runCommand "hydra-fleet-contracts"

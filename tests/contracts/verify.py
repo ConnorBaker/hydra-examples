@@ -8,7 +8,7 @@ import sys
 
 from actions import ec2_commands, eks_commands
 from expected import (AUTH, CLAIMANTS, DNS, GROUP, IDENTITY, LIMITS, SLOTS, SOURCES,
-                      as_ec2, digest, encode, evaluator, expected, pg, pod_access)
+                      as_ec2, digest, encode, evaluator, expected, pg)
 
 
 def check(label, actual, wanted):
@@ -64,75 +64,48 @@ def resources(objects, kind):
     return result
 
 
-def manifests(eks):
+def manifests(eks, reference):
+    # Use the hash-checked baseline as a complete allowlist. Only ConfigMap
+    # contents, their names and the staging key vary in the wire fixture.
+    # Check those contents separately, including all logins.
     objects = eks['objects']
-    # Reject unexamined workload kinds and cluster-wide grants. All of the
-    # fixture's credential consumers are namespaced Deployments.
-    covered = {'Namespace', 'Deployment', 'ConfigMap', 'ServiceAccount', 'Role', 'RoleBinding',
-               'Service', 'NetworkPolicy', 'PodDisruptionBudget'}
-    check('unexamined kinds', sorted({obj['kind'] for obj in objects} - covered), [])
-    for obj in objects:
-        if obj['kind'] != 'Namespace':
-            check('resource namespace', obj['metadata'].get('namespace'), 'hydra-fleet')
-    roles, bindings = resources(objects, 'Role'), resources(objects, 'RoleBinding')
-    check('scaler roles', [list(roles), list(bindings)], [['hydra-scaler'], ['hydra-scaler']])
-    check('scaler privileges', roles['hydra-scaler']['rules'], [
-        {'apiGroups': ['apps'], 'resources': ['deployments'], 'resourceNames': ['worker-a', 'worker-b'],
-         'verbs': ['get', 'patch']},
-        {'apiGroups': ['apps'], 'resources': ['replicasets'], 'verbs': ['list']},
-        {'apiGroups': [''], 'resources': ['pods'], 'verbs': ['list']}])
-    binding = bindings['hydra-scaler']
-    check('scaler subjects', binding['subjects'], [
-        {'kind': 'ServiceAccount', 'name': 'hydra-scaler', 'namespace': 'hydra-fleet'}])
-    check('scaler role', binding['roleRef'],
-          {'kind': 'Role', 'name': 'hydra-scaler', 'apiGroup': 'rbac.authorization.k8s.io'})
-    accounts = ['hydra-cache-reader', 'hydra-cache-writer', 'hydra-scaler']
-    check('account credentials', resources(objects, 'ServiceAccount'), {
-        name: {'apiVersion': 'v1', 'kind': 'ServiceAccount', 'metadata': {'name': name, 'namespace': 'hydra-fleet'}}
-        for name in accounts})
-    names = {'gateway', 'coordinator', 'scaler', 'eval-a', 'eval-b', 'worker-a', 'worker-b', 'highs', 'staging-cache'}
-    deployments = resources(objects, 'Deployment')
-    check('service names', sorted(deployments), sorted(names))
-    maps = resources(objects, 'ConfigMap')
-    configs, map_names = {}, {}
-    for name, cm in maps.items():
+    configs, names = {}, {}
+    for name, cm in resources(objects, 'ConfigMap').items():
         service = name.rsplit('-', 1)[0]
-        map_names[service] = name
         check('config hash', name, service + '-' + digest(cm['data'])[:10])
-        assert cm['immutable'] is True
+        assert service not in configs and cm['immutable'] is True
+        names[service] = name
         configs[service] = {k: json.loads(v) for k, v in cm['data'].items()}
         check('canonical config bytes', cm['data'], {k: encode(v) for k, v in configs[service].items()})
-    check('config map count', len(maps), 7)
-    check('config owners', sorted(configs), sorted(names - {'highs', 'staging-cache'}))
-    # Compare an allowlist, not a scan for known secret volume keys. Thus
-    # envFrom, secretKeyRef, extra sidecars, image pull secrets, host mounts
-    # and new projected sources cannot bypass the role's declared access.
-    scheduling = {'terminationGracePeriodSeconds', 'topologySpreadConstraints', 'affinity', 'nodeSelector', 'tolerations'}
-    program = {'image', 'command', 'args', 'ports', 'resources', 'readinessProbe'}
-
-    def container_access(container):
-        # Keep the command that sets the effective secret mode, not merely
-        # the requested mode of the projected fsGroup volume.
-        ignored = program - {'command', 'args'} if container['name'] == 'prepare-postgres' else program
-        return {k: v for k, v in container.items() if k not in ignored}
-
-    for service, dep in deployments.items():
-        spec = dep['spec']['template']['spec']
-        access = {k: v for k, v in spec.items() if k not in scheduling}
-        for kind in ('initContainers', 'containers'):
-            if kind in spec:
-                access[kind] = [container_access(c) for c in spec[kind]]
-        check('pod access: ' + service, access, pod_access(service, map_names.get(service)))
+    check('config owners', sorted(configs), ['coordinator', 'eval-a', 'eval-b', 'gateway', 'scaler', 'worker-a', 'worker-b'])
+    for obj, want in zip(objects, deepcopy(reference), strict=True):
+        name = want['metadata']['name']
+        kind = want['kind']
+        if kind == 'ConfigMap':
+            service = name.rsplit('-', 1)[0]
+            want['metadata']['name'] = names[service]
+            if service == 'scaler':
+                check('scaler login', obj['data']['kubeconfig'], want['data']['kubeconfig'])
+            want['data'] = obj['data']
+        if kind == 'Deployment' and name in names:
+            # Change only the expected reference, never any live mount or
+            # secret. Preserve the projected CA and token on the scaler.
+            spec = want['spec']['template']['spec']
+            volume, = [v for v in spec['volumes']
+                       if 'configMap' in v or v['name'] == 'scaler']
+            source = volume['projected']['sources'][0] if name == 'scaler' else volume
+            source['configMap']['name'] = names[name]
+            if name.startswith('worker-'):
+                # A renderer which hardcodes the baseline key must still fail.
+                env, = [e for e in spec['containers'][0]['env'] if e['name'] == 'NIX_CONFIG']
+                assert env['value'].count('trusted-public-keys = staging-1:AAAA\n') == 1
+                env['value'] = env['value'].replace('staging-1:AAAA', 'fixture:AAAA')
+        label = {'Deployment': 'pod access: ' + name, 'Role': 'scaler privileges'}.get(kind, kind + ': ' + name)
+        check(label, obj, want)
     check('gateway map', configs['gateway'], {'gateway.json': eks['configs']['gateway.json']})
     check('coordinator map', configs['coordinator'],
           {k: v for k, v in eks['configs'].items() if k != 'gateway.json'})
     check('scaler config files', sorted(configs['scaler']), ['kubeconfig', 'scaler.json'])
-    check('scaler login', configs['scaler']['kubeconfig'], {
-        'kind': 'Config', 'apiVersion': 'v1', 'current-context': 'hydra',
-        'clusters': [{'name': 'local', 'cluster': {'server': 'https://kubernetes.default.svc',
-                                                   'certificate-authority': '/run/hydra/scaler/ca.crt'}}],
-        'contexts': [{'name': 'hydra', 'context': {'cluster': 'local', 'namespace': 'hydra-fleet', 'user': 'scaler'}}],
-        'users': [{'name': 'scaler', 'user': {'tokenFile': '/run/hydra/scaler/token'}}]})
     return configs
 
 
@@ -161,7 +134,7 @@ def hosts(files, maps):
           'namespace': 'hydra-fleet', 'kubeconfig': '/run/hydra/scaler/kubeconfig'}))
 
 
-def verify(case, shared):
+def verify(case, shared, reference):
     eks = case['eks']
     boot = eks['replies']  # independent synthetic input from observations.nix
     configs, actions = expected(shared, boot)
@@ -196,13 +169,13 @@ def verify(case, shared):
     check('fixed control agreement', files['control1'], files['control2'])
     check('control parity', {k: v for k, v in files['control1'].items() if k != 'host-group.json'},
           as_ec2(eks['configs']))
-    hosts(files, manifests(eks))
+    hosts(files, manifests(eks, reference))
     journals = [['journal-' + slot, evaluator(slot)] for slot in 'ab']
     check('action contract', eks['actions'], journals + actions)
     check('action parity', case['ec2']['actions'], as_ec2(eks['actions']))
 
 
-def mutations(original):
+def mutations(original, reference):
     # Each seeded error must fail the specific check that guards it. In
     # particular, an identical change to both transports must still fail.
     count = 0
@@ -212,7 +185,7 @@ def mutations(original):
         case = deepcopy(original)
         change(case)
         try:
-            verify(case, True)
+            verify(case, True, reference)
         except AssertionError as exc:
             if str(exc).partition('\n')[0] != label:
                 raise
@@ -245,6 +218,11 @@ def mutations(original):
     reject('pod access: gateway', lambda c: pod(c, 'gateway')['initContainers'][0]['command'].__setitem__(2, '0644'))
     reject('pod access: scaler', lambda c: pod(c, 'scaler')['volumes'][0]['projected']['sources'][-1][
         'serviceAccountToken'].update(expirationSeconds=7200))
+    reject('pod access: worker-a', lambda c: next(e for e in pod(c, 'worker-a')['containers'][0]['env']
+           if e['name'] == 'NIX_CONFIG').update(value='trusted-public-keys = staging-1:AAAA\n'))
+    reject('pod access: worker-b', lambda c: pod(c, 'worker-b')['containers'][0].update(image='wrong-role'))
+    reject('pod access: gateway', lambda c: pod(c, 'gateway')['containers'][0].update(args=['wrong-command']))
+    reject('pod access: eval-a', lambda c: pod(c, 'eval-a').update(nodeSelector={'pool': 'other'}))
     reject('action parity', swap_journals)
     reject('service privileges', lambda c: c['ec2']['hosts']['worker1'].update(pg=c['ec2']['hosts']['control1']['pg']))
     reject('action contract', reorder)
@@ -271,10 +249,10 @@ def main(fixture, role):
         shared = mode == 'shared'
         case['ec2']['actions'] = ec2_commands(role, case['ec2'], shared)
         case['eks']['actions'] = eks_commands(shared, case['eks']['replies']['receipt_a'])
-        verify(case, shared)
+        verify(case, shared, cases['reference'][mode])
         refused = sum(len(part['refused']) for part in case.values())
         print(f'{mode}: two journals, setup, attachment and both roster lanes at the public boundary; {refused} refused inputs')
-    print(mutations(cases['shared']), 'seeded mutations detected')
+    print(mutations(cases['shared'], cases['reference']['shared']), 'seeded mutations detected')
 
 
 if __name__ == '__main__':
