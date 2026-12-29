@@ -591,12 +591,7 @@ def verify(kube, bundle, limits, helm):
         require(docs == expected, message)
 
 
-def main():
-    action, budget, *command = sys.argv[1:]
-    if action == 'check-staging':
-        return external_staging(os.environ['HYDRA_STAGING_URL'], os.environ['HYDRA_STAGING_PUB'])
-    require(action in ('preflight', 'apply', 'unstarted', 'verify'), 'Unexpected control install phase')
-
+def clients(command):
     def kube(*args, obj=None):
         read = args[-2:] == ('-o', 'json')
         response = subprocess.run(command + list(args), text=True, check=True,
@@ -631,6 +626,16 @@ def main():
             require(result is not None, 'Incomplete Helm response')
             return result
 
+    return kube, helm
+
+
+def main():
+    action, budget, *command = sys.argv[1:]
+    if action == 'check-staging':
+        return external_staging(os.environ['HYDRA_STAGING_URL'], os.environ['HYDRA_STAGING_PUB'])
+    require(action in ('preflight', 'apply', 'unstarted', 'verify'), 'Unexpected control install phase')
+
+    kube, helm = clients(command)
     if action == 'unstarted':
         require(helm('list', '--max', '0', '-o', 'json') == [], 'Expected no Helm releases before staging')
         # Also catch unknown/legacy statuses masked by `helm list`, even

@@ -26,20 +26,15 @@ class SSH:
         # Ordinary invocations run in the private state directory. A per-pass
         # forward has its own cwd, so it needs absolute paths.
         directory = self.state.absolute() if absolute else Path()
-        options = ['BatchMode=yes', 'IdentitiesOnly=yes', 'IdentityAgent=none',
-                   'StrictHostKeyChecking=yes', 'UpdateHostKeys=no', 'GlobalKnownHostsFile=/dev/null',
-                   'UserKnownHostsFile=' + _filename(directory / 'known_hosts'),
-                   'IdentityFile=' + _filename(directory / 'identity'),
-                   'ControlMaster=no', 'ControlPath=none', 'ControlPersist=no']
-        if extended:
-            options.extend(['ConnectTimeout=20', 'ServerAliveInterval=30'])
-        else:
-            options.append('ConnectTimeout=15')
+        args = ['ssh', '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+                '-o', 'IdentityAgent=none', '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateHostKeys=no',
+                '-o', 'GlobalKnownHostsFile=/dev/null',
+                '-o', 'UserKnownHostsFile=' + _filename(directory / 'known_hosts'),
+                '-o', 'IdentityFile=' + _filename(directory / 'identity'),
+                '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'ControlPersist=no']
+        args += ['-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=30'] if extended else ['-o', 'ConnectTimeout=15']
         if self.proxy:
-            options.append(self.proxy)
-        args = ['ssh', '-F', '/dev/null']
-        for option in options:
-            args.extend(['-o', option])
+            args.extend(['-o', self.proxy])
         return args
 
     def command(self, target, command, *, transfer=False):

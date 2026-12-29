@@ -3,14 +3,12 @@
 Use only for a **new** `kubernetes` site. Check [zone and SKU availability](https://learn.microsoft.com/azure/aks/availability-zones),
 quota and cost: Standard AKS, two dedicated `Standard_D4s_v5` system nodes,
 one [`Standard_D32s_v5`](https://learn.microsoft.com/azure/virtual-machines/sizes/general-purpose/dsv5-series)
-(32 vCPU, 128 GiB) service node per zone and two `Standard_D4s_v5` builder
-pools. By default each builder pool scales from zero to two
-**total** across zones, not two in each; allow for upgrade surge, 128 GiB
-application node disks, Premium ACR and Private Link. Zone balance and
+(32 vCPU, 128 GiB) service node per zone and two builder pools (`Standard_D4s_v5` by default). By default each builder pool scales from zero to two
+**total** across zones, not two in each; allow for upgrade surge, application node disks (128 GiB by default), Premium ACR and Private Link. Zone balance and
 [Spot capacity](https://learn.microsoft.com/azure/aks/spot-node-pool) aren't guaranteed.
 `burst` accepts up to regular price and can be evicted without draining.
 
-Review [scaling, single-zone headroom and maintenance](../../../docs/cloud-scaling.md).
+Review [`site.shapes`, `builder_budget`, single-zone headroom and maintenance](../../../docs/cloud-scaling.md).
 [Kubernetes channel upgrades](https://learn.microsoft.com/azure/aks/auto-upgrade-cluster)
 and [automatic node OS updates](https://learn.microsoft.com/azure/aks/auto-upgrade-node-os-image)
 are disabled to avoid unattended drains of protected listeners. **You own

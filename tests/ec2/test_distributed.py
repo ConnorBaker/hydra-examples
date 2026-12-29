@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
+from uuid import UUID
 
 import distributed as d
 import ec2_boot
@@ -16,9 +17,8 @@ import grouped
 import ingress
 import observer
 from static_operator import DATABASES, empty_progress, progress_witness
+from test_delivery_handler import WIRE, receipt
 
-
-WIRE = 'b' * 64
 ACTOR = '1' * 32
 TRIGGER = 'v2-' + WIRE + '-build_1'
 BASE = '/api/v1/jobsets/demo'
@@ -118,14 +118,6 @@ class Delivery(unittest.TestCase):
 
         def record(i, **changes):
             return dict(messageId=i, body=json.dumps(dict(self.message, lane='b') | changes))
-
-        class Response(io.BytesIO):
-            status = 202
-            headers = ingress.http.client.HTTPMessage()
-
-        def receipt(run_id):
-            body = dict(runId=run_id, epoch='21', durable=True, accepted=True, replayed=True)
-            return Response(json.dumps(body).encode())
 
         send.side_effect = [TimeoutError(), receipt(1), receipt(1001)]
         bad = [record('wrong', triggerId='old'), record('lane', lane='hello'), record('force', force='true'),
@@ -775,7 +767,7 @@ class Grants(unittest.TestCase):
 
     def check_owner_sessions(self, managed):
         self.io.managed = managed
-        self.io.observe.side_effect = [self.io.observe.return_value, {db: [] for db in self.owners} | {'directory': {}}]
+        self.io.observe.side_effect = [self.io.observe.return_value, empty_progress()]
 
         def transaction(command, **options):
             self.assertEqual(self.probe.call_count, 7)
@@ -844,23 +836,13 @@ class Grants(unittest.TestCase):
         self.io.operator.require_released.assert_not_called()
 
 
-class TestJournal:
-    """Local stand-in for the SQL boundary; VM tests use real concurrent sessions."""
-    def __init__(self, state):
-        self.path = state / 'capacity.json'
-        self.interlock = Mock()
-
-    def load(self):
-        return d.decode(d.read(self.path))
-
-    def save(self, state, *, initial):
-        d.publish(self.path, state, advance=not initial)
-
-
 class Power(unittest.TestCase):
     def setUp(self):
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
-        self.journal = TestJournal(Path(tmp))
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # Stand in for SQL, not durable state. VM tests cover concurrent sessions.
+        path = state / 'capacity.json'
+        self.journal = Mock(spec=d.coordination.Journal, path=path, load=partial(d.load, path))
+        self.journal.save.side_effect = lambda doc, *, initial: d.publish(path, doc, advance=not initial)
         self.gate = dict(host='w', port=20070, claimant='19', expectedWorker=None, directoryRevision=1,
                          generation=1, directoryHost='w', directoryPort=20070, readyForLaunch=True, blockingReasons=[],
                          drainRequested=False, directoryDraining=False, held=False, admitted=ACTOR, live=ACTOR,
@@ -871,7 +853,7 @@ class Power(unittest.TestCase):
                          routes=[['19', '1', ACTOR, 'w', 20070, False]])
         self.report = dict(self.policy, mode='inspect', status='ok', members=[self.gate],
                            demand=self.view, pulse=3, epoch=1)
-        self.io = Mock(state=Path(tmp), managed=True, owner='123456789012', pins=[], control='ctl',
+        self.io = Mock(state=state, managed=True, owner='123456789012', pins=[], control='ctl',
                        targets={'w': 'i-1'}, inventory={'warm_workers': 0}, checked=Mock(return_value=self.policy),
                        operator=Mock(inspect=Mock(return_value=self.report), actor=Mock(return_value=ACTOR)),
                        instance=Mock(return_value='running'), connected=Mock(return_value=True),
@@ -914,12 +896,15 @@ class Power(unittest.TestCase):
         policy.update(allowReopen=False, allowDrain=True)
         names = [f'w{i}' for i in range(32)]
         actors = {name: f'{i:032x}' for i, name in enumerate(names, 1)}
-        hosts, endpoints, models = {}, {}, {}
+        hosts = {'ctl': native(AZURE, 'control')}
+        endpoints, models = {}, {}
         policy['members'], report['members'], self.view['routes'] = [], [], []
         claimants = [str(i) for i in range(1, 33)]
         for i, (name, who) in enumerate(zip(names, claimants), 1):
             actor = actors[name]
-            hosts[name] = dict(native(AZURE), slot=name, ip=f'10.11.0.{i}')
+            hosts[name] = dict(native(AZURE), slot=name, ip=f'10.11.0.{i}', instance_id=str(UUID(int=i)),
+                               resource=GROUP + 'Microsoft.Compute/virtualMachines/' + name,
+                               disk_id=str(UUID(int=i + 32)), root_volume='disk-' + name)
             endpoints[name] = dict(host=name, port=20070)
             policy['members'].append(dict(endpoints[name], claimant=who, drainRequested=False))
             report['members'].append(dict(self.gate, host=name, directoryHost=name, claimant=who,
@@ -929,19 +914,16 @@ class Power(unittest.TestCase):
                                 claimant=who, claimants=claimants, port=20070)
             d.publish(state / f'register-{who}.json', dict(worker=name, invocation=actor))
         private_file(state / 'expected-account', SUBSCRIPTION)
-        fleet = d.Fleet.__new__(d.Fleet)
-        fleet.inventory = dict(AZURE, hosts=hosts | {'ctl': native(AZURE, 'control')}, databases={},
-                               endpoints=dict(workers=endpoints), warm_workers=1)
-        fleet.state, fleet.owner, fleet.pins = state, SUBSCRIPTION, []
-        fleet.managed, fleet.control, fleet.controls = True, 'ctl', ['ctl']
-        fleet.targets = {n: h['ip'] for n, h in fleet.inventory['hosts'].items()}
+        private_file(state / 'identity', 'fixture')
+        targets = {node['ip']: name for name, node in hosts.items()}
+        private_file(state / 'known_hosts', ''.join(f'{ip} ssh-ed25519 {name}\n' for ip, name in targets.items()))
+        inventory = dict(AZURE, profile='managed', hosts=hosts, databases={}, endpoints=dict(workers=endpoints),
+                         warm_workers=1, writer='writer.test')
+        fleet = d.Fleet(inventory, state)
         fleet.select = Mock()
-        fleet.ssh = Mock(command=lambda target, cmd: (target, cmd))
-        fleet.database_env = Mock(return_value={})
-        fleet.operator = d.Operator(fleet, state)
-        fleet.fixture = False
         d.publish(fleet.operator.preparing, fleet.operator.preparation({}))
         (state / 'inputs').mkdir(mode=0o700)
+        private_file(state / 'inputs/ca.pem', '-----BEGIN CERTIFICATE-----')
         d.publish(state / 'inputs/observer-password', 'independent')
         d.publish(state / 'public.json', {})
         completed = dict(record={}, roster=[dict(lane=k, scope=k) for k in 'ab'])
@@ -972,8 +954,8 @@ class Power(unittest.TestCase):
         def ssh(args, **kwargs):
             nonlocal now
             now += kwargs['timeout'] - 1
-            ip, cmd = args
-            name = next(n for n in names + ['ctl'] if fleet.targets[n] == ip)
+            target, cmd = args[-2:]
+            name = targets[target.removeprefix('root@')]
             if 'gate-interlock' in cmd or cmd == 'cat /run/hydra-fleet/host-group.json':
                 raw = json.dumps(policy)
             elif cmd.endswith('worker.json'):
@@ -1059,12 +1041,12 @@ class Power(unittest.TestCase):
             d.publish(source / key, {'key': key})
         d.coordination.seed(source, destination, self.io.inventory)
         self.assertEqual({str(p.relative_to(destination)) for p in destination.rglob('*') if p.is_file()}, expected | {'inventory.json'})
-        self.assertEqual(d.decode(d.read(destination / 'inventory.json')), self.io.inventory)
+        self.assertEqual(d.load(destination / 'inventory.json'), self.io.inventory)
         for name in expected:
             self.assertEqual(d.read(destination / name), d.read(source / name))
         d.publish(destination / 'capacity.json', {'new': True}, advance=True)
         self.assertRaises(FileExistsError, d.coordination.seed, source, destination, self.io.inventory)
-        self.assertEqual(d.decode(d.read(destination / 'capacity.json')), {'new': True})
+        self.assertEqual(d.load(destination / 'capacity.json'), {'new': True})
 
     def test_gate_interlock_never_disables_timers_after_uncertain_write(self):
         self.io.operator.controls = ['a', 'b']

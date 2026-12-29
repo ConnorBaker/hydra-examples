@@ -1,9 +1,9 @@
 locals {
-  vm_sizes = {
-    control   = "n2-standard-2"
-    evaluator = "n2-highmem-2"
-    worker    = "n2-custom-8-16384"
-    database  = "n2-standard-2"
+  vm_types = {
+    control   = ["n2-standard-2", "n2-standard-4"]
+    evaluator = ["n2-highmem-2", "n2-highmem-4"]
+    worker    = ["n2-custom-8-16384", "n2-custom-16-32768"]
+    database  = ["n2-standard-2"]
   }
   vm_nodes = { for name, node in local.nodes : name => merge(node, {
     instance_id     = google_compute_instance.vm[name].instance_id
@@ -76,7 +76,7 @@ resource "google_compute_instance" "vm" {
   depends_on   = [google_compute_firewall.vm_deny]
   name         = "${local.name}-${each.key}"
   zone         = each.value.az
-  machine_type = local.vm_sizes[each.value.role]
+  machine_type = local.shapes[each.value.role].instance_type
   tags         = ["${local.name}-${each.value.role}"]
   metadata = {
     enable-oslogin         = "FALSE"

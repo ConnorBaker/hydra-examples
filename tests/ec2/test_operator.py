@@ -1,4 +1,5 @@
 """Fault injection at the fleet operator's DB, storage and transport boundaries."""
+from functools import partial
 import hashlib
 import json
 import os
@@ -55,7 +56,7 @@ class FakeRoles:
         self.lose_roster = True
         self.balances = {db: {'unfinished': 0, 'held': 0, 'unpaired': 0} for db in LEDGERS}
         self.delivery = {db: {'format': 7, 'invalid': 0, 'tokens': []} for db in DELIVERY}
-        self.facts = {db: [] for db in DATABASES} | {'directory': {}}
+        self.facts = op.empty_progress()
 
     def describe(self, name):
         self.calls.append((name, 'describe'))
@@ -69,20 +70,17 @@ class FakeRoles:
         if phase in STAGES:
             if self.issued[-1] != phase:
                 raise SystemExit('unexpected DB prefix')
-            if phase == 'setup-b':
-                if self.receipt or any(self.facts.values()):
-                    raise SystemExit('expected unused lanes and absence of roster')
-                return {'live': True}
-            return {'verified': not self.diverged}
-        if phase in ('delivery', 'balances', 'progress'):
-            return {'delivery': self.delivery, 'balances': self.balances, 'progress': self.facts}[phase]
+            if phase != 'setup-b':
+                return {'verified': not self.diverged}
+            if self.receipt or any(self.facts.values()):
+                raise SystemExit('expected unused lanes and absence of roster')
         if phase in ('roster', 'owner-roster'):
             if not self.receipt:
                 raise SystemExit('incomplete roster')
             if phase == 'owner-roster' and self.owner_scopes is not None:
                 return self.owner_scopes
             return self.scopes
-        return {'live': True}
+        return {'delivery': self.delivery, 'balances': self.balances, 'progress': self.facts}.get(phase, {'live': True})
 
     def ready(self, name):
         if not all((self.state / f).is_file() for f in ('completed.json', 'progress.json')):
@@ -242,15 +240,12 @@ class OperatorTests(unittest.TestCase):
 
     def reject_host(self, target, *, shared=False, actual=False, version='registration-v2'):
         # Exercise the real inventory comparison on a mixed fleet before any transfer.
-        tx = op.Transport.__new__(op.Transport)
         deployment = dict(endpoints={}, writer='w', cache={}, staging={})
-        tx.inventory = self.io.inventory | deployment
-        if shared:
-            tx.inventory['shared_evaluation'] = True
+        hosts = self.io.inventory['hosts']
 
         def reply(name, command):
             self.assertEqual(command, 'hydra-fleet-install describe')
-            result = dict(deployment, name=name, host=tx.inventory['hosts'][name])
+            result = dict(deployment, name=name, host=hosts[name])
             mode = actual if name == target else shared
             if mode:
                 result['shared_evaluation'] = mode
@@ -258,9 +253,12 @@ class OperatorTests(unittest.TestCase):
                 result['registration'] = 'registration-v2' if name != target else version
             return json.dumps(result)
 
-        with patch.object(tx, 'run', side_effect=reply) as called, patch.object(self.io, 'describe', tx.describe):
+        tx = Mock(spec=op.Transport, inventory=self.io.inventory | deployment, run=Mock(side_effect=reply))
+        if shared:
+            tx.inventory['shared_evaluation'] = True
+        with patch.object(self.io, 'describe', partial(op.Transport.describe, tx)):
             self.refuse('prepare', target + ': wrong installed host')
-        self.assertEqual([c.args[0] for c in called.call_args_list], ['c1'] if target == 'c1' else list(tx.inventory['hosts']))
+        self.assertEqual([c.args[0] for c in tx.run.call_args_list], ['c1'] if target == 'c1' else list(hosts))
         self.assertFalse(self.io.calls or self.preparing.exists())
 
     def test_mixed_evaluator_routing_refused_before_provisioning(self):
@@ -301,7 +299,7 @@ class OperatorTests(unittest.TestCase):
     def test_completed_restore_cannot_rebind_or_lose_the_original_owner(self):
         self.installed()
         before = self.progress.read_bytes()
-        original = op.decode(op.read(self.preparing))
+        original = op.load(self.preparing)
         with patch.object(self.io, 'owner', '000000000000'):
             for action in ('activate', 'checkpoint', 'verify', 'restore-controllers', 'reinstall'):
                 self.refuse(action, 'changed preparation')
@@ -563,13 +561,13 @@ class OperatorTests(unittest.TestCase):
         self.shared_record()
         self.installed()
         self.operator.require_delivery()  # distributed capacity shrinks use this pair directly
-        completed = op.decode(op.read(self.completed))
+        completed = op.load(self.completed)
         replica = op.Operator(self.io, self.state)
         replica.check_progress(completed)
         self.assertRaisesRegex(SystemExit, 'verified installation', replica.require_delivery)
         facts = dict(self.io.facts, ledger_b=['b' * 64])
         changed = op.progress_witness(completed, facts)
-        original = op.decode(op.read(self.progress))
+        original = op.load(self.progress)
         for replacement in [dict(original, facts=facts), changed]:
             op.publish(self.progress, replacement, advance=True)
             self.assertRaisesRegex(SystemExit, 'changed progress witness', self.operator.require_delivery)
@@ -742,7 +740,7 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(self.io.calls, [('c2', 'describe'), ('c2', 'installation')] * 2)
         self.assertEqual(self.operator.primary, 'c1')
 
-    def admission_fixture(self):
+    def admission_fixture(self, *, initial=False):
         self.installed()
         instance = 'i-' + 'a' * 17
         self.io.inventory = dict(self.io.inventory, region='us-east-2',
@@ -755,12 +753,21 @@ class OperatorTests(unittest.TestCase):
         self.admission = dict(instanceId=instance, region='us-east-2', account='123456789012',
                               claimant='19', invocation=self.actor)
         common = dict(pool='p', history='h', scope='s', wireHistory='w')
-        self.observation = dict(claimant='19', host='w1', port=9999, held=False, live=self.actor,
-                                admitted=self.actor, directoryWorker=self.actor, action='keepServing',
-                                directoryMatches=True, directoryRevision=1, routeReachable=True,
-                                directoryDraining=False, drainRequested=False)
-        self.other = dict(claimant='20', host='w2', live='b' * 32, admitted='b' * 32,
-                          directoryWorker='b' * 32, directoryMatches=True)
+        first = dict(claimant='19', host='w1', port=9999)
+        if initial:
+            peer = dict(claimant='20', host='w2', port=9998)
+            closed = dict(admitted=None, live=None, directoryWorker=None, directoryRevision=0, expectedWorker=None,
+                          generation=0, action='waitClosed', held=False, routeReachable=True, directoryMatches=False,
+                          directoryDraining=False, drainRequested=False)
+            self.observation, self.other = first | closed, peer | closed
+            self.policy = dict(allowReopen=False, members=[first, peer])
+            self.group = self.policy.copy()
+        else:
+            self.observation = dict(first, held=False, live=self.actor, admitted=self.actor, directoryWorker=self.actor,
+                                    action='keepServing', directoryMatches=True, directoryRevision=1,
+                                    routeReachable=True, directoryDraining=False, drainRequested=False)
+            self.other = dict(claimant='20', host='w2', live='b' * 32, admitted='b' * 32,
+                              directoryWorker='b' * 32, directoryMatches=True)
         self.report = dict(common, status='ok', mode='inspect', members=[self.observation, self.other])
         self.actual = {'worker.json': dict(common, claimants=['19', '20'], claimant='19', port=9999)}
         expected = self.actual.copy()
@@ -773,51 +780,21 @@ class OperatorTests(unittest.TestCase):
                 self.assertEqual(data['names'], ['w1'])
                 return json.dumps({'w1': expected})
             if cmd == 'hydra-fleet-plan files':
+                if name == 'c2' and initial:
+                    return json.dumps({'host-group.json': self.policy})
                 self.assertEqual(name, 'w1')
                 return json.dumps(self.actual)
-            if cmd.startswith('systemctl is-active --quiet hydra-worker && systemctl show -p InvocationID'):
-                self.assertEqual(name, 'w1')
+            actor = cmd.startswith('systemctl is-active --quiet hydra-worker && systemctl show -p InvocationID')
+            if actor or cmd.startswith('hydra-scheduler-postgres inspect-managed-host-group '):
+                self.assertEqual(name, 'w1' if actor else 'c2')
                 self.identity_events.append(name)
-                return self.actor_id()
-            if cmd.startswith('hydra-scheduler-postgres inspect-managed-host-group '):
-                self.assertEqual(name, 'c2')
-                self.identity_events.append(name)
-                return json.dumps(self.report)
-            self.assertEqual(cmd, 'hydra-fleet-plan installation')
-            return run(name, cmd, data)
-
-        self.io.run = command
-
-        def inspect():
-            account, model, _ = self.operator.worker_context('w1', 'c2')
-            return self.operator.capture_admissions({'w1': model}, 'c2', account)['w1']
-
-        return inspect
-
-    def initial_fixture(self):
-        self.inspect_admission = self.admission_fixture()
-        for m in self.report['members']:
-            m.update(admitted=None, live=None, directoryWorker=None, directoryRevision=0, expectedWorker=None, generation=0,
-                     action='waitClosed', held=False, routeReachable=True, directoryMatches=False,
-                     directoryDraining=False, drainRequested=False)
-        self.registrations = Mock()
-        self.intent = self.state / 'register-19.json'
-        self.other['port'] = 9998
-        self.policy = dict(allowReopen=False, members=[dict(claimant=m['claimant'], host=m['host'], port=m['port'])
-                                                     for m in self.report['members']])
-        self.group = self.policy.copy()
-        self.actual_worker = self.actual['worker.json'].copy()
-        self.reply = dict(status='registered', pool='p', history='h', claimant='19', admitted=self.actor,
-                          directoryUpdated=False, directoryRevision=0, reopened=True, elected=True, epoch=1)
-        self.busy = self.still_closed = False
-        run = self.io.run
-
-        def command(name, cmd, data=None):
+                return self.actor_id() if actor else json.dumps(self.report)
+            if cmd == 'hydra-fleet-plan installation':
+                return run(name, cmd, data)
+            self.assertTrue(initial, cmd)
             if cmd == 'cat /run/hydra-fleet/worker.json':
                 self.assertEqual(name, 'w1')
                 return json.dumps(self.actual_worker)
-            if cmd == 'hydra-fleet-plan files' and name == 'c2':
-                return json.dumps({'host-group.json': self.policy})
             if cmd.startswith('for u in hydra-gateway '):
                 self.assertIn('hydra-scheduler hydra-host-group.timer hydra-host-group', cmd)
                 if name == 'c1' and self.busy:
@@ -841,10 +818,25 @@ class OperatorTests(unittest.TestCase):
                     self.observation.update(admitted=self.actor, live=self.actor, action='advertise')
                 self.registrations(cmd)
                 return json.dumps(self.reply)
-            return run(name, cmd, data)
+            self.fail(cmd)
 
         self.io.run = command
-        return lambda: self.operator.register_initial('w1', 'c2', self.actor)
+
+        def inspect():
+            account, model, _ = self.operator.worker_context('w1', 'c2')
+            return self.operator.capture_admissions({'w1': model}, 'c2', account)['w1']
+
+        return inspect
+
+    def initial_fixture(self):
+        self.inspect_admission = self.admission_fixture(initial=True)
+        self.registrations = Mock()
+        self.intent = self.state / 'register-19.json'
+        self.actual_worker = self.actual['worker.json'].copy()
+        self.reply = dict(status='registered', pool='p', history='h', claimant='19', admitted=self.actor,
+                          directoryUpdated=False, directoryRevision=0, reopened=True, elected=True, epoch=1)
+        self.busy = self.still_closed = False
+        return partial(self.operator.register_initial, 'w1', 'c2', self.actor)
 
     def test_initial_registration_never_advertises(self):
         register = self.initial_fixture()

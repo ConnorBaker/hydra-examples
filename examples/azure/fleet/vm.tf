@@ -1,9 +1,9 @@
 locals {
-  vm_sizes = {
-    control   = "Standard_D2s_v4"
-    database  = "Standard_D2s_v4"
-    evaluator = "Standard_E2s_v4"
-    worker    = "Standard_F8s_v2"
+  vm_types = {
+    control   = ["Standard_D2s_v4", "Standard_D4s_v4"]
+    database  = ["Standard_D2s_v4"]
+    evaluator = ["Standard_E2s_v4", "Standard_E4s_v4"]
+    worker    = ["Standard_F8s_v2", "Standard_F16s_v2"]
   }
   vm_ingress  = local.vm && var.site.ingress
   vm_tls_port = 8443
@@ -87,7 +87,7 @@ resource "azurerm_linux_virtual_machine" "vm" {
   resource_group_name             = azurerm_resource_group.fleet.name
   location                        = azurerm_resource_group.fleet.location
   zone                            = each.value.az
-  size                            = local.vm_sizes[each.value.role]
+  size                            = local.shapes[each.value.role].instance_type
   source_image_id                 = var.site.image
   network_interface_ids           = [azurerm_network_interface.vm[each.key].id]
   allow_extension_operations      = false

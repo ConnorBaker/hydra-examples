@@ -13,7 +13,6 @@ nix_eval() {
     --expr "let renderer = import ${TEST_EKS_RENDERER};
       lib = import ${NIXPKGS_LIB};
       cfg = renderer { inherit lib; };
-      sharedCfg = renderer { inherit lib; sharedEvaluation = true; };
       f.roleServiceConf = args: cfg.roleServiceConf (args // { caPath = builtins.getEnv \"PGSSLROOTCERT\"; }); in $1"
 }
 
@@ -85,18 +84,19 @@ get_or_render() {
 KCTL=(get_or_render)
 pending_secrets=()
 : > runtime.json
-stage_secret control --from-file=pg_service.conf=pg-control.conf --from-file=ca.pem
+cp pg-control.conf candidate.conf
+secret=(control --from-file=pg_service.conf=candidate.conf --from-file=ca.pem)
+stage_secret "${secret[@]}"
 cp "${pending_secrets[0]}" runtime.json
-stage_secret control --from-file=pg_service.conf=pg-control.conf --from-file=ca.pem
+stage_secret "${secret[@]}"
 [[ ${#pending_secrets[@]} == 1 ]]
-echo >> pg-control.conf
-if stage_secret control --from-file=pg_service.conf=pg-control.conf --from-file=ca.pem; then exit 1; fi
-render_db_services
+echo >> candidate.conf
+if stage_secret "${secret[@]}" 2>denial; then exit 1; fi
+grep -q 'Restore the original credentials for Secret control' denial
 
 python3 -I "${CONTROL_TEST}" "${CONTROL_INSTALL}" "${CONTROL_CAPACITY}"
 # Supply the sourced helpers only, never the deployer under test.
 FLEET_OBJECT="$TEST_FLEET_OBJECT" PG_PRIVATE="$TEST_PG_PRIVATE" \
   bash "${ROSTER_TEST}" "${INSTALLATION_SCRIPT}" "${HELPER_SCRIPT}"
-export -f nix_eval
 bash "${OPERATOR_TEST}" "${DEPLOY_EKS_FLEET}" "${INSTALLATION_SCRIPT}"
 touch "${out:?}"

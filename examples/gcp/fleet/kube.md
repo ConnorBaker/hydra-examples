@@ -19,10 +19,9 @@ Dataplane V2 enforces NetworkPolicy; allow necessary
 
 Budget for two always-on [`e2-standard-32`](https://docs.cloud.google.com/compute/docs/general-purpose-machines#e2_machine_types)
 service nodes (32 vCPU, 128 GB each), one per zone, and by default 0–2
-`e2-standard-4` builders **total per pool**, not per zone. Nodes use
-128 GB boot disks. Also allow for the temporary bootstrap pool, surge capacity,
+`e2-standard-4` builders **total per pool**, not per zone. Boot disks default to 128 GiB. Also allow for the temporary bootstrap pool, surge capacity,
 GKE, NAT, storage, registry, telemetry and transfer costs. Review
-[scaling, single-zone headroom and maintenance](../../../docs/cloud-scaling.md).
+[`site.shapes`, `builder_budget`, single-zone headroom and maintenance](../../../docs/cloud-scaling.md).
 Service nodes allow 110 Pods each; builders allow 32. Their respective
 [Pod blocks](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/flexible-pod-cidr)
 are `/24` and `/26` so even 32 builder nodes fit the `/20` with surge room.

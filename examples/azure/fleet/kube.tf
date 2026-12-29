@@ -1,4 +1,5 @@
 locals {
+  builder_types    = ["Standard_D4s_v5", "Standard_D8s_v5"]
   cluster_name     = one(azurerm_kubernetes_cluster.fleet[*].name)
   cluster_endpoint = local.kube ? "https://${azurerm_kubernetes_cluster.fleet[0].private_fqdn}" : null
   repository       = local.kube ? "${azurerm_container_registry.kube[0].login_server}/hydra" : null
@@ -118,9 +119,9 @@ resource "azurerm_kubernetes_cluster_node_pool" "kube_builder" {
   zones                  = local.zones
   vnet_subnet_id         = var.site.subnet_id
   node_public_ip_enabled = false
-  vm_size                = "Standard_D4s_v5"
+  vm_size                = local.shapes[each.key].instance_type
   os_sku                 = "Ubuntu"
-  os_disk_size_gb        = local.builder_disk_gib
+  os_disk_size_gb        = local.shapes[each.key].disk_gib
   priority               = each.value.capacity_type == "SPOT" ? "Spot" : "Regular"
   eviction_policy        = each.value.capacity_type == "SPOT" ? "Delete" : null
   spot_max_price         = each.value.capacity_type == "SPOT" ? -1 : null

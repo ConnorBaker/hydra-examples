@@ -8,13 +8,19 @@ import cli
 
 
 class Arguments(unittest.TestCase):
-    def refuse(self, parse, *args):
+    def refuse(self, parse, args):
         with self.subTest(args=args), redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
             with self.assertRaises(SystemExit) as raised:
-                parse(*args)
+                parse(args)
             self.assertEqual(raised.exception.code, 2)
             self.assertFalse(out.getvalue())
             self.assertTrue(err.getvalue())
+
+    def help_text(self, parse, args):
+        with redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as raised:
+            parse([*args, '--help'])
+        self.assertEqual(raised.exception.code, 0)
+        return out.getvalue()
 
     def test_operator_handoff(self):
         for action in (['install', 'worker1'], ['forward', 'control1'], ['replica', 'new replica'],
@@ -29,11 +35,8 @@ class Arguments(unittest.TestCase):
 
     def test_operator_help(self):
         for transport in ('ec2', 'fixture'):
-            with self.subTest(transport=transport), redirect_stdout(StringIO()) as out:
-                with self.assertRaises(SystemExit) as raised:
-                    cli.parse_operator([transport, '--help'])
-                self.assertEqual(raised.exception.code, 0)
-                text = out.getvalue()
+            with self.subTest(transport=transport):
+                text = self.help_text(cli.parse_operator, [transport])
                 self.assertIn('state', text)
                 self.assertNotIn('fixture', text)
                 self.assertEqual('first-start' in text, transport == 'ec2')
@@ -43,15 +46,18 @@ class Arguments(unittest.TestCase):
             for tail in (['--help'], ['verify'], ['bootstrap'], ['register-initial', '--worker', 'w1', '--invocation', 'a'*32]):
                 self.refuse(cli.parse_deploy, [profile, 'static', 'file', 'state', *tail])
 
-    def test_capacity_help_only_on_managed_fleets(self):
-        for command in cli.CAPACITY:
-            tail = ['fleet', 'file', 'state', command, '--help']
-            with self.subTest(command=command), redirect_stdout(StringIO()) as out:
-                with self.assertRaises(SystemExit) as raised:
-                    cli.parse_deploy(['managed-ec2', *tail])
-                self.assertEqual(raised.exception.code, 0)
-                self.assertIn('managed-ec2 fleet', out.getvalue())
-                self.assertNotIn('nixos-ha', out.getvalue())
+    def test_managed_capacity(self):
+        self.assertCountEqual(cli.CAPACITY, ('track', 'capacity', 'scale', 'watch', 'audit', 'replica'))
+        for action in cli.CAPACITY:
+            with self.subTest(action=action):
+                tail = ['fleet', 'file', 'state', action]
+                text = self.help_text(cli.parse_deploy, ['managed-ec2', *tail])
+                self.assertIn('managed-ec2 fleet', text)
+                self.assertNotIn('nixos-ha', text)
+                self.refuse(cli.parse_deploy, ['nixos-ha', *tail, '--help'])
+                if action == 'replica':
+                    tail.append('standby')
+                self.assertEqual(cli.parse_deploy(['managed-ec2', *tail]).action, action)
                 self.refuse(cli.parse_deploy, ['nixos-ha', *tail])
 
     def test_fixture(self):
@@ -63,34 +69,26 @@ class Arguments(unittest.TestCase):
             self.refuse(cli.parse_operator, ['fixture', 'state', action])
         self.refuse(cli.parse_operator, ['ec2', 'fixture', 'state', 'bootstrap'])
 
-    def test_profile(self):
-        for profile in ('managed-ec2', 'nixos-ha'):
-            self.assertEqual(cli.parse_deploy([profile, 'inventory', 'settings']).file, 'settings')
-            self.assertEqual(cli.parse_deploy([profile, 'fleet', 'f', 's', 'verify']).profile, profile)
-        self.refuse(cli.parse_deploy, ['managed-ec2', 'static', 'file', 'state', 'bootstrap'])
+    def test_profiles(self):
+        self.assertCountEqual(cli.CLOUD_PROFILES, ('azure/managed', 'azure/nixos-ha', 'gcp/managed', 'gcp/nixos-ha'))
+        for name in ('managed-ec2', 'nixos-ha', *cli.CLOUD_PROFILES):
+            with self.subTest(profile=name):
+                inventory = cli.parse_deploy([name, 'inventory', 'settings'])
+                self.assertEqual((inventory.profile, inventory.file), (name, 'settings'))
+                fleet = [name, 'fleet', 'file', 'state']
+                self.assertEqual(cli.parse_deploy([*fleet, 'verify']).profile, name)
+                loss = [*fleet, 'check-loss', 'original', 'event']
+                if name not in cli.CLOUD_PROFILES:
+                    self.refuse(cli.parse_deploy, loss)
+                    continue
+                parsed = cli.parse_deploy(loss)
+                self.assertEqual((parsed.binding, parsed.evidence), (Path('original'), Path('event')))
+                if name.endswith('nixos-ha'):
+                    self.refuse(cli.parse_deploy, [*fleet, 'track'])
+                else:
+                    self.assertEqual(cli.parse_deploy([*fleet, 'track']).action, 'track')
         self.refuse(cli.parse_deploy, ['managed', 'inventory', 'settings'])
         self.refuse(cli.parse_deploy, ['managed-ec2', 'inventory', 'settings', 'extra'])
-        for action in ('track', 'capacity', 'scale', 'watch', 'audit', 'replica'):
-            args = ['fleet', 'file', 'state', action]
-            if action == 'replica':
-                args.append('standby')
-            self.assertEqual(cli.parse_deploy(['managed-ec2', *args]).action, action)
-            self.refuse(cli.parse_deploy, ['nixos-ha', *args])
-
-    def test_provider_qualified_vm_profiles(self):
-        for provider in ('azure', 'gcp'):
-            for profile in ('managed', 'nixos-ha'):
-                name = provider + '/' + profile
-                self.assertEqual(cli.parse_deploy([name, 'inventory', 'file']).profile, name)
-                self.refuse(cli.parse_deploy, [name, 'static', 'file', 'state', 'verify'])
-                parsed = cli.parse_deploy([name, 'fleet', 'file', 'state', 'check-loss', 'original', 'event'])
-                self.assertEqual((parsed.binding, parsed.evidence), (Path('original'), Path('event')))
-                tail = [name, 'fleet', 'file', 'state', 'track']
-                if profile == 'managed':
-                    self.assertEqual(cli.parse_deploy(tail).action, 'track')
-                else:
-                    self.refuse(cli.parse_deploy, tail)
-        self.refuse(cli.parse_deploy, ['nixos-ha', 'fleet', 'file', 'state', 'check-loss', 'original', 'event'])
         self.refuse(cli.parse_deploy, ['gcp/kubernetes', 'inventory', 'file'])
 
     def test_fleet_operands(self):
@@ -104,6 +102,7 @@ class Arguments(unittest.TestCase):
 
     def test_guest_options(self):
         for tail in (['install', 'control1'], ['verify', '--cont', 'peer'], ['verify', '--controller='],
+                     ['verify', '--controller=--peer'],
                      ['checkpoint', '--controller', 'one', '--controller=two'],
                      ['prepare', '--controller', 'peer'], ['verify', '--worker', 'worker1'],
                      ['admission', '--worker', 'a'], ['register-initial', '--worker', 'a', '--invocation', 'b'*32]):

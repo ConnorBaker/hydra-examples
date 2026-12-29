@@ -1,4 +1,5 @@
 locals {
+  builder_types    = ["e2-standard-4", "e2-standard-8"]
   cluster_name     = one(google_container_cluster.fleet[*].name)
   cluster_endpoint = local.kube ? "https://${google_container_cluster.fleet[0].private_cluster_config[0].private_endpoint}" : null
   service_groups   = local.kube ? { for i, zone in local.zones : "service${i + 1}" => zone } : {}
@@ -130,13 +131,13 @@ resource "google_container_node_pool" "kube" {
     auto_upgrade = true
   }
   node_config {
-    machine_type    = each.value.builder == null ? "e2-standard-32" : "e2-standard-4"
+    machine_type    = each.value.builder == null ? "e2-standard-32" : local.shapes[each.key].instance_type
     image_type      = "COS_CONTAINERD"
     service_account = google_service_account.kube_node[0].email
     oauth_scopes    = local.kube_scopes
     spot            = each.value.spot
     labels          = each.value.builder == null ? { "hydra.io/service" = each.key } : { "hydra.io/builder" = each.key }
-    boot_disk { size_gb = each.value.builder == null ? 128 : local.builder_disk_gib }
+    boot_disk { size_gb = each.value.builder == null ? 128 : local.shapes[each.key].disk_gib }
     workload_metadata_config { mode = "GKE_METADATA" }
     dynamic "taint" {
       for_each = each.value.builder[*]

@@ -5,87 +5,52 @@ umask 077
 if [[ $# == 2 ]]; then
   d=$(mktemp -d)
   trap 'rm -rf "$d"' EXIT
-  export HELPER_SCRIPT=$2
-  run() { bash "$0" "$1" "$d" "$2"; }
+  run=(bash "$(realpath "$0")" "$(realpath "$1")" "$(realpath "$2")")
+  cd "$d"
   for scenario in ready-uid ready-image; do
-    mkdir "$d/$scenario"
-    if bash "$0" "$1" "$d/$scenario" "$scenario" >"$d/log" 2>&1 ||
-      [[ ! -s $d/$scenario/fleet-roster.uid || -e $d/$scenario/writers ]]; then cat "$d/log"; exit 1; fi
+    mkdir "$scenario"
+    if "${run[@]}" "$scenario" "$scenario" >log 2>&1 ||
+      [[ -e $scenario/unexpected || ! -s $scenario/fleet-roster.uid || -e $scenario/writers ]]; then cat log; exit 1; fi
   done
-  for scenario in lost missing changed-uid missing-uid failed override receipt repeated image changed error mixed partial absent existing race; do
+  for scenario in lost missing changed-uid missing-uid failed override receipt repeated image changed error create attach \
+                  mixed partial absent existing race recover reinstall upgrade diverged bad-record missing-files old-install; do
     rc=0
-    run "$1" "$scenario" >"$d/log" 2>&1 || rc=$?
+    "${run[@]}" . "$scenario" >log 2>&1 || rc=$?
+    [[ ! -e unexpected && $(wc -l < writers) == 1 ]]
     case $scenario in
-      lost) [[ $rc == 68 ]] ;;
-      missing-uid) grep -q 'Missing original roster Pod UID' "$d/log" ;;
-      existing) grep -q 'Outstanding roster helper' "$d/log" ;;
-      race) grep -q 'AlreadyExists' "$d/log" ;;
-      error) grep -q 'Could not observe' "$d/log" ;;
-      mixed|image) grep -q 'Different pending roster' "$d/log" ;;
-      partial|absent) grep -q 'check partial roster' "$d/log" ;;
-      *) grep -q 'Missing or conflicting helper receipt' "$d/log" ;;
-    esac || { cat "$d/log"; echo "Unexpected result: $scenario $rc" >&2; exit 1; }
-    [[ $rc != 0 ]]
-    [[ $(wc -l < "$d/writers") == 1 && ! -e $d/fleet-receipts.json && ! -e $d/fleet-roster.complete ]]
-  done
-  run "$1" recover
-  [[ -s $d/fleet-roster.complete && ! -e $d/fleet-receipts.pending.json ]]
-  run "$1" reinstall
-  cp "$d/fleet-receipts.json" "$d/saved"
-  for scenario in upgrade diverged bad-record; do
-    if run "$1" "$scenario" >"$d/log" 2>&1; then
-      echo "Changed roster or installation accepted: $scenario" >&2; exit 1
-    fi
-    grep -q 'Roster checkpoint or live binding mismatch' "$d/log" || { cat "$d/log"; exit 1; }
-  done
-  mv "$d/saved" "$d/fleet-receipts.json"
-  mv "$d/fleet-roster.started" "$d/start"
-  mv "$d/fleet-roster.complete" "$d/done"
-  mv "$d/fleet-roster.uid" "$d/uid"
-  if run "$1" missing-files >"$d/log" 2>&1; then exit 1; fi
-  grep -q 'Missing required roster witnesses' "$d/log"
-  echo '{"version":1}' >"$d/fleet-receipts.json"
-  if run "$1" old-install >"$d/log" 2>&1; then exit 1; fi
-  grep -q 'Expected the original version 2 fleet record' "$d/log"
-  [[ $(wc -l < "$d/writers") == 1 ]]
-  # Command substitution disables implicit errexit: check exit, not just
-  # the JSON prefix, with the packaged helper itself.
-  # shellcheck disable=SC1090
-  source "$2"
-  # KCTL is invoked indirectly by the dynamically loaded run_helper.
-  # shellcheck disable=SC2329
-  transport() {
-    case $1 in
-      run)
-        # A failed helper substitution must not silently pass an empty
-        # override to the mock transport with errexit disabled.
-        jq -e '.spec.initContainers[0].name == "prepare-postgres" and
-          .spec.containers[0].volumeMounts[1].name == "pg-private"' <<< "${5#--overrides=}" >/dev/null || return 1
-        [[ ${6-} == --attach && $failure != create ]] || return 1
-        # The attach stream may contain plausible but incomplete output.
-        echo '{"scope":"other"}'
-        [[ $failure != failed ]] ;;
-      logs) echo '{"scope":"aa"}'; [[ $failure != logs ]] ;;
-      delete) : ;;
-      *) return 1 ;;
+      recover|reinstall)
+        [[ $rc == 0 && -s fleet-roster.complete && ! -e fleet-receipts.pending.json && -e deleted ]] || { cat log; exit 1; }
+        continue ;;
+      upgrade|diverged|bad-record) reason='Roster checkpoint or live binding mismatch' ;;
+      missing-files) reason='Missing required roster witnesses' ;;
+      old-install) reason='Expected the original version 2 fleet record' ;;
+      *)
+        [[ ! -e fleet-receipts.json && ! -e fleet-roster.complete && ! -e deleted ]]
+        case $scenario in
+          lost) [[ $rc == 68 ]]; continue ;;
+          missing-uid) reason='Missing original roster Pod UID' ;;
+          existing) reason='Outstanding roster helper' ;;
+          race) reason=AlreadyExists ;;
+          error|create|attach) reason='Could not observe' ;;
+          mixed|image) reason='Different pending roster' ;;
+          partial|absent) reason='check partial roster' ;;
+          *) reason='Missing or conflicting helper receipt' ;;
+        esac ;;
     esac
-  }
-  KCTL=(transport)
-  for failure in logs create failed none; do
-    rc=0
-    out=$(run_helper probe image '' nonroot nostdin pg observe-fleet roster) || rc=$?
-    if [[ $failure == none ]]; then [[ $rc == 0 && $out == '{"scope":"aa"}' ]]; else [[ $rc != 0 ]]; fi
+    if [[ $rc == 0 ]] || ! grep -Fq "$reason" log; then
+      cat log; echo "Unexpected result: $scenario $rc, expected $reason" >&2; exit 1
+    fi
   done
-  echo 'Roster: 1 uncertain write, 17 refusals, recovery, compatible reinstall, 4 restore refusals, legacy refusal and transport controls'
+  echo 'Roster: 1 uncertain write, 19 refusals including transport, recovery, compatible reinstall, 4 restore refusals and legacy refusal'
   exit 0
 fi
 
 # shellcheck disable=SC1090
 source "$1"
 # shellcheck disable=SC1090
-source "$HELPER_SCRIPT"
-STATE_DIR=$2 scenario=$3
-cd "$STATE_DIR"
+source "$2"
+cd "$3"
+STATE_DIR=$PWD scenario=$4
 export IMAGE=pinned tmp=$PWD SOURCES='{}' BINDINGS='{}'
 # shellcheck disable=SC2034  # consumed by the sourced installer
 KCTL=(api)
@@ -94,36 +59,48 @@ case $scenario in
   failed) mv withheld fleet-roster.uid ;;
   ready-*|lost) echo '{"record":1,"version":2}' > fleet-receipts.pending.json ;;
   image|upgrade|existing|race) IMAGE=different ;;
-  partial) mv fleet-roster.started old-intent; mv fleet-roster.uid old-uid ;;
+  mixed) mv fleet-roster.started old-intent; echo false >fleet-roster.started ;;
+  partial) rm fleet-roster.started; mv fleet-roster.uid old-uid ;;
   recover) mv old-intent fleet-roster.started; mv old-uid fleet-roster.uid ;;
-  mixed) cp fleet-roster.started fleet-roster.saved; echo false >fleet-roster.started ;;
+  bad-record) mv fleet-receipts.json saved; echo '{"record":2,"version":2}' >fleet-receipts.json ;;
+  missing-files) mv saved fleet-receipts.json; rm fleet-roster.{started,complete,uid} ;;
+  old-install) echo '{"version":1}' >fleet-receipts.json ;;
 esac
-if [[ $scenario == partial ]]; then mv -T fleet-roster.saved old-intent; fi
-if [[ $scenario == bad-record ]]; then echo '{"record":2,"version":2}' >fleet-receipts.json; fi
 check_worker_set() { :; }
 nix_eval() { echo '{"a":{},"b":{}}'; }
 observed_scopes='[{"lane":"a","scope":"1234"},{"lane":"b","scope":"5678"}]'
-run_helper() {
-  case $7 in
-    observe-fleet)
-      case ${8:-} in
-        setup-b)
-          [[ $scenario == ready-* || $scenario == lost || $scenario == existing || $scenario == race ]] || { echo 'check partial roster' >&2; exit 1; }
-          echo '{}' ;;
-        roster)
-          case $scenario in
-            error) echo "$observed_scopes"; return 19 ;;
-            changed|diverged|missing-files) echo "${observed_scopes/1234/1235}" ;;
-            *) echo "$observed_scopes" ;;
-          esac ;;
-        *) echo '{}' ;;
-      esac ;;
-    *) exit 1 ;;
-  esac
-}
-delete_owned() { [[ $* == 'pods hydra-fleet-roster original' && $scenario == recover ]]; }
+delete_owned() { [[ $* == 'pods hydra-fleet-roster original' && $scenario == recover ]] && touch deleted; }
 api() {
   case $1 in
+    # Use the packaged run_helper for every read. A successful attach may
+    # miss output, and neither a failed attach nor a failed log is evidence.
+    delete)
+      [[ $* == 'delete pod hydra-fleet-observe --ignore-not-found' ||
+         $* == 'delete pod hydra-fleet-scopes --ignore-not-found' ]] || { touch unexpected; return 1; }
+      return 0 ;;
+    run)
+      [[ ${6-} == --attach ]] || return 1
+      observation=$(jq -er 'select(.spec.initContainers[0].name == "prepare-postgres" and
+        .spec.containers[0].volumeMounts[1].name == "pg-private") |
+        .spec.containers[0].args | select(.[0] == "observe-fleet") | .[1]' <<< "${5#--overrides=}") || return 1
+      reader=hydra-fleet-observe
+      if [[ $observation == roster ]]; then reader=hydra-fleet-scopes; fi
+      [[ $2 == "$reader" ]] || { touch unexpected; return 1; }
+      [[ $observation != roster || $scenario != create ]] || return 1
+      echo '{"scope":"other"}'
+      [[ $observation != roster || $scenario != attach ]] || return 1
+      return 0 ;;
+    logs)
+      [[ $* == "logs $reader" ]] || { touch unexpected; return 1; }
+      case $observation:$scenario in
+        live:*|setup-b:ready-*|setup-b:lost|setup-b:existing|setup-b:race) echo '{}' ;;
+        setup-b:*) echo 'check partial roster' >&2; return 1 ;;
+        roster:error) echo "$observed_scopes"; return 19 ;;
+        roster:changed|roster:diverged|roster:missing-files) echo "${observed_scopes/1234/1235}" ;;
+        roster:*) echo "$observed_scopes" ;;
+        *) return 1 ;;
+      esac
+      return ;;
     create)
       if [[ -e writers ]]; then echo AlreadyExists >&2; return 73; fi
       [[ -s fleet-roster.started && ! -e fleet-roster.uid ]]

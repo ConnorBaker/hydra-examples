@@ -21,6 +21,8 @@ variable "site" {
       evaluator = optional(number, 4)
       worker    = optional(number, 2)
     }), {})
+    # Preserve types and unknown keys for validation; object(...) drops typos.
+    shapes = optional(any, {})
     # New Kubernetes installations only; identity and capacity type are fixed.
     builder_pools        = optional(map(map(number)))
     control_cpu_targets  = optional(map(number))
@@ -70,6 +72,16 @@ variable "site" {
     error_message = "VMs require a pinned NixOS image, Ed25519 public key, 2–4 control (at least one per zone), 2/4/6/8 evaluator, 2–32 worker hosts and a feasible warm floor. Do not give VM credentials to Kubernetes."
   }
   validation {
+    condition = try(
+      length(setsubtract(keys(var.site.shapes), var.site.profile == "kubernetes" ? ["steady", "burst"] : keys(var.site.counts))) == 0 &&
+      alltrue([for role, shape in var.site.shapes : length(keys(shape)) > 0 && alltrue([for key, value in shape :
+        key == "instance_type" ? contains(local.instance_types[role], value) :
+        key == "disk_gib" && contains([local.disks[role], 256, 512], value)
+      ])]), false
+    )
+    error_message = "Use only reviewed instance_type and/or disk_gib (default, 256 or 512) for control/evaluator/worker VMs or steady/burst Kubernetes builders. See docs/cloud-scaling.md."
+  }
+  validation {
     condition = var.site.builder_pools == null ? true : try(
       var.site.profile == "kubernetes" && keys(var.site.builder_pools) == tolist(["burst", "steady"]) &&
       sum([for p in var.site.builder_pools : p.worker_slots]) <= 32 &&
@@ -103,28 +115,30 @@ variable "site" {
 }
 
 locals {
-  name    = var.site.name
-  region  = var.site.region
-  zones   = var.site.zones
-  ha      = var.site.profile == "nixos-ha"
-  kube    = var.site.profile == "kubernetes"
-  managed = var.site.profile == "managed"
-  vm      = !local.kube
-  sizes = {
-    control   = { count = var.site.counts.control, disk = 40, offset = 40 }
-    evaluator = { count = var.site.counts.evaluator, disk = 64, offset = 50 }
-    worker    = { count = var.site.counts.worker, disk = 200, offset = 60 }
-    database  = { count = local.ha ? 3 : 0, disk = 32, offset = 30 }
-  }
+  name           = var.site.name
+  region         = var.site.region
+  zones          = var.site.zones
+  ha             = var.site.profile == "nixos-ha"
+  kube           = var.site.profile == "kubernetes"
+  managed        = var.site.profile == "managed"
+  vm             = !local.kube
+  counts         = merge(var.site.counts, { database = local.ha ? 3 : 0 })
+  offsets        = { control = 40, evaluator = 50, worker = 60, database = 30 }
+  disks          = { control = 40, evaluator = 64, worker = 200, database = 32, steady = 128, burst = 128 }
+  instance_types = merge(local.vm_types, { steady = local.builder_types, burst = local.builder_types })
+  shapes = { for role, disk in local.disks : role => {
+    instance_type = try(var.site.shapes[role].instance_type, local.instance_types[role][0])
+    disk_gib      = try(var.site.shapes[role].disk_gib, disk)
+  } }
   # Rotate the first zone of each pair. A plain round robin strands all A
   # listeners in the same zone on two-zone managed fleets.
-  nodes = merge([for role, size in local.sizes : {
-    for i in range(local.vm ? size.count : 0) : "${role == "database" ? "db" : role}${i + 1}" => {
-      role = role, disk_gib = size.disk, ip = cidrhost(var.site.subnet_cidr, size.offset + i)
+  nodes = merge([for role, count in local.counts : {
+    for i in range(local.vm ? count : 0) : "${role == "database" ? "db" : role}${i + 1}" => {
+      role = role, disk_gib = local.shapes[role].disk_gib, ip = cidrhost(var.site.subnet_cidr, local.offsets[role] + i)
       az   = element(local.zones, role == "evaluator" ? floor(i / 2) + i % 2 : i)
     }
   }]...)
-  flows = merge({ for role, size in local.sizes : "ssh-${role}" => { from = "operator", to = role, port = 22 } if size.count > 0 }, {
+  flows = merge({ for role, count in local.counts : "ssh-${role}" => { from = "operator", to = role, port = 22 } if count > 0 }, {
     evaluation = { from = "control", to = "evaluator", port = 20060 }
     execution  = { from = "control", to = "worker", port = 20070 }
     staging    = { from = "worker", to = "control", port = 8081 }
@@ -133,11 +147,10 @@ locals {
       etcd        = { from = "database", to = "database", port = 2380 }
       etcd_client = { from = "database", to = "database", port = 2379 }
       receiver    = { from = "receiver", to = "database", port = 5432 }
-      }, { for role in keys(local.sizes) : "pg-${role}" => { from = role, to = "database", port = 5432 } },
-    { for role in keys(local.sizes) : "patroni-${role}" => { from = role, to = "database", port = 8008 } }) : {},
+      }, { for role in keys(local.counts) : "pg-${role}" => { from = role, to = "database", port = 5432 } },
+    { for role in keys(local.counts) : "patroni-${role}" => { from = role, to = "database", port = 8008 } }) : {},
   var.site.ingress ? { https = { from = "client", to = "control", port = 443 } } : {})
-  builder_disk_gib = 128
-  default_pool     = { worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0 }
+  default_pool = { worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0 }
   pools = { for name, identity in {
     steady = { id = 1, capacity_type = "ON_DEMAND" }
     burst  = { id = 2, capacity_type = "SPOT" }
@@ -146,10 +159,10 @@ locals {
 
 output "builder_budget" {
   description = "Builder nodes and root disks by capacity type, excluding service nodes and upgrade surge."
-  value = local.kube ? { for p in local.pools : p.capacity_type => {
+  value = local.kube ? { for name, p in local.pools : p.capacity_type => {
     max_nodes    = p.max_nodes
     idle_nodes   = max(p.min_nodes, p.warm_workers)
-    max_root_gib = local.builder_disk_gib * p.max_nodes
+    max_root_gib = local.shapes[name].disk_gib * p.max_nodes
   } } : null
 }
 

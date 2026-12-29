@@ -62,9 +62,9 @@ The [nine grouped recipes](../README.md#choose-a-recipe) share the two-jobset po
 
 | Decision | AWS | Azure and Google Cloud |
 | --- | --- | --- |
-| VM fleet | The root creates networking; SSM transports SSH. EC2 exposes per-role machine and disk settings. | Bring a private network, a sealed image and [pinned SSH and disk identities](cloud-identities.md). Sizes are fixed; self-managed HA needs a controller per zone. |
-| Managed VM delivery | An SQS event-source mapping invokes Lambda. | Service Bus or Pub/Sub requires a [separate consumer and timer](cloud-delivery.md). A queue alone does not deliver requests. |
-| Cluster placement | EKS supports fixed or elastic services, configurable pools and host Nix for service nodes. | AKS and GKE use Pod-local Nix, elastic controls and [two fixed pool identities](cloud-scaling.md) with adjustable slots and warm floors. AKS needs system nodes; GKE node floors need zonal headroom. |
+| VM fleet | The root creates networking; SSM transports SSH. EC2 exposes per-role machine and disk settings. | Bring a private network, a sealed image and [pinned SSH and disk identities](cloud-identities.md). Choose from [reviewed VM sizes and disks](cloud-scaling.md#machine-and-disk-choices); database nodes are fixed. Self-managed HA needs a controller per zone. |
+| Managed VM delivery | An SQS event-source mapping invokes Lambda. | Service Bus or Pub/Sub requires a [separate VM with the packaged service and timer](cloud-delivery.md). A queue alone does not deliver requests. |
+| Cluster placement | EKS supports fixed or elastic services, configurable pools and host Nix for service nodes. | AKS and GKE use Pod-local Nix, elastic controls and [two fixed pool identities](cloud-scaling.md) with adjustable slots, warm floors, sizes and disks. AKS needs system nodes; GKE node floors need zonal headroom. |
 | Private cluster ingress | ALB and a [separate DNS root](../examples/eks-fleet/dns/README.md). | Release the [internal TLS overlay and private DNS](cloud-ingress.md#aks-or-gke) separately; `site.ingress` is VM-only. |
 | Signed cache | Native Nix S3 publication. | Blob Storage or Cloud Storage via the [experimental loopback adapter](cloud-fleet.md#prepare-the-signed-cache). Test writer and reader identities and token renewal independently. |
 

@@ -23,7 +23,7 @@ The [flake checks](../nix/checks.nix) are ordinary Nix derivations, not steps in
 nix flake check --no-build --no-update-lock-file
 nix build --no-link --no-update-lock-file --builders '' --max-jobs 1 --cores 1 \
   .#checks.x86_64-linux.{architecture,documentation,treefmt,nix-lint,terraform-lint,apps-shellcheck,two-hosts-chart} \
-  .#checks.x86_64-linux.{fleet-contracts,bootstrap-contract,eks-fleet-config,eks-fleet-credentials,static-checkpoints} \
+  .#checks.x86_64-linux.{fleet-contracts,bootstrap-contract,eks-fleet-config,eks-fleet-credentials,kubernetes-releases,delivery-units,static-checkpoints} \
   .#checks.x86_64-linux.{capacity-election,distributed-ec2,ec2-lifecycle,ec2-receiver,ec2-termination,static-operator,lambda-trigger,replay-guard}
 ```
 
@@ -65,7 +65,11 @@ Check exit status and the derivation logs, including whether the outputs were re
 
 ## Cluster verification
 
-Build `.#grouped-chart` for the versioned Helm archive. Verify serial releases with the [operator](../examples/eks-fleet/README.md#helm-release-ownership), not an unguarded upgrade. On a separately authorized disposable cluster, use the same pooled and elastic configuration as the deployment. Check that a three-replica HPA target stays at three across a no-change reinstall, that changing a live evaluator stops before mutation and that the worker image differs from the control image used for the native cache sidecar. A node-free API test can check release ownership and admission but not actual rollout, autoscaling or node loss.
+Build `.#grouped-chart` for the versioned Helm archive. Verify serial releases with the [operator](../examples/eks-fleet/README.md#helm-release-ownership), not an unguarded upgrade. On a separately authorized disposable cluster, use the same pooled and elastic configuration as the deployment. Check that a three-replica HPA target stays at three across a no-change reinstall, that changing a live evaluator stops before mutation and that the worker image differs from the control image used for the native cache sidecar.
+
+The `kubernetes-releases` check runs the real Helm client and locked chart against disposable loopback etcd and kube-apiserver instances in a network-isolated Linux Nix sandbox. It uses fixed, elastic and growing-listener renders, including native cache sidecars. It checks server defaults, release membership, UID continuity, scale preservation, interrupted upgrades and refusal of altered platform evidence. It supplies status updates instead of running nodes and controllers; it cannot establish actual readiness, IAM, autoscaling or node loss. Do not run its internal fixture directly on a workstation.
+
+The `delivery-units` check evaluates the [NixOS activation instructions](cloud-delivery.md#run-once-then-schedule) and inspects the packaged service and timer. On the intended receiver verify the installed units with `systemd-analyze verify cloud-delivery.service cloud-delivery.timer` before running the approved canary. These checks do not pull messages.
 
 **Test design credit:** the production-profile overlay and image-role controls were informed by [Rio Build’s K3s fixture](https://github.com/lovesegfault/rio-build/blob/59e832144d67c1b1973272ef394ffc6ef2629f4b/nix/tests/fixtures/k3s-prod-parity.nix#L30-L52) and [image publication checks](https://github.com/lovesegfault/rio-build/blob/59e832144d67c1b1973272ef394ffc6ef2629f4b/xtask/src/k8s/eks/push.rs#L182-L205), Bernardo Meurer, Jörg Thalheim and the Rio Contributors. Design inspiration only; no Rio source, binaries or runtime dependency.
 

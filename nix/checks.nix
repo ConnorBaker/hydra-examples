@@ -119,6 +119,18 @@ in
           ${appsPkg.fleetOperator.bootstrap} ${hydra.lib.fleetReceiverGrants}
         touch "$out"
       '';
+  delivery-units = import ../tests/ec2/delivery.nix {
+    inherit pkgs;
+    delivery = import ./delivery.nix { inherit pkgs; };
+  };
+  kubernetes-releases = import ../tests/eks/release.nix {
+    inherit
+      pkgs
+      hydra
+      source
+      eksFleet
+      ;
+  };
   eks-fleet-credentials = import ../tests/eks/credentials-test.nix {
     inherit pkgs hydra;
     inherit (appsPkg) deployEksFleet;

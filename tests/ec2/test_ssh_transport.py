@@ -24,7 +24,9 @@ class Policy(unittest.TestCase):
         self.state.mkdir()
         (self.state / 'identity').touch()
         (self.state / 'known_hosts').touch()
-        self.ssh = SSH(self.state, region=REGION)
+        self.io = SimpleNamespace(state=self.state, ssh=SSH(self.state, region=REGION), managed=True, inventory={},
+                                  targets={'controller': TARGET}, operator=SimpleNamespace(controls=['controller']),
+                                  control='controller', port='15432', database_env=lambda: dict(PGHOST='writer.test'))
 
     def effective(self, args):
         self.assertEqual(args[0], 'ssh')
@@ -43,7 +45,7 @@ class Policy(unittest.TestCase):
     def test_commands_match_original_effective_options(self):
         fresh = {'ControlMaster=no', 'ControlPath=none', 'ControlPersist=no'}
         for transfer in (False, True):
-            args = self.ssh.command(TARGET, 'true', transfer=transfer)
+            args = self.io.ssh.command(TARGET, 'true', transfer=transfer)
             self.assertEqual(args[:3], ['ssh', '-F', '/dev/null'])
             self.assertTrue(fresh.issubset(args))
             self.assertEqual(args[-2:], ['root@' + TARGET, 'true'])
@@ -59,40 +61,34 @@ class Policy(unittest.TestCase):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'unsafe SSH configuration path'):
                 client.postgres_forward(TARGET, 'writer.test', '15432', signal_ready=True)
 
-    def fleet(self, managed=True):
-        return SimpleNamespace(state=self.state, ssh=self.ssh, managed=managed, inventory={}, targets={'controller': TARGET},
-                               operator=SimpleNamespace(controls=['controller']), control='controller', port='15432',
-                               database_env=lambda: dict(PGHOST='writer.test'))
+    def forward(self, target, route, refused, reason):
+        io = self.io
+        with patch.object(distributed.subprocess, 'run') as run:
+            self.assertRaisesRegex(SystemExit, reason, distributed.Fleet.forward, io, refused)
+            run.assert_not_called()
+            distributed.Fleet.forward(io, io.control)
+        args = run.call_args.args[0]
+        run.assert_called_once_with(args, cwd=self.state, check=True)
+        self.assertEqual(args[-3:], ['-L', f'127.0.0.1:15432:{route}:5432', 'root@' + target])
+        self.assertIn('ExitOnForwardFailure=yes', args)
+        self.assertNotIn('LocalCommand=touch ./ready', args)
+        self.assertIn('ConnectTimeout=20', args)
+        self.assertIn('ServerAliveInterval=30', args)
+        return args
 
     def test_foreground_forward_is_controller_only_and_loopback_bound(self):
         for managed, route in [(True, 'writer.test'), (False, '127.0.0.1')]:
-            io = self.fleet(managed)
-            with patch.object(distributed.subprocess, 'run') as run:
-                with self.assertRaisesRegex(SystemExit, 'not a controller'):
-                    distributed.Fleet.forward(io, 'worker')
-                run.assert_not_called()
-                distributed.Fleet.forward(io, io.control)
-            args = run.call_args.args[0]
-            self.assertEqual(run.call_args.kwargs, dict(cwd=self.state, check=True))
-            self.assertIn('ExitOnForwardFailure=yes', args)
-            self.assertEqual(args[-3:], ['-L', f'127.0.0.1:15432:{route}:5432', 'root@' + TARGET])
-            self.assertNotIn('LocalCommand=touch ./ready', args)
-            self.assertIn('ConnectTimeout=20', args)
-            self.assertIn('ServerAliveInterval=30', args)
+            self.io.managed = managed
+            self.forward(TARGET, route, 'worker', 'not a controller')
 
     def test_native_forward_requires_live_pinned_private_address(self):
-        io = self.fleet()
+        io = self.io
         io.ssh = SSH(self.state, region='eastus2', direct=True)
         io.targets[io.control] = '10.11.0.42'
         io.instance = MagicMock(side_effect=['stopped', 'running'])
         io.inventory.update(provider='azure')
-        with patch.object(distributed.subprocess, 'run') as run:
-            with self.assertRaisesRegex(SystemExit, 'VM unavailable'):
-                distributed.Fleet.forward(io, io.control)
-            run.assert_not_called()
-            distributed.Fleet.forward(io, io.control)
-            args = run.call_args.args[0]
-        self.assertEqual(args[-3:], ['-L', '127.0.0.1:15432:writer.test:5432', 'root@10.11.0.42'])
+        args = self.forward('10.11.0.42', 'writer.test', io.control, 'VM unavailable')
+        self.assertEqual(io.instance.call_args_list, [call(io.control)] * 2)
         effective = self.effective(args)
         self.assertIn('userknownhostsfile known_hosts', effective)
         self.assertIn('identityfile identity', effective)
@@ -100,7 +96,7 @@ class Policy(unittest.TestCase):
         self.assertFalse(any(line.startswith('proxycommand') for line in effective))
 
     def test_selected_controllers_each_prove_their_running_policy(self):
-        io = self.fleet()
+        io = self.io
         io.controls = ['controller', 'peer']
         io.inventory = {'hosts': {name: {'role': 'control'} for name in [*io.controls, 'offline']}}
         io.operator = distributed.Operator(io, self.state)
@@ -110,17 +106,13 @@ class Policy(unittest.TestCase):
         files = '{"host-group.json":' + policy + '}'
         guard = 'test "$(cat /etc/hydra-fleet/gate-interlock)" = 71564373:inspect-v1'
         running = 'cat /run/hydra-fleet/host-group.json'
+        plan = call('controller', 'hydra-fleet-plan files', dict(saved={}, live={}))
         for managed in (True, False):
             io.managed = managed
             io.describe.reset_mock()
-            replies = [files]
-            calls = [call('controller', 'hydra-fleet-plan files', dict(saved={}, live={}))]
-            for name in io.controls:
-                if managed:
-                    replies.append('')
-                    calls.append(call(name, guard))
-                replies.append(policy)
-                calls.append(call(name, running))
+            commands = [guard, running] if managed else [running]
+            calls = [plan] + [call(name, cmd) for name in io.controls for cmd in commands]
+            replies = [files] + (['', policy] if managed else [policy]) * len(io.controls)
             io.run = MagicMock(side_effect=replies)
             self.assertEqual(distributed.Fleet.checked(io), distributed.decode(policy))
             self.assertEqual(io.describe.call_args_list, [call('controller'), call('peer')])
@@ -131,7 +123,7 @@ class Policy(unittest.TestCase):
                 distributed.Fleet.checked(io)
 
     def test_capacity_config_on_stdin_for_selected_controller_only(self):
-        io = self.fleet()
+        io = self.io
         io.run = MagicMock(side_effect=TimeoutError())
         args = 'reconcile-managed-host-group "$cfg" --once'
         with self.assertRaises(TimeoutError):
@@ -145,7 +137,7 @@ class Policy(unittest.TestCase):
         self.assertTrue(command.endswith('cat > "$cfg" && hydra-scheduler-postgres ' + args))
 
     def test_election_needs_its_own_authenticated_forward(self):
-        io = self.fleet()
+        io = self.io
         socket = self.enterContext(patch.object(coordination, 'socket'))
         reserve = socket.socket.return_value.__enter__.return_value
         reserve.getsockname.return_value = ('127.0.0.1', 55221)
@@ -154,9 +146,10 @@ class Policy(unittest.TestCase):
         # child are all insufficient to proceed to the database.
         (self.state / 'ready').touch()
         for ready, alive in [(False, True), (True, False), (True, True)]:
-            with self.subTest(ready=ready, alive=alive), patch.object(coordination, 'time') as clock:
+            with (self.subTest(ready=ready, alive=alive), patch.object(coordination, 'time') as clock,
+                  patch.object(coordination, 'subprocess') as sp):
                 clock.monotonic.side_effect = [0, 36]
-                child = MagicMock()
+                child = sp.Popen.return_value
                 child.__enter__.return_value = child
                 child.poll.return_value = None if alive else 1
 
@@ -175,15 +168,14 @@ class Policy(unittest.TestCase):
                         marker.touch()
                     return child
 
-                with patch.object(coordination, 'subprocess') as sp:
-                    sp.Popen.side_effect = spawn
-                    if ready and alive:
-                        with coordination.forward(io):
-                            self.assertEqual(io.port, '55221')
-                    else:
-                        with self.assertRaisesRegex(SystemExit, 'controller forward'), coordination.elected(io):
-                            self.fail('unauthenticated writer')
-                        connect.assert_not_called()
+                sp.Popen.side_effect = spawn
+                if ready and alive:
+                    with coordination.forward(io):
+                        self.assertEqual(io.port, '55221')
+                else:
+                    with self.assertRaisesRegex(SystemExit, 'controller forward'), coordination.elected(io):
+                        self.fail('unauthenticated writer')
+                    connect.assert_not_called()
                 self.assertEqual(io.port, '15432')
                 child.terminate.assert_called_once_with()
                 child.wait.assert_called_once_with(timeout=5)

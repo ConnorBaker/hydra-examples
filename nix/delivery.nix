@@ -12,13 +12,43 @@ let
     "runner.py" = ../modules/hydra/runner.py;
     "queue-policy.json" = ../examples/managed-ec2/queue-policy.json;
   };
+  client = pkgs.writeShellApplication {
+    name = "cloud-delivery";
+    text = ''
+      # Do not inherit emulator, proxy, credential or metadata endpoint overrides.
+      bundle="''${SSL_CERT_FILE:-${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt}"
+      [[ -r "$bundle" && -s "$bundle" ]]
+      exec ${pkgs.coreutils}/bin/env -i SSL_CERT_FILE="$bundle" ${python}/bin/python3 -IB ${program} "$@"
+    '';
+  };
+  unit = (pkgs.formats.systemd { }).generate;
+  service = unit "cloud-delivery.service" {
+    Unit = {
+      Description = "Deliver one grouped trigger batch";
+      After = "network-online.target";
+      Wants = "network-online.target";
+    };
+    Service = {
+      Type = "oneshot";
+      DynamicUser = true;
+      LoadCredential = "delivery:/etc/hydra-delivery.json";
+      ExecStart = "${pkgs.lib.getExe client} %d/delivery";
+      TimeoutStartSec = 120;
+    };
+  };
+  timer = unit "cloud-delivery.timer" {
+    Unit.Description = "Poll the grouped trigger source";
+    Timer = {
+      OnBootSec = "30s";
+      OnUnitInactiveSec = "15s";
+      AccuracySec = "1s";
+    };
+    Install.WantedBy = "timers.target";
+  };
 in
-pkgs.writeShellApplication {
-  name = "cloud-delivery";
-  text = ''
-    # Do not inherit emulator, proxy, credential or metadata endpoint overrides.
-    bundle="''${SSL_CERT_FILE:-${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt}"
-    [[ -r "$bundle" && -s "$bundle" ]]
-    exec ${pkgs.coreutils}/bin/env -i SSL_CERT_FILE="$bundle" ${python}/bin/python3 -IB ${program} "$@"
-  '';
-}
+pkgs.runCommand client.name { meta.mainProgram = client.name; } ''
+  units=$out/lib/systemd/system
+  install -Dm644 ${service} "$units/${service.name}"
+  install -Dm644 ${timer} "$units/${timer.name}"
+  ln -s ${client}/bin "$out/bin"
+''

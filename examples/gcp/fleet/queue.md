@@ -36,13 +36,13 @@ gcloud pubsub subscriptions describe "$DEAD" --project="$PROJECT"
 
 ## Send and verify
 
-Keep the sender and receiver stopped through the canary. After private ingress verification, review a same-state plan with `delivery=true`, the verified `history` and `sender` set to a **separate** service account email. Check [IAM](https://cloud.google.com/pubsub/docs/access-control) after propagation: publisher on `TOPIC` only for that sender; subscriber on `SOURCE` only for the receiver, alongside the forwarding agent. Start the receiver. From the authorized sender, set `BODY` to the exact saved JSON including lane, then publish once:
+Keep the sender and receiver stopped through the canary. After private ingress verification, review a same-state plan with `delivery=true`, the verified `history` and `sender` set to a **separate** service account email. Check [IAM](https://cloud.google.com/pubsub/docs/access-control) after propagation: publisher on `TOPIC` only for that sender; subscriber on `SOURCE` only for the receiver, alongside the forwarding agent. Install the receiver without starting it. From the authorized sender, set `BODY` to the exact saved JSON including lane, then publish once:
 
 ```bash
 gcloud pubsub topics publish "$TOPIC" --project="$PROJECT" --message="$BODY"
 ```
 
-A message ID proves neither receipt nor execution. Require independent durable acceptance before any HTTP replay. Check partial failures: at most three messages per pull, acknowledge successful receipts individually, leave unresolved intents for retry. Both subscriptions have a 180-second acknowledgment deadline, 10–180 second retry backoff and no idle expiry. Messages expire after **4 days** on the source or **14 days** on the dead subscription. Alert well before either limit.
+Run the receiver once, verify the exact durable receipt and settlement, then enable the timer only as authorized in the [runbook](../../../docs/cloud-delivery.md). A message ID proves neither receipt nor execution. Require independent durable acceptance before any HTTP replay. Check partial failures: at most three messages per pull, acknowledge successful receipts individually, leave unresolved intents for retry. Both subscriptions have a 180-second acknowledgment deadline, 10–180 second retry backoff and no idle expiry. Messages expire after **4 days** on the source or **14 days** on the dead subscription. Alert well before either limit.
 
 ## Dead letters and stopping
 
