@@ -18,9 +18,7 @@ in
     package = lib.mkOption {
       type = lib.types.package;
       default = import ./static-operator.nix {
-        inherit pkgs;
-        inherit (hydra.lib) fleetObserver fleetBootstrap;
-        fleetObserve = hydra.packages.${pkgs.stdenv.hostPlatform.system}.hydra-fleet-observe;
+        inherit pkgs hydra;
         fleetSource = "/no-install-on-capacity-replica";
       };
       description = "Grouped fleet operator; provision its protected runtime directory with fleet replica.";

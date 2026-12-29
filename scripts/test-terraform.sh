@@ -49,8 +49,9 @@ for dir in examples/azure examples/gcp examples/azure/fleet examples/gcp/fleet e
       {key: .["@testrun"], value: .test_plan.output_changes.deployment.after}) | from_entries' "$scratch/plan" > "$scratch/inventories"
     # shellcheck disable=SC2016
     HYDRA_PLANS="$scratch/inventories" nix --extra-experimental-features 'nix-command flakes' eval --impure --json --expr '
-      import '"$EC2_TESTS/plan.nix"' {
-        inherit ((builtins.getFlake '"$NIX_FLAKE"').lib) mkStaticEc2 mkEc2Receiver;
+      let repo = builtins.getFlake '"$NIX_FLAKE"'; in import '"$EC2_TESTS/plan.nix"' {
+        inherit (repo.inputs.nixpkgs) lib;
+        inherit (repo.lib) mkStaticEc2 mkEc2Receiver;
         plans = builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_PLANS"));
       }
     ' > "$scratch/checked"

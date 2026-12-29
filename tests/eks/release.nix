@@ -2,21 +2,10 @@
 {
   pkgs,
   hydra,
-  source,
-  eksFleet,
+  render,
 }:
 let
   inherit (pkgs) lib;
-  repo = {
-    inputs = {
-      inherit hydra;
-      nixpkgs = { inherit lib; };
-    };
-    outPath = source;
-    lib = { inherit eksFleet; };
-  };
-  base = import ../baseline/projection.nix repo;
-  render = plan: import ../baseline/profiles.nix { inherit repo base plan; };
   aws = render null;
   # Include native cache workloads with real sidecars, warm and cold slots.
   native = {

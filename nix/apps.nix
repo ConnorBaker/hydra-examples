@@ -1,25 +1,20 @@
 {
   pkgs,
   source,
-  fleetObserver,
-  fleetObserve,
-  fleetBootstrap,
-  groupedPostgres,
-  groupedKubernetes,
-  groupedChart,
-  groupedJSON,
+  hydra,
 }:
 let
+  inherit (hydra.lib)
+    groupedPostgres
+    groupedKubernetes
+    groupedChart
+    groupedJSON
+    ;
   inherit (pkgs) lib;
   # EC2 queries embed a quoted Nix string inside a shell argument.
   flakeLiteral = lib.escapeShellArg (lib.strings.escapeNixString source);
   fleetOperator = import ../modules/ec2/static-operator.nix {
-    inherit
-      pkgs
-      fleetObserver
-      fleetObserve
-      fleetBootstrap
-      ;
+    inherit pkgs hydra;
     fleetSource = source;
   };
   inherit (import ./eks-renderer.nix { inherit lib groupedPostgres groupedKubernetes; }) renderer;

@@ -12,6 +12,18 @@
 let
   inherit (commands) ec2Python ec2Preflight;
   x86 = system == "x86_64-linux";
+  # The release trial and the pure contract must use exactly the same inputs.
+  repo = {
+    inputs = {
+      inherit hydra;
+      nixpkgs = { inherit lib; };
+    };
+    outPath = source;
+    lib = { inherit eksFleet; };
+  };
+  base = import ../tests/baseline/projection.nix repo;
+  render = plan: import ../tests/baseline/profiles.nix { inherit repo base plan; };
+
 in
 {
   terraform-lint = pkgs.runCommand "hydra-terraform-lint" { nativeBuildInputs = [ pkgs.tflint ]; } ''
@@ -123,14 +135,8 @@ in
     inherit pkgs;
     delivery = import ./delivery.nix { inherit pkgs; };
   };
-  kubernetes-releases = import ../tests/eks/release.nix {
-    inherit
-      pkgs
-      hydra
-      source
-      eksFleet
-      ;
-  };
+  replay-guard = import ../tests/ec2/replay.nix { inherit hydra pkgs; };
+  kubernetes-releases = import ../tests/eks/release.nix { inherit pkgs hydra render; };
   eks-fleet-credentials = import ../tests/eks/credentials-test.nix {
     inherit pkgs hydra;
     inherit (appsPkg) deployEksFleet;
@@ -138,11 +144,12 @@ in
   eks-fleet-config = import ../tests/eks/config.nix {
     inherit
       hydra
-      lib
       pkgs
       eksFleet
-      appsPkg
+      base
       ;
+    inherit (appsPkg) smoke;
+    profiles = render null;
   };
   two-hosts-chart =
     pkgs.runCommand "hydra-two-hosts-chart" { nativeBuildInputs = [ pkgs.kubernetes-helm ]; }
@@ -202,7 +209,6 @@ in
     touch "$out"
   '';
   grouped-patroni = import ../tests/ec2/patroni.nix { inherit hydra pkgs; };
-  replay-guard = import ../tests/ec2/replay.nix { inherit hydra pkgs; };
   systemd-fleet = import ../tests/systemd-fleet { inherit hydra pkgs; };
   eks-fleet-k3s = import ../tests/eks/k3s-test.nix {
     inherit pkgs hydra eksFleet;

@@ -35,16 +35,6 @@ let
   staging = byName "staging-cache" (deployments (apply found));
   evaluator = byName "eval-a" (deployments evals);
   rejected = expr: !(builtins.tryEval (builtins.deepSeq expr true)).success;
-  rate = stabilizationWindowSeconds: periodSeconds: {
-    inherit stabilizationWindowSeconds;
-    policies = [
-      {
-        type = "Pods";
-        value = 1;
-        inherit periodSeconds;
-      }
-    ];
-  };
   check =
     base: extra: expected:
     let
@@ -73,80 +63,36 @@ let
     assert names objects.Deployment == names original.Deployment;
     assert
       lib.sort builtins.lessThan (names objects.HorizontalPodAutoscaler) == builtins.attrNames targets;
-    # Both peers must keep the same immutable protected journal and Service.
+    # Frozen elastic and growth profiles pin the complete affinity, budgets,
+    # timing and metric objects. Check the actual overlay delta on the fixed
+    # bundles, including external staging and non-default listener targets.
     assert objects.ConfigMap == original.ConfigMap && objects.Service == original.Service;
-    assert lib.all (
-      name:
-      let
-        dep = deployment name;
-        config = lib.findSingle (v: v.name == "config") null null dep.spec.template.spec.volumes;
-        cm = byName config.configMap.name objects.ConfigMap;
-        cfg = builtins.fromJSON cm.data."evaluator.json";
-        fixed = byName name (deployments (apply evals));
-      in
-      cm.immutable
-      && cfg.postgresJournal.service == "journal_${lib.removePrefix "eval-" name}"
-      && cfg.postgresJournal.epoch == 0
-      && cfg ? prelaunchAuthority
-      && !(cfg ? journal)
-      && (byName name objects.Service).spec.selector == dep.spec.selector.matchLabels
-      &&
-        pdb name == {
-          maxUnavailable = 0;
-          inherit (dep.spec) selector;
-        }
-      && dep.spec.strategy.type == "Recreate"
-      && dep.spec.template == fixed.spec.template
-    ) listeners;
     assert lib.all (
       old:
       let
         inherit (old.metadata) name;
-        o = deployment name;
+        dep = deployment name;
         listener = builtins.elem name listeners;
-        fixed = [ "scaler" ] ++ lib.optional (base == found) "staging-cache";
+        pod = dep.spec.template.spec;
+        term = lib.head pod.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms;
       in
-      o.metadata.labels."hydra.io/control-scaling" == "cpu-v1"
-      && o.spec.selector == old.spec.selector
-      && o.spec.strategy == old.spec.strategy
-      # Placement and the eviction annotation are the only allowed template
-      # changes. This also protects probes, credentials and soft preferences.
-      &&
-        o.spec.template == lib.recursiveUpdate old.spec.template (
-          {
-            spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms = [
-              {
-                matchExpressions = [
-                  {
-                    key = "eks.amazonaws.com/nodegroup";
-                    operator = "In";
-                    values = builtins.attrNames settings.service_groups;
-                  }
-                ];
-              }
-            ];
-            spec.topologySpreadConstraints = [
-              {
-                maxSkew = 1;
-                topologyKey = "topology.kubernetes.io/zone";
-                whenUnsatisfiable = "DoNotSchedule";
-                nodeAffinityPolicy = "Honor";
-                nodeTaintsPolicy = "Honor";
-                labelSelector = old.spec.selector;
-              }
-            ];
-          }
-          // lib.optionalAttrs listener {
-            metadata.annotations."cluster-autoscaler.kubernetes.io/safe-to-evict" = "false";
-          }
-        )
+      dep.metadata.labels."hydra.io/control-scaling" == "cpu-v1"
+      && dep.spec.selector == old.spec.selector
+      && dep.spec.strategy == old.spec.strategy
+      && (lib.head term.matchExpressions).values == builtins.attrNames settings.service_groups
+      && (
+        if listener then
+          (pdb name).maxUnavailable == 0
+          && (pdb name).selector == dep.spec.selector
+          && dep.spec.template == (byName name (deployments (apply evals))).spec.template
+        else
+          (pdb name).minAvailable == 1
+      )
       && (
         if builtins.hasAttr name targets then
-          !(o.spec ? replicas) && o.spec.minReadySeconds == 15
-        else if listener then
-          o.spec.replicas == 2
+          !(dep.spec ? replicas) && dep.spec.minReadySeconds == 15
         else
-          builtins.elem name fixed && o.spec.replicas == old.spec.replicas
+          dep.spec.replicas == 2
       )
     ) original.Deployment;
     assert lib.all (
@@ -154,39 +100,25 @@ let
       let
         inherit (h.metadata) name;
         dep = deployment name;
-        listener = builtins.elem name listeners;
       in
-      h.apiVersion == "autoscaling/v2"
-      && h.metadata.namespace == dep.metadata.namespace
+      h.spec.scaleTargetRef.name == name
       && h.metadata.labels == dep.metadata.labels
-      && (listener || (pdb name).minAvailable == 1)
       && lib.all (
         c: builtins.match "[1-9][0-9]*m" c.resources.requests.cpu != null
       ) dep.spec.template.spec.containers
       &&
-        h.spec == {
-          scaleTargetRef = {
-            apiVersion = "apps/v1";
-            kind = "Deployment";
-            inherit name;
-          };
-          minReplicas = 2;
-          maxReplicas = 3;
-          metrics = [
-            {
-              type = "Resource";
-              resource = {
-                name = "cpu";
-                target = {
-                  type = "Utilization";
-                  averageUtilization = targets.${name};
-                };
+        h.spec.metrics == [
+          {
+            type = "Resource";
+            resource = {
+              name = "cpu";
+              target = {
+                type = "Utilization";
+                averageUtilization = targets.${name};
               };
-            }
-          ];
-          behavior.scaleUp = rate 0 60;
-          behavior.scaleDown = if listener then { selectPolicy = "Disabled"; } else rate 600 120;
-        }
+            };
+          }
+        ]
     ) objects.HorizontalPodAutoscaler;
     true;
 in

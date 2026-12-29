@@ -1,40 +1,21 @@
-# Use the packaged site and historical pool names. The frozen projection
-# pins the full paired/shared renders; contracts check the fresh wire requests.
+# The frozen gateway and reconciliation files plus the independent transport
+# contract check both routes. Mutate the same historical inputs through the
+# packaged renderer: no second hand-built journal or successor configuration.
 {
   lib,
-  renderer,
+  base,
   rejected,
-  receiptA,
-  receiptB,
 }:
 let
+  inherit (base) renderer;
+  inherit (base.paired) receiptA receiptB;
+  inherit (base.shared) inputs;
   paired = import renderer { inherit lib; };
   shared = import renderer {
     inherit lib;
     sharedEvaluation = true;
   };
   primary = receiptA.managedWarmQueue.rule.authority;
-  backup = receiptB.managedWarmQueue.rule.authority;
-  endpoint = r: { inherit (r) host port; };
-  observed =
-    (import ../contracts/observations.nix {
-      inherit lib;
-      shared = true;
-      ec2 = false;
-    }).boot;
-  inputs = {
-    inherit receiptA;
-    inherit (observed) authorities;
-    receiptB = lib.recursiveUpdate receiptB {
-      inherit (observed.receipt_b) host port;
-      managedWarmQueue = {
-        rule.authority = observed.receipt_b.managedWarmQueue.rule.authority;
-        evaluator = {
-          inherit (observed.receipt_b.managedWarmQueue.evaluator) evaluationOrigin realizationOrigin;
-        };
-      };
-    };
-  };
   sources = {
     a.source = "a.nix";
     b.source = "b.nix";
@@ -69,35 +50,12 @@ let
       { receiptB.managedWarmQueue.scope = "foreign"; }
     ];
   original = { inherit sources receiptA receiptB; };
-  originalB = (paired.fleetConfigs original)."reconcile-b.json";
-  fleet = shared.fleetConfigs args;
-  members = fleet."gateway.json".remote.managedWarmQueues;
-  successor = endpoint receiptB // {
-    authority = backup;
-    maxConcurrent = 2;
-  };
   bad = patch: rejected (shared.fleetConfigs (lib.recursiveUpdate args patch));
   inherit (receiptA.managedWarmQueue) evaluator;
 in
 assert checkSchedule paired original && checkSchedule shared args;
 assert !(shared ? safetyFingerprint) && !(paired ? safetyFingerprint) && !(paired ? pgSecret);
-assert endpoint originalB == endpoint receiptB && originalB.managedSuccessor.authority == primary;
-assert
-  map (m: m.jobset) members == [
-    "a"
-    "b"
-  ];
-assert lib.all (
-  m:
-  let
-    reconcile = fleet."reconcile-${m.jobset}.json";
-  in
-  m.remote.evaluator.authority == primary
-  && endpoint m.remote.evaluator == endpoint receiptA
-  && m.managedSuccessor == successor
-  && endpoint reconcile == endpoint receiptA
-  && reconcile.managedSuccessor == successor
-) members;
+assert shared.fleetConfigs args == base.shared.fleet;
 assert
   shared.installationFingerprint inputs != shared.installationFingerprint (
     inputs

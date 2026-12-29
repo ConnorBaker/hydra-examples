@@ -114,17 +114,7 @@
             # Use a Git flake reference, never path:. on an operator checkout
             # containing local state. EKS deploys from nix/eks-renderer.nix.
             source = inputs.self.outPath;
-            appsPkg = import ./nix/apps.nix {
-              inherit
-                pkgs
-                source
-                groupedPostgres
-                groupedKubernetes
-                ;
-              inherit (hydra.lib) groupedChart groupedJSON;
-              inherit (hydra.lib) fleetObserver fleetBootstrap;
-              fleetObserve = hydra.packages.${system}.hydra-fleet-observe;
-            };
+            appsPkg = import ./nix/apps.nix { inherit pkgs source hydra; };
             commands = import ./nix/commands.nix { inherit pkgs appsPkg lib; };
           in
           {

@@ -102,6 +102,6 @@ assert lib.all (m: m.config.services.openssh.enable && !m.config.services.amazon
     mkEc2Receiver = mkCloudReceiver;
     fresh = deployment;
     inherit (group.inventory) endpoints;
-    inherit fails;
+    inherit lib fails;
   };
 }

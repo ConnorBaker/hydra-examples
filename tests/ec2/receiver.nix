@@ -1,5 +1,6 @@
 # Recovery contract of the public constructor. No providers, store writes or hosts.
 {
+  lib,
   mkEc2Receiver,
   mkStaticEc2,
   fails,
@@ -63,11 +64,6 @@ let
   };
   # The same independent receipt data as tests/contracts, not the installer.
   # Use VM services, distinct lane origins and a full 64-digit wire history.
-  baseline = builtins.fromJSON (builtins.readFile ../baseline/receipts.json);
-  target = service: {
-    inherit service;
-    serviceFile = "/run/hydra-fleet/pg.conf";
-  };
   journal = slot: "hydra-journal-v1:${digest slot}";
   first = journal "a";
   second = journal "b";
@@ -78,29 +74,14 @@ let
   receipt =
     shared: r:
     let
-      q = r.managedWarmQueue;
       slot = if shared then "a" else r.jobset;
     in
-    removeAttrs r [ "reserveWhileCold" ]
-    // routes.evaluators.${slot}
-    // {
-      managedWarmQueue = q // {
+    lib.recursiveUpdate (r // routes.evaluators.${slot}) {
+      managedWarmQueue = {
         wireHistory = digest "wire";
-        rule = q.rule // {
-          authority = journal slot;
-        };
-        evaluator = q.evaluator // {
-          pool = "evaluation";
-          evaluationOrigin = digest "eval-${r.jobset}";
-          realizationOrigin = digest "realize-${r.jobset}";
-          registry = target "source_${r.jobset}";
-          ledger = target "ledger_${r.jobset}";
-        };
-        destination = q.destination // {
-          pool = "warm";
-          registry = target "managed";
-          ledger = target "managed";
-        };
+        rule.authority = journal slot;
+        evaluator.evaluationOrigin = digest "eval-${r.jobset}";
+        evaluator.realizationOrigin = digest "realize-${r.jobset}";
       };
     };
   recovery =
@@ -126,8 +107,15 @@ let
     shared:
     let
       deployment = layout shared;
-      receiptA = receipt shared baseline.receiptA;
-      receiptB = receipt shared baseline.receiptB;
+      inherit
+        (import ../contracts/observations.nix {
+          inherit lib shared;
+          ec2 = true;
+        })
+        boot
+        ;
+      receiptA = receipt shared boot.receipt_a;
+      receiptB = receipt shared boot.receipt_b;
       record = {
         inherit bindings authorities;
         receipt_a = receiptA;

@@ -3,6 +3,7 @@
 # Substitute distinct synthetic identities *only here*; the actual inventory
 # renderer must reject aliases, missing fields and malformed provider IDs.
 {
+  lib,
   mkStaticEc2,
   mkEc2Receiver,
   plans,
@@ -210,7 +211,7 @@ let
   hba = db: db.config.services.patroni.settings.postgresql.pg_hba;
   receivers = import ./receiver.nix {
     inherit mkStaticEc2 mkEc2Receiver;
-    inherit fails fresh;
+    inherit lib fails fresh;
     inherit (a) endpoints;
   };
 in

@@ -27,9 +27,7 @@ let
     fixtureCredentials = true;
   };
   operator = import ../../modules/ec2/static-operator.nix {
-    inherit pkgs;
-    inherit (hydra.lib) fleetObserver fleetBootstrap;
-    fleetObserve = hydra.packages.${pkgs.stdenv.hostPlatform.system}.hydra-fleet-observe;
+    inherit pkgs hydra;
     fixture = {
       inherit cache writer;
       inherit (inventory) hosts endpoints staging;

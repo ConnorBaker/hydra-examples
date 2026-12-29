@@ -2,13 +2,13 @@
   hydra,
   pkgs,
   eksFleet,
-  receiptA,
-  receiptB,
+  base,
   objects,
   smoke,
 }:
 let
   inherit (pkgs) lib;
+  inherit (base.paired) receiptA receiptB;
   jsonFile = (pkgs.formats.json { }).generate;
   receiptFile = jsonFile "fleet-receipts.json" { receipt_a = receiptA; };
   objectFile = jsonFile "fleet-objects.json" objects;
@@ -56,20 +56,8 @@ let
     worker-b = "uid-b";
     worker-a = "uid-a";
   };
-  # fleet-contracts checks the actual setup/attach requests. Also exercise
-  # the public setup helpers against the historical managed pool.
-  q = receiptA.managedWarmQueue;
-  matchesSetup =
-    setup: queue:
-    setup.rule == queue.rule
-    && setup.evaluationPlacement == queue.evaluationPlacement
-    && setup.invocationRange == queue.evaluator.invocationRange
-    && setup.evaluationResourceLimits == queue.evaluator.resourceLimits;
-  setupA = eksFleet.setupAConfig { authorityA = q.rule.authority; };
-  setupB = eksFleet.setupBConfig {
-    inherit receiptA;
-    authorityB = receiptB.managedWarmQueue.rule.authority;
-  };
+  # The public setup/attachment and complete wire payloads are independently
+  # checked in tests/contracts. Here check identity, placement and permissions.
   inherit (import ../../nix/eks-renderer.nix { inherit lib groupedPostgres groupedKubernetes; })
     source
     renderer
@@ -100,7 +88,7 @@ assert lib.all (patch: rejected (inventory (lib.recursiveUpdate staticHosts patc
   { evaluator1.az = "zone-2"; }
   { peer.slot = "worker-a"; }
 ];
-assert import ./shared-routing.nix fixture;
+assert import ./shared-routing.nix { inherit lib base rejected; };
 assert import ./pools.nix fixture;
 assert !drain.allowReopen && drain.allowDrain && drain.quietMs > 0;
 assert
@@ -130,16 +118,6 @@ assert lib.all (args: rejected (fleet.hostGroupConfig ({ receipt = fixed; } // a
   { quietMs = 0; }
   { allowReopen = "true"; }
 ];
-assert matchesSetup setupA q && matchesSetup setupB receiptB.managedWarmQueue;
-assert setupA.realizationResourceLimits == q.destination.resourceLimits;
-assert
-  setupB.existingManaged == removeAttrs q.destination [
-    "registry"
-    "ledger"
-  ]
-  // {
-    inherit (q) wireHistory scope;
-  };
 assert
   (scaler uids [ "worker-a" ]).workers == [
     {

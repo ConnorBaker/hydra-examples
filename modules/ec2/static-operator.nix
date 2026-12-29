@@ -2,11 +2,10 @@
   pkgs,
   fixture ? null,
   fleetSource ? null,
-  fleetObserver,
-  fleetObserve,
-  fleetBootstrap,
+  hydra,
 }:
 let
+  inherit (hydra.lib) fleetObserver fleetBootstrap;
   guest = fixture != null;
   python = if guest then pkgs.python3 else pkgs.python3.withPackages (p: [ p.psycopg2 ]);
   program = pkgs.linkFarm "hydra-fleet-operator-python" {
@@ -35,7 +34,7 @@ pkgs.writeShellApplication {
     pkgs.openssh
     pkgs.nix
     pkgs.postgresql
-    fleetObserve
+    hydra.packages.${pkgs.stdenv.hostPlatform.system}.hydra-fleet-observe
   ]
   ++ pkgs.lib.optionals (!guest) [
     pkgs.coreutils # SSH LocalCommand signals readiness with touch.
