@@ -137,7 +137,7 @@ def hosts(files, maps):
 def verify(case, shared, reference):
     eks = case['eks']
     boot = eks['replies']  # independent synthetic input from observations.nix
-    configs, actions = expected(shared, boot)
+    configs, actions = expected(reference, boot)
     privileges(case)
     for platform in ('ec2', 'eks'):
         candidate = case[platform]

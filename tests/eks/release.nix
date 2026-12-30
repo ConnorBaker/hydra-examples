@@ -3,6 +3,7 @@
   pkgs,
   hydra,
   render,
+  eksFiles,
 }:
 let
   inherit (pkgs) lib;
@@ -52,11 +53,15 @@ pkgs.runCommand "hydra-kubernetes-releases" {
     kubectl
     openssl
     curl
+    jq
     python3
   ];
   HYDRA_GROUPED_CHART = hydra.lib.groupedChart;
-  operator = ../../examples/eks-fleet/control-install.py;
-  budget = ../../examples/eks-fleet/control-capacity.json;
+  EKS_FILES = eksFiles;
+  FLEET_OBJECT = hydra.lib.groupedJSON;
+  workerTrial = ./workers.sh;
+  operator = "${eksFiles}/control-install.py";
+  budget = "${eksFiles}/control-capacity.json";
   trial = ./release.py;
   profiles = pkgs.writeText "profiles.json" (
     builtins.toJSON {

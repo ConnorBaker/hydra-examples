@@ -525,6 +525,7 @@ namespaced() {
       jq -n '{items:[("steady", "burst") | {metadata:{labels:{"hydra.io/builder":.}},
         status:{conditions:[{type:"Ready",status:"True"}]}}]}'"${NODE_FILTER:-}" ;;
     'get deployments -o json') cat deployments.json ;;
+    'get configmap scaler-'*' -o json') jq -e --arg name "$3" '.items[]|select(.metadata.name==$name)' controls ;;
     'get pods -o json') echo "$PODS" ;;
     'exec deployment/coordinator -c scheduler -- /bin/hydra-fleet observe-fleet roster')
       jq -c "${SCOPE_FILTER:-.}" scopes
@@ -842,8 +843,6 @@ jq -n '["worker-steady-1","worker-steady-2","worker-burst-1"] | map({key:.,value
       .status.readyReplicas=.spec.replicas) | sort_by(.metadata.name))' >good-workers
   jq -e '[.items[] | [.metadata.name, .spec.template.spec.nodeSelector["hydra.io/builder"], .spec.replicas]] ==
     [["worker-burst-1","burst",1],["worker-steady-1","steady",0],["worker-steady-2","steady",0]]' good-workers >/dev/null
-  cp good-workers deployments.json
-
   # The packaged DNS observer is also the operator's read-only recheck. Do not
   # let a late transport error, a changed binding or multiple targets leak an
   # apparently usable tfvars document. No Route 53 writer belongs in install.
@@ -853,10 +852,28 @@ jq -n '["worker-steady-1","worker-steady-2","worker-burst-1"] | map({key:.,value
     "hostname":"hydra.example.internal","route53_zone_id":"ZPRIVATE","unrelated":"omit",
     "certificate_arn":"arn:aws:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"}'
   HYDRA_CONTROL='{}' HYDRA_RENDER=$(jq -c --argjson dns "$DNS_SETTINGS" '. + $dns' <<< "$HYDRA_RENDER") \
-    render_controls "$(<worker-deployments.json)" | jq -e '
+    render_controls "$(<worker-deployments.json)" >controls
+  jq -e '
       .items[] | select(.kind=="Ingress") | .metadata.uid="uid-1" |
       .metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"]="{}" |
-      .status.loadBalancer.ingress=[{hostname:"internal-fixture.us-east-2.elb.amazonaws.com"}]' >rendered-ingress
+      .status.loadBalancer.ingress=[{hostname:"internal-fixture.us-east-2.elb.amazonaws.com"}]' <controls >rendered-ingress
+  # The same pooled workers and even a matching local backup cannot
+  # override a scaler that retained the original physical worker identities.
+  KCTL=(namespaced)
+  jq '.items[1].spec.replicas=2' good-workers >deployments.json
+  refuse 'Mismatched worker Deployment' check_worker_set
+  jq --slurpfile controls controls '.items += [$controls[0].items[] |
+    select(.kind=="Deployment" and .metadata.name=="scaler")]' good-workers >deployments.json
+  check_worker_set
+  mv worker-deployments.json pins
+  refuse 'Missing worker UID record' check_worker_set
+  jq '."worker-steady-1"="replacement"' pins >worker-deployments.json
+  jq '.items[1].metadata.uid="replacement"' deployments.json >new
+  mv new deployments.json
+  refuse 'do not match the installed scaler' check_worker_set
+  mv pins worker-deployments.json
+  cp good-workers deployments.json
+
   export CONTEXT_REPLY=https://fixture.example.invalid INGRESS
   INGRESS=$(<rendered-ingress)
   # shellcheck disable=SC2329 # Called by the observer subprocess.
@@ -1088,6 +1105,8 @@ for change in '.paused=true' '.strategy.type="RollingUpdate"' '.template.metadat
               '.selector.matchLabels["hydra.io/worker"]="other"' '.template.spec.nodeSelector["hydra.io/builder"]="other"'; do
   refuse_workers ".items[2].spec |= ($change)" 'Mismatched worker Deployment'
 done
+refuse_workers 'del(.items[1])' 'roster is incomplete'
+refuse_workers '.items[1].metadata.uid=.items[0].metadata.uid' 'ambiguous'
 refuse_workers '.metadata.continue="more"' 'Incomplete deployment listing'
 cp good-workers deployments.json
 # Unlike a new submission, historical recovery must not require the

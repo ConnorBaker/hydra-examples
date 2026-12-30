@@ -145,7 +145,10 @@ in
     delivery = import ./delivery.nix { inherit pkgs; };
   };
   replay-guard = import ../tests/ec2/replay.nix { inherit hydra pkgs; };
-  kubernetes-releases = import ../tests/eks/release.nix { inherit pkgs hydra render; };
+  kubernetes-releases = import ../tests/eks/release.nix {
+    inherit pkgs hydra render;
+    inherit (appsPkg.deployEksFleet) eksFiles;
+  };
   eks-fleet-credentials = import ../tests/eks/credentials-test.nix {
     inherit pkgs hydra;
     inherit (appsPkg) deployEksFleet;

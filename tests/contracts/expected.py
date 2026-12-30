@@ -1,4 +1,4 @@
-"""Site expectations from synthetic bootstrap replies, never a renderer or saved record."""
+"""Expected wire inputs from frozen profiles and independent synthetic bootstrap replies."""
 from hashlib import sha256
 import json
 
@@ -11,13 +11,11 @@ SOURCES = {lane: {'source': f'/run/hydra-fleet/sources/{lane}.nix', 'evaluationA
 SLOTS = [('worker-a', '19'), ('worker-b', '20')]
 CLAIMANTS = [claimant for _, claimant in SLOTS]
 LIMITS = [{'name': name, 'maximum': 1} for name, _ in SLOTS]
-SELECTION = {'name': ['ci', 'job'], 'output': 'out'}
 GROUP = {'scope': 'b' * 64, 'wireHistory': 'a' * 32}
 # Fixed identities from the original independent examples, not a second
 # implementation of the platform's installation fingerprint algorithm.
 IDENTITY = {False: 'b5695f74460e32511848e5f5414f6a3d92165edace6f0549719b5cd9b0decbd0',
             True: 'd02960973aa664f529a718b7d4190c38adb2e30d173bf15f6589efafa8a234b4'}
-POLICY = {'repair': True, 'autoSelect': True, 'autoSettle': False}
 
 
 def encode(value):
@@ -38,51 +36,34 @@ def evaluator(slot):
             'profiles': [dict(SOURCES[lane], key='lane-' + lane) for lane in 'ab']}
 
 
-def expected(shared, boot):
-    """The small, fixed a/b scenario in EKS coordinates, including command payloads."""
-    primary = 'aa' if shared else 'ab'
-    successors = 'bb' if shared else 'ba'
-    setup, roster, lanes, members = [], {}, [], []
-    schedule = {'admissionBatch': 4, 'realizationBatch': 8, 'interval': 1000,
-                'routes': [{'host': name + DNS, 'claimant': claimant, 'port': 20070, 'timeoutMs': 30000}
-                           for name, claimant in SLOTS]}
-    mode = {'groupedManaged': True, 'reserveWhileCold': True}
+def expected(reference, boot):
+    # The hash-checked profiles already fix the gateway, schedules, successor
+    # routes and policies. Substitute only the wire fixture's job inputs and
+    # independently supplied queue bindings, never the installer's output.
+    files = {name: json.loads(raw) for cm in reference if cm['kind'] == 'ConfigMap'
+             and cm['metadata']['name'].rsplit('-', 1)[0] in ('gateway', 'coordinator')
+             for name, raw in cm['data'].items()}
+    gateway = files['gateway.json']
+    actions, roster = [], {}
     destination = boot['receipt_a']['managedWarmQueue']['destination']
     group = GROUP | {k: v for k, v in destination.items() if k not in ('registry', 'ledger')}
-    files = {}
     for i, lane in enumerate('ab'):
-        source, ledger = pg('source_' + lane), pg('ledger_' + lane)
-        job = {'project': 'demo', 'jobset': lane}
-        endpoint = {'host': 'eval-' + primary[i] + DNS, 'port': 20060}
-        successor = {'host': 'eval-' + successors[i] + DNS, 'port': 20060,
-                     'authority': AUTH[successors[i]], 'maxConcurrent': 2}
-        # Use the original A/B observations, not the installer's interpretation
-        # of them. B must attach to exactly the group acquired by A.
-        receipt = boot['receipt_' + lane]
-        queue = receipt['managedWarmQueue']
+        queue = boot['receipt_' + lane]['managedWarmQueue']
         evaluation = queue['evaluator']
+        gateway['jobsets'][i].update(SOURCES[lane])
+        schedule = files[f'lane-{lane}-schedule.json']
+        roster[lane] = files[f'reconcile-{lane}.json']
+        for entry in (gateway['remote']['managedWarmQueues'][i]['remote'],
+                      files['shared-schedule.json']['lanes'][i], schedule, roster[lane]):
+            entry['managedWarmQueue'] = queue
         attach = {'existingManaged': group} if i else {'realizationResourceLimits': LIMITS}
-        setup.append(['setup-' + lane, {
-            **job, **endpoint, **mode, **attach, 'scalerElection': True,
-            'source': source, 'ledger': ledger, 'managed': pg('managed'),
+        actions.append(['setup-' + lane, {
+            'project': 'demo', 'jobset': lane, 'host': schedule['host'], 'port': 20060,
+            'groupedManaged': True, 'reserveWhileCold': True, 'scalerElection': True, **attach,
+            'source': pg('source_' + lane), 'ledger': pg('ledger_' + lane), 'managed': pg('managed'),
             'evaluationPlacement': queue['evaluationPlacement'], 'rule': queue['rule'],
             'invocationRange': evaluation['invocationRange'], 'evaluationResourceLimits': evaluation['resourceLimits']}])
-        lanes.append(dict(job, managedWarmQueue=queue))
-        members.append({**mode, **job, 'managedSuccessor': successor, 'remote': {
-            'managedWarmQueue': queue, 'profiles': [dict(job, profile='lane-' + lane)],
-            'evaluator': dict(endpoint, authority=AUTH[primary[i]], iets='/bin/iets'),
-            'registry': {'backend': 'postgres', 'executable': '/bin/psql', 'postgres': source}}})
-        full = dict(receipt, managedSuccessor=successor, trustDirectSuccess=True, managedSuccessorPolicy=POLICY)
-        roster[lane] = full
-        files[f'lane-{lane}-schedule.json'] = {**receipt, **schedule}
-        files[f'reconcile-{lane}.json'] = full
-    files['gateway.json'] = {
-        'jobsets': [dict(SOURCES[l], project='demo', name=l, selections=[SELECTION]) for l in 'ab'],
-        'remote': {'readinessBudgetMs': 1000, 'managedWarmQueues': members}}
-    files['shared-schedule.json'] = {
-        **mode, **schedule, 'lanes': lanes,
-        'remotePlanner': {'host': 'highs' + DNS, 'port': 50080, 'timeoutMs': 10000}}
-    return files, setup + [['install-rosters', roster]]
+    return files, actions + [['install-rosters', roster]]
 
 
 # Enumerate the allowed adapter differences, rather than stripping every

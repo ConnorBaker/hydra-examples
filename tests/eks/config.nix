@@ -18,7 +18,6 @@ let
   inherit (resources)
     found
     evals
-    blds
     cp
     ;
   pgConf = eksFleet.pgServiceConf {
@@ -63,5 +62,4 @@ import ../fleet/model.nix {
     base
     smoke
     ;
-  objects = blds.items ++ cp.items;
 }

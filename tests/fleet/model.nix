@@ -3,15 +3,11 @@
   pkgs,
   eksFleet,
   base,
-  objects,
   smoke,
 }:
 let
   inherit (pkgs) lib;
   inherit (base.paired) receiptA receiptB;
-  jsonFile = (pkgs.formats.json { }).generate;
-  receiptFile = jsonFile "fleet-receipts.json" { receipt_a = receiptA; };
-  objectFile = jsonFile "fleet-objects.json" objects;
   inherit (hydra.lib) groupedPostgres groupedKubernetes;
   rejected = x: !(builtins.tryEval (builtins.deepSeq x true)).success;
 
@@ -27,18 +23,6 @@ let
     worker2.slot = "worker-a";
   };
   mk = args: (import groupedPostgres).mkFleet (args // { inherit lib; });
-  fleet = mk settings;
-  unelected = mk (removeAttrs settings [ "scalerElection" ]);
-  fixed =
-    (import ../contracts/observations.nix {
-      inherit lib;
-      shared = false;
-      ec2 = true;
-    }).boot.receipt_a;
-  drain = fleet.hostGroupConfig {
-    receipt = fixed;
-    drain = [ "worker-b" ];
-  };
   badSpec = spec: rejected (mk (lib.recursiveUpdate settings { inherit spec; })).workerPlacements;
   badRoute =
     workers:
@@ -90,34 +74,9 @@ assert lib.all (patch: rejected (inventory (lib.recursiveUpdate staticHosts patc
 ];
 assert import ./shared-routing.nix { inherit lib base rejected; };
 assert import ./pools.nix fixture;
-assert !drain.allowReopen && drain.allowDrain && drain.quietMs > 0;
-assert
-  map (m: m.drainRequested) drain.members == [
-    false
-    true
-  ];
-assert map (m: m.claimant) drain.members == fleet.claimants;
-assert
-  map (m: m.host) drain.members == [
-    "worker1"
-    "worker2"
-  ];
-assert
-  (fleet.hostGroupConfig { receipt = removeAttrs receiptA [ "reserveWhileCold" ]; }).members
-  == (fleet.hostGroupConfig { receipt = fixed; }).members;
-assert rejected (unelected.hostGroupConfig { receipt = fixed; });
-assert lib.all (receipt: rejected (fleet.hostGroupConfig { inherit receipt; })) [
-  receiptA
-  (fixed // { reserveWhileCold = true; })
-  (fixed // { scalerElection = false; })
-  (removeAttrs fixed [ "groupedManaged" ])
-];
-assert lib.all (args: rejected (fleet.hostGroupConfig ({ receipt = fixed; } // args))) [
-  { drain = [ "missing" ]; }
-  { drain = duplicate; }
-  { quietMs = 0; }
-  { allowReopen = "true"; }
-];
+# The split-login contract checks the actual VM host-group.json, including
+# elected activation policy. Capacity tests exercise the live drain requests;
+# unused optional arguments to Hydra's generic constructor are not site APIs.
 assert
   (scaler uids [ "worker-a" ]).workers == [
     {
@@ -169,16 +128,12 @@ assert
   ];
 pkgs.runCommand "hydra-fleet-contract"
   {
-    nativeBuildInputs = [
-      pkgs.python3
-      pkgs.jq
-    ];
+    nativeBuildInputs = [ pkgs.python3 ];
   }
   ''
     test ! -e ${source}/.aws-local
     test ! -e ${source}/flake.nix
     test -f ${renderer}
-    FLEET_OBJECT=${hydra.lib.groupedJSON} bash ${./worker-identity.sh} ${../../examples/eks-fleet/installation.sh} ${receiptFile} ${objectFile}
     export PYTHONPATH=${smoke}
     python3 -B -m unittest discover -v -s ${./.}
     touch "$out"

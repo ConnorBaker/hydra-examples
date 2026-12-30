@@ -662,6 +662,22 @@ class OperatorTests(unittest.TestCase):
                 self.refuse('verify-settled', 'invalid or unsuccessful delivery evidence: ' + db)
             self.io.delivery[db] = empty
 
+    def test_both_intents_required_before_checkpoint_and_activation(self):
+        self.installed(checkpoint=False)
+        for action in ('checkpoint', 'activate'):
+            floor = self.progress.read_bytes()
+            for path in self.pending_record, self.roster_intent:
+                with self.subTest(action=action, missing=path.name):
+                    original = path.read_bytes()
+                    path.unlink()
+                    self.assertRaises(FileNotFoundError, self.apply, action)
+                    op.publish(path, self.record | {'version': True})
+                    self.refuse(action, 'original')
+                    path.write_bytes(original)
+                    self.assertEqual(self.progress.read_bytes(), floor)
+                    self.assert_inspections_only()
+            self.apply(action)
+
     def test_no_ingress_before_initial_progress_floor(self):
         self.installed(checkpoint=False)
         for action in ('activate', 'reinstall', 'restore-controllers', 'restore-services'):

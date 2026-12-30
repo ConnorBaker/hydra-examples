@@ -282,13 +282,34 @@ def seed(*args, obj=None):
 
 
 install('evals', seed, confirm)
-pins = {}
-for worker in fleet['builders']['items']:
-    obj = kube('create', '-f', '-', '-o', 'json', obj=worker)
-    if obj['kind'] == 'Deployment':
-        ready(obj)
-        pins[obj['metadata']['name']] = obj['metadata']['uid']
-checkpoint.write_text(json.dumps(pins))
+schedule, = [o['data']['lane-a-schedule.json'] for o in items()['items'] if 'lane-a-schedule.json' in o.get('data', {})]
+record.write_text(json.dumps({'version': 2, 'receipt_a': json.loads(schedule)}))
+
+
+def workers(phase, error=None):
+    result = subprocess.run(['bash', os.environ['workerTrial'], profile, phase], timeout=60,
+                            input=json.dumps(fleet['builders']), text=True, capture_output=True)
+    assert (result.returncode == 0 if not error else result.returncode and error in result.stderr), result.stderr
+
+
+if profile == 'fixed':
+    for kind, create in [('cm', ['create', 'cm', 'orphan', '--from-literal=scaler.json={}']),
+                          ('pod', ['run', 'orphan', '--image=example.invalid/orphan:never', '--restart=Never',
+                                   '--labels=hydra.io/autoscale=true'])]:
+        kube(*create)
+        workers('check', 'Missing worker UID record')
+        kube('delete', kind, 'orphan', '--wait=false', '--grace-period=0', '--force')
+workers('install')
+pins = json.loads(checkpoint.read_text())
+assert pins == {k: v for k, v in uids().items() if k.startswith('worker-')}
+for worker in pins:
+    ready(kube('get', 'deployment', worker, '-o', 'json'))
+workers('check')  # Absence of the scaler is not evidence of worker loss.
+checkpoint.rename('original')
+workers('check', 'Missing worker UID record')
+checkpoint.write_text(json.dumps(pins | {next(iter(pins)): 'other'}))
+workers('check', 'differ from the saved UIDs')
+Path('original').replace(checkpoint)
 
 
 def bind_workers(scaler):
@@ -298,8 +319,7 @@ def bind_workers(scaler):
 
 change_config('scaler.json', bind_workers)
 install('control')
-schedule, = [o['data']['lane-a-schedule.json'] for o in items()['items'] if 'lane-a-schedule.json' in o.get('data', {})]
-record.write_text(json.dumps({'version': 2, 'receipt_a': json.loads(schedule)}))
+workers('check')
 cli('verify', items())
 before = uids()
 cli('preflight', fleet['evals'])
@@ -354,12 +374,30 @@ cli('verify', items())
 # Valid activation metadata must survive the server's dry-run too.
 active = {'hydra.io/activation': 'active-1'}
 labels = active | {'hydra.io/scale-revision': 'active-2'}
-worker = next(iter(pins))
+worker = 'worker-a' if profile == 'fixed' else next(iter(pins))
 kube('patch', 'deployment', worker, '--type=merge', '-p', json.dumps({
     'metadata': {'labels': labels}, 'spec': {'template': {'metadata': {'labels': active}}}}))
 ready(kube('get', 'deployment', worker, '-o', 'json'))
 cli('verify', items())
 print(profile, 'verified recovery without reseeding surviving targets', flush=True)
+
+if profile == 'fixed':
+    # Exercise repair with a real stale resourceVersion, not a fake PATCH reply.
+    def current():
+        return kube('get', 'deployment', worker, '-o', 'json')
+
+    kube('set', 'image', 'deployment/' + worker, 'worker=example.invalid/drift:test')
+    ready(current())
+    workers('race', 'The request is invalid: the server rejected our request')
+    scaled = current()
+    assert scaled['spec']['replicas'] == 1 and scaled['spec']['template']['spec']['containers'][0]['image'].endswith('drift:test')
+    workers('repair', 'Drain worker-a')
+    kube('scale', 'deployment/' + worker, '--replicas=0')
+    ready(current())
+    workers('repair')
+    ready(current())
+    cli('verify', items())
+    print(profile, 'stale repair refused after concurrent scale; drained worker repaired with original activation')
 
 # Inject a lost/contradictory response *after* a real Helm write. No listener
 # may be created from an unconfirmed release or re-seeded from its history.
