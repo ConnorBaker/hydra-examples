@@ -2,9 +2,9 @@
 
 **Unreleased.** These are requirements for maintainers, not evidence of a release. Check [support status](support.md) before choosing a profile.
 
-## Redistribution hold
+## License and distribution
 
-No project license has been selected for Hydra Recipes. **Do not publish a release or redistribute the source, packages, charts or images** until the project owner chooses a license, confirms the rights to apply it and reviews the notices and redistribution obligations of each included component. This policy grants no license. [Hydra’s license file](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/COPYING) and third-party terms do not settle the license for this repository.
+The original Recipes code and documentation are [MIT licensed](../LICENSE). Include the copyright and license notice with copies or substantial portions. That grant does not relicense [Hydra](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/COPYING), third-party binaries, inputs or consumer workloads. Before distributing any assembled artifact, inventory what it contains and meet each component’s source, notice and redistribution requirements. The project has **not** authorized an official release or registry publication.
 
 ## Versions and compatibility
 
@@ -18,7 +18,7 @@ Interface compatibility is for **fresh installations**, not saved OpenTofu state
 
 ## Before publication
 
-1. Resolve the redistribution hold. Verify a working [private reporting channel](../SECURITY.md) before offering support. Review breaking changes, known limitations and the upstream pin. Identify each provider/profile and optional feature proposed for support.
+1. Complete the component license and notices review. Verify a working [private reporting channel](../SECURITY.md) before offering support. Review breaking changes, known limitations and the upstream pin. Identify each provider/profile and optional feature proposed for support.
 2. Collect [acceptance evidence](testing.md) for the exact clean Recipes commit and lock, including the guest drills. Review [qualification](qualification.md) separately for each proposed configuration, including authorized live provider, lifecycle and cost evidence. Missing, stale, skipped or failed checks are not passes.
 3. Bind the version, source revision, lock digest, Hydra revision, build provenance, artifact digests by role, evidence references and support decisions (including duration or end conditions) in a release manifest. Keep private site evidence out of published material. Sign the manifest and verify the signature independently against an approved release identity. Never use a fleet’s cache signing key.
 4. Obtain explicit publication approval. Publish immutable versioned material with its verified manifest, support scope and dated changelog. A tag, passing CI run or valid signature alone does not promote a candidate or authorize live operations.

@@ -1,6 +1,6 @@
 # Support and compatibility
 
-**Hydra Recipes is unreleased. All nine deployments are candidates, not supported for production. Do not deploy this checkout.** See the [release policy and redistribution hold](releases.md), [changelog](../CHANGELOG.md) and [private security reporting policy](../SECURITY.md).
+**Hydra Recipes is unreleased. All nine deployments are candidates, not supported for production. Do not deploy this checkout.** See the [release policy and license](releases.md), [changelog](../CHANGELOG.md) and [private security reporting policy](../SECURITY.md).
 
 ## What these recipes support
 
@@ -46,16 +46,16 @@ Changing the public interface does not grant permission to change persisted data
 
 ## If you already operate a fleet
 
-Use the exact release and operator records that created it. The [last two-input tree](https://github.com/ConnorBaker/hydra-examples/tree/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a) preserves the former procedures; it is not a replacement for your own version or records.
+Use the exact release and operator records that created it. The [last two-input tree](https://github.com/ConnorBaker/hydra-recipes/tree/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a) preserves the former procedures; it is not a replacement for your own version or records.
 
 | Existing system | What to preserve |
 | --- | --- |
-| Introductory Azure and Google greetings | Retired. See the [last four small deployments](https://github.com/ConnorBaker/hydra-examples/blob/8be9848ef05f165979675009f0f65220a46334cf/docs/portable.md) or [Hydra's upstream two-host example](https://github.com/ConnorBaker/hydra/tree/c5bde5aaa8b426bc448d0f76707c2df1098610bc/examples/two-hosts). Do not apply a grouped plan to those states. |
-| Fixed EC2 `demo/hello` | Its original execution host, variables, tools, credentials and state. See the archived [HA](https://github.com/ConnorBaker/hydra-examples/blob/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a/examples/nixos-ha/README.md) and [managed](https://github.com/ConnorBaker/hydra-examples/blob/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a/examples/managed-ec2/README.md) instructions. An absent or null grouped layout is not a request to create a new fleet. |
-| Grouped `registration-v1` | The old clients, histories and retry routing. See the [archived drain, archive and handover procedure](https://github.com/ConnorBaker/hydra-examples/blob/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a/docs/history-upgrade.md). Do not match by numeric run ID or replay a prior intent into a fresh installation. This procedure never imported fixed EC2. |
+| Introductory Azure and Google greetings | Retired. See the [last four small deployments](https://github.com/ConnorBaker/hydra-recipes/blob/8be9848ef05f165979675009f0f65220a46334cf/docs/portable.md) or [Hydra's upstream two-host example](https://github.com/ConnorBaker/hydra/tree/c5bde5aaa8b426bc448d0f76707c2df1098610bc/examples/two-hosts). Do not apply a grouped plan to those states. |
+| Fixed EC2 `demo/hello` | Its original execution host, variables, tools, credentials and state. See the archived [HA](https://github.com/ConnorBaker/hydra-recipes/blob/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a/examples/nixos-ha/README.md) and [managed](https://github.com/ConnorBaker/hydra-recipes/blob/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a/examples/managed-ec2/README.md) instructions. An absent or null grouped layout is not a request to create a new fleet. |
+| Grouped `registration-v1` | The old clients, histories and retry routing. See the [archived drain, archive and handover procedure](https://github.com/ConnorBaker/hydra-recipes/blob/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a/docs/history-upgrade.md). Do not match by numeric run ID or replay a prior intent into a fresh installation. This procedure never imported fixed EC2. |
 | Existing paired or shared `registration-v2` | Keep the original ordered physical authorities, routes, policy, databases and fleet. The sample's shared listener setting does not migrate paired histories. |
 
-The [plan](../PLAN.md) and [progress ledger](https://github.com/ConnorBaker/hydra-examples/blob/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a/WIP.md) record the earlier scope and evidence, not current invocations or a release sign-off. Use that archived ledger for its links to retired files; the local copy is frozen. This decision retires development-version comparisons, fixed installation targets and scheduler source instrumentation from active recipes. It does not convert deferred or failing historical checks into passes. In particular, a retained strict H14 comparison receipt that checked only the candidate library on reuse is insufficient evidence for **both** binaries. This does not establish that the original run failed.
+The [plan](../PLAN.md) and [progress ledger](https://github.com/ConnorBaker/hydra-recipes/blob/c7cba24b64bffaaa7a0b16032aa4b074829c1d4a/WIP.md) record the earlier scope and evidence, not current invocations or a release sign-off. Use that archived ledger for its links to retired files; the local copy is frozen. This decision retires development-version comparisons, fixed installation targets and scheduler source instrumentation from active recipes. It does not convert deferred or failing historical checks into passes. In particular, a retained strict H14 comparison receipt that checked only the candidate library on reuse is insufficient evidence for **both** binaries. This does not establish that the original run failed.
 
 ## Before adding an interface
 

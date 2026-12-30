@@ -4,7 +4,7 @@ There is currently **no supported release**. The [support policy](docs/support.m
 
 ## Reporting a vulnerability
 
-Use only GitHub private vulnerability reporting for [ConnorBaker/hydra-examples](https://github.com/ConnorBaker/hydra-examples/security), **if enabled**. Under **Security**, choose **Report a vulnerability** and verify that the report is private before sending. If unavailable, retain the details securely until private reporting is enabled. There is no public fallback. Do not use issues, discussions, pull requests or CI logs.
+Use only GitHub private vulnerability reporting for [ConnorBaker/hydra-recipes](https://github.com/ConnorBaker/hydra-recipes/security), **if enabled**. Under **Security**, choose **Report a vulnerability** and verify that the report is private before sending. If unavailable, retain the details securely until private reporting is enabled. There is no public fallback. Do not use issues, discussions, pull requests or CI logs.
 
 Include the Recipes commit, Hydra revision from the lock, provider and profile, affected component, preconditions, observed impact and a minimal sanitized reproduction if safe. Never attach credentials, private keys, plans, state, operator directories, receipts, raw logs or customer data. Do not test against other installations.
 

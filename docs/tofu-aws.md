@@ -42,7 +42,7 @@ provider "aws" {
 }
 
 module "fleet" {
-  source = "git::https://github.com/ConnorBaker/hydra-examples.git//recipes/aws-managed-vm?ref=RECIPES_COMMIT"
+  source = "git::https://github.com/ConnorBaker/hydra-recipes.git//recipes/aws-managed-vm?ref=RECIPES_COMMIT"
 
   name              = var.name
   nixos_ami_id      = var.nixos_ami_id

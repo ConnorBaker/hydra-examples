@@ -72,3 +72,7 @@ For a compatible release, use the recipe guide above and its **fresh** `example.
 [Hydra’s grouped interface](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/grouped/README.md) owns the application: the shared two-lane specification, bootstrap and recovery commands, configuration validation, control and worker image builds, Helm chart, NixOS roles and protocol regressions. The examples consume **one revision** through [the lock](flake.lock).
 
 The recipes provide [site inventory](modules/ec2/inventory.nix), [cloud configuration](examples/eks-fleet/manifests.nix), [OpenTofu modules](modules/terraform/), [operator commands](scripts/) and [deployment checks](docs/testing.md). They keep credentials, independently retained writer and platform identities, and signed cold recovery outside the application. Check [support](docs/support.md) before using an older receipt or a new revision.
+
+## License
+
+[MIT](LICENSE) for Hydra Recipes. Dependencies and workloads keep their [own terms](docs/releases.md#license-and-distribution). The repository is now `ConnorBaker/hydra-recipes`. Existing operators: keep the original release, locks and backend paths, including any `hydra-examples` workspace prefix. A GitHub redirect is not a state migration.

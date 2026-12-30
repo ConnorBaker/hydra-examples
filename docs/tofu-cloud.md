@@ -14,7 +14,7 @@ checkout at the same recipes commit as your Nix input. Preserve the Google
 read [queue-policy.json](../examples/managed-ec2/queue-policy.json) relative to
 `path.module`, not the caller. Don't vendor just the fleet folder. A Git module
 source may instead select the subdirectory of that same package, e.g.
-`git::https://github.com/ConnorBaker/hydra-examples.git//recipes/azure?ref=COMMIT`
+`git::https://github.com/ConnorBaker/hydra-recipes.git//recipes/azure?ref=COMMIT`
 (replace `COMMIT` with the full reviewed **recipes** commit, not Hydra's pin).
 Verify the source independently; the consumer's `.terraform.lock.hcl` locks
 providers, not module content.
