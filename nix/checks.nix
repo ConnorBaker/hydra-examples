@@ -10,7 +10,17 @@
   eksFleet,
 }:
 let
-  inherit (commands) ec2Python ec2Preflight;
+  # Keep the named targets independently runnable, with only their own dependencies.
+  vmTests =
+    name: modules:
+    pkgs.runCommand "hydra-${name}"
+      {
+        PYTHONPATH = "${../tests/ec2}:${../modules/ec2}:${../modules/hydra}";
+      }
+      ''
+        ${pkgs.python3}/bin/python3 -BPs -m unittest -v ${modules}
+        touch "$out"
+      '';
   x86 = system == "x86_64-linux";
   # The release trial and the pure contract must use exactly the same inputs.
   repo = {
@@ -51,42 +61,30 @@ in
   distributed-ec2 =
     pkgs.runCommand "hydra-distributed-ec2-tests" { nativeBuildInputs = [ pkgs.openssh ]; }
       ''
-        export PYTHONPATH=${../modules/ec2}:${../modules/hydra}
-        ${
-          pkgs.python3.withPackages (p: [ p.aiohttp ])
-        }/bin/python3 -B -m unittest discover -vs ${../tests/ec2} -p test_distributed.py
-        ${pkgs.python3}/bin/python3 -B ${../tests/ec2/test_service_pool.py} -v
-        ${pkgs.python3}/bin/python3 -B ${../tests/ec2/test_ssh_transport.py} -v
-        ${pkgs.python3}/bin/python3 -B ${../tests/ec2/test_cli.py} -v
+        export PYTHONPATH=${../modules/ec2}:${../modules/hydra}:${../tests/ec2}
+        ${pkgs.python3.withPackages (p: [ p.aiohttp ])}/bin/python3 -BPs -m unittest -v \
+          test_distributed test_service_pool test_ssh_transport test_cli
         touch "$out"
       '';
-  static-operator = pkgs.runCommand "hydra-static-operator-tests" { } ''
-    export PYTHONPATH=${../modules/ec2}
-    ${pkgs.python3}/bin/python3 -B ${../tests/ec2/test_operator.py} -v
-    touch "$out"
-  '';
-  ec2-lifecycle = pkgs.runCommand "hydra-ec2-lifecycle" { } ''
-    export PYTHONPATH=${../modules/ec2}:${../tests/ec2}
-    ${pkgs.python3}/bin/python3 -BPs -m unittest -v test_lifecycle
-    touch "$out"
-  '';
+  static-operator = vmTests "static-operator-tests" "test_operator";
+  ec2-lifecycle = vmTests "ec2-lifecycle" "test_lifecycle";
   ec2-termination = pkgs.runCommand "hydra-ec2-termination" { } ''
-    export AWS_EC2_METADATA_DISABLED=true PYTHONDONTWRITEBYTECODE=1
-    export PYTHONPATH=${../modules/ec2}
-    ${ec2Python}/bin/python3 -m unittest discover -vs ${../tests/ec2} -p test_termination.py
-    ${lib.getExe ec2Preflight} --help
+    export AWS_EC2_METADATA_DISABLED=true PYTHONPATH=${../modules/ec2}:${../tests/ec2}
+    ${commands.ec2Python}/bin/python3 -BPs -m unittest -v test_termination
+    ${lib.getExe commands.ec2Preflight} --help
     touch "$out"
   '';
-  lambda-trigger = pkgs.runCommand "hydra-lambda-trigger" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-    export PYTHONPATH=${../examples/managed-ec2}:${../modules/hydra}
-    python3 -B ${../tests/ec2/test_delivery_handler.py}
-    PYTHONPATH=$PYTHONPATH:${../tests/ec2} python3 -B ${../tests/ec2/test_cloud_delivery.py}
+  lambda-trigger = pkgs.runCommand "hydra-lambda-trigger" { } ''
+    export PYTHONPATH=${../examples/managed-ec2}:${../modules/hydra}:${../tests/ec2}
+    ${pkgs.python3}/bin/python3 -BPs -m unittest -v test_delivery_handler test_cloud_delivery
     touch "$out"
   '';
   apps-shellcheck = pkgs.runCommand "hydra-apps-shellcheck" { nativeBuildInputs = [ pkgs.jq ]; } ''
     test -x ${lib.getExe appsPkg.deployEksFleet}
     test -x ${lib.getExe appsPkg.deployEc2}
     test -x ${lib.getExe appsPkg.testTerraform}
+    test ! -d ${appsPkg.deployEc2.vmSource}/tests
+    test ! -d ${appsPkg.deployEc2.vmSource}/examples
     # The operator contract exercises the actual helper argv, stdin and Secret mounts.
     bash -n ${appsPkg.deployEksFleet.eksFiles}/helper.sh
     grep -Fq 'realpath -m' ${lib.getExe appsPkg.deployEksFleet}

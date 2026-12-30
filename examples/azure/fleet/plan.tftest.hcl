@@ -15,6 +15,10 @@ mock_provider "azurerm" {
     target = azurerm_user_assigned_identity.writer
     values = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.ManagedIdentity/userAssignedIdentities/writer", principal_id = "44444444-4444-4444-4444-444444444444", client_id = "55555555-5555-5555-5555-555555555555", tenant_id = "33333333-3333-3333-3333-333333333333" }
   }
+  override_resource {
+    target = azurerm_user_assigned_identity.queue_receiver
+    values = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.ManagedIdentity/userAssignedIdentities/receiver", principal_id = "66666666-6666-6666-6666-666666666666", client_id = "77777777-7777-7777-7777-777777777777", tenant_id = "33333333-3333-3333-3333-333333333333" }
+  }
   mock_resource "azurerm_storage_container" {
     defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.Storage/storageAccounts/storage/blobServices/default/containers/hydra" }
   }
@@ -91,7 +95,8 @@ run "managed" {
   assert {
     condition = (length(output.deployment.nodes) == 9 && local.nodes.evaluator1.az != local.nodes.evaluator3.az && local.nodes.evaluator2.az != local.nodes.evaluator4.az &&
       one([for db in azurerm_postgresql_flexible_server.db : !db.public_network_access_enabled && db.high_availability[0].mode == "ZoneRedundant" && db.administrator_password == null]) && azurerm_postgresql_flexible_server_configuration.db_tls[0].value == "on" && output.deployment.writer == "test.postgres.database.azure.com" &&
-    !azurerm_servicebus_namespace.queue_delivery[0].public_network_access_enabled && !azurerm_servicebus_namespace.queue_delivery[0].local_auth_enabled && azurerm_servicebus_queue.queue_delivery[0].status == "Disabled" && azurerm_servicebus_queue.queue_delivery[0].dead_lettering_on_message_expiration && length(azurerm_role_assignment.queue_sender) == 0 && output.delivery == null && length(azurerm_lb_rule.vm) == 0)
+      !azurerm_servicebus_namespace.queue_delivery[0].public_network_access_enabled && !azurerm_servicebus_namespace.queue_delivery[0].local_auth_enabled && azurerm_servicebus_queue.queue_delivery[0].status == "Disabled" && azurerm_servicebus_queue.queue_delivery[0].dead_lettering_on_message_expiration &&
+    length(azurerm_role_assignment.queue_receiver) == 0 && length(azurerm_role_assignment.queue_sender) == 0 && output.delivery == null && length(azurerm_lb_rule.vm) == 0)
     error_message = "Require spread listeners, private HA PostgreSQL and closed ingress and delivery."
   }
 }
@@ -195,7 +200,11 @@ run "dispatch" {
   }
   assert {
     condition = (alltrue([for n, vm in azurerm_linux_virtual_machine.vm : vm.size == "Standard_F16s_v2" && vm.os_disk[0].disk_size_gb == 512 && output.deployment.nodes[n].disk_gib == 512 if local.nodes[n].role == "worker"]) &&
-    azurerm_lb_rule.vm[0].backend_port == 8443 && length(azurerm_network_interface_backend_address_pool_association.vm) == 3 && azurerm_servicebus_queue.queue_delivery[0].status == "Active" && length(azurerm_role_assignment.queue_sender) == 1 && output.delivery.history == var.site.history)
+      azurerm_lb_rule.vm[0].backend_port == 8443 && length(azurerm_network_interface_backend_address_pool_association.vm) == 3 && azurerm_servicebus_queue.queue_delivery[0].status == "Active" &&
+      one(azurerm_role_assignment.queue_receiver).role_definition_name == "Azure Service Bus Data Receiver" &&
+      one(azurerm_role_assignment.queue_receiver).scope == one(azurerm_servicebus_queue.queue_delivery).id &&
+      one(azurerm_role_assignment.queue_receiver).principal_id == one(azurerm_user_assigned_identity.queue_receiver).principal_id &&
+    length(azurerm_role_assignment.queue_sender) == 1 && output.delivery.history == var.site.history)
     error_message = "Check worker sizing and history-bound Service Bus."
   }
 }

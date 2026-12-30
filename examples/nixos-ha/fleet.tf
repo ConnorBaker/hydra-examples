@@ -112,8 +112,6 @@ module "https_ingress" {
   hydra_hostname     = var.hydra_hostname
   certificate_arn    = var.certificate_arn
   targets            = var.fleet_history == null ? {} : module.hosts.control_instance_ids
-  gateway_port       = 8082
-  health_path        = "/api/v1/ready"
 }
 
 locals {

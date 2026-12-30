@@ -15,18 +15,18 @@ resource "aws_lb" "hydra" {
   security_groups            = [var.security_group_id]
   subnets                    = var.private_subnet_ids
   drop_invalid_header_fields = true
-
 }
 
+# The ALB may only reach the filtered grouped ingress, never the raw gateway.
 resource "aws_lb_target_group" "hydra" {
   name        = var.name
-  port        = var.gateway_port
+  port        = 8082
   protocol    = "HTTP"
   target_type = "instance"
   vpc_id      = var.vpc_id
 
   health_check {
-    path    = var.health_path
+    path    = "/api/v1/ready"
     matcher = "200"
   }
 }

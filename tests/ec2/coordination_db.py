@@ -69,6 +69,8 @@ with ExitStack() as stack:
             time.sleep(0.01)
 
     root = session('lab')
+    root.execute('SHOW listen_addresses')
+    assert root.fetchone() == ('',)
     grant(root)
     ca, cb = session(), session()
     for user in ('hydra_worker', 'hydra_observer'):

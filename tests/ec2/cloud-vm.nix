@@ -1,9 +1,14 @@
 # Provider mocks return arbitrary placeholders for computed VM IDs. Keep
 # every configured field from the real plan, including addresses and zones.
-{ repo, plan }:
+{
+  repo,
+  plan,
+  vm ? repo,
+}:
 let
   inherit (repo.inputs.nixpkgs) lib;
-  inherit (repo.lib) mkCloudFleet mkCloudReceiver;
+  inherit (vm.lib) mkCloudFleet;
+  inherit (repo.lib) mkCloudReceiver;
   inherit (plan) provider cache;
   azure = provider == "azure";
   arm = "/subscriptions/${plan.account}/resourceGroups/mock/providers/Microsoft.Compute";
@@ -85,7 +90,7 @@ assert lib.all rejected (
   ]
   ++ lib.optional (deployment.profile == "nixos-ha") { nodes.db1.az = nodes.db3.az; }
 );
-assert fails (repo.lib.mkStaticEc2 deployment).summary;
+assert fails (vm.lib.mkStaticEc2 deployment).summary;
 assert
   controller.systemd.services.hydra-cloud-tls.unitConfig.ConditionPathExists
   == "/var/lib/hydra-tls/enabled";

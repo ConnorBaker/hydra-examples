@@ -83,7 +83,7 @@ resource "azurerm_user_assigned_identity" "queue_receiver" {
 }
 
 resource "azurerm_role_assignment" "queue_receiver" {
-  count                = local.managed ? 1 : 0
+  count                = local.managed && var.site.delivery ? 1 : 0
   scope                = azurerm_servicebus_queue.queue_delivery[0].id
   role_definition_name = "Azure Service Bus Data Receiver"
   principal_id         = azurerm_user_assigned_identity.queue_receiver[0].principal_id

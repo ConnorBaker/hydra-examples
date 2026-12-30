@@ -30,18 +30,6 @@ variable "certificate_arn" {
   nullable    = false
 }
 
-variable "gateway_port" {
-  description = "Only the grouped guard or the legacy gateway port."
-  type        = number
-  default     = 8080
-}
-
-variable "health_path" {
-  description = "Gateway readiness path for the selected deployment."
-  type        = string
-  default     = "/api/v1/jobsets"
-}
-
 variable "targets" {
   description = "Gateway instance IDs keyed by stable logical name."
   type        = map(string)

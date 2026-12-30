@@ -38,6 +38,7 @@ for dir in examples/azure/fleet examples/gcp/fleet examples/nixos-ha examples/ma
       # shellcheck disable=SC2016
       HYDRA_PLANS="$scratch/vms" nix --extra-experimental-features 'nix-command flakes' eval --impure --json --expr '
         let repo = builtins.getFlake '"$NIX_FLAKE"'; in import '"$EC2_TESTS/cloud-vm.nix"' {
+          vm = builtins.getFlake '"$VM_FLAKE"';
           inherit repo; plan = builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_PLANS"));
         }' > "$scratch/checked"
       PYTHONPATH="$EC2_PYTHON" python3 -BPs "$EC2_TESTS/test_canary.py" "$scratch/checked"
@@ -45,13 +46,17 @@ for dir in examples/azure/fleet examples/gcp/fleet examples/nixos-ha examples/ma
         "\(.summary.provider) \(.summary.profile): \($n) VM systems and both receiver modes passed"' "$scratch/checked"
     done
   elif [[ $dir == examples/nixos-ha || $dir == examples/managed-ec2 ]]; then
-    jq -s 'map(select(.test_plan and (.["@testrun"] | startswith("static_"))) |
+    jq -s 'map(select(.test_plan and (.["@testrun"] | startswith("static_") or . == "activated_group")) |
+      if [.test_plan.resource_changes[] | select(.type == "aws_lb_target_group") |
+          .change.after | [.port, .health_check[0].path]] != [[8082, "/api/v1/ready"]]
+      then error("ALB must target the filtered gateway and its readiness check") end |
       {key: .["@testrun"], value: .test_plan.output_changes.deployment.after}) | from_entries' "$scratch/plan" > "$scratch/inventories"
     # shellcheck disable=SC2016
     HYDRA_PLANS="$scratch/inventories" nix --extra-experimental-features 'nix-command flakes' eval --impure --json --expr '
       let repo = builtins.getFlake '"$NIX_FLAKE"'; in import '"$EC2_TESTS/plan.nix"' {
         inherit (repo.inputs.nixpkgs) lib;
-        inherit (repo.lib) mkStaticEc2 mkEc2Receiver;
+        inherit ((builtins.getFlake '"$VM_FLAKE"').lib) mkStaticEc2;
+        inherit (repo.lib) mkEc2Receiver;
         plans = builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_PLANS"));
       }
     ' > "$scratch/checked"

@@ -12,10 +12,22 @@ let
     ;
   inherit (pkgs) lib;
   # EC2 queries embed a quoted Nix string inside a shell argument.
-  flakeLiteral = lib.escapeShellArg (lib.strings.escapeNixString source);
+  flakeLiteral = src: lib.escapeShellArg (lib.strings.escapeNixString src);
+  # The VM operator evaluates only the two public inventory constructors and
+  # their NixOS systems. Do not ship checks, guides or other providers' plans.
+  vmSource = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.unions [
+      ../flake.nix
+      ../flake.lock
+      ../modules/ec2
+      ../modules/nixos
+      ../modules/hydra
+    ];
+  };
   fleetOperator = import ../modules/ec2/static-operator.nix {
     inherit pkgs hydra;
-    fleetSource = source;
+    fleetSource = vmSource;
   };
   inherit (import ./eks-renderer.nix { inherit lib groupedPostgres groupedKubernetes; }) renderer;
   # Only include the operator client, not diagnostic SQL and test injectors.
@@ -88,6 +100,7 @@ let
 
   deployEc2 = pkgs.writeShellApplication {
     name = "hydra-deploy-ec2";
+    passthru = { inherit vmSource; };
     runtimeInputs = with pkgs; [
       python3
       coreutils
@@ -95,7 +108,7 @@ let
       nix
     ];
     text = ''
-      readonly NIX_FLAKE=${flakeLiteral}
+      readonly NIX_FLAKE=${flakeLiteral vmSource}
       readonly EC2_CLI=${lib.escapeShellArg "${../modules/ec2/cli.py}"}
       readonly FLEET_OPERATOR=${lib.escapeShellArg (lib.getExe fleetOperator)}
     ''
@@ -115,7 +128,8 @@ let
       tflint
     ];
     text = ''
-      readonly NIX_FLAKE=${flakeLiteral}
+      readonly NIX_FLAKE=${flakeLiteral source}
+      readonly VM_FLAKE=${flakeLiteral vmSource}
       readonly RECIPE_SOURCE=${lib.escapeShellArg source}
       readonly DEPLOY_EC2=${lib.escapeShellArg (lib.getExe deployEc2)}
     ''
