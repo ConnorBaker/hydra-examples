@@ -1,0 +1,1 @@
+../../examples/azure/fleet/kube.tf

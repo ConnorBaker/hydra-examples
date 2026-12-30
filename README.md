@@ -1,10 +1,12 @@
-# Hydra deployment recipes for AWS, Azure and Google Cloud
+# Hydra Recipes
 
 To try Hydra without cloud infrastructure, start with [Hydra’s local example](https://github.com/ConnorBaker/hydra/tree/c5bde5aaa8b426bc448d0f76707c2df1098610bc/examples/local). These recipes cover distributed fleets with two jobsets, PostgreSQL and signed output recovery. Start from **fresh state** on one provider.
 
 > **Development checkout — do not deploy.** The recipes use one [locked](flake.lock), unmodified public Hydra revision (`c5bde5aaa`). Local checks are not release approval. Start with [local testing](docs/testing.md#start-locally); for an existing installation, see [support and compatibility](docs/support.md#if-you-already-operate-a-fleet).
 
 [Architecture](docs/architecture.md) · [Local testing](docs/testing.md) · [Maintainer map](docs/upstream.md) · [Maintainer handoff](docs/handoff.md)
+
+Start with the [support matrix](docs/support.md), [operational lifecycle](docs/lifecycle.md) and [qualification gates](docs/qualification.md). Use an independent OpenTofu root for [AWS](docs/tofu-aws.md) or [Azure and Google Cloud](docs/tofu-cloud.md). Maintainers: [manual CI](docs/ci.md), [release policy](docs/releases.md), [changelog](CHANGELOG.md) and [security](SECURITY.md).
 
 ## Choose a recipe
 

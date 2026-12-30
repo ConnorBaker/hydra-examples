@@ -1,0 +1,1 @@
+../../examples/azure/fleet/layout.tf

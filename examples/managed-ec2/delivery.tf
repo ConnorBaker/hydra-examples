@@ -79,7 +79,8 @@ data "archive_file" "delivery" {
     content  = file("${path.module}/grouped.py")
     filename = "grouped.py"
   }
-  output_path = "${path.module}/.hydra-trigger.zip"
+  # One fleet per root. The pinned module source can be read-only or shared.
+  output_path = "${path.root}/.hydra-trigger.zip"
 }
 
 resource "aws_lambda_function" "delivery" {

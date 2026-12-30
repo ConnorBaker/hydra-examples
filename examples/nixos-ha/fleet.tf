@@ -1,15 +1,5 @@
 # Shared declaration file, not a child module: resource addresses stay in
 # the selected root. See main.tf for the database and site-specific outputs.
-provider "aws" {
-  region = var.region
-  default_tags {
-    tags = {
-      Project    = var.name
-      Deployment = local.profile
-    }
-  }
-}
-
 variable "region" {
   type    = string
   default = "us-east-2"

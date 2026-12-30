@@ -9,10 +9,6 @@ locals {
   owner          = var.site.project
   sender_pattern = "^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]+[.]iam[.]gserviceaccount[.]com$"
 }
-provider "google" {
-  project = local.owner
-  region  = local.region
-}
 data "google_compute_subnetwork" "fleet" {
   name = var.site.subnetwork
   lifecycle {

@@ -1,0 +1,1 @@
+../../examples/managed-ec2/delivery.tf

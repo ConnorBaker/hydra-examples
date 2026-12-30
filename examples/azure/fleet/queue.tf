@@ -62,7 +62,7 @@ resource "azurerm_servicebus_queue" "queue_delivery" {
   name                                 = "${local.name}-delivery"
   namespace_id                         = azurerm_servicebus_namespace.queue_delivery[0].id
   status                               = var.site.delivery ? "Active" : "Disabled"
-  max_delivery_count                   = jsondecode(file("${path.module}/../../managed-ec2/queue-policy.json")).maxReceiveCount
+  max_delivery_count                   = jsondecode(file("${path.module}/queue-policy.json")).maxReceiveCount
   lock_duration                        = "PT3M"
   default_message_ttl                  = "P4D"
   dead_lettering_on_message_expiration = true

@@ -1,0 +1,1 @@
+../../examples/nixos-ha/main.tf

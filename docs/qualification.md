@@ -1,0 +1,45 @@
+# Release qualification
+
+**Candidate only.** This checklist is not evidence or deployment approval. Each [sample](../README.md#choose-a-recipe) requires the common gates, its guests and its own **live** provider drills. Claim all nine only with nine passes on the same candidate. Qualify optional routes, delivery modes and custom workloads separately.
+
+| Profile · required [x86_64 KVM guests](testing.md#grouped-aws-guest-checks) | AWS | Azure | Google Cloud |
+| --- | --- | --- | --- |
+| `self-managed` · `systemd-fleet` + `grouped-patroni` | [EC2 HA](../examples/nixos-ha/README.md) | [Azure VMs](../examples/azure/fleet/nixos-ha.tfvars.json) | [Compute Engine](../examples/gcp/fleet/nixos-ha.tfvars.json) |
+| `managed-vm` · `systemd-fleet` | [RDS + SQS/Lambda](../examples/managed-ec2/README.md) | [Flexible Server + Service Bus](../examples/azure/fleet/managed.tfvars.json) | [Cloud SQL + Pub/Sub](../examples/gcp/fleet/managed.tfvars.json) |
+| `kubernetes` · `eks-fleet-k3s` | [EKS + RDS](../examples/eks-fleet/README.md) | [AKS + Flexible Server](../examples/azure/fleet/kubernetes.tfvars.json) | [GKE Standard + Cloud SQL](../examples/gcp/fleet/kubernetes.tfvars.json) |
+
+## Before live work
+
+- Verify the candidate manifest signature and artifact digests. Run [local, mocked, native and locked Hydra checks](testing.md) and applicable guests. Record derivations, peak resources and whether built, reused or substituted. None establishes live IAM or failover.
+- Follow [EC2](ec2.md), [EKS](../examples/eks-fleet/README.md) or [Azure/Google](cloud-fleet.md) on a disposable private site with independent fresh `registration-v2` state. Require operator, DBA and budget approval of exact plans. Separately authorize activation, destructive drills, restore, cutover and teardown. Fence clients, retries and consumers except the approved test path. Revoke temporary bootstrap access even on failure.
+- Set numeric limits for recovery time, backlog, return to idle and spend. Price peak quantities × regional rates × duration including surge, replicas, supervisors, receiver, stopped disks, managed services, networking, logs and retained storage. Check quotas and [connection headroom](architecture.md#where-the-state-lives) on failover. Assign alert threshold, stop time and cleanup owner. On breach or uncertainty, fence and escalate; never auto-destroy.
+
+## Live acceptance
+
+1. **Non-destructive checks.** Compare resources, zones, private routes, TLS writer, split logins and effective grants with independent records. Before dispatch verify VM pins and admissions or cluster images, release ownership and worker checkpoints. Missing or altered witnesses must block work.
+2. **Controlled writes.** Require denial of worker journal access, observer writes, reader uploads and cluster node-identity fallback. Record intents before VM canary or cluster smoke with cold recovery on both lanes. Require one registration per intent, exact lookup (200), documented identical retry (202, replayed, same epoch/run) and changed-force conflict without extra work. Never reissue setup, a burst or an uncertain write; reconcile against originals.
+3. **Pass criteria after canary and every drill.** Require successful evaluation, one matching `ci.job/out` per lane, distinct realization requests, exact winner and actor. Independently recover both signed outputs cold; match path, NAR hash/size and closure digest. Use [EC2](../examples/ec2-receiver/README.md#evidence-checks) or [Azure/Google](cloud-recovery.md) wrong-key controls on VMs, [restricted reader](cloud-reader.md) on clusters. Under fence reconcile every intent across seven databases: complete delivery, zero `unfinished`, `held` and `unpaired` balances, no progress regression. Follow the [VM](ec2.md#release-audit) or [cluster](../examples/eks-fleet/README.md#verify-settlement) audit.
+
+## Destructive drills and retirement
+
+Verify independent backups first. Record accepted work on both lanes. Inject one approved loss at a time. Measure recovery and verify old results and separately authorized new work. Require no lost commits or duplicate launches per grant. A timeout or missing Pod never proves termination; retain charges absent independent evidence for the exact actor.
+
+| Profile | Required live observation |
+| --- | --- |
+| `self-managed` | Lose a controller; verify peer lookup. Exercise [Patroni promotion](ec2.md#grouped-patroni-routing): one TLS writer, named synchronous standby caught up, unchanged journals, former primary rejoins as replica. Workers stay on. |
+| `managed-vm` | Promote managed DB; recheck writer. Lose elected [supervisor](ec2.md#managed-capacity); require takeover without duplicate power writes, cold start with fresh boot/invocation, safe return to warm floor. |
+| `kubernetes` | Promote managed DB; recheck writer. Exercise coordinator, builder and service-zone loss separately. Check survivor capacity, [HPA and release continuity](testing.md#cluster-verification), stable Deployment UIDs, fresh Pod actors and scale from zero back to idle within pool caps. Never bypass disruption budgets. |
+
+- **Provider paths.** Verify private publication, credential renewal and cold reads after publisher loss on S3, [Blob](../examples/azure/fleet/store.md) or [Cloud Storage](../examples/gcp/fleet/store.md); include [upload conflicts](cloud-fleet.md#prepare-the-signed-cache) on Azure/Google. Only then test approved private ingress where configured. Require both lanes ready and denial of untrusted TLS, unauthorized callers, unsupported paths and foreign histories (enforce externally on Kubernetes).
+- **Managed VM delivery.** Drill [SQS](../examples/managed-ec2/README.md#check-queue-delivery) or [polling delivery](cloud-delivery.md): mixed batch, lost reply, quarantine and authorized dead-letter recovery. Confirm durable delivery before HTTP retry; reconcile both backlogs.
+- **Lifecycle.** Rehearse [backup, isolated restore, upgrade, rollback limits and credential/key rotation](lifecycle.md). Match restored history to original witnesses. Verify old signed outputs, denial of retired access and acceptance under new trust. For unsupported transitions require refusal before mutation, not conversion.
+- **Teardown.** Fence, drain, repeat acceptance and archive before reviewing destruction in the original states. Revoke access. Reconcile provider inventory and actual bills against estimates including add-ons, snapshots and object versions. Require zero unexplained resources or costs; document owner, expiry and rate for each retention exception.
+
+## Private review record
+
+Keep one signed off-host report per cell. No credentials, plans, state, raw logs or key material. Reference separately protected originals by authenticated digest.
+
+- **Header:** trial ID, provider/profile, account reference, region/zones, UTC window, operators and approvals; manifest digest, recipes commit, lock digest, Hydra revision, tool/provider versions, nonsecret configuration and image/closure/chart digests.
+- **Per gate:** expected limit, measured result and timing, pass/fail/not run, reason and evidence references. Bind to original owner, histories, roster, intents, admissions, VM/disk/invocation or namespace/writer/Deployment/Pod UIDs, actor, progress witnesses and recovery receipts. Include billing reconciliation and independent reviewer decision. Never reconstruct originals from live names.
+
+Failed, unrun, stale or over-limit gates block promotion. [Automatic readmission](ec2.md#termination-evidence) may lack full actor evidence; [loss checks](cloud-identities.md#read-only-loss-preflight) don't authorize replacement. Respect the [support boundary](support.md).

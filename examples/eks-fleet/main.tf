@@ -8,16 +8,6 @@ terraform {
   }
 }
 
-provider "aws" {
-  region = var.region
-  default_tags {
-    tags = {
-      Project    = var.name
-      Deployment = "eks-fleet"
-    }
-  }
-}
-
 variable "region" {
   type    = string
   default = "us-east-2"

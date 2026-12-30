@@ -1,0 +1,131 @@
+name: Verify recipes
+
+"on":
+  workflow_dispatch:
+    inputs:
+      offline:
+        description: Request approved native Linux checks and mocked plans
+        type: boolean
+        default: false
+
+permissions: {}
+concurrency:
+  group: recipes-verification
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the public dispatch commit without credentials
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          git init -q
+          git fetch --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q --detach "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sha256sum flake.lock
+      - name: Parse tracked files without running the recipes
+        run: |
+          git ls-files -z '*.sh' | xargs -0 -n1 bash -n --
+          git ls-files -z '*.json' flake.lock | xargs -0 -n1 jq -es 'length == 1' -- >/dev/null
+          git ls-files -z '*.py' | xargs -0 python3 -IB -c '
+          import pathlib, sys
+          for name in sys.argv[1:]:
+              compile(pathlib.Path(name).read_bytes(), name, "exec")'
+      - name: Refuse an unapproved full run
+        if: inputs.offline
+        env:
+          ADMITTED: >-
+            ${{ github.repository == vars.RECIPES_OFFLINE_REPOSITORY &&
+                github.ref == 'refs/heads/main' && github.ref_protected &&
+                vars.RECIPES_OFFLINE_SHA == github.sha && vars.RECIPES_PROVIDER_HASH != '' }}
+        run: test "$ADMITTED" = true
+
+  offline:
+    needs: review
+    if: inputs.offline
+    environment: recipes-offline
+    runs-on:
+      group: recipes-verification
+      labels: [self-hosted, linux, x64]
+    timeout-minutes: 180
+    env:
+      EVIDENCE: /var/lib/recipes-evidence/${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Check the combined client and daemon budget
+        id: admit
+        env:
+          APPROVED_SHA: ${{ vars.RECIPES_OFFLINE_SHA }}
+        run: |
+          test "$GITHUB_SHA" = "$APPROVED_SHA"
+          test "$(uname -sm)" = 'Linux x86_64'
+          contents=$(ls -A)
+          test -z "$contents"
+          slice=/sys/fs/cgroup/recipes.slice
+          grep -q '^0::/recipes.slice/' /proc/self/cgroup
+          systemctl is-active --quiet nix-daemon.service
+          [[ $(systemctl show -p ControlGroup --value nix-daemon.service) == /recipes.slice/* ]]
+          test "$(cat "$slice/memory.max")" = 12884901888
+          test "$(cat "$slice/memory.swap.max")" = 0
+          test "$(cat "$slice/cpu.max")" = '200000 100000'
+          grep -qx 'oom 0' "$slice/memory.events"
+          grep -qx 'oom_kill 0' "$slice/memory.events"
+          mkdir -m 700 "$EVIDENCE"
+      - name: Verify the staged commit, frozen samples, native checks and mock plans
+        timeout-minutes: 170
+        env:
+          PROVIDER_HASH: ${{ vars.RECIPES_PROVIDER_HASH }}
+        run: |
+          umask 077
+          cat >"$EVIDENCE/checks.sh" <<'VERIFY'
+          git init -q
+          git fetch --no-tags /opt/recipes/source.git "$REV"
+          git checkout -q --detach "$REV"
+          test "$(git rev-parse HEAD)" = "$REV"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          git rev-parse HEAD
+          sha256sum flake.lock
+          nix --version
+          python3 --version
+          export NIX_CONFIG='experimental-features = nix-command flakes
+          builders =
+          substituters =
+          cores = 1
+          max-jobs = 0'
+          echo 'Frozen projections and profiles'
+          python3 -IB tests/baseline/compare.py
+          echo 'Native Linux checks only'
+          nix build -L --max-jobs 1 --offline --no-link --no-update-lock-file --no-write-lock-file --json \
+            .#checks.x86_64-linux.{architecture,documentation,treefmt,nix-lint,terraform-lint,apps-shellcheck} \
+            .#checks.x86_64-linux.{fleet-contracts,bootstrap-contract,eks-fleet-config,eks-fleet-credentials,kubernetes-releases} \
+            .#checks.x86_64-linux.{delivery-units,delivery-job,native-cache,static-checkpoints} \
+            .#checks.x86_64-linux.{capacity-election,distributed-ec2,ec2-lifecycle,ec2-receiver,ec2-termination,static-operator,lambda-trigger} \
+            >"$EVIDENCE/outputs.json"
+          echo 'Mocked OpenTofu roots and partitioned NixOS evaluations'
+          mirror=/opt/recipes/providers
+          nix hash path "$mirror" | tee "$EVIDENCE/providers.hash"
+          test "$(cat "$EVIDENCE/providers.hash")" = "$PROVIDER_HASH"
+          export TF_CLI_CONFIG_FILE="$EVIDENCE/tofu.rc" CHECKPOINT_DISABLE=1 GOMAXPROCS=1
+          printf 'provider_installation {\n  filesystem_mirror {\n    path = "%s"\n  }\n}\n' "$mirror" >"$TF_CLI_CONFIG_FILE"
+          # apps-shellcheck already required the packaged plan command.
+          nix run --offline --no-update-lock-file --no-write-lock-file .#test-terraform
+          git diff --exit-code HEAD --
+          VERIFY
+          unshare --user --map-current-user --net -- env -i \
+            PATH="$PATH" HOME="$HOME" EVIDENCE="$EVIDENCE" REV="$GITHUB_SHA" \
+            PROVIDER_HASH="$PROVIDER_HASH" NIX_REMOTE=daemon \
+            bash -euo pipefail "$EVIDENCE/checks.sh" </dev/null >"$EVIDENCE/checks.log" 2>&1
+      - name: Record pressure and refuse OOM results
+        if: ${{ !cancelled() && steps.admit.outcome == 'success' }}
+        run: |
+          cd /sys/fs/cgroup/recipes.slice
+          cat memory.peak memory.events cpu.stat | tee "$EVIDENCE/resources.log"
+          grep -qx 'oom 0' memory.events
+          grep -qx 'oom_kill 0' memory.events

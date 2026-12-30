@@ -49,7 +49,7 @@ resource "google_pubsub_subscription" "queue" {
     for_each = each.key == "delivery" ? [google_pubsub_topic.queue["dead"].id] : []
     content {
       dead_letter_topic     = dead_letter_policy.value
-      max_delivery_attempts = jsondecode(file("${path.module}/../../managed-ec2/queue-policy.json")).maxReceiveCount
+      max_delivery_attempts = jsondecode(file("${path.module}/queue-policy.json")).maxReceiveCount
     }
   }
 }
