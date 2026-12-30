@@ -6,7 +6,7 @@ import shlex
 from datetime import timedelta
 from functools import partial
 
-from bootstrap import Storage, transfer
+from bootstrap import provision_garage, start_storage, transfer
 from runner import CURL_STATUS, DemoRun, confirmed_recovery, curl_reply, store_name
 
 STATE = "/root/operator"
@@ -34,22 +34,18 @@ def pin_hosts(admin, applications):
     transfer(admin, f"{STATE}/known_hosts", "".join(pins))
 
 
-def bootstrap(admin, storage):
+def bootstrap(admin, infra, data):
     inputs = f"{STATE}/inputs"
-    transfer(admin, f"{STATE}/admin-password", storage.admin_pw)
-    transfer(admin, f"{inputs}/ca.pem", storage.infra.succeed(f"cat {storage.tls_ca}"))
-    for role, password in {
-        "control": storage.ctrl_pw,
-        "worker": storage.work_pw,
-        "eval-a": storage.eval_a_pw,
-        "eval-b": storage.eval_b_pw,
-    }.items():
+    transfer(admin, f"{STATE}/admin-password", data["adminPassword"])
+    transfer(admin, f"{inputs}/ca.pem", infra.succeed(f"cat {data['tlsCa']}"))
+    for role, password in data["passwords"].items():
         transfer(admin, f"{inputs}/password-{role}", password)
     admin.succeed(OPERATOR + "bootstrap")
     assert "database or role already present" in admin.fail(OPERATOR + "bootstrap 2>&1")
     admin.succeed(f"rm {STATE}/admin-password")
-    publisher, reader = storage.check_storage()
-    storage.infra.succeed("hydra-k3s-garage check-receiver-write")
+    infra.succeed("PGHOST=infra check-db-access")
+    publisher, reader = provision_garage(infra)
+    infra.succeed("hydra-k3s-garage check-receiver-write")
     transfer(admin, f"{inputs}/garage", publisher)
 
     def key(file, name):
@@ -222,12 +218,11 @@ def run(data, nodes, subtest):
     applications = [nodes[name] for name in data["applications"]]
     workers = [nodes[route["host"]] for route in data["workers"].values()]
     with subtest("Bootstrap PostgreSQL over TLS and pin all application SSH hosts"):
-        storage = Storage(infra=infra, **data["storage"])
-        storage.start_storage()
+        start_storage(infra, data["garagePort"])
         for vm in applications:
             vm.start()
         pin_hosts(admin, applications)
-        reader = bootstrap(admin, storage)
+        reader = bootstrap(admin, infra, data)
     with subtest("Install over SSH, recover the roster receipt and require a checkpoint before activation"):
         record = install(admin, applications, infra, data["observer_password"])
     with subtest("Challenge real worker invocations before advertising either route"):

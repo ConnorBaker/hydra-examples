@@ -13,6 +13,7 @@ pkgs.runCommand "hydra-eks-fleet-credentials" {
     }).renderer;
   NIXPKGS_LIB = "${pkgs.path}/lib";
   BOOTSTRAP_LOGIN = ../../examples/eks-fleet/bootstrap-login.sh;
+  ACCESS = ../fleet/access.sh;
   CREDENTIAL_POD = ./credential_pod.py;
   BOOTSTRAP_SQL = deployEksFleet.bootstrap;
   TEST_FLEET_OBJECT = hydra.lib.groupedJSON;

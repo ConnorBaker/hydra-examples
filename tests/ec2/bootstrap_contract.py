@@ -2,9 +2,7 @@
 import os
 import subprocess
 import sys
-from contextlib import contextmanager
 from itertools import groupby
-from threading import Timer
 
 
 OWNERS = {
@@ -13,51 +11,36 @@ OWNERS = {
     'managed': 'hydra_managed_owner',
     'journal_a': 'hydra_eval_a', 'journal_b': 'hydra_eval_b',
 }
-ROLES = sorted(set(OWNERS.values()) | {'hydra_worker'})
-
-
-@contextmanager
-def interactive(args, env):
-    # Never wait forever for a changed prompt, including during error cleanup.
-    with subprocess.Popen(args, env=env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-        deadline = Timer(25, proc.kill)
-        deadline.start()
-        try:
-            yield proc
-            assert proc.wait() == 0, args
-        finally:
-            deadline.cancel()
-            if proc.poll() is None:
-                proc.kill()
+ROLES = sorted(set(OWNERS.values()) | {'hydra_worker', 'hydra_observer', 'hydra_capacity'})
 
 
 def check(env, bootstrap, receiver):
     client = ['psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1']
-    admin = [*client, '-U', 'hydra_admin', '-d', 'postgres']
 
     def sql(statement, db='postgres'):
         return subprocess.check_output([*client, '-U', 'postgres', '-d', db, '-c', statement],
                                        env=env, text=True, timeout=10).strip()
 
-    def occupied(db='postgres', user='hydra_admin'):
-        # The refusal must not even replace or update a reserved role/database.
-        catalog = """SELECT rolname, oid, xmin FROM pg_authid WHERE rolname LIKE 'hydra_%'
-                     UNION ALL SELECT datname, oid, xmin FROM pg_database WHERE NOT datistemplate ORDER BY 2"""
-        def snapshot():
-            members = sql('SELECT *, xmin FROM pg_auth_members ORDER BY oid')
-            acls = (sql('SELECT *, xmin FROM pg_default_acl ORDER BY oid', 'managed')
-                    if sql("SELECT 1 FROM pg_database WHERE datname='managed'") else '')
-            return sql(catalog), members, acls
+    def snapshot():
+        # Even a same-value UPDATE changes xmin; replacement also changes oid.
+        catalog = sql("""
+          SELECT tableoid, oid, xmin, rolname::text FROM pg_authid WHERE rolname LIKE 'hydra_%'
+          UNION ALL SELECT tableoid, oid, xmin, datname::text FROM pg_database WHERE NOT datistemplate
+          UNION ALL SELECT tableoid, oid, xmin, m::text FROM pg_auth_members m ORDER BY 1, 2""")
+        managed = sql("SELECT 1 FROM pg_database WHERE datname='managed'")
+        return catalog, managed and sql('SELECT *, xmin FROM pg_default_acl ORDER BY oid', 'managed')
 
+    def occupied(db='postgres', user='hydra_admin'):
         before = snapshot()
         result = subprocess.check_output([*client, '-U', user, '-d', db, '-f', bootstrap], env=env, text=True, timeout=10)
         assert result.strip() == 'occupied' and snapshot() == before, (db, user, result)
 
-    def install(script, expected):
+    def install():
         # Single-step the actual file (including \gexec). Before each
         # statement inspect its backend from an independent postgres session.
         steps, output = [], []
-        with interactive([*admin, '-s', '-f', script], env) as proc:
+        cmd = ['timeout', '--signal=KILL', '25', *client, '-s', '-U', 'hydra_admin', '-d', 'postgres', '-f', bootstrap]
+        with subprocess.Popen(cmd, env=env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             for line in proc.stdout:
                 if line.startswith('/**(press return to proceed'):
                     step = sql("""
@@ -67,43 +50,44 @@ def check(env, bootstrap, receiver):
                       FROM pg_stat_activity a WHERE usename='hydra_admin'
                       ORDER BY backend_start DESC LIMIT 1""")
                     if step == 'managed|f' and step not in steps:
-                        # The original backend must release its remaining hold
-                        # on disconnect, not when the entire script exits.
-                        sql('SELECT pg_advisory_lock(71564371)')
+                        # Reacquire on postgres after all seven creates, before script exit.
+                        names = sql('SELECT pg_advisory_lock(71564371); SELECT datname FROM pg_database')
+                        assert OWNERS.keys() <= set(names.splitlines()), names
                     steps.append(step)
                     print(file=proc.stdin, flush=True)
-                elif line.strip() in ('initialized', 't'):
+                elif line.strip() in ('initialized', 'occupied', 't'):
                     output.append(line.strip())
+        assert proc.returncode == 0, cmd
         # Exactly one unlocked statement (the acquisition), then continuous
         # coverage of preflight and DDL, and no lock after either reconnect.
         assert steps[:1] == ['postgres|f'] and [s for s, _ in groupby(steps[1:])] == [
             'postgres|t', 'managed|f', 'postgres|f'], steps
-        assert output == expected, (script, output)
+        assert output == ['initialized'], output
 
     def grants(phase):
-        actual = sql("""
+        actual = set(sql("""
           SELECT datname, pg_get_userbyid(datdba), rolname, privilege
           FROM pg_database d CROSS JOIN pg_roles r CROSS JOIN unnest(ARRAY['CONNECT','CREATE','TEMP']) privilege
           WHERE NOT datistemplate AND datname <> 'postgres' AND rolname LIKE 'hydra_%'
-            AND has_database_privilege(r.oid, d.oid, privilege)""")
+            AND has_database_privilege(r.oid, d.oid, privilege)""").splitlines())
         want = {f'{db}|{owner}|{user}|{priv}' for db, owner in OWNERS.items()
                 for user in ([owner, 'hydra_control', 'hydra_worker'] if db == 'managed' else [owner])
                 for priv in ('CONNECT', 'CREATE', 'TEMP')}
-        assert set(actual.splitlines()) == want, (phase, set(actual.splitlines()) ^ want)
+        assert actual == want, (phase, actual ^ want)
         unsafe = sql("""
           SELECT rolname FROM pg_roles WHERE rolname LIKE 'hydra_%' AND rolname <> 'hydra_admin'
             AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolcanlogin <> (rolname <> 'hydra_managed_owner')
                  OR pg_has_role('hydra_admin', oid, 'SET') OR pg_has_role('hydra_admin', oid, 'USAGE'))""")
         assert not unsafe, (phase, unsafe)
-        grants = sql("""
+        defaults = set(sql("""
           SELECT pg_get_userbyid(defaclrole), defaclobjtype, privilege_type
           FROM pg_default_acl CROSS JOIN LATERAL aclexplode(defaclacl)
-          WHERE defaclnamespace=0 AND grantee='hydra_managed_owner'::regrole""", 'managed')
+          WHERE defaclnamespace=0 AND grantee='hydra_managed_owner'::regrole""", 'managed').splitlines())
         privileges = {'f': 'EXECUTE', 'n': 'USAGE CREATE', 'S': 'USAGE SELECT UPDATE',
                       'r': 'SELECT INSERT UPDATE DELETE TRUNCATE REFERENCES TRIGGER MAINTAIN'}
         expected = {f'{creator}|{obj}|{priv}' for creator in ('hydra_worker', 'hydra_control')
                     for obj, perms in privileges.items() for priv in perms.split()}
-        assert set(grants.splitlines()) == expected, (phase, set(grants.splitlines()) ^ expected)
+        assert defaults == expected, (phase, defaults ^ expected)
         for creator, peer in [('hydra_control', 'hydra_worker'), ('hydra_worker', 'hydra_control')]:
             assert sql(f'''BEGIN; SET ROLE {creator}; CREATE SCHEMA probe; CREATE TABLE probe.t (id serial);
                            SET ROLE {peer}; INSERT INTO probe.t DEFAULT VALUES RETURNING id; ROLLBACK''', 'managed') == '1'
@@ -116,14 +100,13 @@ def check(env, bootstrap, receiver):
     occupied(db='misplaced')  # lock must belong to the canonical database
     sql('DROP DATABASE misplaced')
     # Each reserved name alone must suffice, including the fleet-only logins.
-    roles = ROLES + ['hydra_observer', 'hydra_capacity']
-    for kind, names in [('DATABASE', OWNERS), ('ROLE', roles)]:
+    for kind, names in [('DATABASE', OWNERS), ('ROLE', ROLES)]:
         for name in names:
             sql(f'CREATE {kind} {name}')
             occupied()
             sql(f'DROP {kind} {name}')
 
-    install(bootstrap, ['initialized'])
+    install()
     grants('fresh bootstrap')
     occupied()
     grants('rejected replay')

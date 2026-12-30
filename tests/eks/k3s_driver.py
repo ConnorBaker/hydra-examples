@@ -5,7 +5,7 @@ from datetime import timedelta
 from pathlib import Path
 from shlex import quote
 
-from bootstrap import Storage, transfer
+from bootstrap import provision_garage, start_storage, transfer
 from runner import CURL_STATUS, DemoRun, confirmed_recovery, curl_reply
 
 K = "k3s kubectl -n hydra-fleet"
@@ -132,21 +132,9 @@ def run(data, nodes, subtest, retry):
     infra, server = nodes["infra"], nodes["kube1"]
     passwords = data["passwords"]
     with subtest("Bootstrap TLS PostgreSQL and read-only Garage access"):
-        storage = Storage(
-            infra=infra,
-            garage_port=data["garagePort"],
-            rds_host=data["writer"],
-            tls_ca=data["tlsCa"],
-            bootstrap_sql=Path(data["bootstrapSql"]).read_text(),
-            admin_pw="admin-pass-k3s-01",
-            ctrl_pw=passwords["control"],
-            work_pw=passwords["worker"],
-            eval_a_pw=passwords["eval-a"],
-            eval_b_pw=passwords["eval-b"],
-        )
-        storage.start_storage()
-        storage.bootstrap_local()
-        publisher, receiver = storage.check_storage()
+        start_storage(infra, data["garagePort"])
+        infra.succeed(f"PGHOST={quote(data['writer'])} check-db-access /etc/bootstrap.sql")
+        publisher, receiver = provision_garage(infra)
     with subtest("Start two service nodes and two tainted builder nodes"):
         start_k3s(data, nodes)
     with subtest("Interrupt and resume the grouped installation with the original evidence"):

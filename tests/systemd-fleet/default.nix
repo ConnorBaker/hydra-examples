@@ -117,17 +117,8 @@ let
     staging_url = inventory.staging.url;
     inherit (fleet) slots;
     observer_password = observerPassword;
-    storage = {
-      garage_port = storage.garagePort;
-      rds_host = writer;
-      tls_ca = "${storage.tlsCerts}/ca.pem";
-      bootstrap_sql = builtins.readFile hydra.lib.fleetBootstrap;
-      admin_pw = "admin-pass-k3s-01";
-      ctrl_pw = storage.passwords.control;
-      work_pw = storage.passwords.worker;
-      eval_a_pw = storage.passwords.eval-a;
-      eval_b_pw = storage.passwords.eval-b;
-    };
+    inherit (storage) garagePort passwords adminPassword;
+    tlsCa = "${storage.tlsCerts}/ca.pem";
   };
 in
 pkgs.testers.runNixOSTest {

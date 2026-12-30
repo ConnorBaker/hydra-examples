@@ -429,8 +429,7 @@ if PG_PRIVATE=invalid run_helper hydra-cache-recover "$image" hydra-cache-reader
 # Exercise the packaged overlay import, including a good sample followed by
 # a failed command. No bootstrap writes or accidental legacy adoption.
 refuse_install() {
-  local reason=$1; shift
-  refuse "$reason" "${install[@]}" "$@"
+  refuse "$1" "${install[@]}" "${@:2}"
   [[ ! -e operator.conf && ! -e cleanup-confirmed && ! -e unexpected-operation &&
      ! -e fleet-receipts.json && ! -e fleet-receipts.pending.json ]]
 }
@@ -491,7 +490,7 @@ for routing in paired shared; do
   rm -f bootstrap-command bootstrap-request cleanup-confirmed fleet-bootstrap-a.started
   BOOTSTRAP_CASE=$routing refuse 'Fixture stopped at journal provisioning' "${install[@]}"
   [[ -e cleanup-confirmed && ! -e unexpected-operation && ! -e fleet-receipts.pending.json ]]
-  cat pg-{control,eval-a,eval-b}.conf | sed "s|$PGSSLROOTCERT|/run/hydra/postgres/ca.pem|g" | cmp - operator.conf
+  sed "s|$PGSSLROOTCERT|/run/hydra/postgres/ca.pem|g" pg-{control,eval-a,eval-b}.conf | cmp - operator.conf
   [[ -s fleet-bootstrap-a.started && ! -e fleet-bootstrap-b.started ]]
   jq -e --arg routing "$routing" --arg hash "$(sha256sum <bootstrap-request | cut -d ' ' -f1)" --slurpfile cmd bootstrap-command '
     $cmd == [["bootstrap-fleet-a-v1", $hash]] and
@@ -515,7 +514,7 @@ jq '
     steady:{id:7,capacity_type:"ON_DEMAND",worker_slots:2,min_nodes:1,max_nodes:2,warm_workers:0},
     burst:{id:3,capacity_type:"SPOT",worker_slots:1,min_nodes:0,max_nodes:1,warm_workers:1}} |
   .worker_capacity = (.builder_pools | map_values({capacity_type,worker_slots,warm_workers,min_size:.min_nodes,max_size:.max_nodes}))' settings.json >multi.json
-export RECEIVER_UID=reader
+export RECEIVER_UID=reader EXPECTED_KEY=$pub EXPECTED_WORKER=$worker_image
 namespaced() {
   if [[ $1 == exec ]]; then echo exec >>dispatches; fi
   case "$*" in
@@ -533,19 +532,17 @@ namespaced() {
     'get deployments,pods -o wide'|'get pods -l hydra.io/autoscale=true '*) ;;
     'delete pod hydra-cache-recover --ignore-not-found') ;;
     'run hydra-cache-recover --rm -i --quiet '*)
-      local tid="${FIRST_TRIGGER:-first}" lane
-      lane=$(jq -er --arg first "$tid" 'select(.spec.serviceAccountName == "hydra-cache-reader" and
-        (.spec.containers[0] | .stdin == true and .stdinOnce == true) and
-        ([.spec.volumes[].secret.secretName? | select(.!=null)] == ["hydra-postgres-receiver"])) |
-        .spec.containers[0].args |
-        if . == ["recover-cache", $first] then "a"
-        elif . == ["recover-cache", "second"] then "b"
-        else error("Unexpected recovery arguments") end' <<< "${8#--overrides=}") || return 1
+      local lane tid="${FIRST_TRIGGER:-first}"
+      lane=$(jq -er --arg first "$tid" --argjson pod "${8#--overrides=}" '
+        $pod.spec as $p | select($p.serviceAccountName == "hydra-cache-reader" and
+          ($p.containers[0] | .stdin == true and .stdinOnce == true) and
+          ([$p.volumes[].secret.secretName? | select(.!=null)] == ["hydra-postgres-receiver"]) and
+          .project == "demo" and .directory == "/tmp/recovery" and .receiver == "eks-fleet-receiver" and
+          .managedWarmQueue.wireHistory == ("a" * 64) and .trustedPublicKey == $ENV.EXPECTED_KEY and
+          ([.jobset,$p.containers[0].args] | IN(["a",["recover-cache",$first]], ["b",["recover-cache","second"]]))) |
+        .jobset') || return 1
       if [[ $lane == b ]]; then tid=second; fi
-      jq -e --arg lane "$lane" '.jobset == $lane and .project == "demo" and .directory == "/tmp/recovery" and
-        .managedWarmQueue.wireHistory == ("a" * 64) and .receiver == "eks-fleet-receiver" and
-        (.trustedPublicKey | startswith("fixture-1:"))' >/dev/null || return 1
-      echo "$tid" >> recovered
+      printf '%s\n' "$tid" >> recovered
       cat "issued-$lane"
       if [[ ${LOST_REPLY:-} == "$tid" ]]; then return 1; fi ;;
     'get pods -l app.kubernetes.io/name=gateway -o json')
@@ -600,6 +597,7 @@ python3() {
   if [[ ${2:-} == */control-install.py && $3 == verify ]]; then
     # The standalone control tests exercise the verifier. Here follow the
     # operator's original record + image pair all the way to its workload List.
+    [[ $IMAGE == "$EXPECTED_CONTROL" && $WORKER_IMAGE == "$EXPECTED_WORKER" ]] || return 1
     jq -e --arg c "$IMAGE" --arg w "$WORKER_IMAGE" '
       [.items[] | select(.kind=="Deployment") | .spec.template.spec.containers[]] |
       any(.[]; .name=="planner") and any(.[]; .name=="staging") and ([.[]|select(.name=="worker").image]==[$w,$w,$w]) and
@@ -607,19 +605,15 @@ python3() {
     if [[ -n ${DRIFT:-} ]]; then echo 'Live template drift' >&2; return 1; fi
     return 0
   fi
-  [[ $1 == */smoke.py && $2 == burst && $3 == https://example.invalid ]] || return 1
-  printf '%s\n' "$1" >submitted
+  [[ $1 == "$SMOKE_CLIENT" && $2 == burst && $3 == https://example.invalid ]] || return 1
+  touch submitted
   jq -nc 'def run($l;$t): {lane:$l,triggerId:$t,epoch:"21",runId:(if $l=="a" then 1 else 1001 end),path:("/nix/store/"+("0"*32)+"-"+$l)};
     [run("a";"first"),run("b";"second")]'
 }
 nix() {
-  if [[ $3 == store && $4 == verify ]]; then
-    local base
-    base="/nix/store/$(printf '%032d' 0)"
-    [[ $* == *"-- $base-a $base-b" ]]
-  else
-    command nix "$@"
-  fi
+  if [[ $3 != store || $4 != verify ]]; then command nix "$@"; return; fi
+  local base=/nix/store/00000000000000000000000000000000
+  [[ $* == *"--option trusted-public-keys $EXPECTED_KEY "*"--sigs-needed 1 -- $base-a $base-b" ]]
 }
 export -f namespaced curl python3 nix
 # A protocol-level one-slot group is not a redundant deployment.
@@ -786,63 +780,54 @@ done
 refuse_reply "$replacement" 'Unconfirmed replan' "${retire[@]}"
 REPLAN_EXIT=1 refuse_reply "$replacement" 'Unconfirmed replan' "${replace_unused[@]}"
 
-# Build a complete pooled record for the actual workload renderer. Keep
-# the registered histories independent from the placements in the site plan.
 # shellcheck source=scripts/deploy-eks-fleet.sh
 source "$installer"
 # shellcheck source=examples/eks-fleet/deploy.sh
 source "$EKS_FILES/deploy.sh"
 RECEIPTS=$PWD/fleet-receipts.json
 IMAGE=$image
+# Reuse the frozen journal, range and evaluation limits in both modes.
+# Only the pooled placements and worker limits come from the site plan.
 site_inputs() { jq -c '.shared_evaluation //= false | .cache=null' settings.json; }
 HYDRA_RENDER=$(site_inputs) HYDRA_RECORD=$TEST_RECEIPTS nix_eval '
   f.setupAConfig { authorityA = r.receiptA.managedWarmQueue.rule.authority; }' >setup.json
 jq --arg pub "$pub" --arg revision "$HYDRA_REVISION" --arg controller "$image" --arg worker "$worker_image" \
-   --slurpfile cfg settings.json --slurpfile setup setup.json '
+   --argjson sources "$old_sources" --slurpfile setup setup.json --slurpfile site settings.json '
   (.receiptA,.receiptB).managedWarmQueue |= (.wireHistory=("a"*64) |
     .rule.placements=$setup[0].rule.placements | .destination.resourceLimits=$setup[0].realizationResourceLimits) |
   .receiptB.managedWarmQueue.evaluator |= (.evaluationOrigin=("5"*64) | .realizationOrigin=("6"*64)) |
-  {version:2,bindings:($cfg[0] | {cluster,endpoint,region,writer,cache_bucket,cacheKey:$pub,
+  {version:2,bindings:($site[0] | {cluster,endpoint,region,writer,cache_bucket,cacheKey:$pub,
      release:{$revision,$controller,$worker},staging:{key:$pub,url:"",netrc:null,ca:null}}),
    authorities:[.receiptA,.receiptB | .managedWarmQueue.rule.authority],successors:{a:"b",b:"a"},
-   sources:{a:{source:"/nix/store/source/a.nix"},b:{source:"/nix/store/source/b.nix"}},
-   receipt_a:.receiptA,receipt_b:.receiptB}' "$TEST_RECEIPTS" >fixture-record
+   $sources,receipt_a:.receiptA,receipt_b:.receiptB}' "$TEST_RECEIPTS" >fixture-record
 seal_record() {
-  local fingerprint
-  fingerprint=$(HYDRA_RENDER=$(site_inputs) HYDRA_RECORD="$PWD/$1" nix_eval 'f.installationFingerprint {
-    receiptA = r.receipt_a; receiptB = r.receipt_b; inherit (r) authorities;
-  }')
-  jq --argjson fp "$fingerprint" '.safety_fingerprint=$fp' "$1" >"$RECEIPTS"
+  HYDRA_RENDER=$(site_inputs) HYDRA_RECORD="$PWD/$1" nix_eval '
+    r // { safety_fingerprint = f.installationFingerprint {
+      receiptA = r.receipt_a; receiptB = r.receipt_b; inherit (r) authorities;
+    }; }' >"$RECEIPTS"
 }
 seal_record fixture-record
 writers=$(jq -cn --arg image "$image" 'def writer($l):
   {uid:("original-"+$l),image:$image,args:[("bootstrap-fleet-"+$l+"-v1"),($l*64)]};
   {a:writer("a"),b:writer("b")}')
+for lane in a b; do
+  jq -c --arg l "$lane" '.[$l] | del(.uid) + {context:("c"*64)}' <<< "$writers" > "fleet-bootstrap-$lane.started"
+done
 echo '[{"lane":"a","scope":"aa"},{"lane":"b","scope":"bb"}]' >scopes
 witness() {
-  local lane proof
-  for lane in a b; do
-    jq -c --arg l "$lane" '.[$l] | del(.uid) + {context:("c"*64)}' <<< "$writers" > "fleet-bootstrap-$lane.started"
-  done
-  proof=$(bootstrap_proof fleet-receipts.json "$writers")
-  jq -cn --argjson writers "$writers" --arg proof "$proof" '{writers:$writers,proof:$proof}' >fleet-bootstrap.complete
+  local proof
+  proof=$(bootstrap_proof "$RECEIPTS" "$writers")
+  jq -cn --argjson writers "$writers" --arg proof "$proof" '$ARGS.named' >fleet-bootstrap.complete
   HYDRA_RENDER=$(site_inputs) roster_request "$RECEIPTS"
   echo "$ROSTER_ID" >fleet-roster.started
   echo original >fleet-roster.uid
-  printf '%s:%s:original:%s\n' "$(roster_sha <fleet-receipts.json)" "$(<fleet-roster.started)" "$(roster_sha < scopes)" >fleet-roster.complete
+  echo "$ROSTER_RECORD:$ROSTER_ID:original:$(roster_sha <scopes)" >fleet-roster.complete
 }
 witness
 # Add only API state to the packaged objects. Pin the three expected names
 # independently of the renderer; only the burst worker is warm.
 jq -n '["worker-steady-1","worker-steady-2","worker-burst-1"] | map({key:.,value:("uid-"+.)}) | from_entries' >worker-deployments.json
 (
-  export HYDRA_WARM='["worker-burst-1"]' HYDRA_RENDER HYDRA_RECORD=$RECEIPTS IMAGE WORKER_IMAGE=$worker_image
-  HYDRA_RENDER=$(site_inputs)
-  HYDRA_STAGING=$(jq -c .bindings.staging "$RECEIPTS") render_workers | jq '
-    .items |= (map(select(.kind=="Deployment") | .metadata.uid=("uid-"+.metadata.name) |
-      .status.readyReplicas=.spec.replicas) | sort_by(.metadata.name))' >good-workers
-  jq -e '[.items[] | [.metadata.name, .spec.template.spec.nodeSelector["hydra.io/builder"], .spec.replicas]] ==
-    [["worker-burst-1","burst",1],["worker-steady-1","steady",0],["worker-steady-2","steady",0]]' good-workers >/dev/null
   # The packaged DNS observer is also the operator's read-only recheck. Do not
   # let a late transport error, a changed binding or multiple targets leak an
   # apparently usable tfvars document. No Route 53 writer belongs in install.
@@ -851,15 +836,23 @@ jq -n '["worker-steady-1","worker-steady-2","worker-burst-1"] | map({key:.,value
     "vpc_id":"vpc-12345678","vpc_cidr":"10.42.0.0/16","alb_role_arn":"arn:aws:iam::123456789012:role/fixture-alb",
     "hostname":"hydra.example.internal","route53_zone_id":"ZPRIVATE","unrelated":"omit",
     "certificate_arn":"arn:aws:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"}'
-  HYDRA_CONTROL='{}' HYDRA_RENDER=$(jq -c --argjson dns "$DNS_SETTINGS" '. + $dns' <<< "$HYDRA_RENDER") \
-    render_controls "$(<worker-deployments.json)" >controls
+  # Capture the packaged verification List, not a second set of renderer inputs.
+  REPO=${image%@*} EXPECTED_UIDS=$(<worker-deployments.json)
+  export HYDRA_CONTROL='{}' HYDRA_RENDER
+  HYDRA_RENDER=$(site_inputs | jq -c --argjson dns "$DNS_SETTINGS" '. + $dns')
+  INVENTORY=$(nix_eval '{ inherit (f) baseline; }')
+  control_install() { [[ $1 == verify ]] && cat >controls; }
+  verify_submission
+  jq '.items |= (map(select(.kind=="Deployment" and .metadata.labels["hydra.io/autoscale"]=="true") |
+    .metadata.uid=("uid-"+.metadata.name) | .status.readyReplicas=.spec.replicas) | sort_by(.metadata.name))' controls >good-workers
+  jq -e '[.items[] | [.metadata.name, .spec.template.spec.nodeSelector["hydra.io/builder"], .spec.replicas]] ==
+    [["worker-burst-1","burst",1],["worker-steady-1","steady",0],["worker-steady-2","steady",0]]' good-workers >/dev/null
   jq -e '
       .items[] | select(.kind=="Ingress") | .metadata.uid="uid-1" |
       .metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"]="{}" |
       .status.loadBalancer.ingress=[{hostname:"internal-fixture.us-east-2.elb.amazonaws.com"}]' <controls >rendered-ingress
   # The same pooled workers and even a matching local backup cannot
   # override a scaler that retained the original physical worker identities.
-  KCTL=(namespaced)
   jq '.items[1].spec.replicas=2' good-workers >deployments.json
   refuse 'Mismatched worker Deployment' check_worker_set
   jq --slurpfile controls controls '.items += [$controls[0].items[] |
@@ -872,7 +865,6 @@ jq -n '["worker-steady-1","worker-steady-2","worker-burst-1"] | map({key:.,value
   mv new deployments.json
   refuse 'do not match the installed scaler' check_worker_set
   mv pins worker-deployments.json
-  cp good-workers deployments.json
 
   export CONTEXT_REPLY=https://fixture.example.invalid INGRESS
   INGRESS=$(<rendered-ingress)
@@ -920,11 +912,15 @@ jq -n '["worker-steady-1","worker-steady-2","worker-burst-1"] | map({key:.,value
   DNS_SETTINGS=$(jq '.hostname=null' <<< "$DNS_SETTINGS") refuse_dns disabled
 )
 
+cp good-workers deployments.json
 smoke=("${op[@]}" smoke --url https://example.invalid --signing-key signing-key)
 refuse_smoke() {
-  local reason=$1; shift
-  refuse "$reason" "${smoke[@]}" "$@"
-  [[ ! -e submitted ]]
+  refuse "$1" "${smoke[@]}" "${@:2}"
+  [[ ! -e submitted && ! -e recovered ]]
+}
+refuse_submission() {
+  refuse_smoke "$1"
+  refuse_smoke "$1" --image "$image"
 }
 for lane in a b; do
   reason="Gateway not ready: /api/v1/jobsets/demo/$lane/ready"
@@ -940,7 +936,6 @@ echo "Refused three old coordinator writes and five unconfirmed gateway rollouts
 "${smoke[@]}" >smoke.log
 # Real client and profile renderer. Stub the helper, including a lost reply
 # after it emitted the complete expected output, and the burst above.
-reader=$(<submitted)
 rm submitted
 digest_error='must be an immutable digest'
 refuse_smoke "$digest_error" --image ""
@@ -950,40 +945,45 @@ refuse_smoke "$digest_error" --image not-a-digest --image "$image"
 refuse_smoke "$digest_error" --image "${image/example.invalid/exampleXinvalid}"
 refuse_smoke 'at most one --image' --image "$image" --image "$image"
 echo 'Rejected ambiguous, foreign or empty smoke images before submission'
-path="/nix/store/$(printf '%032d' 0)-a"
-receipt=$(jq -nc --arg path "$path" '{status:"confirmed",path:$path,closureSha256:("b" * 64),narSize:120,
-  narHash:"sha256-knb9U7Sdy/YWj4gjrvFIevLuTiMEt+5kEtunmYK5CoY=",
-  reference:({destination:"eks-fleet-receiver",directory:"/tmp/recovery",identity:("c"*64),
-              key:("published-" + ("a"*64) + "-9223372036854775809-0-1")}|tojson)}')
 history=$(printf 'a%.0s' {1..64})
-command python3 "$reader" recover "$history" "$path" <<<"$receipt" | jq -e --argjson r "$receipt" '. == $r' >/dev/null
-refuse 'recovered output differs' command python3 "$reader" recover "$history" "$path-other" <<<"$receipt"
+issue() {
+  jq -nc --arg lane "$1" --arg winner "published-$history-$2" '
+    {status:"confirmed",path:("/nix/store/"+("0"*32)+"-"+$lane),closureSha256:("b"*64),narSize:120,
+     narHash:"sha256-knb9U7Sdy/YWj4gjrvFIevLuTiMEt+5kEtunmYK5CoY=",
+     reference:({destination:"eks-fleet-receiver",directory:"/tmp/recovery",identity:("c"*64),key:$winner}|tojson)}' >"issued-$1"
+}
+issue a 9223372036854775809-0-1
+receipt=$(<issued-a)
+path="/nix/store/$(printf '%032d' 0)-a"
+command python3 "$SMOKE_CLIENT" recover "$history" "$path" <<<"$receipt" | jq -es --argjson r "$receipt" '. == [$r]' >/dev/null
+refuse 'recovered output differs' command python3 "$SMOKE_CLIENT" recover "$history" "$path-other" <<<"$receipt"
 [[ ! -s out ]]
-recover_cmd=("${op[@]}" recover-cache --image "$image" --lane a --trigger-id first --signing-public-key "$pub")
+recover_cmd=("${op[@]}" recover-cache --image "$image" --lane a --signing-public-key "$pub" --trigger-id)
 refuse_recovery() {
-  refuse "$1" "${recover_cmd[@]}"
+  refuse "$1" "${recover_cmd[@]}" first
   [[ ! -s out ]]
 }
-printf '%s\n' "$receipt" >issued-a
 refuse_recovery 'Missing or changed immutable recovery'
 echo changed >receiver.uid
 refuse_recovery 'Missing or changed immutable recovery'
 echo reader >receiver.uid
 ACCOUNT_FILTER=' | .metadata.annotations["iam.gke.io/gcp-service-account"]="wrong"' refuse_recovery 'changed cache reader identity'
-refuse 'original Hydra revision' "${recover_cmd[@]/$image/$worker_image}"
-refuse 'Different recovery site or signing key' "${recover_cmd[@]:0:${#recover_cmd[@]}-1}" wrong-key
+refuse 'original Hydra revision' "${recover_cmd[@]/$image/$worker_image}" first
+refuse 'Different recovery site or signing key' "${recover_cmd[@]/$pub/wrong-key}" first
 [[ ! -e recovered ]]
 check_recovery() {
-  "${recover_cmd[@]}" | jq -e --argjson r "$receipt" '. == $r' >/dev/null
-  [[ $(<recovered) == first && ! -e submitted ]]
+  local id=${1:-first}
+  FIRST_TRIGGER=$id "${recover_cmd[@]}" "$id" | jq -es --argjson r "$receipt" '. == [$r]' >/dev/null
+  [[ ! -e submitted ]]
+  printf '%s\n' "$id" | cmp - recovered
 }
 check_recovery
-if LOST_REPLY=first "${recover_cmd[@]}" >out 2>err || [[ -s out ]]; then exit 1; fi
+if LOST_REPLY=first "${recover_cmd[@]}" first >out 2>err || [[ -s out ]]; then exit 1; fi
 [[ $(wc -l < recovered) == 2 ]]
 # Compare the whole argv in the Pod override, including trailing newlines.
 for id in $'first\nsecond' $'-e\t"quoted" \\ id\n'; do
-  FIRST_TRIGGER=$id "${op[@]}" recover-cache --image "$image" --lane a --trigger-id "$id" \
-    --signing-public-key "$pub" | jq -e --argjson r "$receipt" '. == $r' >/dev/null
+  rm recovered
+  check_recovery "$id"
 done
 for bad in '' "$receipt"$'\n'"$receipt"; do
   printf '%s\n' "$bad" >issued-a
@@ -998,11 +998,7 @@ refuse_recovery 'missing artifact evidence'
 # The packaged smoke command must consume both triggers in order. A
 # valid-looking prefix cannot make a failed second helper successful.
 printf '%s\n' "$receipt" >issued-a
-second_receipt() {
-  jq -c --arg suffix "$1" '.path |= sub("-a$";"-b") |
-    .reference |= (fromjson | .key |= sub("5809-0-1$";$suffix) | tojson)' issued-a >issued-b
-}
-second_receipt 5810-0-0
+issue b 9223372036854775810-0-0
 pair=("${smoke[@]}" --image "$image")
 check_pair() {
   "${pair[@]}" >response
@@ -1013,45 +1009,36 @@ check_pair() {
 check_pair
 refuse_pair() {
   : >recovered
-  if "${pair[@]}" >response 2>err; then echo "Accepted inconsistent smoke recoveries: $1" >&2; exit 1; fi
+  refuse "$1" "${pair[@]}"
   [[ $(<recovered) == $'first\nsecond' ]]
-  if grep -Eq 'Builds succeeded|confirmed' response; then exit 1; fi
+  if grep -Eq 'Builds succeeded|confirmed' out; then exit 1; fi
 }
-LOST_REPLY=second refuse_pair interrupted
+LOST_REPLY=second refuse_pair 'two distinct managed requests'
 cp issued-a issued-b
-refuse_pair crossed-path
-grep -q 'recovered output differs' err
+refuse_pair 'recovered output differs'
 # Even with matching paths, neither the same winner nor a different attempt
 # of the same request can count as the second build.
-for winner in 5809-0-1 5809-0-2; do
-  second_receipt "$winner"
-  refuse_pair "$winner"
-  grep -q 'two distinct managed requests' err
+for winner in 9223372036854775809-0-1 9223372036854775809-0-2; do
+  issue b "$winner"
+  refuse_pair 'two distinct managed requests'
 done
-second_receipt 5810-0-0
+issue b 9223372036854775810-0-0
 echo 'Smoke verified both lanes and refused a lost second reply, path mismatch and repeated winner'
 rm recovered submitted
 cp fleet-receipts.json good-record
+reason='wrong lane|different execution group|recovery profile'
 for change in '.wireHistory = ("b"*64)' '.scope = ("a"*64)' '.destination.ledgerHistory = ("d"*32)' \
               '.evaluator.registry.service = "source_a"' '.evaluator.ledger.serviceFile = "other"' 'del(.rule)' '. = {wireHistory}'; do
   jq ".receipt_b.managedWarmQueue |= ($change)" good-record >fleet-receipts.json
-  reason='wrong lane|different execution group|recovery profile'
   refuse_recovery "$reason"
-  refuse "$reason" "${pair[@]}"
-  [[ ! -e recovered && ! -e submitted ]]
+  refuse_submission "$reason"
 done
 echo 'Seven malformed, misrouted or inconsistent saved lanes refused before submission and recovery'
 cp good-record fleet-receipts.json
 cp signing-key real-key
 nix --extra-experimental-features nix-command key generate-secret --key-name fixture-1 >different-key
-refuse_submission() {
-  refuse "$1" "${smoke[@]}"
-  [[ ! -e submitted && ! -e recovered ]]
-  refuse "$1" "${pair[@]}"
-  [[ ! -e submitted && ! -e recovered ]]
-}
 refuse_record() {
-  jq "$1" good-record >fleet-receipts.json
+  jq "$1" "${3:-good-record}" >"$RECEIPTS"
   witness
   refuse_submission "$2"
 }
@@ -1108,6 +1095,7 @@ done
 refuse_workers 'del(.items[1])' 'roster is incomplete'
 refuse_workers '.items[1].metadata.uid=.items[0].metadata.uid' 'ambiguous'
 refuse_workers '.metadata.continue="more"' 'Incomplete deployment listing'
+refuse_workers '.items[1].spec.replicas = 1 | .items[1].status.readyReplicas = 1' 'Workers are not at'
 cp good-workers deployments.json
 # Unlike a new submission, historical recovery must not require the
 # signer, roster witnesses, live worker identities or new credentials.
@@ -1128,17 +1116,16 @@ mv fleet-bootstrap.complete withheld
 refuse_submission 'Unconfirmed bootstrap'
 mv withheld fleet-bootstrap.complete
 # A matching checksum over incomplete or crossed commands is still not evidence.
+mv fleet-bootstrap-b.started original-b
 for bad in 'del(.context)' '.args[0]="bootstrap-fleet-a-v1"' '.image="foreign"'; do
-  jq "$bad" fleet-bootstrap-b.started >bad-intent
-  mv bad-intent fleet-bootstrap-b.started
-  proof=$(jq -cSn --slurpfile a fleet-bootstrap-a.started --slurpfile b fleet-bootstrap-b.started \
-      --slurpfile w fleet-bootstrap.complete --slurpfile r fleet-receipts.json \
-      '[$a[0],$b[0],$w[0].writers,$r[0]]' | roster_sha)
-  jq --arg proof "$proof" '.proof=$proof' fleet-bootstrap.complete >changed-proof
-  mv changed-proof fleet-bootstrap.complete
+  jq "$bad" original-b >fleet-bootstrap-b.started
+  proof=$(jq -cSs --argjson writers "$writers" '[.[0],.[1],$writers,.[2]]' \
+    fleet-bootstrap-{a,b}.started "$RECEIPTS" | roster_sha)
+  jq -cn --argjson writers "$writers" --arg proof "$proof" '$ARGS.named' >fleet-bootstrap.complete
   refuse_submission 'Unconfirmed bootstrap'
-  witness
 done
+mv original-b fleet-bootstrap-b.started
+witness
 for name in hydra-fleet-bootstrap-a hydra-fleet-roster; do
   writer=$(jq -nc --arg name "$name" --arg image "$image" '{items:[{metadata:{name:$name,uid:"changed"},
     spec:{restartPolicy:"Never",containers:[{name:$name,image:$image,args:["bootstrap-fleet-a-v1",("a"*64)]}]},
@@ -1148,29 +1135,23 @@ for name in hydra-fleet-bootstrap-a hydra-fleet-roster; do
 done
 echo 'Refused malformed signer, mixed deployment and roster, changed worker and history before either smoke mode'
 
+echo 'Packaged recovery: exact path, NAR evidence and receiver; no success on ambiguity, history mismatch or lost reply'
+
 # The recovery identity isn't a setup rule in shared mode. Changing just
 # that identity must still invalidate the fingerprint, even with new witnesses.
-cp settings.json paired-settings
-jq '.shared_evaluation = true' paired-settings >settings.json
-jq '.authorities = [("a", "b") | "hydra-journal-v1:" + (. * 64)] |
-    .receipt_b.host=.receipt_a.host | .evaluationRouting = "shared-v1" | .successors = {a:"b",b:"b"} |
-    (.receipt_a, .receipt_b).managedWarmQueue.rule.authority = .authorities[0] |
-    (.receipt_a, .receipt_b).managedWarmQueue.evaluator.resourceLimits = [{name:"cpu",maximum:4}] |
-    (.receipt_a, .receipt_b).managedWarmQueue.evaluator.invocationRange.ranges =
-      [{authority:"lane-a",first:1,last:1000},{authority:"lane-b",first:1001,last:2000}]' good-record >shared-draft
+mv settings.json paired-settings
+jq '.shared_evaluation=true' paired-settings >settings.json
+jq '.receipt_b.host=.receipt_a.host | .evaluationRouting="shared-v1" | .successors.b="b" |
+    .receipt_b.managedWarmQueue.rule.authority=.authorities[0]' good-record >shared-draft
 seal_record shared-draft
 witness
 check_pair
 rm submitted recovered
-jq '.authorities[1] = ("hydra-journal-v1:" + ("c" * 64))' fleet-receipts.json >tampered
-mv tampered fleet-receipts.json
-witness
-refuse_submission 'fingerprint mismatch'
-cp paired-settings settings.json
-cp good-record fleet-receipts.json
-witness
+mv "$RECEIPTS" shared-record
+refuse_record '.authorities[1] = ("hydra-journal-v1:" + ("c" * 64))' 'fingerprint mismatch' shared-record
 
-echo 'Packaged recovery: exact path, NAR evidence and receiver; no success on ambiguity, history mismatch or lost reply'
-refuse_workers '.items[1].spec.replicas = 1 | .items[1].status.readyReplicas = 1' 'Workers are not at'
+cp paired-settings settings.json
+cp good-record "$RECEIPTS"
+witness
 jq '.worker_capacity.steady.max_size = 1' paired-settings >settings.json
 refuse_submission 'Inconsistent builder capacity'

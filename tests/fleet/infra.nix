@@ -3,6 +3,13 @@
 { pkgs }:
 let
   inherit (pkgs) lib;
+  adminPassword = "admin-pass-k3s-01";
+  passwords = {
+    control = "ctrl-pass\\with'chars-k3s";
+    worker = "work-pass\\with'chars-k3s";
+    eval-a = "evala-pass\\with'chars-k3s";
+    eval-b = "evalb-pass\\with'chars-k3s";
+  };
   tlsCerts =
     pkgs.runCommand "hydra-k3s-rds-tls"
       {
@@ -72,6 +79,8 @@ let
 in
 {
   inherit
+    adminPassword
+    passwords
     garage
     garagePort
     garageRegion
@@ -104,12 +113,6 @@ in
       };
     };
   writer = "rds.hydra.internal"; # SAN on the disposable certificate
-  passwords = {
-    control = "ctrl-pass\\with'chars-k3s";
-    worker = "work-pass\\with'chars-k3s";
-    eval-a = "evala-pass\\with'chars-k3s";
-    eval-b = "evalb-pass\\with'chars-k3s";
-  };
   infra = { nodes, ... }: {
     networking.hosts.${nodes.infra.networking.primaryIPAddress} = [ "rds.hydra.internal" ];
     virtualisation = {
@@ -131,6 +134,10 @@ in
       enable = true;
       package = pkgs.postgresql;
       enableTCPIP = true;
+      initialScript = pkgs.writeText "test-admin.sql" ''
+        \set ON_ERROR_STOP on
+        CREATE ROLE hydra_admin LOGIN CREATEDB CREATEROLE PASSWORD '${adminPassword}';
+      '';
       settings = {
         ssl = "on";
         ssl_cert_file = "/var/lib/postgresql/tls/server.crt";
@@ -146,7 +153,21 @@ in
     };
     imports = [ garage ];
     environment.systemPackages = [
-      pkgs.postgresql
+      (pkgs.writeShellApplication {
+        name = "check-db-access";
+        runtimeInputs = [ pkgs.postgresql ];
+        runtimeEnv = {
+          PGSSLMODE = "verify-full";
+          PGSSLROOTCERT = "${tlsCerts}/ca.pem";
+          PGPASSWORD = adminPassword;
+          DB_PASSWORDS = pkgs.linkFarm "guest-passwords" (
+            lib.mapAttrs' (
+              role: value: lib.nameValuePair "db-password-${role}" (pkgs.writeText role value)
+            ) passwords
+          );
+        };
+        text = builtins.readFile ./access.sh;
+      })
     ];
   };
 

@@ -62,6 +62,7 @@ mv original db-password-worker
 bootstrap_pod "${BOOTSTRAP_LOGIN}" "$db_pod" > pod.json
 bootstrap_secret "$db_pod" "$pod_uid" > secret.json
 python3 -I "${CREDENTIAL_POD}"
+PGPASSWORD=fixture DB_PASSWORDS=$PWD bash "$ACCESS"
 sha256sum -c expected
 prepare_db_passwords install
 render_db_services

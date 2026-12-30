@@ -180,8 +180,6 @@ let
       fleetRef
       workerRef
       ;
-    tlsCa = "${tlsCerts}/ca.pem";
-    bootstrapSql = deployEksFleet.bootstrap;
   };
 in
 pkgs.testers.runNixOSTest {
@@ -189,6 +187,7 @@ pkgs.testers.runNixOSTest {
   nodes = {
     infra = {
       imports = [ storage.infra ];
+      environment.etc."bootstrap.sql".source = deployEksFleet.bootstrap;
       environment.etc."receiver-grants.sql".text = reader.grants;
     };
     kube1 = node {

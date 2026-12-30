@@ -2,28 +2,18 @@
 import unittest
 from unittest.mock import Mock
 
-from bootstrap import Storage
+from bootstrap import provision_garage, start_storage
 from patroni import live_writer
 
 
 class Infrastructure(unittest.TestCase):
     def test_distinct_stores(self):
-        for label in ('one', 'two'):
-            node = Mock()
-            markers = iter(('initialized', 'occupied'))
-            node.succeed.side_effect = lambda cmd: next(markers) if 'HYDRA_CONTROL_PASSWORD=' in cmd else cmd.split()[-1]
-            storage = Storage(infra=node, garage_port=55, rds_host=label, tls_ca='/ca', bootstrap_sql='SELECT 1;',
-                              admin_pw='fixture', ctrl_pw="a'b", work_pw='w', eval_a_pw='a', eval_b_pw='b')
-            storage.start_storage()
-            storage.bootstrap_local()
-            self.assertEqual(storage.check_storage(), ('publisher', 'receiver'))
-            calls = [a.args[0] for a in node.succeed.call_args_list if 'HYDRA_CONTROL_PASSWORD=' in a.args[0]]
-            self.assertEqual(len(calls), 2)
-            self.assertEqual(calls[0], calls[1])
-            self.assertIn(f'PGHOST={label} ', calls[0])
-            self.assertIn('PGSSLMODE=verify-full', calls[0])
-            self.assertEqual(node.fail.call_count, 26)
-            self.assertNotIn('fixture', repr(storage))
+        node = Mock()
+        node.succeed.side_effect = lambda cmd: cmd.split()[-1]
+        start_storage(node, 55)
+        self.assertEqual(provision_garage(node), ('publisher', 'receiver'))
+        self.assertEqual([args[0] for args, _ in node.wait_for_unit.call_args_list],
+                         ['postgresql-setup.service', 'garage.service'])
 
     def test_promotion_requires_standby(self):
         nodes = {f'db{k}': Mock() for k in range(3)}
