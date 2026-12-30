@@ -130,7 +130,7 @@ run "eks_fleet_https_ingress" {
   command = plan
   variables {
     hydra_hostname  = "hydra.example.internal"
-    certificate_arn = "arn:aws:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
+    certificate_arn = jsondecode(file("dns/fleet.json")).certificate_arn
   }
 
   assert {
@@ -153,7 +153,7 @@ run "eks_fleet_unpaired_ingress_rejected" {
 run "eks_fleet_certificate_only_rejected" {
   command = plan
   variables {
-    certificate_arn = "arn:aws:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
+    certificate_arn = jsondecode(file("dns/fleet.json")).certificate_arn
   }
   expect_failures = [output.eks_fleet]
 }
@@ -180,7 +180,7 @@ run "eks_fleet_wrong_certificate_region_rejected" {
   command = plan
   variables {
     hydra_hostname  = "hydra.example.internal"
-    certificate_arn = "arn:aws:acm:us-west-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
+    certificate_arn = replace(jsondecode(file("dns/fleet.json")).certificate_arn, "us-east-2", "us-west-2")
   }
   expect_failures = [output.eks_fleet]
 }
@@ -190,7 +190,7 @@ run "eks_fleet_wrong_certificate_account_rejected" {
   variables {
     eks_admin_principal_arn = "arn:aws:iam::210987654321:role/operator"
     hydra_hostname          = "hydra.example.internal"
-    certificate_arn         = "arn:aws:acm:us-east-2:210987654321:certificate/11111111-2222-3333-4444-555555555555"
+    certificate_arn         = replace(jsondecode(file("dns/fleet.json")).certificate_arn, "123456789012", "210987654321")
   }
   expect_failures = [output.eks_fleet]
 }
@@ -199,7 +199,7 @@ run "eks_fleet_wrong_certificate_partition_rejected" {
   command = plan
   variables {
     hydra_hostname  = "hydra.example.internal"
-    certificate_arn = "arn:aws-cn:acm:us-east-2:123456789012:certificate/11111111-2222-3333-4444-555555555555"
+    certificate_arn = replace(jsondecode(file("dns/fleet.json")).certificate_arn, "arn:aws:", "arn:aws-cn:")
   }
   expect_failures = [output.eks_fleet]
 }
@@ -239,8 +239,8 @@ run "capacity_is_not_membership" {
   command = plan
   variables {
     builder_pools = {
-      steady = { id = 7, capacity_type = "ON_DEMAND", instance_types = ["m7i.xlarge"], min_nodes = 2, max_nodes = 3, worker_slots = 4, warm_workers = 1 }
-      burst  = { id = 1, capacity_type = "SPOT", instance_types = ["m6i.large"], zone_indexes = [1], min_nodes = 0, max_nodes = 2, worker_slots = 2, warm_workers = 1 }
+      steady = merge(jsondecode(file("example.tfvars.json")).builder_pools.steady, { id = 7, min_nodes = 2, max_nodes = 3, worker_slots = 4, warm_workers = 1 })
+      burst  = merge(jsondecode(file("example.tfvars.json")).builder_pools.burst, { id = 1, instance_types = ["m6i.large"], zone_indexes = [1], warm_workers = 1 })
     }
   }
   assert {

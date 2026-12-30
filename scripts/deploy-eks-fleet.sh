@@ -209,7 +209,11 @@ if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 set -euo pipefail
 umask 077
 
-RDS_CA_URL="https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem"
+die() { echo "$1" >&2; exit 1; }
+setting() { jq -er "$1" <<< "$SETTINGS"; }
+control_scaling() { jq -e '.control_cpu_targets != null' <<< "$HYDRA_CONTROL" >/dev/null; }
+public_key() { nix --extra-experimental-features nix-command key convert-secret-to-public < "$1"; }
+
 TF_DIR="examples/eks-fleet"
 NS="hydra-fleet"
 if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then usage 0; fi
@@ -217,7 +221,7 @@ parse_eks "$@"
 
 output=eks_fleet
 if [[ -n $CLOUD ]]; then TF_DIR="examples/$CLOUD/fleet"; output=deployment; fi
-[[ -f "$TF_DIR/main.tf" ]] || { echo "Run from the repository root." >&2; exit 1; }
+[[ -f "$TF_DIR/main.tf" ]] || die "Run from the repository root."
 SETTINGS=$(tofu -chdir="$TF_DIR" output -json "$output")
 jq -es --arg cloud "$CLOUD" '
   length == 1 and (.[0] | (.worker_capacity | type == "object" and length > 0) and
@@ -234,22 +238,22 @@ jq -es --arg cloud "$CLOUD" '
          (.burst.capacity_type | IN("SPOT","ON_DEMAND"))) and
        .worker_capacity == (.builder_pools | map_values(. + {min_size:.min_nodes,max_size:.max_nodes})) and
        .certificate_arn == null and .route53_zone_id == null and
-       .rds_admin_secret_arn == null and (.endpoint | startswith("https://")) end))' <<< "$SETTINGS" >/dev/null || {
-  echo "Expected a matching grouped cluster from $TF_DIR." >&2; exit 1; }
+       .rds_admin_secret_arn == null and (.endpoint | startswith("https://")) end))' <<< "$SETTINGS" >/dev/null ||
+  die "Expected a matching grouped cluster from $TF_DIR."
 
-CLUSTER=$(jq -er .cluster <<< "$SETTINGS")
-REGION=$(jq -er .region <<< "$SETTINGS")
-REPO=$(jq -er .repository <<< "$SETTINGS")
+CLUSTER=$(setting .cluster)
+REGION=$(setting .region)
+REPO=$(setting .repository)
 # Syntax was checked before OpenTofu. Match the repository literally.
 check_digest() {
-  [[ -z $1 || ${1%@*} == "$REPO" ]] || { echo "$2 must be an immutable digest in $REPO" >&2; exit 1; }
+  [[ -z $1 || ${1%@*} == "$REPO" ]] || die "$2 must be an immutable digest in $REPO"
 }
 check_digest "$IMAGE" --image
 check_digest "$WORKER_IMAGE" --worker-image
-WRITER=$(jq -er .writer <<< "$SETTINGS")
-BUCKET=$(jq -er .cache_bucket <<< "$SETTINGS")
-ENDPOINT=$(jq -er .endpoint <<< "$SETTINGS")
-VPC_ID=$(jq -er '.vpc_id // ""' <<< "$SETTINGS")
+WRITER=$(setting .writer)
+BUCKET=$(setting .cache_bucket)
+ENDPOINT=$(setting .endpoint)
+VPC_ID=$(setting '.vpc_id // ""')
 
 HYDRA_CONTROL=$(jq -ce '{control_cpu_targets,listener_cpu_targets,service_groups,native:(.cache != null)}' <<< "$SETTINGS")
 HYDRA_RENDER=$(jq -ce '
@@ -266,24 +270,27 @@ SCALING=$(jq -c '
   (if .cache == null then {} else {builderCapacity:(.builder_pools | map_values(.capacity_type))} end)' <<< "$SETTINGS")
 
 STATE_DIR=$(realpath -m -- "$STATE_DIR")
+RECEIPTS=$STATE_DIR/fleet-receipts.json
+PENDING=$STATE_DIR/fleet-receipts.pending.json
+TLS_CA=$STATE_DIR/ca.pem
 if [[ $CMD == install || $CMD == smoke ]]; then
-  for record in "$STATE_DIR"/fleet-receipts{,.pending}.json; do
+  for record in "$RECEIPTS" "$PENDING"; do
     [[ -f $record && ! -L $record ]] || continue
     jq -es --argjson scaling "$SCALING" '
-      length == 1 and ((.[0].bindings | {controlScaling,builderCapacity}) == ($scaling | {controlScaling,builderCapacity}))' "$record" >/dev/null || {
-      echo 'Different service or builder profile. Restore the original settings.' >&2; exit 1; }
+      length == 1 and ((.[0].bindings | {controlScaling,builderCapacity}) == ($scaling | {controlScaling,builderCapacity}))' "$record" >/dev/null ||
+      die 'Different service or builder profile. Restore the original settings.'
   done
 fi
 KUBE=(kubectl --context "$CONTEXT")
 KCTL=("${KUBE[@]}" -n "$NS")
 source "$EKS_FILES/deploy.sh"
 CONTEXT_SERVER=$("${KUBE[@]}" config view --minify -o jsonpath='{.clusters[0].cluster.server}') \
-  || { echo "Cannot read Kubernetes context endpoint." >&2; exit 1; }
+  || die "Cannot read Kubernetes context endpoint."
 # AKS kubeconfig can spell the same private HTTPS origin with port 443.
 # Neither side may introduce a path, credentials or a non-default port.
 [[ $ENDPOINT =~ ^https://[a-zA-Z0-9.-]+(:443)?$ &&
    ( $CONTEXT_SERVER == "${ENDPOINT%:443}" || $CONTEXT_SERVER == "${ENDPOINT%:443}:443" ) ]] \
-  || { echo "Kubernetes context does not match Terraform cluster endpoint." >&2; exit 1; }
+  || die "Kubernetes context does not match Terraform cluster endpoint."
 
 # Check the native identity before any Secret, database or Pod write. An
 # existing installation cannot move to another registry, cache or cluster.
@@ -291,19 +298,16 @@ if [[ -n $CLOUD ]]; then
   if [[ -n $IMAGE ]]; then
     IMAGE="$IMAGE" nix_eval 'f.cacheReader { inherit image; cache = cfg.cache; }' >/dev/null
   fi
-  for record in "$STATE_DIR"/fleet-receipts{,.pending}.json; do
-    if [[ -e $record || -L $record ]]; then
-      jq -es --argjson f "$SETTINGS" '
-        length == 1 and (.[0].bindings as $b |
-          $b.nativeCache == $f.cache and $b.cluster == $f.cluster and $b.endpoint == $f.endpoint and
-          $b.writer == $f.writer and $b.repository == $f.repository and $b.account == $f.account)' "$record" >/dev/null || {
-        echo 'Different cloud installation or object cache. Restore the original settings.' >&2; exit 1; }
-    fi
+  for record in "$RECEIPTS" "$PENDING"; do
+    [[ -e $record || -L $record ]] || continue
+    jq -es --argjson f "$SETTINGS" '
+      length == 1 and (.[0].bindings as $b | $b.nativeCache == $f.cache and
+        all(("cluster","endpoint","writer","repository","account"); $b[.] == $f[.]))' "$record" >/dev/null ||
+      die 'Different cloud installation or object cache. Restore the original settings.'
   done
   if [[ $CMD == db-bootstrap || $CMD == install ]]; then
-    if [[ ! -f $STATE_DIR/ca.pem || -L $STATE_DIR/ca.pem ]] ||
-        ! openssl x509 -in "$STATE_DIR/ca.pem" -noout -checkend 0 >/dev/null; then
-      echo 'Provide the verified PostgreSQL CA bundle in the state directory.' >&2; exit 1
+    if [[ ! -f $TLS_CA || -L $TLS_CA ]] || ! openssl x509 -in "$TLS_CA" -noout -checkend 0 >/dev/null; then
+      die 'Provide the verified PostgreSQL CA bundle in the state directory.'
     fi
   fi
 fi
@@ -322,69 +326,29 @@ INVENTORY=$(nix_eval '{ inherit (f) poolFor slots claimants baseline; }' | jq -c
     [$v.min_size,$v.max_size,$v.warm_workers,$v.worker_slots,$v.capacity_type])
   then error("Inconsistent builder capacity") else . end')
 
-check_claimants() {
-  jq -e --arg c "$CLAIMANT" --arg fallback "$FALLBACK" '
-    .claimants | (index($c) != null) and $c != $fallback and
-    ($fallback == "" or index($fallback) != null)' <<< "$INVENTORY" >/dev/null || {
-      echo 'Expected distinct configured claimant IDs. See status.' >&2; exit 1; }
-}
-
 operation_for() {
   jq -er --arg c "$1" '
     [.slots[] | select(.claimant == $c) | .operation] |
     select(length == 1) | .[0] | select(type == "string" and test("^[0-9]+$"))' <<< "$INVENTORY"
 }
 
-inspect_assignment() {
-  local observed
-  # Bound the complete bracketed read as well as each database statement.
-  if ! observed=$("${KCTL[@]}" exec "$POD" -c scheduler -- /bin/timeout --kill-after=2s 30s \
-        /bin/hydra-scheduler-postgres inspect-assignment-managed-warm-group \
-        "/run/hydra/config/lane-$LANE-schedule.json" "$TID" --single-selection |
-      python3 "$EKS_FILES/replan.py" inspect "$1" "$LANE" "$TID" "${2:-}" "${3:-}" "${4:-}" "${5:-}"); then
-    echo 'Cannot verify grant. No retirement sent.' >&2
-    return 1
-  fi
-  printf '%s\n' "$observed"
-}
-
-run_retirement() {
-  local operation="" reply current expected
-  current=$(operation_for "$CLAIMANT")
-  expected=$(inspect_assignment "$1" "$CLAIMANT" "$current" "${2:-}" "$FALLBACK")
-  if [[ -n "$FALLBACK" ]]; then
-    operation=$(operation_for "$FALLBACK")
-  fi
-  # Keep pipefail and withhold success even if the connection fails
-  # *after* printing a syntactically complete replacement response.
-  if ! reply=$("${KCTL[@]}" exec "$POD" -c scheduler -- "${args[@]}" |
-      python3 "$EKS_FILES/replan.py" check "$1" "$FALLBACK" "$operation" "$expected"); then
-    echo 'Unconfirmed replan. Check the original request and ledger; do not blindly retry.' >&2
-    exit 1
-  fi
-  printf '%s\n' "$reply"
-}
-
 ensure_ca() {
-  if [[ ! -s "$STATE_DIR/ca.pem" ]]; then
-    [[ -z $CLOUD ]] || { echo 'Missing database CA.' >&2; return 1; }
-    curl -fsS "$RDS_CA_URL" -o "$STATE_DIR/ca.pem.new"
-    mv "$STATE_DIR/ca.pem.new" "$STATE_DIR/ca.pem"
+  if [[ ! -s "$TLS_CA" ]]; then
+    [[ -z $CLOUD ]] || die 'Missing database CA.'
+    curl -fsS https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem -o "$TLS_CA.new"
+    mv "$TLS_CA.new" "$TLS_CA"
   fi
 }
 
-case "$CMD" in
-  rds-bootstrap|db-bootstrap|status) ;;
-  *)
-    for record in "$STATE_DIR"/database.{started,complete}; do
-      [[ -f $record && ! -L $record && -s $record ]] || {
-        echo 'Unconfirmed database bootstrap. Restore the original namespace receipts.' >&2; exit 1; }
-    done
-    DB_BINDING=$(<"$STATE_DIR/database.started")
-    [[ $DB_BINDING == "$(<"$STATE_DIR/database.complete")" ]] || {
-      echo 'Conflicting database bootstrap receipts.' >&2; exit 1; }
-    check_namespace ;;
-esac
+if [[ $CMD != rds-bootstrap && $CMD != db-bootstrap && $CMD != status ]]; then
+  for record in "$STATE_DIR"/database.{started,complete}; do
+    [[ -f $record && ! -L $record && -s $record ]] ||
+      die 'Unconfirmed database bootstrap. Restore the original namespace receipts.'
+  done
+  DB_BINDING=$(<"$STATE_DIR/database.started")
+  [[ $DB_BINDING == "$(<"$STATE_DIR/database.complete")" ]] || die 'Conflicting database bootstrap receipts.'
+  check_namespace
+fi
 
 # Check the immutable reader before either new submission or recovery. A
 # replacement Secret with the same name does not identify the original login.
@@ -395,15 +359,15 @@ if [[ $CMD == recover-cache || ( $CMD == smoke && -n $IMAGE ) ]]; then
       jq -es --arg uid "$(<"$pin")" 'length == 1 and (.[0] |
         .metadata.uid == $uid and .metadata.deletionTimestamp == null and .immutable == true and
         .type == "Opaque" and (.data | keys) == ["ca.pem","pg_service.conf"])' >/dev/null; then
-    echo 'Missing or changed immutable recovery login. Check receiver.uid before dispatch.' >&2; exit 1
+    die 'Missing or changed immutable recovery login. Check receiver.uid before dispatch.'
   fi
 fi
 
 check_portable_image() {
   [[ -n $CLOUD ]] || return 0
   run_helper hydra-fleet-portable "$IMAGE" '' nonroot nostdin '' sources-v2 cloud-store-v1 |
-    fleet_object | jq -e '. == {cloud:"cloud-store-v1"}' >/dev/null || {
-      echo 'Expected cloud-fleet-image with portable Nix and object cache support.' >&2; return 1; }
+    fleet_object | jq -e '. == {cloud:"cloud-store-v1"}' >/dev/null ||
+      die 'Expected cloud-fleet-image with portable Nix and object cache support.'
 }
 
 recover_cache() {
@@ -432,7 +396,7 @@ gateway_ready() {
     trap 'kill "$PF_PID" 2>/dev/null || true' EXIT
     BASE_URL="http://127.0.0.1:$PORT"
     for _ in $(seq 1 30); do
-      kill -0 "$PF_PID" 2>/dev/null || { echo 'Gateway port-forward exited.' >&2; return 1; }
+      kill -0 "$PF_PID" 2>/dev/null || die 'Gateway port-forward exited.'
       if curl -fsS "$BASE_URL/api/v1/ready" 2>/dev/null | jq -e '.ready == true' >/dev/null 2>&1; then break; fi
       sleep 2
     done
@@ -441,8 +405,8 @@ gateway_ready() {
   # The load balancer probe accepts any ready jobset. A burst needs both.
   for route in ready jobsets/demo/a/ready jobsets/demo/b/ready; do
     if [[ $CMD == status ]]; then echo "=== Gateway /api/v1/$route ==="; fi
-    curl -fsS "$BASE_URL/api/v1/$route" | jq -se 'if length == 1 and .[0].ready == true then .[0] else false end' || {
-      echo "Gateway not ready: /api/v1/$route" >&2; return 1; }
+    curl -fsS "$BASE_URL/api/v1/$route" | jq -se 'if length == 1 and .[0].ready == true then .[0] else false end' ||
+      die "Gateway not ready: /api/v1/$route"
   done
 }
 
@@ -450,30 +414,29 @@ case "$CMD" in
   rds-bootstrap|db-bootstrap)
     for record in "$STATE_DIR"/{database.started,database.complete,fleet-*,worker-deployments.json,staging-signing-key} \
         "$STATE_DIR"/{.fleet-record.*,.roster.*,.worker-deployments.*}; do
-      if [[ -e $record || -L $record ]]; then
-        echo 'Existing installation evidence; do not repeat database bootstrap.' >&2; exit 1
-      fi
+      [[ ! -e $record && ! -L $record ]] ||
+        die 'Existing installation evidence; do not repeat database bootstrap.'
     done
     if [[ -n $CLOUD ]]; then
       admin=$STATE_DIR/admin-password
-      [[ -f $admin && ! -L $admin && $(stat -c %a "$admin") == 600 && -O $admin ]] || {
-        echo 'Supply a private one-time hydra_admin password file.' >&2; exit 1; }
+      [[ -f $admin && ! -L $admin && $(stat -c %a "$admin") == 600 && -O $admin ]] ||
+        die 'Supply a private one-time hydra_admin password file.'
       ADMIN_PW=$(cat "$admin")
-      [[ $ADMIN_PW =~ ^[a-f0-9]{64}$ && $(wc -c < "$admin") == 64 ]] || {
-        echo 'Expected exactly 64 lowercase hex characters.' >&2; exit 1; }
+      [[ $ADMIN_PW =~ ^[a-f0-9]{64}$ && $(wc -c < "$admin") == 64 ]] ||
+        die 'Expected exactly 64 lowercase hex characters.'
     fi
     for role in "${db_roles[@]}"; do
-      if [[ -e $STATE_DIR/db-password-$role || -L $STATE_DIR/db-password-$role ]]; then
-        prepare_db_passwords install
-        echo 'Existing application credentials; do not repeat database bootstrap.' >&2; exit 1
-      fi
+      file=$STATE_DIR/db-password-$role
+      [[ -e $file || -L $file ]] || continue
+      prepare_db_passwords install
+      die 'Existing application credentials; do not repeat database bootstrap.'
     done
     create_namespace
     check_portable_image
     prepare_db_passwords bootstrap
     ensure_ca
     if [[ -z $CLOUD ]]; then
-      SECRET_ARN=$(jq -er .rds_admin_secret_arn <<< "$SETTINGS")
+      SECRET_ARN=$(setting .rds_admin_secret_arn)
       ADMIN_PW=$(aws --region "$REGION" secretsmanager get-secret-value --secret-id "$SECRET_ARN" --query SecretString --output text | jq -er .password)
     fi
     esc_pgpass() { local v=${1//\\/\\\\}; printf '%s' "${v//:/\\:}"; }
@@ -493,22 +456,22 @@ case "$CMD" in
     # The Pod cannot start without the mounted Secret. Make it the owner
     # first, so even a lost Secret-create reply permits garbage collection.
     created=$(bootstrap_pod "$EKS_FILES/bootstrap-login.sh" "$db_pod" |
-      "${KCTL[@]}" create -f - -o jsonpath='{.metadata.uid}') || {
-      echo 'Bootstrap Pod creation unconfirmed. Reconcile before proceeding.' >&2; exit 1; }
-    [[ $created =~ ^[a-zA-Z0-9-]+$ ]] || { echo 'Missing bootstrap Pod UID.' >&2; exit 1; }
+      "${KCTL[@]}" create -f - -o jsonpath='{.metadata.uid}') ||
+      die 'Bootstrap Pod creation unconfirmed. Reconcile before proceeding.'
+    [[ $created =~ ^[a-zA-Z0-9-]+$ ]] || die 'Missing bootstrap Pod UID.'
     pod_uid=$created
     check_namespace
     created=$(bootstrap_secret "$db_pod" "$pod_uid" |
-      "${KCTL[@]}" create -f - -o jsonpath='{.metadata.uid}' 2>/dev/null) || {
-      echo 'Bootstrap Secret creation unconfirmed. Revoke access and reconcile.' >&2; exit 1; }
-    [[ $created =~ ^[a-zA-Z0-9-]+$ ]] || { echo 'Missing bootstrap Secret UID.' >&2; exit 1; }
+      "${KCTL[@]}" create -f - -o jsonpath='{.metadata.uid}' 2>/dev/null) ||
+      die 'Bootstrap Secret creation unconfirmed. Revoke access and reconcile.'
+    [[ $created =~ ^[a-zA-Z0-9-]+$ ]] || die 'Missing bootstrap Secret UID.'
     secret_uid=$created
     "${KCTL[@]}" wait "pod/$db_pod" --timeout=330s --for=jsonpath='{.status.phase}'=Succeeded -o json |
       jq -es --arg uid "$pod_uid" 'length == 1 and (.[0] |
         .metadata.uid == $uid and .metadata.deletionTimestamp == null and
         .status.phase == "Succeeded" and (.status.containerStatuses | length == 1 and
-          .[0].name == "bootstrap" and .[0].restartCount == 0 and .[0].state.terminated.exitCode == 0))' >/dev/null || {
-      echo 'Database bootstrap failed or unconfirmed. Revoke access, reconcile with DBA; do not retry.' >&2; exit 1; }
+          .[0].name == "bootstrap" and .[0].restartCount == 0 and .[0].state.terminated.exitCode == 0))' >/dev/null ||
+      die 'Database bootstrap failed or unconfirmed. Revoke access, reconcile with DBA; do not retry.'
     trap - EXIT
     cleanup_rds
     check_namespace
@@ -519,48 +482,46 @@ case "$CMD" in
   install)
     # Older outputs could promise multiple logical workers but cap
     # their physical pool at one node. Keep inspection/recovery usable.
-    jq -e '.builder_pools == null or ([.builder_pools[].max_nodes] | add) >= 2' <<< "$SETTINGS" >/dev/null || {
-      echo 'Installation requires capacity for at least two builder nodes.' >&2; exit 1; }
+    jq -e '.builder_pools == null or ([.builder_pools[].max_nodes] | add) >= 2' <<< "$SETTINGS" >/dev/null ||
+      die 'Installation requires capacity for at least two builder nodes.'
     if jq -e '.listener_cpu_targets != null' <<< "$HYDRA_CONTROL" >/dev/null; then
-      if [[ -z "$STAGING_URL" || -z "$STAGING_PUB" ]] || ! jq -e '.control_cpu_targets != null' <<< "$HYDRA_CONTROL" >/dev/null; then
-        echo 'Listener growth requires elastic controls and external staging with a pinned key.' >&2
-        exit 1
+      if [[ -z $STAGING_URL || -z $STAGING_PUB ]] || ! control_scaling; then
+        die 'Listener growth requires elastic controls and external staging with a pinned key.'
       fi
       HYDRA_STAGING_URL="$STAGING_URL" HYDRA_STAGING_PUB="$STAGING_PUB" control_install check-staging
     fi
     if [[ -n $STAGING_URL ]]; then
       HYDRA_INPUT_URL="$STAGING_URL" nix_eval 'f.validCacheSelector (getEnv "HYDRA_INPUT_URL")' |
-        jq -es 'length == 1 and .[0] == true' >/dev/null || {
-          echo 'Unsupported staging cache selector; check the URL before setup.' >&2; exit 1; }
+        jq -es 'length == 1 and .[0] == true' >/dev/null ||
+          die 'Unsupported staging cache selector; check the URL before setup.'
     fi
-    if jq -e '.control_cpu_targets != null' <<< "$HYDRA_CONTROL" >/dev/null; then
+    if control_scaling; then
       # Check the overlay and metrics API before bootstrap can create a
       # history. A node sample isn't proof that an HPA has Pod metrics;
       # also require ScalingActive from each HPA after rollout.
       render_services '{ items = []; }' >/dev/null
       "${KCTL[@]}" get --raw /apis/metrics.k8s.io/v1beta1/nodes | jq -es '
         length == 1 and (.[0] | .kind == "NodeMetricsList" and
-        any(.items[]; .usage.cpu | type == "string" and length > 0))' >/dev/null || {
-          echo 'Expected a working resource metrics API before enabling control autoscaling.' >&2; exit 1; }
+        any(.items[]; .usage.cpu | type == "string" and length > 0))' >/dev/null ||
+          die 'Expected a working resource metrics API before enabling control autoscaling.'
     fi
     if [[ $STOP_AFTER_ROSTER == true ]]; then
       require_unstarted_fleet
     fi
-    [[ -r "$SIGNING_KEY" ]] || { echo "Missing readable --signing-key" >&2; exit 1; }
+    [[ -r "$SIGNING_KEY" ]] || die "Missing readable --signing-key"
     prepare_db_passwords install
     check_portable_image
     check_sources
     ensure_ca
 
-    HOSTNAME=$(jq -r '.hostname // ""' <<< "$SETTINGS")
-    CERT_ARN=$(jq -r '.certificate_arn // ""' <<< "$SETTINGS")
-    ZONE_ID=$(jq -r '.route53_zone_id // ""' <<< "$SETTINGS")
+    HOSTNAME=$(setting '.hostname // ""')
+    CERT_ARN=$(setting '.certificate_arn // ""')
+    ZONE_ID=$(setting '.route53_zone_id // ""')
 
     # rds-bootstrap owns namespace creation. Never update workloads,
     # install charts or publish permanent Secrets until admission passes.
-    TLS_CA=$STATE_DIR/ca.pem
     stage_credentials
-    CACHE_PUB=$(nix --extra-experimental-features nix-command key convert-secret-to-public < "$SIGNING_KEY")
+    CACHE_PUB=$(public_key "$SIGNING_KEY")
     INPUT_SECRET="null"; INPUT_CA_SECRET="null"
     if [[ -n "$STAGING_URL" ]]; then
       if [[ -n "$STAGING_NETRC" ]]; then
@@ -572,15 +533,15 @@ case "$CMD" in
         INPUT_CA_SECRET='"hydra-input-cache-ca"'
       fi
     else
-      if [[ ! -e "$STATE_DIR/staging-signing-key" ]]; then
+      staging_key=$STATE_DIR/staging-signing-key
+      if [[ ! -e $staging_key ]]; then
         existing=$("${KCTL[@]}" get secret hydra-staging-key --ignore-not-found -o name)
-        if [[ -n $existing || -e $STATE_DIR/fleet-receipts.json || -e $STATE_DIR/fleet-receipts.pending.json ]]; then
-          echo 'Restore the original staging signing key before reinstalling.' >&2; exit 1
-        fi
-        (set -o noclobber; nix --extra-experimental-features nix-command key generate-secret --key-name "$CLUSTER-staging-1" > "$STATE_DIR/staging-signing-key")
+        [[ -z $existing && ! -e $RECEIPTS && ! -e $PENDING ]] ||
+          die 'Restore the original staging signing key before reinstalling.'
+        (set -o noclobber; nix --extra-experimental-features nix-command key generate-secret --key-name "$CLUSTER-staging-1" > "$staging_key")
       fi
-      STAGING_PUB=$(nix --extra-experimental-features nix-command key convert-secret-to-public < "$STATE_DIR/staging-signing-key")
-      stage_secret hydra-staging-key "--from-file=signing-key=$STATE_DIR/staging-signing-key"
+      STAGING_PUB=$(public_key "$staging_key")
+      stage_secret hydra-staging-key "--from-file=signing-key=$staging_key"
     fi
 
     BINDINGS=$(jq -ce --argjson scaling "$SCALING" --arg revision "$HYDRA_REVISION" --arg controller "$IMAGE" --arg worker "$WORKER_IMAGE" \
@@ -616,7 +577,7 @@ case "$CMD" in
 
   status)
     "${KCTL[@]}" get deployments,pods -o wide
-    if jq -e '.control_cpu_targets != null' <<< "$HYDRA_CONTROL" >/dev/null; then
+    if control_scaling; then
       "${KCTL[@]}" get hpa -o wide
     fi
     echo "=== Configured slots (including inactive claimants) ==="
@@ -628,12 +589,11 @@ case "$CMD" in
     ;;
 
   smoke)
-    [[ -r "$SIGNING_KEY" ]] || { echo "Missing readable --signing-key" >&2; exit 1; }
+    [[ -r "$SIGNING_KEY" ]] || die "Missing readable --signing-key"
     # Both forms submit real work. Verify the key and original installation
     # before either trigger, even if no cold recovery has been requested.
-    PUB=$(nix --extra-experimental-features nix-command key convert-secret-to-public < "$SIGNING_KEY")
+    PUB=$(public_key "$SIGNING_KEY")
     RECOVERY_INPUTS=$(python3 "$SMOKE_CLIENT" submission-inputs "$STATE_DIR" "$PUB" <<< "$SETTINGS")
-    RECEIPTS=$STATE_DIR/fleet-receipts.json
     verify_bootstrap "$RECEIPTS"
     HYDRA_RECEIPTS="$RECOVERY_INPUTS" nix_eval '
       let r = json "HYDRA_RECEIPTS";
@@ -665,7 +625,7 @@ case "$CMD" in
     runs=$(python3 "$SMOKE_CLIENT" burst "$BASE_URL")
     echo "$runs" | jq .
     mapfile -t OUTPUTS < <(jq -er '.[].path' <<< "$runs")
-    [[ ${#OUTPUTS[@]} == 2 ]] || { echo "Expected outputs from both builds." >&2; exit 1; }
+    [[ ${#OUTPUTS[@]} == 2 ]] || die "Expected outputs from both builds."
     # Native clouds verify through the mandatory cold issuer Pod with its
     # own reader identity. Never send provider keys to the client or worker.
     if [[ -z $CLOUD ]]; then
@@ -690,26 +650,54 @@ case "$CMD" in
     ;;
 
   inspect-assignment|replan-unused|replan-quiesced|replan-lost)
-    if [[ $CMD != inspect-assignment ]]; then check_claimants; fi
+    mode=inspect
+    if [[ $CMD != inspect-assignment ]]; then
+      mode=${CMD#replan-}
+      jq -e --arg c "$CLAIMANT" --arg fallback "$FALLBACK" '
+        .claimants | (index($c) != null) and $c != $fallback and
+        ($fallback == "" or index($fallback) != null)' <<< "$INVENTORY" >/dev/null ||
+          die 'Expected distinct configured claimant IDs. See status.'
+    fi
     POD=$(fleet_list pods -l app.kubernetes.io/name=coordinator | jq -r '
       [.items[] | select((.status.conditions // []) | any(.type == "Ready" and .status == "True")) | .metadata.name][0] // ""')
-    [[ -n $POD ]] || { echo "No Ready coordinator Pod." >&2; exit 1; }
-    if [[ $CMD == inspect-assignment ]]; then inspect_assignment inspect; exit 0; fi
+    [[ -n $POD ]] || die "No Ready coordinator Pod."
+    if [[ $mode == unused ]]; then
+      echo 'Only an unclaimed launch is eligible. Use inspect-assignment for read-only observations.' >&2
+    fi
+    schedule=/run/hydra/config/lane-$LANE-schedule.json
+    current=''
+    if [[ $mode != inspect ]]; then
+      current=$(operation_for "$CLAIMANT")
+    fi
+    # Bound the complete bracketed read as well as each database statement.
+    expected=$("${KCTL[@]}" exec "$POD" -c scheduler -- /bin/timeout --kill-after=2s 30s \
+      /bin/hydra-scheduler-postgres inspect-assignment-managed-warm-group "$schedule" "$TID" --single-selection |
+      python3 "$EKS_FILES/replan.py" inspect "$mode" "$LANE" "$TID" "$CLAIMANT" "$current" "$UID_VAL" "$FALLBACK") ||
+      die 'Cannot verify grant. No retirement sent.'
+    if [[ $mode == inspect ]]; then
+      printf '%s\n' "$expected"
+      exit 0
+    fi
     # Only the versioned entrypoints: never fall back to an old, unguarded
     # scheduler command. A quiesced UID is checked locally, not sent.
-    args=("/bin/hydra-$CMD-v2" "/run/hydra/config/lane-$LANE-schedule.json" "$TID" "$CLAIMANT")
-    if [[ $CMD == replan-lost ]]; then args+=("$UID_VAL"); fi
-    if [[ -n $FALLBACK ]]; then args+=("$FALLBACK"); fi
-    if [[ $CMD == replan-unused ]]; then
-      echo 'Only an unclaimed launch is eligible. Use inspect-assignment for read-only observations.' >&2
-      if [[ -n $FALLBACK ]]; then args+=(--require-replacement); fi
+    args=("/bin/hydra-$CMD-v2" "$schedule" "$TID" "$CLAIMANT")
+    if [[ $mode == lost ]]; then args+=("$UID_VAL"); fi
+    operation=''
+    if [[ -n $FALLBACK ]]; then
+      operation=$(operation_for "$FALLBACK")
+      args+=("$FALLBACK")
+      if [[ $mode == unused ]]; then args+=(--require-replacement); fi
     fi
-    run_retirement "${CMD#replan-}" "$UID_VAL"
+    # Keep pipefail and withhold success even if the connection fails
+    # *after* printing a syntactically complete replacement response.
+    reply=$("${KCTL[@]}" exec "$POD" -c scheduler -- "${args[@]}" |
+      python3 "$EKS_FILES/replan.py" check "$mode" "$FALLBACK" "$operation" "$expected") ||
+      die 'Unconfirmed replan. Check the original request and ledger; do not blindly retry.'
+    printf '%s\n' "$reply"
     ;;
 
   recover-cache)
-    RECEIPTS=$STATE_DIR/fleet-receipts.json
-    [[ -f $RECEIPTS && ! -L $RECEIPTS ]] || { echo 'Restore the original fleet receipts.' >&2; exit 1; }
+    [[ -f $RECEIPTS && ! -L $RECEIPTS ]] || die 'Restore the original fleet receipts.'
     RECOVERY_INPUTS=$(python3 "$SMOKE_CLIENT" recovery-inputs < "$RECEIPTS")
     release_images >/dev/null
     # Historical recovery needs only the original reader, not active workers
@@ -720,11 +708,11 @@ case "$CMD" in
         .kind == "ServiceAccount" and .metadata.name == "hydra-cache-reader" and
         .metadata.namespace == "hydra-fleet" and .metadata.deletionTimestamp == null and
         ((.metadata.annotations // {}) | with_entries(select(.key | startswith("meta.helm.sh/") | not))) == $expected
-      ' >/dev/null || { echo 'Missing or changed cache reader identity.' >&2; exit 1; }
+      ' >/dev/null || die 'Missing or changed cache reader identity.'
     jq -e --arg key "$PUB" --argjson site "$SETTINGS" '
       .bindings as $b | $b.cacheKey == $key and $b.nativeCache == $site.cache and
-      all(("cluster","endpoint","writer","region","cache_bucket"); $b[.] == $site[.])' "$RECEIPTS" >/dev/null || {
-        echo 'Different recovery site or signing key.' >&2; exit 1; }
+      all(("cluster","endpoint","writer","region","cache_bucket"); $b[.] == $site[.])' "$RECEIPTS" >/dev/null ||
+        die 'Different recovery site or signing key.'
     recover_cache "$LANE" "$TID"
     ;;
 

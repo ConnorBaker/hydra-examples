@@ -10,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -69,8 +68,8 @@ def checkpoint(path, data):
     if path.exists():
         require(bundle(path, data) == data, f'{path.name}: incompatible reinstall; original checkpoint retained')
         return
-    stage = Path(tempfile.mkdtemp(dir=STATE))
-    try:
+    with tempfile.TemporaryDirectory(dir=STATE) as tmp:
+        stage = Path(tmp)
         for name, content in data.items():
             with (stage / name).open('xb') as f:
                 f.write(content)
@@ -79,9 +78,6 @@ def checkpoint(path, data):
         sync(stage)
         stage.rename(path)
         sync(STATE)
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)
 
 
 def sync(directory):
@@ -102,9 +98,8 @@ def install(name, content, shared=False):
 
 
 def public_key(key):
-    result = subprocess.run(['nix', 'key', 'convert-secret-to-public'], input=key,
-                            capture_output=True, check=True)
-    return result.stdout.decode().strip()
+    public = subprocess.check_output(['nix', 'key', 'convert-secret-to-public'], input=key, stderr=subprocess.PIPE)
+    return public.decode().strip()
 
 
 def check_login(spec, data, live=None, roster=None):
@@ -155,9 +150,16 @@ def valid_pin(kind, row):
     return isinstance(history, str) and re.fullmatch('[a-f0-9]{32}', history)
 
 
+def saved_files(spec, phase, mismatch, expected=None):
+    data = bundle(STATE / phase, [*spec[phase], 'identity'])
+    require(data.pop('identity') == spec['identity'].encode(), mismatch)
+    if expected is not None:
+        require(data == expected, mismatch)
+    return data
+
+
 def check_snapshot(spec, data):
-    saved = bundle(STATE / 'credentials', [*spec['credentials'], 'identity'])
-    require(saved.pop('identity') == spec['identity'].encode(), 'credentials belong to another host')
+    saved = saved_files(spec, 'credentials', 'credentials belong to another host')
     live = decode(data['live.json'])
     require(isinstance(live, dict), 'expected a live observation')
     check_login(spec, saved, live)
@@ -168,7 +170,8 @@ def credentials(spec, data):
     require(pw.strip() == pw and not any(b in pw for b in [b'\0', b'\n', b'\r']),
             'password: expected one literal value without whitespace at either end')
     require(b'-----BEGIN CERTIFICATE-----' in data['ca.pem'], 'missing PostgreSQL trust anchor')
-    if spec['role'] == 'worker':
+    worker = spec['role'] == 'worker'
+    if worker:
         keys = data['trusted'].split()
         require(len(keys) == spec['replicas'] and len({k.split(b':')[0] for k in keys}) == len(keys)
                 and all(re.fullmatch(rb'[A-Za-z0-9_.-]+:[A-Za-z0-9+/]{43}=', k) for k in keys),
@@ -184,8 +187,7 @@ def credentials(spec, data):
     for key in ('input-key', 'signing'):
         if key in data:
             public_key(data[key])
-    shared = spec['role'] != 'worker'
-    yield 'ca.pem', data['ca.pem'], shared
+    yield 'ca.pem', data['ca.pem'], not worker
     yield 'pg.conf', spec['pg'].encode().replace(b'@PASSWORD@', pw), False
 
 
@@ -221,9 +223,7 @@ def systemctl(*args):
 
 
 def plan(phase, request):
-    result = subprocess.run(['hydra-fleet-plan', phase], input=canonical(request),
-                            stdout=subprocess.PIPE, check=True)
-    return decode(result.stdout)
+    return decode(subprocess.check_output(['hydra-fleet-plan', phase], input=canonical(request)))
 
 
 JOURNAL = Path('/etc/hydra-fleet/journal.json')
@@ -274,6 +274,13 @@ def setup_request(spec, lane, authorities, first):
     return {'identity': spec['identity'].encode(), 'lanes': canonical(authorities), 'request': canonical(params)}
 
 
+def initialize(action, content):
+    with tempfile.NamedTemporaryFile(dir=RUN) as f:
+        f.write(content)
+        f.flush()
+        return subprocess.check_output(['hydra-fleet-initialize', action, f.name])
+
+
 def provision(spec, lane, *, readonly=False):
     require(spec['role'] == 'control' and lane in ('a', 'b'), 'setup requires a controller and a lane')
     authorities = decode(sys.stdin.read())
@@ -285,16 +292,10 @@ def provision(spec, lane, *, readonly=False):
         systemctl('start', 'hydra-fleet-credentials.service')
 
     def setup(which, first=None):
+        action = 'setup-' + which
         request = setup_request(spec, which, authorities, first)
-
-        def issue():
-            with tempfile.NamedTemporaryFile(dir=RUN) as f:
-                f.write(request['request'])
-                f.flush()
-                result = subprocess.check_output(['hydra-fleet-initialize', 'setup-' + which, f.name])
-            return decode(result)
-
-        return staged('setup-' + which, request, issue, readonly=readonly or lane != which)
+        return staged(action, request, lambda: decode(initialize(action, request['request'])),
+                      readonly=readonly or lane != which)
 
     # Never create A as part of a request to attach B. The operator must
     # independently inspect A and the managed group between the two calls.
@@ -322,8 +323,7 @@ def roster_receipt(spec):
 
 def roster(spec):
     require(spec['role'] == 'control', 'roster requires a controller')
-    data = bundle(STATE / 'config', [*spec['config'], 'identity'])
-    require(data['identity'] == spec['identity'].encode(), 'configuration is for another host')
+    data = saved_files(spec, 'config', 'configuration is for another host')
     # Compare a new operator observation before any writes. Do not take
     # successors from mutable service files or accept a stale checkpoint.
     data['live.json'] = canonical(decode(sys.stdin.read()))
@@ -338,12 +338,9 @@ def roster(spec):
         systemctl('start', 'hydra-fleet-config.service')
         configs = {lane: decode(files[f'reconcile-{lane}.json']) for lane in 'ab'}
         require(all(isinstance(cfg, dict) for cfg in configs.values()), 'invalid roster configuration')
-        request = {'identity': data['identity'], 'record.json': data['record.json']}
+        request = {'identity': spec['identity'].encode(), 'record.json': data['record.json']}
         checkpoint(intent, request)
-        with tempfile.NamedTemporaryFile(dir=RUN) as f:
-            f.write(canonical(configs))
-            f.flush()
-            subprocess.check_output(['hydra-fleet-initialize', 'install-rosters', f.name])
+        initialize('install-rosters', canonical(configs))
         # Seal the writer's own observation immediately. A later receipt
         # lookup must never fill in a missing scope from the current DB.
         scopes = decode(subprocess.check_output(
@@ -432,25 +429,22 @@ def check_inputs(spec, request):
         # routing even there, before checking any logins or receiving files.
         record = parsed['record.json']
         require(isinstance(record, dict), 'expected an installation record')
+        routing = record.get('evaluationRouting') == 'shared-v1' if shared else 'evaluationRouting' not in record
+        require(routing, 'incompatible evaluation routing')
         if shared:
-            require(record.get('evaluationRouting') == 'shared-v1', 'incompatible evaluation routing')
             physical = [live['lanes'][slot]['journal']['authority'] for slot in 'ab']
             require(physical[0] != physical[1] and record['authorities'] == physical,
                     'incompatible journal authorities')
-        else:
-            require('evaluationRouting' not in record, 'incompatible evaluation routing')
         config = {name: canonical(value) for name, value in parsed.items()}
     if STATE.exists() or STATE.is_symlink():
         private(STATE, directory=True)
         check_lock(STATE / '.lock')
         present = {p.name for p in STATE.iterdir()}
         if 'credentials' in present:
-            expected = dict(data, identity=identity)
-            require(bundle(STATE / 'credentials', expected) == expected, 'incompatible credentials checkpoint')
+            saved_files(spec, 'credentials', 'incompatible credentials checkpoint', data)
         if 'config' in present:
             require(config is not None and 'credentials' in present, 'unexpected configuration checkpoint')
-            expected = dict(config, identity=identity)
-            require(bundle(STATE / 'config', expected) == expected, 'incompatible configuration checkpoint')
+            saved_files(spec, 'config', 'incompatible configuration checkpoint', config)
         if 'armed' in present:
             require(spec['role'] != 'worker' and 'config' in present and
                     bundle(STATE / 'armed', ['host']) == {'host': identity}, 'incompatible activation checkpoint')
@@ -470,8 +464,7 @@ def main(spec, action='', *args):
         return
     if action == 'match-credentials' and not args:
         request = text_bundle(spec['credentials'], decode(sys.stdin.read()))
-        request['identity'] = spec['identity'].encode()
-        require(bundle(STATE / 'credentials', request) == request, 'preparation credentials changed')
+        saved_files(spec, 'credentials', 'preparation credentials changed', request)
         return
     if action == 'journal-receipt' and not args:
         return journal(spec, readonly=True)
@@ -523,21 +516,19 @@ def install_role(spec, action, args, data):
     require(phase in ('credentials', 'config'), 'unknown installation phase')
     if phase == 'config':
         require((STATE / 'credentials').is_dir(), 'install credentials first')
-    restoring = action == 'restore'
-    if restoring:
-        data = bundle(STATE / phase, [*spec[phase], 'identity'])
-        require(data.pop('identity') == identity, 'checkpoint belongs to another host or role')
+    if action == 'restore':
+        data = saved_files(spec, phase, 'checkpoint belongs to another host or role')
     files = list((credentials if phase == 'credentials' else configuration)(spec, data))
-    if restoring:
+    if action == 'restore':
         for item in files:
             install(*item)
-    else:
-        if phase == 'credentials' and not (STATE / phase).exists():
-            check_login(spec, data)
-        elif phase == 'config':
-            check_snapshot(spec, data)
-        checkpoint(STATE / phase, dict(data, identity=identity))
-        systemctl('start', f'hydra-fleet-{phase}.service')
+        return
+    if phase == 'config':
+        check_snapshot(spec, data)
+    elif not (STATE / phase).exists():
+        check_login(spec, data)
+    checkpoint(STATE / phase, dict(data, identity=identity))
+    systemctl('start', f'hydra-fleet-{phase}.service')
 
 
 if __name__ == '__main__':

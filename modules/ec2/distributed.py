@@ -1,6 +1,7 @@
 """Operator for distinct grouped VM installations. No implicit admission on boot."""
 from contextlib import contextmanager
 import errno
+from functools import partial
 import json
 import os
 import re
@@ -13,7 +14,7 @@ import time
 
 import cloud_vm
 import coordination
-from host_identity import member, checked_route, check_lost_route, machine, capacity_demand
+from host_identity import UUID, member, checked_route, check_lost_route, machine, capacity_demand
 from static_operator import (LEDGERS, Operator, Transport, canonical, check_worker, decode, digest, empty_progress,
                              expected_account, fingerprint, load, locked, matches, occupied, one_shot, password, private,
                              publish, read, require, require_native_vm)
@@ -163,7 +164,7 @@ class Fleet(Transport):
 
     def boot_id(self, name):
         boot = self.run(name, 'cat /proc/sys/kernel/random/boot_id')
-        require(re.fullmatch('[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', boot), 'bad worker boot id')
+        require(re.fullmatch(UUID, boot), 'bad worker boot id')
         return boot
 
     def listener(self, name, *, before_start=None, recovering=False):
@@ -288,9 +289,6 @@ class Capacity:
         return result
 
     def snapshot(self):
-        return self.sample(self.observe)[1]
-
-    def sample(self, validate):
         # Gates are observed separately from the single demand/directory cut.
         # Retry only charge disagreement, never malformed evidence or a write.
         for _ in range(3):
@@ -299,9 +297,9 @@ class Capacity:
                 view = capacity_demand(report)
             except ValueError as exc:
                 raise SystemExit(str(exc)) from None
-            result = validate(report, view['routes'])
+            self.observe(report, view['routes'])
             if sum(row['held'] for row in report['members']) == view['charged']:
-                return result, view
+                return view
         raise SystemExit('inconsistent charge observation; inspect again')
 
     def observe(self, report, routes):
@@ -309,7 +307,7 @@ class Capacity:
                 and report.get('workerActivationBarrier', False) is self.policy.get('workerActivationBarrier', False),
                 'foreign worker group')
         require(len(self.policy['members']) == len(self.workers) == len(report['members']) == len(routes) and
-                len(set(s['actor'] for s in self.slots.values())) == len(self.slots), 'ambiguous worker roster')
+                len({s['actor'] for s in self.slots.values()}) == len(self.slots), 'ambiguous worker roster')
         self.members = {}
         self.unreachable = []
         expected = []
@@ -326,31 +324,26 @@ class Capacity:
                     and type(row['held']) is bool and type(row['directoryRevision']) is int, 'changed worker route')
             actor, rev, opened = slot['actor'], slot['revision'], slot['running']
             changing = self.change and self.change['worker'] == name
-            if changing:
-                if self.change['phase'] == 'admitting' and row['admitted'] == self.change['actor']:
-                    actor, rev, opened = self.change['actor'], rev + 1, True
-                elif self.change['phase'] in ('closing', 'halting') and row['admitted'] is None:
-                    opened = False
+            if changing and self.change['phase'] == 'admitting' and row['admitted'] == self.change['actor']:
+                actor, rev, opened = self.change['actor'], rev + 1, True
+            elif changing and self.change['phase'] in ('closing', 'halting') and row['admitted'] is None:
+                opened = False
             require(row['directoryRevision'] == rev and row['directoryWorker'] == actor, 'changed directory: ' + name)
             expected.append([claimant, str(rev), actor, name, m['port'], False])
-            if opened:
-                # Exactly the pinned unavailable probe: both RouteChecks
-                # failed, but admission, route, directory, version and
-                # charge accounting are intact. Not a death certificate.
-                # Quarantine from capacity counting only. Never finish a
-                # pending change on that slot without the original checks.
-                if (row['routeReachable'] is False and row['live'] is None and
-                        row['directoryMatches'] is True and row['admitted'] == actor and
-                        row['action'] == 'keepHeld' and not changing):
-                    self.unreachable.append(name)
-                    continue
-                require(row['admitted'] == row['live'] == actor and row['directoryMatches'] is True and
-                        row['routeReachable'] is True and row['action'] == ('keepHeld' if row['held'] else 'keepServing'),
-                        'unconfirmed active worker: ' + name)
-            else:
+            if not opened:
                 require(row['held'] is False and row['admitted'] is None and row['action'] == 'waitClosed' and
                         row['directoryMatches'] is False and (row['live'] is None or
                         (row['routeReachable'] and row['live'] == actor)), 'gate not closed: ' + name)
+                continue
+            error = 'unconfirmed active worker: ' + name
+            require(row['admitted'] == actor and row['directoryMatches'] is True, error)
+            if row['routeReachable']:
+                require(row['live'] == actor and row['action'] == ('keepHeld' if row['held'] else 'keepServing'), error)
+            else:
+                # Both RouteChecks failed with admission, directory and charges intact.
+                # Quarantine from counting only, never as proof of death or to finish a change.
+                require(row['live'] is None and row['action'] == 'keepHeld' and not changing, error)
+                self.unreachable.append(name)
         # All projected rows must match, including closed slots. This six-field
         # projection is NOT a role-qualified journal identity.
         require(sorted(map(canonical, routes)) == sorted(map(canonical, expected)), 'changed directory')
@@ -390,12 +383,11 @@ class Capacity:
         return self.finish_close(name)
 
     def finish_close(self, name):
-        row = self.members[name]
+        row, actor = self.members[name], self.slots[name]['actor']
         require(row['admitted'] is None and row['held'] is False and row['routeReachable'] is True and
-                row['live'] == self.slots[name]['actor'] == self.io.operator.actor(name), 'cannot confirm idle drain')
+                row['live'] == actor == self.io.operator.actor(name), 'cannot confirm idle drain')
         # No timer can reopen this gate. Persist before SSH so that a new
         # coordinator never repeats a stop after an uncertain response.
-        actor = self.slots[name]['actor']
         require_native_vm(self.io, name)
         self.save(dict(worker=name, phase='halting'))
         self.io.run(name, f'test "$(systemctl show -p InvocationID --value hydra-worker)" = {actor} && '
@@ -416,8 +408,7 @@ class Capacity:
         # on the same boot, even if the systemd invocation has changed.
         boot = self.io.boot_id(name)
         require(boot != slot['stopped_boot'], 'no new boot since stop intent')
-        def before_start():
-            self.save(dict(worker=name, phase='listening', boot=boot))
+        before_start = partial(self.save, dict(worker=name, phase='listening', boot=boot))
         if recovering:
             require(self.change['boot'] == boot, 'boot changed during listener startup')
         actor = self.io.listener(name, before_start=before_start, recovering=recovering)
@@ -469,20 +460,21 @@ class Capacity:
         if self.change:
             name, phase = self.change['worker'], self.change['phase']
             power = self.io.instance(name)
-            if phase == 'closing' and power == 'running':
-                return self.finish_close(name)
-            if phase == 'halting' and power == 'running':
-                return self.halted(name)
-            if phase == 'stopping' and power == 'stopped':
-                self.save()
-                return dict(worker=name, phase='stopped')
-            if phase in ('starting', 'listening') and power == 'running':
-                if not self.io.connected(name):
+            match phase, power:
+                case 'closing', 'running':
+                    return self.finish_close(name)
+                case 'halting', 'running':
+                    return self.halted(name)
+                case 'stopping', 'stopped':
+                    self.save()
+                    return dict(worker=name, phase='stopped')
+                case 'starting' | 'listening', 'running':
+                    if self.io.connected(name):
+                        return self.resume(name, recovering=phase == 'listening')
                     transport = 'ssh' if 'provider' in self.io.inventory else 'ssm'
                     return decision | dict(observed=power, waiting=transport)
-                return self.resume(name, recovering=phase == 'listening')
-            if phase == 'admitting' and power == 'running':
-                return self.finish_resume(name)
+                case 'admitting', 'running':
+                    return self.finish_resume(name)
             return decision | dict(observed=power)
         if desired > count:
             return self.power(inactive[0], 'start')
@@ -497,7 +489,7 @@ class Capacity:
             self.io.operator.require_released()
             self.io.operator.apply('checkpoint', renderer=self.io.control)
             self.io.operator.require_delivery()
-            return self.close(next(name for name in reversed(self.workers) if name not in inactive))
+            return self.close(next(name for name in reversed(self.workers) if self.slots[name]['running']))
         return decision
 
 

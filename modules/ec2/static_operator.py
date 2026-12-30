@@ -8,7 +8,6 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import stat
 import subprocess
@@ -104,14 +103,13 @@ def sync_directory(path):
 
 def publish(path, value, *, advance=False):
     """Only the independently checked progress floor can advance in place."""
-    with tempfile.TemporaryDirectory(dir=path.parent) as work:
-        tmp = Path(work) / 'pending'
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as temp:
-            json.dump(value, temp, sort_keys=True, allow_nan=False)
-            temp.flush()
-            os.fsync(temp.fileno())
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete_on_close=False) as temp:
+        json.dump(value, temp, sort_keys=True, allow_nan=False)
+        temp.flush()
+        os.fsync(temp.fileno())
+        temp.close()
         commit = os.replace if advance else os.link
-        commit(tmp, path)
+        commit(temp.name, path)
     sync_directory(path.parent)
 
 
@@ -416,10 +414,10 @@ class Operator:
         for name in names:
             host = self.hosts[name]
             role = host['role']
-            login = 'eval-' + host['lane'] if role == 'evaluator' else role
+            login = 'eval_' + host['lane'] if role == 'evaluator' else role
             if role == 'worker':
                 require((secrets / 'artifacts').exists(), 'missing artifact signing key')
-            files = {'ca.pem': ca, 'password': password(secrets / f'password-{login}')}
+            files = {'ca.pem': ca, 'password': role_password(secrets, login)}
             if role == 'control':
                 files['input-key'] = read(secrets / f'staging-{name}')
                 require(public_key(files['input-key']) == keys['staging'][name], 'wrong staging key: ' + name)
@@ -473,6 +471,10 @@ class Operator:
                 matches(original, dict(current, inventory=inventory, hosts=original['hosts'])),
                 'changed preparation; restore the original VM owner')
 
+    def _setup(self, verb, lane, authorities):
+        payload = dict(zip('ab', authorities, strict=True))
+        return decode(self.io.run(self.primary, f'hydra-fleet-install {verb} {lane}', payload))
+
     def prepare(self, *, resuming=False):
         self.require_new(resuming=resuming)
         keys, roles = self.inputs(self.hosts)
@@ -508,14 +510,13 @@ class Operator:
                 require(matches(load(path), intent), f'{stage}: conflicting request or earlier receipt')
             else:
                 publish(path, intent)
-            verb = 'hydra-fleet-install ' + operation + ('-receipt' if retrieving else '')
+            verb = operation + ('-receipt' if retrieving else '')
             if operation == 'journal':
-                authority = self.io.run(self.journal_owners[lane], verb)
+                authority = self.io.run(self.journal_owners[lane], 'hydra-fleet-install ' + verb)
                 require(re.fullmatch('hydra-journal-v1:[a-f0-9]{64}', authority), f'{stage}: invalid authority')
                 boot['authorities'].append(authority)
             else:
-                authorities = dict(zip(('a', 'b'), boot['authorities'], strict=True))
-                boot['receipt_' + lane] = decode(self.io.run(self.primary, verb + ' ' + lane, authorities))
+                boot['receipt_' + lane] = self._setup(verb, lane, boot['authorities'])
             if index + 1 < len(started):
                 continue
             live = self.io.observe(stage)
@@ -524,6 +525,9 @@ class Operator:
                 require(valid is True, f'{stage}: receipt or live binding mismatch')
             else:
                 publish(self.pending, self.plan(self.primary, 'installation', dict(boot=boot, keys=keys, live=live)))
+
+    def _original_intents(self, saved):
+        return all(matches(load(path), saved) for path in (self.pending, self.started))
 
     def check_progress(self, completed, *, advance=False):
         # A retained, independently backed-up lower bound; NOT the current
@@ -548,8 +552,7 @@ class Operator:
         old = load(self.progress)
         if old == initial_progress(completed['record']):
             require(advance and not any(current.values()), missing)
-            require(matches(load(self.pending), completed['record']) and matches(load(self.started), completed['record']),
-                    'initial checkpoint requires original activation records')
+            require(self._original_intents(completed['record']), 'initial checkpoint requires original activation records')
         else:
             previous = old['facts']
             validate(previous)
@@ -740,10 +743,10 @@ class Operator:
         self.projections(names, self.verify_hosts(names))
 
     def configure(self, action):
-        controllers_only = action == 'restore-controllers'
-        configured = action in ('activate', 'reinstall', 'restore-controllers', 'restore-services')
-        services = self.controls if controllers_only else self.listeners + self.controls
-        names = sorted(services if controllers_only or action == 'restore-services' else self.hosts)
+        restoring = action in ('restore-controllers', 'restore-services')
+        configured = restoring or action in ('activate', 'reinstall')
+        services = self.controls if action == 'restore-controllers' else self.listeners + self.controls
+        names = sorted(services if restoring else self.hosts)
         if not configured:
             require(action in ('configure', 'finalize'), 'unknown installation action')
             require(not occupied(self.completed), 'use reinstall for a completed installation')
@@ -755,28 +758,25 @@ class Operator:
         saved = payload['saved']
         require(saved['bindings']['keys'] == keys, 'changed installation trust')
         if action == 'activate':
-            require(matches(load(self.pending), saved) and matches(load(self.started), saved),
-                    'initial activation requires the original intent; use reinstall for recovery')
+            require(self._original_intents(saved), 'initial activation requires the original intent; use reinstall for recovery')
         started = occupied(self.started)
         reserved = occupied(self.progress)
         if not configured:
             require(reserved or not started, 'missing progress witness after roster intent; reconcile before retry')
             require(not reserved or load(self.progress) == initial_progress(saved),
                     'expected an initial progress reservation; restore the completed installation')
-        # A lost roster reply is NOT a new request. Reconcile it without
-        # mutating even one role, or fail if the host lacks a final receipt.
+            if not started:
+                # B binds only part of A. Check both original receipts before
+                # sending even the first credential-bearing probe.
+                for lane in 'ab':
+                    reply = self._setup('setup-receipt', lane, saved['authorities'])
+                    require(matches(reply, saved['receipt_' + lane]), f'wrong setup receipt: {lane}')
         if not configured and started:
+            # A lost reply is NOT a new request. Recover without mutating any role.
             require(action == 'finalize', 'roster already started; reconcile with finalize')
             require(matches(load(self.started), saved), 'changed pending installation')
             result = self.io.run(self.primary, 'hydra-fleet-install receipt')
         else:
-            if not configured:
-                # B binds only part of A. Check both original receipts before
-                # sending even the first credential-bearing probe.
-                authorities = dict(zip('ab', saved['authorities'], strict=True))
-                for lane in 'ab':
-                    reply = self.io.run(self.primary, f'hydra-fleet-install setup-receipt {lane}', authorities)
-                    require(matches(decode(reply), saved['receipt_' + lane]), f'wrong setup receipt: {lane}')
             self.projections(names, payload)
             config = {'record.json': json.dumps(saved), 'live.json': json.dumps(payload['live'])}
             self.check_inputs(roles, config, self._verified_progress[0]['roster'] if configured else None)
@@ -789,15 +789,12 @@ class Operator:
                 require(matches(self.io.observe('setup-b'), payload['live']), 'changed installation before roster')
                 publish(self.started, saved)
                 result = self.io.run(self.primary, 'hydra-fleet-install roster', payload['live'])
-        # The observer views depend on the roster tables. Do not open
-        # ingress while a DBA is granting access and before the first
-        # verified progress floor is durable.
         if action == 'finalize':
             receipt = decode(result)
             self.check_roster(receipt, saved, 'owner-roster')
             publish(self.completed, receipt)
         elif configured:
-            # No startup path bypasses verified(True). Never enable workers.
+            # Never open ingress before grants and a verified progress floor. Never enable workers.
             for name in services:
                 self.io.ready(name)
 
@@ -818,10 +815,8 @@ class Operator:
         account = expected_account(read(self.state / 'expected-account'), self.io.inventory)
         require(account == self.io.owner, 'changed VM owner')
         payload = self.verify_hosts([renderer, worker], renderer=renderer)
-        expected = self.plan(renderer, 'expected', dict(names=[worker], **payload))
-        files = self.plan(worker, 'files', payload)
-        require(matches(expected, {worker: files}), 'worker projection disagrees with controller')
-        return account, files['worker.json'], payload
+        files = self.projections([worker], payload, renderer=renderer)
+        return account, files[worker]['worker.json'], payload
 
     def inspect(self, renderer):
         raw = self.io.run(renderer, 'hydra-scheduler-postgres inspect-managed-host-group /run/hydra-fleet/host-group.json')

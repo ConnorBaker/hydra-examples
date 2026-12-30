@@ -63,9 +63,9 @@ run "reject_extra_field" {
 run "direct_listeners" {
   command = plan
   variables {
-    static_fleet = merge(jsondecode(file("listeners.json")), {
-      worker = { count = 2, instance_type = "m7i.large", disk_gib = 64 }
-    })
+    static_fleet = { for role, pool in jsondecode(file("listeners.json")) :
+      role => merge(pool, role == "worker" ? { count = 2 } : {})
+    }
   }
   assert {
     condition = (
@@ -86,10 +86,8 @@ run "three_zone_pairs" {
     profile            = "nixos-ha"
     zones              = { 0 = "us-east-2a", 1 = "us-east-2b", 2 = "us-east-2c" }
     private_subnet_ids = { 0 = "subnet-00000000000000001", 1 = "subnet-00000000000000002", 2 = "subnet-00000000000000003" }
-    static_fleet = {
-      control   = { count = 3, instance_type = "m7i.large", disk_gib = 40 }
-      evaluator = { count = 6, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = 2, instance_type = "m7i.large", disk_gib = 64 }
+    static_fleet = { for role, pool in jsondecode(file("listeners.json")) :
+      role => merge(pool, { count = { control = 3, evaluator = 6, worker = 2 }[role] })
     }
   }
   assert {
@@ -175,9 +173,9 @@ run "maximum" {
 run "one_control" {
   command = plan
   variables {
-    static_fleet = merge(jsondecode(file("listeners.json")), {
-      control = { count = 1, instance_type = "m7i.large", disk_gib = 40 }
-    })
+    static_fleet = { for role, pool in jsondecode(file("listeners.json")) :
+      role => merge(pool, role == "control" ? { count = 1 } : {})
+    }
   }
   expect_failures = [var.static_fleet]
 }
@@ -185,9 +183,9 @@ run "one_control" {
 run "missing_successor" {
   command = plan
   variables {
-    static_fleet = merge(jsondecode(file("listeners.json")), {
-      evaluator = { count = 1, instance_type = "r7i.large", disk_gib = 64 }
-    })
+    static_fleet = { for role, pool in jsondecode(file("listeners.json")) :
+      role => merge(pool, role == "evaluator" ? { count = 1 } : {})
+    }
   }
   expect_failures = [var.static_fleet]
 }
@@ -195,9 +193,9 @@ run "missing_successor" {
 run "unpaired_listener" {
   command = plan
   variables {
-    static_fleet = merge(jsondecode(file("listeners.json")), {
-      evaluator = { count = 3, instance_type = "r7i.large", disk_gib = 64 }
-    })
+    static_fleet = { for role, pool in jsondecode(file("listeners.json")) :
+      role => merge(pool, role == "evaluator" ? { count = 3 } : {})
+    }
   }
   expect_failures = [var.static_fleet]
 }
@@ -205,9 +203,9 @@ run "unpaired_listener" {
 run "too_many_listeners" {
   command = plan
   variables {
-    static_fleet = merge(jsondecode(file("listeners.json")), {
-      evaluator = { count = 10, instance_type = "r7i.large", disk_gib = 64 }
-    })
+    static_fleet = { for role, pool in jsondecode(file("listeners.json")) :
+      role => merge(pool, role == "evaluator" ? { count = 10 } : {})
+    }
   }
   expect_failures = [var.static_fleet]
 }
@@ -215,9 +213,9 @@ run "too_many_listeners" {
 run "oversize" {
   command = plan
   variables {
-    static_fleet = merge(jsondecode(file("listeners.json")), {
-      worker = { count = 33, instance_type = "m7i.large", disk_gib = 64 }
-    })
+    static_fleet = { for role, pool in jsondecode(file("listeners.json")) :
+      role => merge(pool, role == "worker" ? { count = 33 } : {})
+    }
   }
   expect_failures = [var.static_fleet]
 }
@@ -225,9 +223,9 @@ run "oversize" {
 run "fractional" {
   command = plan
   variables {
-    static_fleet = merge(jsondecode(file("listeners.json")), {
-      worker = { count = 2.5, instance_type = "m7i.large", disk_gib = 64 }
-    })
+    static_fleet = { for role, pool in jsondecode(file("listeners.json")) :
+      role => merge(pool, role == "worker" ? { count = 2.5 } : {})
+    }
   }
   expect_failures = [var.static_fleet]
 }
@@ -235,9 +233,9 @@ run "fractional" {
 run "unsupported_type" {
   command = plan
   variables {
-    static_fleet = merge(jsondecode(file("listeners.json")), {
-      worker = { count = 3, instance_type = "t4g.small", disk_gib = 64 }
-    })
+    static_fleet = { for role, pool in jsondecode(file("listeners.json")) :
+      role => merge(pool, role == "worker" ? { instance_type = "t4g.small" } : {})
+    }
   }
   expect_failures = [var.static_fleet]
 }
@@ -255,9 +253,9 @@ run "short_disk" {
 run "one_worker" {
   command = plan
   variables {
-    static_fleet = merge(jsondecode(file("listeners.json")), {
-      worker = { count = 1, instance_type = "m7i.large", disk_gib = 64 }
-    })
+    static_fleet = { for role, pool in jsondecode(file("listeners.json")) :
+      role => merge(pool, role == "worker" ? { count = 1 } : {})
+    }
   }
   expect_failures = [var.static_fleet]
 }

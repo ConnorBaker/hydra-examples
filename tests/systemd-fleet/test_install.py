@@ -1,5 +1,6 @@
 """Interrupt local file checkpoints. The VM test covers root ownership and real Hydra."""
 from contextlib import redirect_stdout
+from functools import partial, partialmethod
 from io import StringIO
 import json
 from pathlib import Path
@@ -11,6 +12,8 @@ import install_role as role
 
 
 class Checkpoints(unittest.TestCase):
+    assertRefused = partialmethod(unittest.TestCase.assertRaisesRegex, SystemExit)
+
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.state = root / 'state'
@@ -27,9 +30,13 @@ class Checkpoints(unittest.TestCase):
         self.scopes = [dict(lane=k, scope=k * 2) for k in 'ab']
         self.creds = {'password': 'fixture', 'ca.pem': '-----BEGIN CERTIFICATE-----'}
         self.data = {k: v.encode() for k, v in self.creds.items()}
-        self.inputs = dict(credentials=list(self.creds), config=['record.json', 'live.json'], pg='user=test')
-        self.controller = dict(role='control', identity='control1')
-        self.evaluator = dict(role='evaluator', identity='evaluator1', databases=['journal_a'])
+        inputs = dict(credentials=list(self.creds), config=['record.json', 'live.json'], pg='user=test')
+        self.controller = dict(inputs, role='control', identity='control1')
+        self.evaluator = dict(inputs, role='evaluator', identity='evaluator1', databases=['journal_a'])
+
+    def inputs(self, record, live):
+        config = {'record.json': json.dumps(record), 'live.json': json.dumps(live)}
+        return dict(credentials=self.creds, config=config)
 
     def assert_idle(self, login):
         login.assert_not_called()
@@ -62,40 +69,40 @@ class Checkpoints(unittest.TestCase):
         self.assertTrue((self.state / 'setup-a/receipt').is_file())
         self.assertFalse((self.state / 'setup-b-started').exists())
 
+    def assert_authorities(self, expected):
+        for lane in 'ab':
+            intent = self.state / f'setup-{lane}-started'
+            self.assertEqual(json.loads((intent / 'lanes').read_bytes()), self.authorities)
+            self.assertEqual(json.loads((intent / 'request').read_bytes())['authority'], expected[lane])
+
     def test_resume_after_first_lane(self):
-        self.assertRaisesRegex(SystemExit, 'missing or changed intent', self.provision, 'b')
+        self.assertRefused('missing or changed intent', self.provision, 'b')
         self.interrupt_after_a()
-        with self.assertRaisesRegex(SystemExit, 'missing or changed intent'):
-            self.provision('b', b='hydra-journal-v1:' + 'c' * 64)
+        self.assertRefused('missing or changed intent', self.provision, 'b', b='hydra-journal-v1:' + 'c' * 64)
         first = self.provision('a', readonly=True)
         second = self.provision('b')
         self.assertEqual(self.provision('b'), second)
         self.assertEqual(self.provision('b', readonly=True), second)
         self.assert_setup_calls('a', 'b')
         self.assertEqual(second['attached'], first['group'])
-        for lane in 'ab':
-            intent = self.state / f'setup-{lane}-started'
-            self.assertEqual(json.loads((intent / 'request').read_bytes())['authority'], self.authorities[lane])
+        self.assert_authorities(self.authorities)
 
     def test_shared_setup_binds_primary_and_pins_unused_standby(self):
         paired = self.controller
         self.controller = dict(paired, descriptor={'shared_evaluation': True}, identity='shared-control1')
         self.interrupt_after_a()
-        self.assertRaisesRegex(SystemExit, 'changed intent', self.provision, 'b', b='hydra-journal-v1:' + 'c' * 64)
-        with patch.object(self, 'controller', paired), self.assertRaisesRegex(SystemExit, 'changed intent'):
+        self.assertRefused('changed intent', self.provision, 'b', b='hydra-journal-v1:' + 'c' * 64)
+        with patch.object(self, 'controller', paired), self.assertRefused('changed intent'):
             self.provision('b')
         self.assertEqual(self.provision('b'), {'attached': 'original'})
         self.assertEqual(self.provision('b', readonly=True), {'attached': 'original'})
         self.assert_setup_calls('a', 'b')
-        for lane in 'ab':
-            intent = self.state / f'setup-{lane}-started'
-            self.assertEqual(json.loads((intent / 'lanes').read_bytes()), self.authorities)
-            self.assertEqual(json.loads((intent / 'request').read_bytes())['authority'], self.authorities['a'])
+        self.assert_authorities(dict.fromkeys('ab', self.authorities['a']))
 
     def test_incomplete_checkpoint_does_not_reprovision(self):
         self.interrupt_after_a()
         (self.state / 'setup-a/receipt').unlink()
-        self.assertRaisesRegex(SystemExit, 'file set', self.provision, 'b')
+        self.assertRefused('file set', self.provision, 'b')
         self.command.assert_called_once()
 
     def test_ambiguous_setup_receipt_never_attaches(self):
@@ -116,7 +123,7 @@ class Checkpoints(unittest.TestCase):
         with failure:
             self.provision('a')
         for lane in 'ab':
-            self.assertRaisesRegex(SystemExit, 'uncertain commit', self.provision, lane)
+            self.assertRefused('uncertain commit', self.provision, lane)
         self.command.assert_called_once()
         self.assertFalse((self.state / 'setup-a').exists())
         self.assertFalse((self.state / 'setup-b-started').exists())
@@ -131,7 +138,7 @@ class Checkpoints(unittest.TestCase):
     def test_changed_setup_does_not_attach(self):
         self.interrupt_after_a()
         with patch.object(role, 'plan', return_value={'different': True}):
-            self.assertRaisesRegex(SystemExit, 'changed intent', self.provision, 'b')
+            self.assertRefused('changed intent', self.provision, 'b')
         self.command.assert_called_once()
 
     def test_attachment_committed_before_output_lost(self):
@@ -144,7 +151,7 @@ class Checkpoints(unittest.TestCase):
         self.command.side_effect = committed
         self.assertRaises(InterruptedError, self.provision, 'b')
         for readonly in (True, False):
-            self.assertRaisesRegex(SystemExit, 'uncertain commit', self.provision, 'b', readonly=readonly)
+            self.assertRefused('uncertain commit', self.provision, 'b', readonly=readonly)
         self.assert_setup_calls('a', 'b')
         self.assertFalse((self.state / 'setup-b').exists())
 
@@ -155,19 +162,19 @@ class Checkpoints(unittest.TestCase):
         with patch.object(role, 'sync', side_effect=[None, None, OSError]), self.assertRaises(OSError):
             role.journal(self.evaluator)
         for readonly in (True, False):
-            self.assertRaisesRegex(SystemExit, 'uncertain commit', role.journal, self.evaluator, readonly=readonly)
+            self.assertRefused('uncertain commit', role.journal, self.evaluator, readonly=readonly)
         self.command.assert_called_once()
 
     def test_journal_receipt_is_read_only_and_bound_to_request(self):
         self.command.side_effect = [self.authorities['a'].encode()]
-        self.assertRaisesRegex(SystemExit, 'missing or changed', role.journal, self.evaluator, readonly=True)
+        self.assertRefused('missing or changed', role.journal, self.evaluator, readonly=True)
         self.assertFalse(list(self.state.iterdir()))
         with redirect_stdout(StringIO()) as output:
             role.journal(self.evaluator)
             role.journal(self.evaluator, readonly=True)
         self.assertEqual(output.getvalue().splitlines(), [self.authorities['a']] * 2)
         self.journal_config.write_text('{"target":"b"}')
-        self.assertRaisesRegex(SystemExit, 'missing or changed', role.journal, self.evaluator, readonly=True)
+        self.assertRefused('missing or changed', role.journal, self.evaluator, readonly=True)
         self.command.assert_called_once_with(['hydra-fleet-initialize', 'journal-a', str(self.journal_config)])
 
     @patch.object(role, 'check_login')
@@ -178,14 +185,14 @@ class Checkpoints(unittest.TestCase):
         self.enterContext(patch.object(role, 'RUN', self.state / 'absent'))
         creds = self.creds | {'ca.pem': self.creds['ca.pem'] + '\n'}
         cfg = {'live.json': '{}', 'record.json': '{"bindings":{"keys":{}}}'}
-        spec = dict(self.evaluator | self.inputs, config=list(cfg))
+        spec = dict(self.evaluator, config=list(cfg))
 
         def receive(phase, files):
             with patch('sys.stdin', StringIO(json.dumps(files))):
                 role.main(spec, 'receive', phase)
 
         for bad in (list(creds), {}, dict(creds, extra='x'), dict(creds, password=None), dict(creds, password='')):
-            self.assertRaisesRegex(SystemExit, 'file set', receive, 'credentials', bad)
+            self.assertRefused('file set', receive, 'credentials', bad)
         self.assertFalse(self.state.exists())
         login.assert_not_called()
         receive('credentials', creds)
@@ -197,7 +204,7 @@ class Checkpoints(unittest.TestCase):
         self.assertEqual((self.state / 'config/record.json').read_bytes(), b'{"bindings": {"keys": {}}}')
         role.systemctl.assert_called_with('start', 'hydra-fleet-config.service')
         login.reset_mock()
-        self.assertRaisesRegex(SystemExit, 'live observation', receive, 'config', cfg | {'live.json': 'null'})
+        self.assertRefused('live observation', receive, 'config', cfg | {'live.json': 'null'})
         with patch.object(role, 'install'):
             for phase in ('credentials', 'config'):
                 role.main(spec, 'restore', phase)
@@ -205,45 +212,44 @@ class Checkpoints(unittest.TestCase):
 
     @patch.object(role, 'check_login')
     def test_probe_on_blank_host_then_partial_and_incompatible_state(self, check):
-        spec = dict(self.evaluator | self.inputs, credentials=sorted(self.creds))
+        spec = dict(self.evaluator, credentials=sorted(self.creds))
         obs = {'journal': 'authority'}
         files = {'live.json': json.dumps(obs), 'record.json': '{"z":1,"a":2}'}
         request = dict(credentials=self.creds, config=files)
+        probe = partial(role.check_inputs, spec, request)
         self.state.rmdir()
         role.check_inputs(spec, dict(request, config=None))
         check.assert_called_once_with(spec, self.data, None, None)
-        role.check_inputs(spec, request)
+        probe()
         check.assert_called_with(spec, self.data, obs, None)
         check.side_effect = SystemExit('stale login')
-        self.assertRaisesRegex(SystemExit, 'stale login', role.check_inputs, spec, request)
+        self.assertRefused('stale login', probe)
         self.assertFalse(self.state.exists())
         check.side_effect = None
         self.state.mkdir(mode=0o700)
         identity = spec['identity'].encode()
         self.save_credentials(spec)
-        role.check_inputs(spec, request)
+        probe()
         role.checkpoint(self.state / 'config', {'identity': identity, 'live.json': role.canonical(obs),
                                                'record.json': role.canonical({'a': 2, 'z': 1})})
         role.checkpoint(self.state / 'armed', {'host': identity})
-        role.check_inputs(spec, request)
+        probe()
         check.reset_mock()
-        with self.assertRaisesRegex(SystemExit, 'incompatible credentials'):
-            role.check_inputs(spec, dict(request, credentials=dict(self.creds, password='different')))
+        bad_creds = dict(request, credentials=dict(self.creds, password='different'))
         changed = {**files, 'record.json': '{"a":1,"z":2}'}
-        with self.assertRaisesRegex(SystemExit, 'incompatible configuration'):
-            role.check_inputs(spec, dict(request, config=changed))
-        with self.assertRaisesRegex(SystemExit, 'unexpected configuration'):
-            role.check_inputs(spec, dict(request, config=None))
+        self.assertRefused('incompatible credentials', role.check_inputs, spec, bad_creds)
+        self.assertRefused('incompatible configuration', role.check_inputs, spec, dict(request, config=changed))
+        self.assertRefused('unexpected configuration', role.check_inputs, spec, dict(request, config=None))
         (self.state / 'armed/host').write_text('different')
-        self.assertRaisesRegex(SystemExit, 'incompatible activation', role.check_inputs, spec, request)
+        self.assertRefused('incompatible activation', probe)
         (self.state / 'credentials/password').unlink()
-        self.assertRaisesRegex(SystemExit, 'wrong installation file set', role.check_inputs, spec, request)
+        self.assertRefused('wrong installation file set', probe)
         self.assert_idle(check)
         self.assertFalse((self.state / 'credentials/password').exists())
 
     @patch.object(role, 'check_login')
     def test_fresh_prepare_refuses_earlier_provisioning_before_any_transfer(self, login):
-        spec = dict(self.evaluator, credentials=sorted(self.creds), pg='user=test')
+        spec = dict(self.evaluator, credentials=sorted(self.creds))
         request = dict(credentials=self.creds, config=None)
         # A lost first credential response is still safe to resume while
         # there are no provisioning attempts anywhere.
@@ -257,7 +263,7 @@ class Checkpoints(unittest.TestCase):
                 path = self.state / prior
                 path.mkdir(mode=0o700)
                 try:
-                    self.assertRaisesRegex(SystemExit, 'prior provisioning', role.check_inputs, spec, request)
+                    self.assertRefused('prior provisioning', role.check_inputs, spec, request)
                     self.assertEqual(list(path.iterdir()), [])
                 finally:
                     path.rmdir()
@@ -267,31 +273,28 @@ class Checkpoints(unittest.TestCase):
     def test_restore_compares_retained_provisioning_to_the_observed_install(self, login):
         record = {'authorities': list(self.authorities.values()),
                   'receipt_a': {'group': 'original'}, 'receipt_b': {'attached': 'original'}}
-        cfg = {'record.json': json.dumps(record), 'live.json': json.dumps(self.live)}
-        request = dict(credentials=self.creds, config=cfg)
-        spec = self.controller | self.inputs
+        request = self.inputs(record, self.live)
+        spec = self.controller
+        probe = partial(role.check_inputs, spec, request)
         identity = spec['identity'].encode()
         # A clean service machine is allowed. If setup records survive,
         # they must not contradict the authenticated installation.
-        role.check_inputs(spec, request)
+        probe()
         role.check_inputs(spec, dict(request, roster=self.scopes))  # blank controller after completion
         self.save_credentials(spec)
         self.provision('a')
         self.provision('b')
-        role.check_inputs(spec, request)
-        role.checkpoint(self.state / 'config', dict(identity=identity,
-                        **{k: role.canonical(json.loads(v)) for k, v in cfg.items()}))
+        probe()
         evidence = {'identity': identity, 'record.json': role.canonical(record)}
-        with self.assertRaisesRegex(SystemExit, 'incomplete'):
-            role.check_inputs(spec, dict(request, roster=self.scopes))
+        role.checkpoint(self.state / 'config', evidence | {'live.json': role.canonical(self.live)})
+        self.assertRefused('incomplete', role.check_inputs, spec, dict(request, roster=self.scopes))
         role.checkpoint(self.state / 'roster-started', evidence)
-        with self.assertRaises(SystemExit):  # intent only
-            role.check_inputs(spec, request)
+        self.assertRaises(SystemExit, probe)  # intent only
         sealed = evidence | {'roster.json': role.canonical(self.scopes)}
         role.checkpoint(self.state / 'roster', sealed)
-        self.assertRaisesRegex(SystemExit, 'unexpected setup', role.check_inputs, spec, request)
+        self.assertRefused('unexpected setup', probe)
         request['roster'] = self.scopes
-        role.check_inputs(spec, request)
+        probe()
         login.reset_mock()
         role.systemctl.reset_mock()
 
@@ -303,14 +306,14 @@ class Checkpoints(unittest.TestCase):
                 old = path.read_bytes()
                 path.write_bytes(b'{}')
                 try:
-                    self.assertRaises(SystemExit, role.check_inputs, spec, request)
+                    self.assertRaises(SystemExit, probe)
                     self.assertEqual(path.read_bytes(), b'{}')
                 finally:
                     path.write_bytes(old)
-        with self.assertRaisesRegex(SystemExit, 'incompatible roster'):
+        with self.assertRefused('incompatible roster'):
             role.check_inputs(spec, dict(request, roster=[self.scopes[0], dict(lane='b', scope='cc')]))
         (self.state / 'roster-started').rename(self.state.parent / 'saved')
-        self.assertRaises(SystemExit, role.check_inputs, spec, request)
+        self.assertRaises(SystemExit, probe)
         self.assert_setup_calls('a', 'b')
         self.assert_idle(login)
 
@@ -319,15 +322,14 @@ class Checkpoints(unittest.TestCase):
         self.enterContext(patch.multiple(role, configuration=DEFAULT, check_snapshot=DEFAULT, check_setup=DEFAULT))
         role.configuration.return_value = files
         self.intent = {'identity': b'control1', 'record.json': b'{}'}
-        self.spec = dict(self.controller, config=['live.json', 'record.json'])
 
     def roster(self, action='roster'):
         self.output = StringIO()
         with patch('sys.stdin', StringIO('{}')), redirect_stdout(self.output):
             if action == 'receipt':
-                role.main(self.spec, action)
+                role.main(self.controller, action)
             else:
-                role.roster(self.spec)
+                role.roster(self.controller)
         return self.output.getvalue()
 
     def test_lost_roster_reply_checks_original_intent_on_both_read_paths(self):
@@ -353,7 +355,7 @@ class Checkpoints(unittest.TestCase):
         def refused(mutation):
             for action in ('receipt', 'roster'):
                 with self.subTest(action=action, mutation=mutation):
-                    self.assertRaisesRegex(SystemExit, 'file set|conflicting roster intent', self.roster, action)
+                    self.assertRefused('file set|conflicting roster intent', self.roster, action)
                     self.assertFalse(self.output.getvalue())
 
         seal.unlink()
@@ -387,8 +389,8 @@ class Checkpoints(unittest.TestCase):
                 self.assertRaises((TimeoutError, SystemExit, ValueError), self.roster)
                 self.assertTrue((state / 'roster-started').exists())
                 self.assertFalse((state / 'roster').exists())
-                self.assertRaisesRegex(SystemExit, 'uncertain roster', self.roster)
-                self.assertRaises(FileNotFoundError, role.roster_receipt, self.spec)
+                self.assertRefused('uncertain roster', self.roster)
+                self.assertRaises(FileNotFoundError, role.roster_receipt, self.controller)
                 self.assertEqual([c.args[0][:2] for c in self.command.call_args_list],
                                  [['hydra-fleet-initialize', 'install-rosters'], ['hydra-fleet-observe', 'roster']])
                 self.assertEqual(self.command.call_args.kwargs['env'],
@@ -396,23 +398,22 @@ class Checkpoints(unittest.TestCase):
 
     @patch.object(role, 'check_login')
     def test_restore_compares_optional_local_journal_before_login(self, login):
-        cfg = {'record.json': '{}', 'live.json': json.dumps(self.live)}
-        spec = dict(self.evaluator | self.inputs, databases=['journal_b'])
-        request = dict(credentials=self.creds, config=cfg)
+        spec = dict(self.evaluator, databases=['journal_b'])
+        probe = partial(role.check_inputs, spec, self.inputs({}, self.live))
         self.save_credentials(spec)
         self.command.side_effect = [self.authorities['b'].encode()]
         with redirect_stdout(StringIO()):
             role.journal(spec)
         self.command.assert_called_once_with(['hydra-fleet-initialize', 'journal-b', str(self.journal_config)])
-        role.check_inputs(spec, request)
+        probe()
         login.reset_mock()
         role.systemctl.reset_mock()
         path = self.state / 'journal/receipt'
         path.write_bytes(role.canonical(self.authorities['a']))
-        self.assertRaisesRegex(SystemExit, 'journal receipt', role.check_inputs, spec, request)
+        self.assertRefused('journal receipt', probe)
         path.unlink()
         path.parent.rmdir()
-        self.assertRaises(SystemExit, role.check_inputs, spec, request)
+        self.assertRaises(SystemExit, probe)
         self.assert_idle(login)
 
     def test_controller_checks_each_binding_and_stops_on_failed_read(self):
@@ -438,7 +439,7 @@ class Checkpoints(unittest.TestCase):
                 wrong = json.dumps(row | {key: 'f' * 32})
                 login.side_effect = replies[:i] + [wrong]
                 with self.subTest(db=db, key=key):
-                    self.assertRaisesRegex(SystemExit, db, role.check_login, spec, creds, live)
+                    self.assertRefused(db, role.check_login, spec, creds, live)
         error = role.subprocess.CalledProcessError(1, '/psql', output=replies[0])
         login.reset_mock()
         login.side_effect = error
@@ -451,10 +452,9 @@ class Checkpoints(unittest.TestCase):
         bindings = {k: {'lineage': k * 32, 'policy': [k]} for k in 'ab'}
         live = {'lanes': {k: {'ledger': row} for k, row in bindings.items()},
                 'managed': {'ledgerHistory': 'c' * 32, 'scope': 'group'}}
-        cfg = {'record.json': '{}', 'live.json': json.dumps(live)}
-        spec = dict(self.controller | self.inputs, pg='password=@PASSWORD@',
+        spec = dict(self.controller, pg='password=@PASSWORD@',
                     databases=['ledger_b', 'managed', 'ledger_a'], psql='/psql', inspect='/trusted/fleet-inspect.sql')
-        request = dict(credentials=creds, config=cfg, roster=self.scopes)
+        request = dict(self.inputs({}, live), credentials=creds, roster=self.scopes)
         replies = {k: dict(row, scope=k * 2) for k, row in bindings.items()}
 
         def inspect(command, *, env, **kwargs):
@@ -475,9 +475,9 @@ class Checkpoints(unittest.TestCase):
         for lane in 'ab':
             for wrong in (bindings[lane], dict(replies[lane], scope='cc'), dict(replies[lane], policy=[])):
                 with (self.subTest(lane=lane, wrong=wrong), patch.dict(replies, {lane: wrong}),
-                      self.assertRaisesRegex(SystemExit, 'ledger_' + lane)):
+                      self.assertRefused('ledger_' + lane)):
                     role.check_inputs(spec, request)
-        with patch.dict(spec, databases=['ledger_a']), self.assertRaisesRegex(SystemExit, 'missing controller'):
+        with patch.dict(spec, databases=['ledger_a']), self.assertRefused('missing controller'):
             role.check_inputs(spec, request)
         self.assertFalse(self.state.exists())
         role.systemctl.assert_not_called()
@@ -512,7 +512,7 @@ class Checkpoints(unittest.TestCase):
         self.assertIn('fleet_check=binding', login.call_args.args[0])
         # No substitute for ledgerHistory, even with matching lineage.
         del live['managed']['ledgerHistory']
-        self.assertRaisesRegex(SystemExit, 'managed', role.check_login, spec, creds, live)
+        self.assertRefused('managed', role.check_login, spec, creds, live)
         self.assertFalse(Path(login.call_args.kwargs['env']['PGSERVICEFILE']).exists())
 
     def test_shared_replacement_pins_physical_standby_and_refuses_mixed_routes(self):
@@ -520,12 +520,11 @@ class Checkpoints(unittest.TestCase):
             row['journal'].update(target=['journal_' + lane, '/pg'], epoch=0)
         standby = self.live['lanes']['b']['journal']
         record = {'evaluationRouting': 'shared-v1', 'authorities': list(self.authorities.values())}
-        spec = dict(self.evaluator | self.inputs, descriptor={'shared_evaluation': True}, pg='user=hydra_eval_b',
+        spec = dict(self.evaluator, descriptor={'shared_evaluation': True}, pg='user=hydra_eval_b',
                     databases=['journal_b'], psql='psql', inspect='/trusted/fleet-inspect.sql')
 
         def check(host, saved):
-            cfg = {'live.json': json.dumps(self.live), 'record.json': json.dumps(saved)}
-            role.check_inputs(host, dict(credentials=self.creds, config=cfg))
+            role.check_inputs(host, self.inputs(saved, self.live))
 
         login = self.command
         login.side_effect = None
@@ -536,12 +535,12 @@ class Checkpoints(unittest.TestCase):
         self.assertIn('fleet_kind=journal', login.call_args.args[0])
         self.assertIn('fleet_login=hydra_eval_b', login.call_args.args[0])
         foreign = 'hydra-journal-v1:' + 'c' * 64
-        with patch.dict(standby, authority=foreign), self.assertRaisesRegex(SystemExit, 'journal_b'):
+        with patch.dict(standby, authority=foreign), self.assertRefused('journal_b'):
             check(spec, dict(record, authorities=[self.authorities['a'], foreign]))
         login.return_value = json.dumps(dict(standby, authority=self.authorities['a']))
-        self.assertRaisesRegex(SystemExit, 'live database pin mismatch: journal_b', check, spec, record)
+        self.assertRefused('live database pin mismatch: journal_b', check, spec, record)
         for epoch in (1, False, 0.0, None):
-            with patch.dict(standby, epoch=epoch), self.assertRaisesRegex(SystemExit, 'journal_b'):
+            with patch.dict(standby, epoch=epoch), self.assertRefused('journal_b'):
                 login.return_value = json.dumps(standby)
                 check(spec, record)
         row = json.dumps(standby)
@@ -550,36 +549,32 @@ class Checkpoints(unittest.TestCase):
             self.assertRaises(ValueError, check, spec, record)
         for bad in ('null', '[]', '{}', '{"epoch":0}'):
             login.return_value = bad
-            self.assertRaisesRegex(SystemExit, 'journal_b', check, spec, record)
+            self.assertRefused('journal_b', check, spec, record)
         login.reset_mock()
         for saved in ({}, dict(record, evaluationRouting=None), dict(record, evaluationRouting='unknown')):
-            self.assertRaisesRegex(SystemExit, 'evaluation routing', check, spec, saved)
-        self.assertRaisesRegex(SystemExit, 'evaluation routing', check, dict(spec, descriptor={}), record)
+            self.assertRefused('evaluation routing', check, spec, saved)
+        self.assertRefused('evaluation routing', check, dict(spec, descriptor={}), record)
         for flag in (1, 'true', None):
             bad = dict(spec, descriptor={'shared_evaluation': flag})
-            with self.assertRaisesRegex(SystemExit, 'evaluation flag'):
-                role.check_inputs(bad, dict(credentials=self.creds, config=None))
-            self.assertRaisesRegex(SystemExit, 'evaluation flag', check, bad, record)
-        with self.assertRaisesRegex(SystemExit, 'journal authorities'):
-            check(spec, dict(record, authorities=record['authorities'][::-1]))
+            self.assertRefused('evaluation flag', role.check_inputs, bad, dict(credentials=self.creds, config=None))
+            self.assertRefused('evaluation flag', check, bad, record)
+        self.assertRefused('journal authorities', check, spec, dict(record, authorities=record['authorities'][::-1]))
         login.assert_not_called()
         self.assertFalse(list(self.state.iterdir()))
 
     @patch.object(role, 'check_login')
     def test_incompatible_lock_must_not_pass_preflight(self, check):
-        cfg = {'record.json': '{}', 'live.json': '{}'}
-        spec = self.controller | self.inputs
-        request = dict(credentials=self.creds, config=cfg)
+        probe = partial(role.check_inputs, self.controller, self.inputs({}, {}))
         lock = self.state / '.lock'
-        role.check_inputs(spec, request)
+        probe()
         self.assertFalse(lock.exists())
         lock.touch(mode=0o600)
-        role.check_inputs(spec, request)
+        probe()
         check.reset_mock()
 
         def reject(entry):
             with self.subTest(entry=entry):
-                self.assertRaisesRegex(SystemExit, 'lock', role.check_inputs, spec, request)
+                self.assertRefused('lock', probe)
 
         lock.unlink()
         lock.mkdir(mode=0o700)
@@ -614,8 +609,7 @@ class Checkpoints(unittest.TestCase):
         # guarantee of survival through an actual power loss before fsync.
         self.assertEqual(role.bundle(path, data), data)
         role.checkpoint(path, data)
-        with self.assertRaisesRegex(SystemExit, 'incompatible reinstall'):
-            role.checkpoint(path, data | {'identity': b'control2'})
+        self.assertRefused('incompatible reinstall', role.checkpoint, path, data | {'identity': b'control2'})
         self.assertEqual(role.bundle(path, data), data)
 
 

@@ -36,21 +36,20 @@ mock_provider "aws" {
 }
 
 variables {
-  static_fleet    = jsondecode(file("example.tfvars.json")).static_fleet
+  # The three fixed-layout refusals all start without a fleet.
+  static_fleet    = null
   ssh_public_key  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII3HyM8AJ1OFj0dHKk7aE93WlAsKTPOGn5kAhyxnoR8b fixture"
   nixos_ami_id    = "ami-00000000000000001"
   hydra_hostname  = "hydra.example.invalid"
-  certificate_arn = "arn:aws:acm:us-east-2:123456789012:certificate/00000000-0000-0000-0000-000000000000"
+  certificate_arn = jsondecode(file("example.tfvars.json")).certificate_arn
 }
 
 run "static_direct" {
   command = plan
   variables {
     name = "hydra-preview"
-    static_fleet = {
-      control   = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
-      evaluator = { count = 2, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = 2, instance_type = "c7i.2xlarge", disk_gib = 200 }
+    static_fleet = { for role, pool in jsondecode(file("example.tfvars.json")).static_fleet :
+      role => merge(pool, { count = 2 })
     }
   }
   assert {
@@ -68,20 +67,15 @@ run "static_unknown_role" {
   command = plan
   variables {
     name = "hydra-preview"
-    static_fleet = {
-      control   = { count = 2, instance_type = "m7i.large", disk_gib = 40 }
-      evaluator = { count = 2, instance_type = "r7i.large", disk_gib = 64 }
-      builder   = { count = 2, instance_type = "c7i.2xlarge", disk_gib = 200 }
+    static_fleet = { for role, pool in jsondecode(file("example.tfvars.json")).static_fleet :
+      (role == "worker" ? "builder" : role) => merge(pool, { count = 2 })
     }
   }
   expect_failures = [var.static_fleet]
 }
 
 run "reject_null_layout" {
-  command = plan
-  variables {
-    static_fleet = null
-  }
+  command         = plan
   expect_failures = [var.static_fleet]
 }
 
@@ -107,11 +101,9 @@ run "reject_fixed_roles" {
 run "reject_coerced_count" {
   command = plan
   variables {
-    static_fleet = {
-      control   = { count = 3, instance_type = "m7i.large", disk_gib = 40 }
-      evaluator = { count = 4, instance_type = "r7i.large", disk_gib = 64 }
-      worker    = { count = "2", instance_type = "c7i.2xlarge", disk_gib = 200 }
-    }
+    static_fleet = merge(jsondecode(file("example.tfvars.json")).static_fleet, {
+      worker = { count = "2", instance_type = "c7i.2xlarge", disk_gib = 200 }
+    })
   }
   expect_failures = [var.static_fleet]
 }
@@ -119,7 +111,6 @@ run "reject_coerced_count" {
 run "reject_shared_evaluation_on_fixed" {
   command = plan
   variables {
-    static_fleet      = null
     shared_evaluation = true
   }
   expect_failures = [var.static_fleet]
@@ -128,7 +119,6 @@ run "reject_shared_evaluation_on_fixed" {
 run "reject_history_on_fixed" {
   command = plan
   variables {
-    static_fleet  = null
     fleet_history = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   }
   expect_failures = [var.static_fleet]
@@ -137,6 +127,7 @@ run "reject_history_on_fixed" {
 run "reject_invalid_history" {
   command = plan
   variables {
+    static_fleet  = jsondecode(file("example.tfvars.json")).static_fleet
     fleet_history = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
   }
   expect_failures = [var.fleet_history]

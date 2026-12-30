@@ -155,15 +155,18 @@ def native(provider, role='worker'):
                 source_image_id='12345678901234567892')
 
 
+def fleet_files(state, owner, pins):
+    private_file(state / 'identity', 'fixture')
+    private_file(state / 'expected-account', owner)
+    private_file(state / 'known_hosts', pins)
+
+
 class Native(unittest.TestCase):
     def setUp(self):
         self.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for name in ('identity', 'known_hosts', 'expected-account'):
-            (self.state / name).touch(mode=0o600)
         self.cli = self.enterContext(patch.object(subprocess, 'check_output'))
 
     def fleet(self, provider, *, worker=False, **changes):
-        (self.state / 'expected-account').write_text(provider['account'])
         ctl = native(provider, 'control') | changes
         hosts = {'ctl': ctl}
         pins = '10.11.0.42 ssh-ed25519 pin'
@@ -172,7 +175,7 @@ class Native(unittest.TestCase):
             ctl.update(ip='10.11.0.41', resource=ctl['resource'] + '-ctl', root_volume='site-ctl',
                        instance_id=ctl['instance_id'][:-1] + '2', disk_id=ctl['disk_id'][:-1] + '3')
             pins += '\n10.11.0.41 ssh-ed25519 ctl'
-        (self.state / 'known_hosts').write_text(pins)
+        fleet_files(self.state, provider['account'], pins)
         inventory = dict(provider, profile='managed', databases={}, hosts=hosts, warm_workers=1,
                          writer='writer.test', endpoints={}, staging={})
         return d.Fleet(inventory, self.state)
@@ -423,9 +426,7 @@ class ClosureTransfer(unittest.TestCase):
         node = dict(role='control', ip='10.42.0.60', az='zone', root_volume='vol-1', instance_id=target)
         inventory = dict(hosts={'control1': node}, databases={}, profile='managed-ec2', region='us-east-2',
                          ami='ami-1', endpoints={}, writer='writer.test', cache={}, staging={})
-        for name, data in [('identity', 'fixture'), ('expected-account', '123456789012'),
-                           ('known_hosts', f'{target} ssh-ed25519 pin')]:
-            private_file(state / name, data)
+        fleet_files(state, '123456789012', f'{target} ssh-ed25519 pin')
         self.io = d.Fleet(inventory, state)
         self.disk, self.host, reservation = instance_description(target, '123456789012', 'zone')
         self.io.provider = Mock(return_value=dict(Reservations=[reservation]))
@@ -807,28 +808,33 @@ class Grants(unittest.TestCase):
 
 
 class Power(unittest.TestCase):
+    def add_worker(self, name, who, actor, **policy):
+        endpoint = dict(host=name, port=20070)
+        self.policy['members'].append(dict(endpoint, claimant=who, **policy))
+        gate = dict(endpoint, claimant=who, expectedWorker=None, directoryRevision=1,
+                    generation=1, directoryHost=name, directoryPort=20070, readyForLaunch=True, blockingReasons=[],
+                    drainRequested=False, directoryDraining=False, held=False, admitted=actor, live=actor,
+                    directoryWorker=actor, directoryMatches=True, routeReachable=True, action='keepServing')
+        self.report['members'].append(gate)
+        self.view['routes'].append([who, '1', actor, name, 20070, False])
+        return gate
+
     def setUp(self):
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         # Stand in for SQL, not durable state. VM tests cover concurrent sessions.
         path = state / 'capacity.json'
         self.journal = Mock(spec=d.coordination.Journal, path=path, load=partial(d.load, path))
         self.journal.save.side_effect = lambda doc, *, initial: d.publish(path, doc, advance=not initial)
-        self.gate = dict(host='w', port=20070, claimant='19', expectedWorker=None, directoryRevision=1,
-                         generation=1, directoryHost='w', directoryPort=20070, readyForLaunch=True, blockingReasons=[],
-                         drainRequested=False, directoryDraining=False, held=False, admitted=ACTOR, live=ACTOR,
-                         directoryWorker=ACTOR, directoryMatches=True, routeReachable=True, action='keepServing')
-        self.policy = dict(pool='pool', history='history', wireHistory=WIRE, scope='scope',
-                           members=[dict(host='w', port=20070, claimant='19')])
-        self.view = dict(pending=0, charged=0, selected=1, unreserved=0, pulse=3, singleStatementSnapshot=True,
-                         routes=[['19', '1', ACTOR, 'w', 20070, False]])
-        self.report = dict(self.policy, mode='inspect', status='ok', members=[self.gate],
-                           demand=self.view, pulse=3, epoch=1)
+        self.policy = dict(pool='pool', history='history', wireHistory=WIRE, scope='scope', members=[])
+        self.view = dict(pending=0, charged=0, selected=1, unreserved=0, pulse=3, singleStatementSnapshot=True, routes=[])
+        self.report = dict(self.policy, mode='inspect', status='ok', members=[], demand=self.view, pulse=3, epoch=1)
+        self.gate = self.add_worker('w', '19', ACTOR)
         self.io = Mock(state=state, managed=True, owner='123456789012', pins=[], control='ctl',
                        targets={'w': 'i-1'}, inventory={'warm_workers': 0}, checked=Mock(return_value=self.policy),
                        operator=Mock(inspect=Mock(return_value=self.report), actor=Mock(return_value=ACTOR)),
                        instance=Mock(return_value='running'), connected=Mock(return_value=True),
                        boot_id=Mock(return_value='old-boot'), shrink_wait=Mock(return_value=None),
-                       coordinate=Mock(side_effect=lambda **kw: nullcontext(self.journal)))
+                       coordinate=Mock(return_value=nullcontext(self.journal)))
         self.ctrl = d.Capacity(self.io, self.journal)
         self.ctrl.slots = {'w': dict(running=True, revision=1, actor=ACTOR)}
         self.ctrl.save(initial=True)
@@ -869,24 +875,19 @@ class Power(unittest.TestCase):
         hosts = {'ctl': native(AZURE, 'control')}
         endpoints, models = {}, {}
         policy['members'], report['members'], self.view['routes'] = [], [], []
-        claimants = [str(i) for i in range(1, 33)]
-        for i, (name, who) in enumerate(zip(names, claimants), 1):
-            actor = actors[name]
+        claimants = list(map(str, range(1, 33)))
+        for i, name in enumerate(names, 1):
+            who, actor = str(i), actors[name]
             hosts[name] = dict(native(AZURE), slot=name, ip=f'10.11.0.{i}', instance_id=str(UUID(int=i)),
                                resource=GROUP + 'Microsoft.Compute/virtualMachines/' + name,
                                disk_id=str(UUID(int=i + 32)), root_volume='disk-' + name)
             endpoints[name] = dict(host=name, port=20070)
-            policy['members'].append(dict(endpoints[name], claimant=who, drainRequested=False))
-            report['members'].append(dict(self.gate, host=name, directoryHost=name, claimant=who,
-                                          live=actor, admitted=actor, directoryWorker=actor))
-            self.view['routes'].append([who, '1', actor, name, 20070, False])
+            self.add_worker(name, who, actor, drainRequested=False)
             models[name] = dict(pool='pool', history='history', scope='scope', wireHistory=WIRE,
                                 claimant=who, claimants=claimants, port=20070)
             d.publish(state / f'register-{who}.json', dict(worker=name, invocation=actor))
-        private_file(state / 'expected-account', SUBSCRIPTION)
-        private_file(state / 'identity', 'fixture')
         targets = {node['ip']: name for name, node in hosts.items()}
-        private_file(state / 'known_hosts', ''.join(f'{ip} ssh-ed25519 {name}\n' for ip, name in targets.items()))
+        fleet_files(state, SUBSCRIPTION, ''.join(f'{ip} ssh-ed25519 {name}\n' for ip, name in targets.items()))
         inventory = dict(AZURE, profile='managed', hosts=hosts, databases={}, endpoints=dict(workers=endpoints),
                          warm_workers=1, writer='writer.test')
         fleet = d.Fleet(inventory, state)
@@ -937,9 +938,7 @@ class Power(unittest.TestCase):
                     raw = 'c' * 32
             return subprocess.CompletedProcess(args, 0, raw)
 
-        cursor = Mock()
-        cursor.execute.side_effect = lambda *args: proofs.append(now)
-        cursor.fetchone.return_value = (True,)
+        cursor = Mock(execute=Mock(side_effect=lambda *args: proofs.append(now)), fetchone=Mock(return_value=(True,)))
         journal = d.coordination.Journal(fleet, cursor)
         journal.interlock, journal.save = Mock(), Mock()
         elected = self.enterContext(patch.object(d.coordination, 'elected', return_value=nullcontext(journal)))
@@ -1020,13 +1019,9 @@ class Power(unittest.TestCase):
 
     def test_gate_interlock_never_disables_timers_after_uncertain_write(self):
         self.io.operator.controls = ['a', 'b']
-
-        def run(host, cmd, *_):
-            if 'hydra-scheduler-postgres' in cmd:
-                raise SystemExit('lost gate reply')
-
-        self.io.run.side_effect = run
+        self.io.run.side_effect = SystemExit('lost gate reply')
         self.assertRaisesRegex(SystemExit, 'lost gate reply', self.ctrl.step)
+        self.assert_command_count('hydra-scheduler-postgres', 1)
         self.journal.interlock.assert_called_once_with()
         self.assert_command_count('hydra-host-group.timer', 0)
         self.assert_command_count('stop hydra-host-group.service', 0)
@@ -1049,11 +1044,7 @@ class Power(unittest.TestCase):
     def test_missing_admitted_worker_only_wakes_independent_capacity(self):
         self.io.targets['z'] = 'i-2'
         peer = 'e' * 32
-        self.policy['members'].append(dict(host='z', port=20070, claimant='20'))
-        cold = dict(self.gate, host='z', directoryHost='z', claimant='20', admitted=None, live=None, directoryWorker=peer,
-                    directoryMatches=False, routeReachable=False, action='waitClosed')
-        self.report['members'].append(cold)
-        self.view['routes'].append(['20', '1', peer, 'z', 20070, False])
+        self.close_gate(self.add_worker('z', '20', peer))
         ctrl = d.Capacity(self.io, self.journal)
         ctrl.slots = dict(self.ctrl.slots, z=dict(running=False, revision=1, actor=peer, stopped_boot='old'))
         ctrl.save()
@@ -1100,19 +1091,23 @@ class Power(unittest.TestCase):
         self.assertEqual(self.ctrl.step()['desired'], 1)
         self.io.provider.assert_not_called()
 
-    def close_gate(self):
-        self.gate.update(action='waitClosed', admitted=None, directoryMatches=False, live=None, routeReachable=False)
+    @staticmethod
+    def close_gate(gate):
+        gate.update(action='waitClosed', admitted=None, directoryMatches=False, live=None, routeReachable=False)
+
+    def cold_worker(self, change=None, **identity):
+        self.ctrl.slots = {'w': dict(running=False, revision=1, actor=ACTOR, **identity)}
+        self.close_gate(self.gate)
+        self.ctrl.save(change)
 
     def native_worker(self, provider):
         self.io.inventory.update(provider, profile='managed', hosts={'w': native(provider)})
         self.io.owner = provider['account']
         self.io.targets['w'] = '10.11.0.42'
         self.ctrl = d.Capacity(self.io, self.journal)
-        self.ctrl.slots = dict(w=dict(running=False, revision=1, actor=ACTOR, stopped_boot='old-boot'))
-        self.close_gate()
         self.io.instance.return_value = 'stopped'
         self.view.update(pending=1)
-        self.ctrl.save()
+        self.cold_worker(stopped_boot='old-boot')
 
     @patch.object(subprocess, 'check_output', return_value='')
     def test_native_power_uses_exact_target_and_never_infers_completion(self, cli):
@@ -1214,29 +1209,24 @@ class Power(unittest.TestCase):
         # Production preflight reads must precede the listening intent. No
         # start on a transient preflight failure, no replay on an absent
         # or mismatched actor after the SSH request may have been sent.
-        self.ctrl.slots['w'].update(running=False, stopped_boot='old')
-        self.ctrl.save(dict(worker='w', phase='starting'))
-        self.close_gate()
+        self.cold_worker(dict(worker='w', phase='starting'), stopped_boot='old')
         self.io.listener.side_effect = partial(d.Fleet.listener, self.io)
-        context = self.io.operator.worker_context
-        context.side_effect = TimeoutError()
+        self.io.operator.worker_context.side_effect = [TimeoutError()] + [(None, {'test': 1}, None)] * 3
         self.assertRaises(TimeoutError, self.ctrl.step)
         self.assert_intent('starting')
         self.io.run.assert_not_called()
-        context.side_effect = None
-        context.return_value = (None, {'test': 1}, None)
 
-        def run(name, command, *_args):
-            if 'systemctl start' in command:
-                self.assert_intent('listening', boot='old-boot')
-                raise TimeoutError()
-            if 'timeout 45' in command and self.io.run.call_count == 2:
-                raise SystemExit('not yet listening')
-            return '{"test":1}'
-        self.io.run.side_effect = run
+        def lose_start(name, command):
+            self.assertEqual((name, command), ('w', 'systemctl start hydra-worker'))
+            self.assert_intent('listening', boot='old-boot')
+            raise TimeoutError()
+
+        self.io.run.side_effect = lose_start
         with patch.object(d, 'checked_route', return_value=self.gate):
             self.assertRaises(TimeoutError, self.ctrl.step)
+            self.io.run.side_effect = [SystemExit('not yet listening'), '', '{"test":1}']
             self.assertRaisesRegex(SystemExit, 'not yet listening', self.restart_step)
+            self.assertIn('timeout 45', self.io.run.call_args.args[1])
             self.assert_intent('listening', boot='old-boot')
             self.io.operator.actor.return_value = 'd' * 32
             with patch.object(d, 'one_shot', side_effect=TimeoutError()), self.assertRaises(TimeoutError):
@@ -1247,9 +1237,7 @@ class Power(unittest.TestCase):
         self.io.provider.assert_not_called()
 
     def test_watch_restarts_from_intent_without_retrying_a_lost_start(self):
-        self.ctrl.slots['w']['running'] = False
-        self.ctrl.save()
-        self.close_gate()
+        self.cold_worker()
         self.view['pending'] = 1
         self.io.instance.return_value = 'stopped'
         self.io.provider.side_effect = TimeoutError('lost start response')
@@ -1297,15 +1285,15 @@ class Power(unittest.TestCase):
     def test_each_controller_can_be_lost_but_not_both(self):
         self.io.operator.controls = ['ctl', 'peer']
         for live in (['ctl'], ['peer'], ['ctl', 'peer']):
-            self.io.connected.side_effect = lambda n: n in live
+            self.io.connected.side_effect = live.__contains__
             d.Fleet.select(self.io)
             self.assertEqual((self.io.control, self.io.controls), (live[0], live))
-        self.io.connected.side_effect = lambda _: False
+        self.io.connected.side_effect = [False, False]
         self.assertRaisesRegex(SystemExit, 'no connected controller', d.Fleet.select, self.io)
         self.io.provider.assert_not_called()
 
     def test_standby_cannot_reconcile_or_write(self):
-        self.io.coordinate.side_effect = lambda **kw: nullcontext(None)
+        self.io.coordinate.return_value = nullcontext(None)
         for action in ('scale', 'watch'):
             self.assertEqual(d.capacity_round(self.io, action), {'phase': 'standby'})
         self.assertRaisesRegex(SystemExit, 'capacity writer busy', d.capacity_round, self.io, 'track')
