@@ -9,7 +9,7 @@ Use an isolated account boundary, cluster, databases, cache and state. This guid
 1. Review [service headroom](#service-capacity) and [builder limits](#builder-pools-and-cost-ceilings). Keep the example's explicit `"shared_evaluation": true` and `builder_pools`; do not infer these choices from omitted variables.
 2. [Review a plan, prepare access, publish both images and install](#provision-and-install). Keep all caller paths fenced. For an interruption, preserve the original Pods, keys, receipts and checkpoints; follow [staged bootstrap](#staged-bootstrap), not another fresh setup.
 3. [Check readiness and run both demo jobsets](#observe-a-burst-and-run-live-aws-drills). Require exact replay, [independent cold recovery](#cold-recovery) and [settlement](#verify-settlement) before [opening traffic](#open-traffic). Optional private DNS has a [separate OpenTofu root](./dns/README.md).
-4. For a stalled build [inspect the assignment](#choose-one-replan) first. To [retire](#teardown), fence submissions and retries, drain, verify and archive before reviewing destruction.
+4. For a stalled build [inspect the assignment](#inspect-an-assignment) first. To [retire](#teardown), fence submissions and retries, drain, verify and archive before reviewing destruction.
 
 | Part | Deployment and ownership |
 | --- | --- |
@@ -173,12 +173,12 @@ The fixed and elastic profiles both wait for one service Deployment to roll out 
 
 ## Observe a burst and run live AWS drills
 
-These actions create work or affect infrastructure. Use only on a separately authorized installation. The replan examples below are **alternatives**, not a sequence; inspect the exact assignment and its evidence first.
+These actions create work or affect infrastructure. Use only on a separately authorized installation.
 
 [`smoke`](smoke.py) generates random IDs for **new work**. It is not a retry tool. Record stderr (the IDs before submission) and stdout securely. On a lost response reconcile the original lane, token and `force: false` with the same history; never rerun a burst to identify prior work. The [gateway proxy](https://github.com/ConnorBaker/hydra/blob/67d9c6f4e08e9884d8e7da48c15219b19cf3e32a/deploy/grouped/kubernetes/control-plane.nix) forwards TCP; enforce the caller and history boundary externally.
 
 ```sh
-# Inspect fleet health, worker Pod UIDs (for replan-lost), and aggregate and per-jobset readiness
+# Inspect fleet health, worker Pod UIDs, and aggregate and per-jobset readiness
 nix run .#deploy-eks-fleet -- --context "$cluster" --state-dir "$fleet" status
 ```
 
@@ -211,7 +211,7 @@ nix run .#deploy-eks-fleet -- --context "$cluster" --state-dir "$fleet" recover-
 
 ### Verify settlement
 
-**A cold signature check and idle nodes are not settlement.** Fence all clients and redrive, let accepted work finish, then quiesce writers. Keep the original receipts and an independent log of every intent and result, including the two smoke submissions. Reconcile uncertain replies first. Recheck each saved body with `POST /api/v1/jobsets/demo/<lane>/trigger/lookup` (HTTP 200, not submission's 202). Require the original epoch and run ID; read `GET /api/v1/jobsets/demo/<lane>/runs/<epoch>/<runId>`, never the latest. Require successful evaluation and exactly one successful `ci.job/out`. Use [inspect-assignment](#choose-one-replan) to match the original trigger, invocation, request and winning assignment against the [cold receipt](#cold-recovery). Any failed, missing or additional registration blocks cutover or teardown.
+**A cold signature check and idle nodes are not settlement.** Fence all clients and redrive, let accepted work finish, then quiesce writers. Keep the original receipts and an independent log of every intent and result, including the two smoke submissions. Reconcile uncertain replies first. Recheck each saved body with `POST /api/v1/jobsets/demo/<lane>/trigger/lookup` (HTTP 200, not submission's 202). Require the original epoch and run ID; read `GET /api/v1/jobsets/demo/<lane>/runs/<epoch>/<runId>`, never the latest. Require successful evaluation and exactly one successful `ci.job/out`. Use [inspect-assignment](#inspect-an-assignment) to match the original trigger, invocation, request and winning assignment against the [cold receipt](#cold-recovery). Any failed, missing or additional registration blocks cutover or teardown.
 
 EKS does not install the EC2 observer automatically. Arrange a DBA-authorized audit **after the roster exists**, either on the fenced writer or on an independently verified, isolated, consistent restore of all seven databases at that boundary. The restore must not serve applications. Use the same [owner-provisioned observer](../../docs/ec2.md#observer-provisioning) as EC2. This is **separately authorized DDL**, once, not part of the read below. Don't assume the bootstrap login has these privileges, change application ownership or grant the observer access to raw requests, reports or results. Verify owners, definitions and grants before use.
 
@@ -245,60 +245,18 @@ Repeat the evidence reads under the fence and compare with independently retaine
 
 For optional HTTPS, follow the [separate DNS root](./dns/README.md) only after verifying the expected Ingress and ALB. Review its plan against its own isolated state. Check private DNS, certificate and target health. Use `status --url https://HOSTNAME` over the intended route instead of a local `--port` forward. Require `ready: true` from `/api/v1/ready` **and** `/api/v1/jobsets/demo/a/ready` and `/api/v1/jobsets/demo/b/ready`. The aggregate endpoint can succeed with only one lane. Test an authorized caller's exact replay and repeat recovery and settlement for any new work before admitting general traffic. Otherwise keep access private through the verified cluster context. DNS is not authentication or a submission fence.
 
-### Choose one replan
+### Inspect an assignment
 
-**Inspect before writing.** The `inspect-assignment` lookup runs via `kubectl exec` in an existing scheduler using its mounted control profile, not a new provisioner. For the pinned single-selection jobsets, the [operator](../../scripts/deploy-eks-fleet.sh) requires the scheduler’s `--single-selection` mode. It checks one token in the dedicated lane database, verifies its project and jobset, and brackets a single managed-ledger lookup with the same registration. It stops on additional bindings or generations. The unflagged scheduler can select a single generation without reporting others; never retry without the flag. `invocation` identifies the original run. `request` identifies its realization; keep both as strings. `assignments` includes recorded refusals (`assignment: null`). Match the winning operation, held flag, claimant, launch, actor and quiet evidence. `occupied` lists all charged execution claimants in the snapshot. A pending request with no held grant is **not** a lost-worker case. Neither an empty Pod list nor a UID in this response proves termination.
+**Read-only.** Use the original lane and trigger, not the latest run. The [operator](../../scripts/deploy-eks-fleet.sh) runs the scheduler in an existing coordinator via `kubectl exec`. It uses the mounted control login, not an independent identity. For these dedicated jobsets, `--single-selection` requires the same registration before and after one managed-ledger read, checking the project, lane and trigger and refusing extra bindings or generations. If inspection fails, stop. Never retry without this guard.
 
 ```sh
-# Select the actual assigned claimant and an available On-Demand fallback
-# from status and the grant for this trigger. These are examples for slot 1
-# of burst (pool ID 2) and steady (pool ID 1), not universal IDs.
-spot=1201
-steady=1101
-# Read-only. Use the trigger's lane, not the latest run.
 nix run .#deploy-eks-fleet -- --context "$cluster" --state-dir "$fleet" inspect-assignment \
   --lane b --trigger-id "<TRIGGER_ID>"
 ```
 
-The packaged replans repeat that lookup and use `/bin/hydra-replan-{unused,lost,quiesced}-v2` in the selected coordinator for the write. If the executable is absent, stop. Do not substitute a bare scheduler command or another image. Verify the operator’s context, lane, trigger, current winner, Pod and provider independently. The lookup uses a read-only transaction on the control login, not an independent identity or a lock. Reject an occupied or previously tried fallback. Choose **one** command according to the current evidence:
+Compare `invocation` and `request` as strings against the original run and realization. Check `winning` against `assignments`, including the operation, hold, claimant, launch, actor and quiet evidence. A refusal has `assignment: null`. `occupied` lists all charged claimants in the snapshot. A pending request without a hold is not evidence of worker loss.
 
-| Latest winning assignment, pending request | Action |
-| --- | --- |
-| Held, no launch | `replan-unused`. Dispatch through `/bin/hydra-replan-unused-v2` in the selected coordinator Pod. The pinned writer always preserves claimed launches; with a fallback, the wrapper adds `--require-replacement`. A missing executable is a refusal. A racing claim must remain launchable; an occupied fallback must leave the original grant held. Never remove the guards to get past a refusal. |
-| Held, exact actor claimed or fenced, that actor independently confirmed terminated | `replan-lost` with its original Pod UID. A missed heartbeat, drain or absent Pod is not positive evidence. |
-| No held assignment, latest retirement `retired-unused` or `retired-claimed` with `whole-action-joined` | `replan-quiesced` with an untried fallback. This is a new placement decision, not another retirement. It does not assert that a Pod died. |
-| No hold, `retired-claimed` with `pod-terminated:UID` | `replan-quiesced` with an untried fallback **and** `--vanished-pod-uid UID`. Independently verify that same original UID. It must match both the recorded actor and the prior termination. This local comparison does not issue a second termination claim. |
-| Ambiguous or unsupported state | Stop and reconcile. Do not resubmit the trigger. |
-
-These are **mutations**. Replace the placeholders and example claimant values using independent evidence. Execute at most one of the following for this observation.
-
-**Unused grant:** Spot capacity unavailable, no claim.
-
-```sh
-# This is NOT a dry run. The packaged operator requires the writer
-# to check both that the grant is still unused and the fallback can replace it.
-nix run .#deploy-eks-fleet -- --context "$cluster" --state-dir "$fleet" replan-unused \
-  --lane b --trigger-id "<TRIGGER_ID>" --claimant "$spot" --fallback "$steady"
-```
-
-**Lost worker:** establish that the exact original Pod terminated before join. API absence after a partition or force deletion alone is not evidence. Never substitute a replacement UID.
-
-```sh
-nix run .#deploy-eks-fleet -- --context "$cluster" --state-dir "$fleet" replan-lost \
-  --lane b --trigger-id "<TRIGGER_ID>" --claimant "$spot" \
-  --vanished-pod-uid "<VANISHED_POD_UID>" --fallback "$steady"
-```
-
-**Quiesced assignment:** already retired and released, request still pending. For a recorded `pod-terminated` reason, also pass `--vanished-pod-uid` with that independently confirmed UID.
-
-```sh
-nix run .#deploy-eks-fleet -- --context "$cluster" --state-dir "$fleet" replan-quiesced \
-  --lane b --trigger-id "<TRIGGER_ID>" --claimant "$spot" --fallback "$steady"
-```
-
-Omit `--fallback` only to request retirement without replacement in `replan-unused` or `replan-lost`. If an earlier assignment lacks consistent retirement evidence, do not replan. A requested replacement must return **exactly** the next assignment, fallback claimant and operation. `claimed`, `unrecorded`, missing replies or a retirement without the requested replacement are not confirmations. Inspect again after an uncertain result. Never retry a write blindly. A confirmed replan is not build success.
-
-**Why the guards matter:** another request can occupy the fallback after preflight. Without `--require-replacement` an unclaimed assignment could be retired without replacement, leaving a pending request with no hold. A racing claim must stay launchable.
+**On a stall or uncertain result**, fence submissions, retries and redrive. Preserve charges, receipts and the original actor’s Pod UID. A read is not a lock; neither a timeout, missing Pod nor replacement UID proves termination. Treat a worker as lost only with independent proof of termination for that exact actor. Recovery requires separate authorization. The operator does not retire or reassign grants. Do not bypass it, edit the ledger or resubmit the trigger. Keep the fleet fenced until [settlement](#verify-settlement) and [signed recovery](#cold-recovery) are verified.
 
 ### Separate failure drills
 

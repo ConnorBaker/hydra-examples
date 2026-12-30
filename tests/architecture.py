@@ -12,7 +12,6 @@ import subprocess
 LIMITS = {
     'modules/nixos/patroni.nix': [42],                   # health and promotion probes
     'modules/nixos/static-role.nix': [17],               # systemd phase dispatch
-    'tests/ec2/replay.nix': [29],                        # substitutions and fixture assembly
     'tests/fleet/infra.nix': [18],                       # local TLS fixture
 }
 

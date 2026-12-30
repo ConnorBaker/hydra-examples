@@ -10,25 +10,18 @@ declare -Ar EKS_REQUIRED=(
   [status]=''
   [smoke]='--signing-key'
   [inspect-assignment]='--lane --trigger-id'
-  [replan-unused]='--lane --trigger-id --claimant'
-  [replan-quiesced]='--lane --trigger-id --claimant --fallback'
-  [replan-lost]='--lane --trigger-id --claimant --vanished-pod-uid'
   [recover-cache]='--image --lane --trigger-id --signing-public-key'
 )
 declare -Ar EKS_OPTIONAL=(
   [install]='--stop-after-roster --staging-cache-url --staging-public-key --staging-netrc --staging-ca'
   [status]='--port --url'
   [smoke]='--image --port --url'
-  [replan-unused]='--fallback'
-  [replan-quiesced]='--vanished-pod-uid'
-  [replan-lost]='--fallback'
 )
 
 usage() {
   local cmd option
   local -A values=(
-    [--image]=DIGEST [--worker-image]=DIGEST [--signing-key]=PATH [--lane]='{a|b}'
-    [--trigger-id]=ID [--claimant]=C [--fallback]=C [--vanished-pod-uid]=UID
+    [--image]=DIGEST [--worker-image]=DIGEST [--signing-key]=PATH [--lane]='{a|b}' [--trigger-id]=ID
     [--port]=18080 [--url]=HTTPS_URL [--signing-public-key]=KEY [--staging-cache-url]=URL
     [--staging-public-key]=KEY [--staging-netrc]=PATH [--staging-ca]=PATH
   )
@@ -100,7 +93,6 @@ parse_eks() {
   STAGING_NETRC=${seen[--staging-netrc]-} STAGING_CA=${seen[--staging-ca]-}
   PORT=${seen[--port]-18080} BASE_URL=${seen[--url]-}
   LANE=${seen[--lane]-} TID=${seen[--trigger-id]-}
-  CLAIMANT=${seen[--claimant]-} FALLBACK=${seen[--fallback]-} UID_VAL=${seen[--vanished-pod-uid]-}
   [[ -z $LANE || $LANE == a || $LANE == b ]] || usage >&2
   [[ $PORT =~ ^[1-9][0-9]{0,4}$ && $PORT -le 65535 ]] || usage >&2
   if [[ -n $BASE_URL ]]; then
@@ -315,7 +307,7 @@ mkdir -p "$STATE_DIR"
 
 # Terraform addresses physical groups, Hydra addresses logical slots.
 # Only the original two-worker output used one min_size per worker.
-INVENTORY=$(nix_eval '{ inherit (f) poolFor slots claimants baseline; }' | jq -ce --argjson cfg "$SETTINGS" '
+INVENTORY=$(nix_eval '{ inherit (f) poolFor slots baseline; }' | jq -ce --argjson cfg "$SETTINGS" '
   $cfg.worker_capacity as $capacity |
   if (.slots | length) < 2 then error("Deployment requires at least two logical workers") end |
   if ([.poolFor[]] | unique) != ($capacity | keys) then error("Builder pool mismatch") else . end |
@@ -325,12 +317,6 @@ INVENTORY=$(nix_eval '{ inherit (f) poolFor slots claimants baseline; }' | jq -c
     [$p.min_nodes,$p.max_nodes,$p.warm_workers,$p.worker_slots,$p.capacity_type] !=
     [$v.min_size,$v.max_size,$v.warm_workers,$v.worker_slots,$v.capacity_type])
   then error("Inconsistent builder capacity") else . end')
-
-operation_for() {
-  jq -er --arg c "$1" '
-    [.slots[] | select(.claimant == $c) | .operation] |
-    select(length == 1) | .[0] | select(type == "string" and test("^[0-9]+$"))' <<< "$INVENTORY"
-}
 
 ensure_ca() {
   if [[ ! -s "$TLS_CA" ]]; then
@@ -583,7 +569,7 @@ case "$CMD" in
     echo "=== Configured slots (including inactive claimants) ==="
     jq '. as $f | [.slots | to_entries[] | .key as $name | {name:$name, pool:$f.poolFor[$name],
       claimant:.value.claimant, warm:($f.baseline | index($name) != null)}]' <<< "$INVENTORY"
-    echo "=== Worker Pod UIDs (for replan-lost) ==="
+    echo "=== Worker Pod UIDs ==="
     "${KCTL[@]}" get pods -l hydra.io/autoscale=true -o 'custom-columns=NAME:.metadata.name,WORKER:.metadata.labels.hydra\.io/worker,CLAIMANT:.metadata.labels.hydra\.io/claimant,PHASE:.status.phase,NODE:.spec.nodeName,UID:.metadata.uid'
     gateway_ready
     ;;
@@ -649,51 +635,17 @@ case "$CMD" in
     echo "Builds succeeded, cache signatures verified, and exact replay confirmed."
     ;;
 
-  inspect-assignment|replan-unused|replan-quiesced|replan-lost)
-    mode=inspect
-    if [[ $CMD != inspect-assignment ]]; then
-      mode=${CMD#replan-}
-      jq -e --arg c "$CLAIMANT" --arg fallback "$FALLBACK" '
-        .claimants | (index($c) != null) and $c != $fallback and
-        ($fallback == "" or index($fallback) != null)' <<< "$INVENTORY" >/dev/null ||
-          die 'Expected distinct configured claimant IDs. See status.'
-    fi
+  inspect-assignment)
     POD=$(fleet_list pods -l app.kubernetes.io/name=coordinator | jq -r '
       [.items[] | select((.status.conditions // []) | any(.type == "Ready" and .status == "True")) | .metadata.name][0] // ""')
     [[ -n $POD ]] || die "No Ready coordinator Pod."
-    if [[ $mode == unused ]]; then
-      echo 'Only an unclaimed launch is eligible. Use inspect-assignment for read-only observations.' >&2
-    fi
     schedule=/run/hydra/config/lane-$LANE-schedule.json
-    current=''
-    if [[ $mode != inspect ]]; then
-      current=$(operation_for "$CLAIMANT")
-    fi
-    # Bound the complete bracketed read as well as each database statement.
-    expected=$("${KCTL[@]}" exec "$POD" -c scheduler -- /bin/timeout --kill-after=2s 30s \
+    # Bound the whole read. Withhold even a valid snapshot if exec failed.
+    snapshot=$("${KCTL[@]}" exec "$POD" -c scheduler -- /bin/timeout --kill-after=2s 30s \
       /bin/hydra-scheduler-postgres inspect-assignment-managed-warm-group "$schedule" "$TID" --single-selection |
-      python3 "$EKS_FILES/replan.py" inspect "$mode" "$LANE" "$TID" "$CLAIMANT" "$current" "$UID_VAL" "$FALLBACK") ||
-      die 'Cannot verify grant. No retirement sent.'
-    if [[ $mode == inspect ]]; then
-      printf '%s\n' "$expected"
-      exit 0
-    fi
-    # Only the versioned entrypoints: never fall back to an old, unguarded
-    # scheduler command. A quiesced UID is checked locally, not sent.
-    args=("/bin/hydra-$CMD-v2" "$schedule" "$TID" "$CLAIMANT")
-    if [[ $mode == lost ]]; then args+=("$UID_VAL"); fi
-    operation=''
-    if [[ -n $FALLBACK ]]; then
-      operation=$(operation_for "$FALLBACK")
-      args+=("$FALLBACK")
-      if [[ $mode == unused ]]; then args+=(--require-replacement); fi
-    fi
-    # Keep pipefail and withhold success even if the connection fails
-    # *after* printing a syntactically complete replacement response.
-    reply=$("${KCTL[@]}" exec "$POD" -c scheduler -- "${args[@]}" |
-      python3 "$EKS_FILES/replan.py" check "$mode" "$FALLBACK" "$operation" "$expected") ||
-      die 'Unconfirmed replan. Check the original request and ledger; do not blindly retry.'
-    printf '%s\n' "$reply"
+      python3 -IB "$EKS_FILES/assignment.py" "$LANE" "$TID") ||
+      die 'Cannot verify assignment.'
+    printf '%s\n' "$snapshot"
     ;;
 
   recover-cache)

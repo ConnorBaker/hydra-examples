@@ -10,6 +10,12 @@
 
 These are test sources, **not pass reports**. The linked native cases run under Hydra’s [postgres-core shard](https://github.com/ConnorBaker/hydra/blob/67d9c6f4e08e9884d8e7da48c15219b19cf3e32a/lean-tests/default.nix#L927-L980) (`checks.<system>.lean-laws.shards.postgres-core`). Use the [locked native commands](testing.md#locked-hydra-checks); run the [recipe checks](testing.md) separately.
 
+### H7 Incomplete WAL before promotion
+
+Hydra owns the promotion predicate. The [isolated PostgreSQL pair](https://github.com/ConnorBaker/hydra-examples/blob/78e88adf9229fca64be4574f3982439d0ed91cdf/tests/ec2/replay.nix) and [original counterexample](https://github.com/ConnorBaker/hydra-examples/blob/78e88adf9229fca64be4574f3982439d0ed91cdf/tests/ec2/replay.py) are archived at `78e88ad` (check `replay-guard` on Linux in that checkout only). Upstream accepted the case for conformance coverage. This is not a claim of equivalent coverage in the current pin.
+
+A standby can be **unpaused** with received WAL ending inside a record. In the archived control, `pg_walinspect` on both members subsequently showed `0/3008B10 < 0/300C000 < 0/300D9A0` for a 20,064-byte record. A second open transaction lost its writer at `replay=0/30154D0`, `received=0/301A000`. Require refusal both immediately and after a failed reconnect. Separately check refusal for a complete but paused commit and acceptance after replay. Only in the isolated control, **without any promotion**, the original writer recovered on its original timeline; the interrupted marker was absent and a later commit replayed. Never force promotion to bridge the gap. The [Patroni deployment drill](testing.md#grouped-aws-guest-checks) still checks actual failover and routing, not this cut point.
+
 ### H12 Evaluator progress
 
 - **Hydra:** [SealedMultiPageRecovery](https://github.com/ConnorBaker/hydra/blob/67d9c6f4e08e9884d8e7da48c15219b19cf3e32a/lean-tests/gateways/SealedMultiPageRecovery.lean#L220-L267) drops the reply after committing 128 of 129 reports. Recovery must reach 129 with one stable child and no evaluation hold.

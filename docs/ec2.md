@@ -16,7 +16,7 @@ Choose **before provisioning**. Use the full `static_fleet` object in the chosen
 
 | `static_fleet` role | Fresh count | Supported at first provisioning | Behavior |
 | --- | ---: | --- | --- |
-| `control` | 3 | 2–4 | Two always-active control processes **per service** on different machines. All machines serve ingress and staging. Additional scheduling, planning and reconciliation processes can wait in standby. |
+| `control` | 3 | 2–4 | Every controller runs the planner, scheduler and both reconcilers, serves ingress and stages signed inputs. |
 | `evaluator` | 4 | 2, 4, 6 or 8 | Half per journal. At two, there is no listener redundancy. Listener machines stay up. |
 | `worker` | 2 | 2–32 | Independent EBS-backed stores. Always up on NixOS HA. Managed EC2 varies running capacity after installation. |
 
@@ -187,15 +187,16 @@ The private ALB initially has **no targets**. Grouped queue consumption is off. 
 
 ## Controller health
 
-On three- or four-controller layouts, [spare services](../modules/ec2/service-pool.nix) start at activation. Each spare uses Hydra’s read-only `inspect-managed-host-group` for one demand snapshot, then separately checks monitor sessions in `pg_stat_activity`. These reads are not atomic together. Inspection probes worker routes; slow or malformed reports forgo standby. An observation must complete in less than five seconds to refresh a hint. Missing, duplicate or stale floor monitor sessions, a failed local service, non-primary or sampling error favor running. A second spare also watches the first. One pending selected child or held grant wakes the first spare; two wake both. This is not ingress or pre-selection backlog. Allow peak connections and CPU for all spares.
-
-Only 60 seconds of healthy quiet permits standby; a stale or missing hint after 15 seconds wakes the [supervisors](../modules/ec2/service_pool.py). A supervisor signals only its child and waits for the pass. The scheduler acknowledges sleep before the planner withdraws. On wake the scheduler waits for the planner. A blocked query can delay drain. An administrative stop still has a systemd kill deadline. The gateway, cache and host timer stay independent. Standby saves polling, **not** instance charges.
+Budget CPU and database connections for **all** controllers polling even when idle. Managed scaling changes worker capacity only. On each controller check the grouped services and host timer:
 
 ```sh
-systemctl status hydra-service-pool hydra-planner hydra-scheduler hydra-reconcile-a hydra-reconcile-b
+hydra-fleet-ready
+systemctl status hydra-ingress hydra-gateway hydra-planner hydra-scheduler hydra-reconcile-a hydra-reconcile-b hydra-host-group.timer
 ```
 
-Inspect child processes and `Running controller process`, `Finishing last pass` or `Standby`, not just `is-active`. Stopping the monitor alone can wake the spare. To stop a **controller**, fence input first, stop `hydra-fleet.target`, check the pollers and timer are inactive, and wait for any in-flight `hydra-host-group.service` pass to finish. This is not a worker drain or proof of evaluator exit. A session name is not authenticated liveness. Two-controller layouts have neither pool monitor nor spare.
+`hydra-fleet-ready` checks the planner, scheduler, both reconcilers and the local gateway, not filtered ingress or progress. Check the guarded readiness route, recent `hydra-host-group.service` results and [progress](#progress-floor) separately.
+
+To stop a **controller**, fence input first and stop `hydra-fleet.target`. Check each listed unit is inactive and wait for any in-flight `hydra-host-group.service` pass to finish. Stopping the target stops the timer, not a running pass. Systemd sends SIGTERM to the scheduler and reconcilers, not their in-flight `psql` clients. A blocked query can still hit the kill deadline. Check exit results and reconcile uncertain writes. This is not a worker drain or proof of evaluator exit.
 
 Replicated evaluator proxies balance TCP connections, not individual HTTP/2 requests. They check each second, mark down after two failures and restore after one success. New connections can use another peer; established sessions are not migrated. Verify each listener's journal, route and application results. A TCP check cannot prove progress, authorize a new attempt or release a charge.
 

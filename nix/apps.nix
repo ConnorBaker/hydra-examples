@@ -42,6 +42,7 @@ let
     root = ../examples/eks-fleet;
     fileset = lib.fileset.unions [
       ../examples/eks-fleet/alb-values.json
+      ../examples/eks-fleet/assignment.py
       ../examples/eks-fleet/autoscaler-values.json
       ../examples/eks-fleet/bootstrap-login.sh
       ../examples/eks-fleet/dns/observe.sh
@@ -52,7 +53,6 @@ let
       ../examples/eks-fleet/deploy.sh
       ../examples/eks-fleet/helper.sh
       ../examples/eks-fleet/installation.sh
-      ../examples/eks-fleet/replan.py
     ];
   };
   extraShellCheckFlags = [

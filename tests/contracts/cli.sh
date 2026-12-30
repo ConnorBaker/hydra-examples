@@ -22,6 +22,10 @@ refuse() {
 for app in "$ec2" "$eks"; do
   "$app" --help >out 2>err
   [[ -s out && ! -s err && ! -e calls ]]
+  if [[ $app == "$eks" ]]; then
+    grep -Fq 'inspect-assignment --lane {a|b} --trigger-id ID' out
+    if grep -Eq 'replan-|--claimant|--vanished-pod-uid|--fallback' out; then exit 1; fi
+  fi
 done
 # Bind no-argument usage to the same three exported programs on every builder.
 check_usage() {
@@ -78,9 +82,15 @@ refuse 2 "$usage" "${op[@]}" status --url https://example.invalid --port 3000
 refuse 2 "$usage" "${op[@]}" smoke --signing-key path --port 3000 --url https://example.invalid
 refuse 2 "$usage" "${op[@]}" smoke --signing-key ''
 refuse 2 "$usage" "${op[@]}" inspect-assignment --lane c --trigger-id id
-refuse 2 "$usage" "${op[@]}" replan-lost --lane a --trigger-id id --claimant 1
-refuse 2 "$usage" "${op[@]}" replan-quiesced --lane b --trigger-id id --claimant 2
-refuse 2 'at most one --lane' "${op[@]}" replan-unused --lane a --lane b --trigger-id id --claimant 2
+refuse 2 'at most one --lane' "${op[@]}" inspect-assignment --lane a --lane b --trigger-id id
+# Previously valid writes must fail at dispatch, before even reading provider state.
+assignment=(--lane b --trigger-id id)
+refuse 2 "$usage" "${op[@]}" replan-unused "${assignment[@]}" --claimant 1301
+refuse 2 "$usage" "${op[@]}" replan-lost "${assignment[@]}" --claimant 1301 --vanished-pod-uid original
+refuse 2 "$usage" "${op[@]}" replan-quiesced "${assignment[@]}" --claimant 1301 --fallback 1702
+for flag in --claimant --vanished-pod-uid --fallback; do
+  refuse 2 "$usage" "${op[@]}" inspect-assignment "${assignment[@]}" "$flag" 1301
+done
 image="example.invalid/hydra@sha256:$(printf '%064d' 0)"
 refuse 2 "$usage" "${op[@]}" --cloud foreign status
 refuse 2 "$usage" "$eks" --context fixture --cloud azure status

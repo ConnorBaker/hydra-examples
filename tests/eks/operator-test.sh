@@ -529,7 +529,8 @@ namespaced() {
     'exec deployment/coordinator -c scheduler -- /bin/hydra-fleet observe-fleet roster')
       jq -c "${SCOPE_FILTER:-.}" scopes
       return "${SCOPE_EXIT:-0}" ;;
-    'get deployments,pods -o wide'|'get pods -l hydra.io/autoscale=true '*) ;;
+    'get deployments,pods -o wide') ;;
+    'get pods -l hydra.io/autoscale=true -o custom-columns='*'UID:.metadata.uid') echo 'fixture-worker-uid' ;;
     'delete pod hydra-cache-recover --ignore-not-found') ;;
     'run hydra-cache-recover --rm -i --quiet '*)
       local lane tid="${FIRST_TRIGGER:-first}"
@@ -573,13 +574,6 @@ namespaced() {
         *) return 1 ;;
       esac
       return "${READ_EXIT:-0}" ;;
-    'exec leader -c scheduler -- '*)
-      if [[ $6 == /bin/hydra-replan-*-v2 && ${OLD_IMAGE:-no} == yes ]]; then
-        echo 'old coordinator lacks the safe entrypoint' >&2; return 127
-      fi
-      echo "${*:6}" >> replans
-      printf '%s\n' "$REPLAN_RESPONSE"
-      return "${REPLAN_EXIT:-0}" ;;
     *) echo "Unexpected kubectl action: $*" >&2; return 1 ;;
   esac
 }
@@ -593,7 +587,7 @@ curl() {
   esac
 }
 python3() {
-  if [[ $1 == */replan.py || ( $1 == */smoke.py && $2 != burst ) ]]; then command python3 "$@"; return; fi
+  if [[ ${2:-} == */assignment.py || ( $1 == */smoke.py && $2 != burst ) ]]; then command python3 "$@"; return; fi
   if [[ ${2:-} == */control-install.py && $3 == verify ]]; then
     # The standalone control tests exercise the verifier. Here follow the
     # operator's original record + image pair all the way to its workload List.
@@ -628,157 +622,48 @@ mv multi.json settings.json
 sed -n '/^\[$/,/^\]$/p' status.log | jq -e '
   map([.name,.claimant,.warm]) == [["worker-burst-1","1301",true],
     ["worker-steady-1","1701",false],["worker-steady-2","1702",false]]' >/dev/null
-replacement='{"action":"replanned","claimant":"1702","operation":"1000702","assignment":1}'
+grep -Fxq 'fixture-worker-uid' status.log
+
+# Only one strict scheduler read; a valid frame followed by an exec error
+# must not leak a snapshot. Preserve original string IDs and actor evidence.
+: >dispatches
 inspect=("${op[@]}" inspect-assignment --lane b --trigger-id first)
-retire=("${op[@]}" replan-unused --lane b --trigger-id first --claimant 1301)
-lost=("${op[@]}" replan-lost --lane b --trigger-id second --claimant 1301 --vanished-pod-uid gone)
-replace_unused=("${retire[@]}" --fallback 1702)
-replace_lost=("${lost[@]}" --fallback 1702)
-# Older images must never fall back to the legacy, unguarded scheduler command.
-refuse_old() {
-  : >replans
-  OLD_IMAGE=yes REPLAN_RESPONSE=$replacement refuse 'Unconfirmed replan' "$@"
-  grep -q 'old coordinator lacks the safe entrypoint' err
-  [[ ! -s replans && ! -s out ]]
-}
-refuse_old "${replace_unused[@]}"
-REPLAN_RESPONSE=$replacement "${replace_unused[@]}" >reply
-grep -Fxq "$replacement" reply
-REPLAN_RESPONSE='{"action":"replanned","claimant":"1701","operation":"1000701","assignment":1}' \
-  "${op[@]}" replan-lost --lane a --trigger-id second --claimant 1301 --vanished-pod-uid gone --fallback 1701
-for invalid in 1301 19 20 1703; do
-  refuse 'distinct configured claimant IDs' "${op[@]}" replan-unused --lane b --trigger-id x --claimant 1301 --fallback "$invalid"
-done
-diff -u - replans <<'REPLANS'
-/bin/hydra-replan-unused-v2 /run/hydra/config/lane-b-schedule.json first 1301 1702 --require-replacement
-/bin/hydra-replan-lost-v2 /run/hydra/config/lane-a-schedule.json second 1301 gone 1701
-REPLANS
-# A successful exec alone does not establish successful reassignment.
-# Never retry the write on a lost or indeterminate response.
-refuse_reply() {
-  local reply=$1 reason=$2; shift 2
-  : >replans
-  REPLAN_RESPONSE=$reply refuse "$reason" "$@"
-  [[ ! -s out && $(wc -l <replans) == 1 ]]
-}
-# Diagnostic and preflight use the same read-only protocol. No bad
-# snapshot or connection failure may reach the mutating command.
-# A released pending grant is a valid observation, not an authorization.
-closed=' | .occupied=[] | .assignments[0].held=false'
-joined="$closed"' | .assignments[0] += {launch:"retired-claimed",quiet:"whole-action-joined"}'
-READ_FILTER=$joined \
-  "${op[@]}" inspect-assignment --lane a --trigger-id second | jq -e '
-    .state=="pending" and .assignments[0].held==false and .assignments[0].actor=="gone"' >/dev/null
-: >replans
 "${inspect[@]}" >snapshot
+[[ $(<dispatches) == exec ]]
 jq -e '.lane == "b" and .trigger == "first" and (has("project") or has("jobset") | not) and
   .invocation == "100000000000000001" and .request == "9223372036854775809" and
-  .assignments[0].launch == null' snapshot >/dev/null
+  .generation == "0" and .winning == "1000301" and .occupied == ["1301"] and
+  .assignments == [{assignment:0,operation:"1000301",held:true,claimant:"1301",launch:null,actor:null,quiet:null}]' snapshot >/dev/null
+# Inspect a claim without treating a refused proposal as another assignment.
+READ_FILTER=' | .assignments += [{assignment:null,operation:"1000701",held:false,claimant:"1701",launch:null,actor:null,quiet:null}]' \
+  "${op[@]}" inspect-assignment --lane a --trigger-id second | jq -e '
+    .assignments[0].launch=="claimed" and .assignments[0].actor=="gone" and
+    (.assignments | map(.assignment))==[0,null]' >/dev/null
+# A released pending grant is a valid observation, not an authorization.
+READ_FILTER=' | .occupied=[] | .assignments[0] += {held:false,launch:"retired-claimed",quiet:"whole-action-joined"}' \
+  "${op[@]}" inspect-assignment --lane a --trigger-id second | jq -e '
+    .state=="pending" and .assignments[0].held==false and .assignments[0].actor=="gone" and
+    .assignments[0].quiet=="whole-action-joined"' >/dev/null
 quoted=$'-trigger with \' spaces\n* --single-selection'
 "${op[@]}" inspect-assignment --lane a --trigger-id "$quoted" | jq -e --arg id "$quoted" '
   .lane == "a" and .trigger == $id' >/dev/null
 refuse_observation() {
-  local filter=$1; shift
   : >dispatches
-  READ_FILTER=$filter REPLAN_RESPONSE=retired-unused refuse 'No retirement sent' "$@"
-  [[ ! -s out && ! -s replans && $(<dispatches) == exec ]]
+  READ_FILTER=$1 refuse 'Cannot verify assignment' "${inspect[@]}"
+  [[ ! -s out && $(<dispatches) == exec ]]
 }
-# Only the latest joined or retired-unused operation can request a new assignment.
-quiesced=("${op[@]}" replan-quiesced --lane b --trigger-id second --claimant 1301)
-refuse_options() {
-  REPLAN_RESPONSE=${REPLAN_RESPONSE:-$replacement} refuse "$@"
-  [[ ! -s replans ]]
-}
-READ_FILTER=$joined refuse_options 'Usage:' "${quiesced[@]}"
-quiesced+=(--fallback 1702)
-for bad in '' "$closed" "$joined | .state=\"succeeded\"" "$joined | .winning=null" \
-    "$joined | .occupied=[\"1702\"]" "$joined | .assignments[0].actor=null" \
-    "$joined | .assignments[0].quiet=null" "$joined | .assignments[0].quiet=\"timeout\""; do
-  refuse_observation "$bad" "${quiesced[@]}"
-done
-gone="$closed"' | .assignments[0] += {launch:"retired-claimed",quiet:"pod-terminated:gone"}'
-# Only an already recorded termination and an independently supplied
-# *matching* actor may follow this path. This sends no new loss assertion.
-refuse_observation "$gone" "${quiesced[@]}"
-refuse_observation "$gone" "${quiesced[@]}" --vanished-pod-uid other
-resume=("${quiesced[@]}" --vanished-pod-uid gone)
-for bad in "$joined" "$closed" "$gone | .assignments[0].actor=\"other\"" \
-    "$gone | .assignments[0].quiet=\"pod-terminated:other\"" \
-    "$gone | .assignments[0].quiet=\"timeout\"" \
-    "$gone | .assignments[0].held=true | .occupied=[\"1301\"]"; do
-  refuse_observation "$bad" "${resume[@]}"
-done
-READ_FILTER=$gone refuse_options 'at most one --vanished-pod-uid' "${resume[@]}" --vanished-pod-uid gone
-refuse_options 'Usage:' "${retire[@]}" --vanished-pod-uid gone
-refuse_old "${replace_lost[@]}"
-READ_FILTER=$joined refuse_old "${quiesced[@]}"
-READ_FILTER=$gone REPLAN_RESPONSE=$replacement "${resume[@]}" | jq -e '.assignment == 1' >/dev/null
-READ_FILTER=$joined REPLAN_RESPONSE=$replacement "${quiesced[@]}" | jq -e '.assignment == 1' >/dev/null
-READ_FILTER="$closed"' | .assignments[0].launch="retired-unused"' REPLAN_RESPONSE=$replacement \
-  "${op[@]}" replan-quiesced --lane b --trigger-id first --claimant 1301 --fallback 1702 | jq -e '.assignment == 1' >/dev/null
-diff -u - replans <<'REPLANS'
-/bin/hydra-replan-quiesced-v2 /run/hydra/config/lane-b-schedule.json second 1301 1702
-/bin/hydra-replan-quiesced-v2 /run/hydra/config/lane-b-schedule.json second 1301 1702
-/bin/hydra-replan-quiesced-v2 /run/hydra/config/lane-b-schedule.json first 1301 1702
-REPLANS
-READ_FILTER=$joined refuse_reply fallback-unavailable 'guard refused' "${quiesced[@]}"
-READ_FILTER=$joined refuse_reply fallback-occupied 'guard refused' "${quiesced[@]}"
-READ_FILTER=$joined refuse_reply retired-claimed 'Unconfirmed replan' "${quiesced[@]}"
-READ_FILTER=$joined REPLAN_EXIT=1 refuse_reply "$replacement" 'Unconfirmed replan' "${quiesced[@]}"
-: >replans
-for bad in '.state="succeeded"' '.trigger="different"' '.project="wrong"' '.jobset="a"' '.winning="82"' \
-           'del(.project)' '.lane="b"' '.lane="b" | del(.project,.jobset)' '.invocation=42' '.request=42' '.generation="1"' '.occupied=[]' \
-           '.assignments[0].claimant="1701"' '.assignments[0].held=false' '.assignments=[]' \
-           '.assignments[0] += {launch:"claimed",actor:"late"}' '.assignments += .assignments'; do
-  refuse_observation " | $bad" "${retire[@]}"
-done
-refuse_observation ' | .assignments[0].actor="other"' "${lost[@]}"
-refuse_observation ' | .assignments[0].quiet="whole-action-joined"' "${lost[@]}"
-check_fallback() {
-  local result=$1; shift
-  refuse_observation ' | .occupied += ["1702"]' "$@" --fallback 1702
-  REPLAN_RESPONSE=$result refuse_options 'Usage:' "$@" --fallback ''
-  refuse_options 'at most one --fallback' "$@" --fallback 1701 --fallback 1702
-}
-check_fallback retired-unused "${retire[@]}"
-check_fallback retired-claimed "${lost[@]}"
-READ_EXIT=1 refuse_observation '' "${lost[@]}"
-READ_EXIT=1 refuse_observation '' "${inspect[@]}"
+READ_EXIT=1 refuse_observation ''
 for frame in duplicate nested multiple oversized absent; do
-  READ_FRAME=$frame refuse_observation '' "${retire[@]}"
+  READ_FRAME=$frame refuse_observation ''
 done
-for bad in 'del(.state,.winning)' '.assignments=[null]' '.assignments[0].held=1' '.assignments[0].actor="ghost"'; do
-  refuse_observation " | $bad" "${inspect[@]}"
+for bad in '.trigger="different"' '.project="wrong"' '.jobset="a"' '.winning="82"' 'del(.project)' '.lane="b"' \
+           '.lane="b" | del(.project,.jobset)' '.invocation=42' '.request=42' '.generation="1"' 'del(.state,.winning)' \
+           '.occupied=[]' '.occupied += .occupied' '.assignments=[]' '.assignments=[null]' '.assignments += .assignments' \
+           '.assignments[0].claimant="1701"' '.assignments[0].held=1' '.assignments[0].actor="ghost"' \
+           '.assignments[0].launch="claimed"' '.assignments[0].quiet="whole-action-joined"' \
+           '.assignments[0].assignment=1' '.assignments[0] += {assignment:null,held:false}'; do
+  refuse_observation " | $bad"
 done
-# A previous operation (including a refused proposal) cannot be the
-# fallback. A new operation must get the next assignment.
-next=' | .assignments = [(.assignments[0] + {operation:"1000701",claimant:"1701",held:false,launch:"retired-unused"}),
-        (.assignments[0] + {assignment:1})]'
-refuse_observation "$next" "${retire[@]}" --fallback 1701
-refuse_observation ' | .assignments += [(.assignments[0] + {operation:"1000702",claimant:"1702",held:false,assignment:null})]' "${replace_unused[@]}"
-# The current grant is valid; a contradictory earlier launch must still
-# prevent a second retirement. No unretired or silently released history.
-for invalid in '{launch:null}' '{launch:"claimed",actor:"lost"}' \
-    '{launch:"retired-claimed",actor:"lost",quiet:null}' \
-    '{launch:"retired-claimed",actor:"lost",quiet:"pod-terminated:other"}'; do
-  refuse_observation "$next | .assignments[0] += $invalid" "${replace_unused[@]}"
-done
-READ_FILTER=$next REPLAN_RESPONSE=$(jq '.assignment=2' <<< "$replacement") "${replace_unused[@]}" | jq -e '.assignment==2' >/dev/null
-refuse_reply fallback-occupied 'guard refused' "${replace_unused[@]}"
-refuse_reply fallback-unavailable 'guard refused' "${replace_unused[@]}"
-refuse_reply claimed 'raced a claim' "${replace_unused[@]}"
-refuse_reply unrecorded 'No recorded claim' "${replace_lost[@]}"
-refuse_reply retired-claimed 'without replacement' "${replace_lost[@]}"
-refuse_reply retired-unused 'without replacement' "${replace_unused[@]}"
-REPLAN_RESPONSE=retired-claimed "${lost[@]}"
-REPLAN_RESPONSE=retired-unused "${retire[@]}"
-for bad in '' retired-claimed "$replacement"$'\nclaimed' "${replacement/1702/1701}" "${replacement/1000702/1000701}" \
-  "$(jq '.assignment=2' <<< "$replacement")" "$(jq '.assignment=true' <<< "$replacement")" "$(jq '.assignment=0' <<< "$replacement")" \
-  '{"claimant":"1701","action":"replanned","claimant":"1702","operation":"1000702","assignment":1}'; do
-  refuse_reply "$bad" 'Unconfirmed replan' "${replace_unused[@]}"
-done
-refuse_reply "$replacement" 'Unconfirmed replan' "${retire[@]}"
-REPLAN_EXIT=1 refuse_reply "$replacement" 'Unconfirmed replan' "${replace_unused[@]}"
 
 # shellcheck source=scripts/deploy-eks-fleet.sh
 source "$installer"

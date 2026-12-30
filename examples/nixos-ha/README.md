@@ -2,7 +2,7 @@
 
 Use this recipe to operate PostgreSQL, evaluator journals and persistent builders on NixOS without Kubernetes. The [fresh example](example.tfvars.json) runs **twelve EC2 machines**: three Patroni/etcd members, three controllers behind an internal HTTPS ALB, four evaluator listeners and two independent workers publishing signed closures to private S3.
 
-Choose 2–32 always-on workers **before** provisioning. There is no stop/start supervisor. Budget for all twelve sample machines even when idle, 776 GiB of application gp3 storage and three 32 GiB database roots, plus NAT, ALB, cache, traffic, logs, backups and a separate recovery machine. [Controller standby](../../docs/ec2.md#controller-health) saves polling, not instance charges.
+Choose 2–32 always-on workers **before** provisioning. There is no stop/start supervisor. Budget for all twelve sample machines even when idle, 776 GiB of application gp3 storage and three 32 GiB database roots, plus NAT, ALB, cache, traffic, logs, backups and a separate recovery machine. All [controllers](../../docs/ec2.md#controller-health) poll while active; budget for their aggregate database connections.
 
 ## Fresh installation
 

@@ -4,6 +4,7 @@
   repo,
   plan,
   vm ? repo,
+  split ? false,
 }:
 let
   inherit (repo.inputs.nixpkgs) lib;
@@ -42,8 +43,24 @@ let
   group = mkCloudFleet deployment;
   inherit (group) summary;
   all = group.applicationSystems // group.databaseSystems;
-  controller = all.control1.config;
-  worker = all.worker1.config;
+  # Check each role alongside its own toplevel in the bounded harness.
+  checked = builtins.mapAttrs (
+    name: machine:
+    let
+      cfg = machine.config;
+    in
+    assert cfg.services.openssh.enable && !cfg.services.amazon-ssm-agent.enable;
+    assert
+      name != "control1"
+      || (
+        cfg.systemd.services.hydra-cloud-tls.unitConfig.ConditionPathExists == "/var/lib/hydra-tls/enabled"
+        && !(builtins.elem 8082 cfg.networking.firewall.allowedTCPPorts)
+      );
+    assert
+      name != "worker1"
+      || builtins.elem "hydra-cloud-cache.service" cfg.systemd.services.hydra-worker.requires;
+    cfg
+  ) all;
   fails = v: !(builtins.tryEval (builtins.deepSeq v true)).success;
   # Apply identity counterexamples to the same public constructor as the
   # positive plan. Force the summary, without evaluating extra NixOS hosts.
@@ -91,17 +108,11 @@ assert lib.all rejected (
   ++ lib.optional (deployment.profile == "nixos-ha") { nodes.db1.az = nodes.db3.az; }
 );
 assert fails (vm.lib.mkStaticEc2 deployment).summary;
-assert
-  controller.systemd.services.hydra-cloud-tls.unitConfig.ConditionPathExists
-  == "/var/lib/hydra-tls/enabled";
-assert !(builtins.elem 8082 controller.networking.firewall.allowedTCPPorts);
-assert builtins.elem "hydra-cloud-cache.service" worker.systemd.services.hydra-worker.requires;
-assert lib.all (m: m.config.services.openssh.enable && !m.config.services.amazon-ssm-agent.enable) (
-  builtins.attrValues all
-);
+assert all ? control1 && all ? worker1;
+assert split || lib.all (cfg: builtins.seq cfg true) (builtins.attrValues checked);
 {
   inherit deployment summary;
-  systems = builtins.mapAttrs (_: m: m.config.system.build.toplevel.drvPath) all;
+  systems = builtins.mapAttrs (_: cfg: cfg.system.build.toplevel.drvPath) checked;
   receivers = import ./receiver.nix {
     mkStaticEc2 = mkCloudFleet;
     mkEc2Receiver = mkCloudReceiver;

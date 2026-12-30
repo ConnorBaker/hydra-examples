@@ -63,7 +63,7 @@ in
       ''
         export PYTHONPATH=${../modules/ec2}:${../modules/hydra}:${../tests/ec2}
         ${pkgs.python3.withPackages (p: [ p.aiohttp ])}/bin/python3 -BPs -m unittest -v \
-          test_distributed test_service_pool test_ssh_transport test_cli
+          test_distributed test_ssh_transport test_cli
         touch "$out"
       '';
   static-operator = vmTests "static-operator-tests" "test_operator";
@@ -142,7 +142,6 @@ in
     inherit pkgs;
     delivery = import ./delivery.nix { inherit pkgs; };
   };
-  replay-guard = import ../tests/ec2/replay.nix { inherit hydra pkgs; };
   kubernetes-releases = import ../tests/eks/release.nix {
     inherit pkgs hydra render;
     inherit (appsPkg.deployEksFleet) eksFiles;
@@ -186,25 +185,6 @@ in
         python3 -IB tests/guides.py "$targets"
         touch "$out"
       '';
-  hydra-commands = pkgs.runCommand "hydra-package-commands" { } ''
-    for cmd in ${
-      lib.concatMapStringsSep " " lib.getExe (
-        with hydra.packages.${system};
-        [
-          hydra-fleet-initialize
-          hydra-evaluator-worker
-          hydra-managed-warm-scaler-postgres
-          hydra-scheduler-postgres
-          hydra-evaluation-reconciler-postgres
-          hydra-managed-warm-worker-postgres
-          hydra-managed-warm-worker-postgres-pod
-        ]
-      )
-    }; do
-      "$cmd" --help > /dev/null
-    done
-    touch "$out"
-  '';
   grouped-patroni = import ../tests/ec2/patroni.nix { inherit hydra pkgs; };
   systemd-fleet = import ../tests/systemd-fleet { inherit hydra pkgs; };
   eks-fleet-k3s = import ../tests/eks/k3s-test.nix {

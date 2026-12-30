@@ -53,11 +53,6 @@ let
         ]
         ++ lib.optional native (import ../nixos/cloud-tls.nix { inherit deployment; })
         ++ lib.optional (!patroni) ./gate.nix
-        ++ lib.optional (lib.length inventory.staging.hosts > 2) (
-          import ./service-pool.nix {
-            inherit name inventory;
-          }
-        )
       );
       networking.hosts = group.hostMap;
     };

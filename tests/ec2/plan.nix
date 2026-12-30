@@ -7,6 +7,7 @@
   mkStaticEc2,
   mkEc2Receiver,
   plans,
+  split ? false,
 }:
 let
   inherit (builtins) all elem attrNames;
@@ -104,16 +105,11 @@ let
   ports = machine: builtins.filter (p: p != 22) machine.networking.firewall.allowedTCPPorts;
   extended = mkStaticEc2 large;
   b = extended.summary;
-  base = defaultGroup.applicationSystems.control1.config;
-  floor = base.systemd.services;
-  standby = defaultGroup.applicationSystems.control3.config;
-  spare = standby.systemd.services;
-  schedulerUnits = [
+  pollers = [
     "hydra-scheduler"
     "hydra-reconcile-a"
     "hydra-reconcile-b"
   ];
-  pooled = [ "hydra-planner" ] ++ schedulerUnits;
   edit =
     changes:
     small
@@ -129,7 +125,7 @@ let
     elem "haproxy.service" service.after
     && elem "haproxy.service" service.wants
     && !(elem "haproxy.service" service.requires);
-  controlUnits = schedulerUnits ++ [
+  proxyClients = pollers ++ [
     "hydra-gateway"
     "hydra-host-group"
   ];
@@ -161,14 +157,43 @@ let
   validControl =
     cfg:
     let
-      inherit (cfg.systemd) services timers;
+      inherit (cfg.systemd) services targets timers;
+      wanted = unit: elem unit targets.hydra-fleet.wants;
+      runsWithFleet =
+        unit:
+        let
+          inherit (services.${unit}) partOf requires serviceConfig;
+        in
+        wanted "${unit}.service"
+        && elem "hydra-fleet.target" partOf
+        && elem "hydra-fleet-config.service" requires
+        && serviceConfig.Type == "exec"
+        && serviceConfig.Restart == "on-failure";
     in
     cfg.services.haproxy.enable
     && poolLines cfg == expectedPool
-    && all (orderedProxy cfg) controlUnits
+    && all (orderedProxy cfg) proxyClients
+    && !(services ? hydra-service-pool)
+    &&
+      services.hydra-fleet-autostart.unitConfig.ConditionPathExists
+      == "/var/lib/hydra-fleet-install/armed/host"
+    && all runsWithFleet (
+      pollers
+      ++ [
+        "hydra-planner"
+        "hydra-gateway"
+      ]
+    )
+    && all (unit: services.${unit}.serviceConfig.KillMode == "mixed") pollers
+    && elem "hydra-planner.service" services.hydra-scheduler.after
+    && elem "hydra-planner.service" services.hydra-scheduler.requires
+    # Stop the timer with the fleet, not the current one-shot pass.
+    && wanted "hydra-host-group.timer"
     && elem "hydra-fleet.target" timers.hydra-host-group.partOf
-    && all (unit: elem "hydra-fleet.target" services.${unit}.partOf) (pooled ++ [ "hydra-gateway" ])
-    && services.hydra-gateway.serviceConfig.Type == "exec"
+    && !(elem "hydra-fleet.target" services.hydra-host-group.partOf)
+    && services.hydra-host-group.serviceConfig.Type == "oneshot"
+    && services.hydra-host-group.serviceConfig.Restart == "no"
+    && elem "hydra-fleet.target" services.hydra-ingress.partOf
     && services.hydra-ingress.wantedBy == [ "hydra-fleet.target" ]
     &&
       builtins.sort builtins.lessThan (ports cfg) == [
@@ -214,6 +239,94 @@ let
     inherit lib fails fresh;
     inherit (a) endpoints;
   };
+  # The harness evaluates each value in a fresh process. Keep cross-host
+  # comparisons local to a pair or small role group, not on the result spine.
+  checks = {
+    database =
+      assert
+        !patroni
+        || (
+          database.services.etcd.enable
+          && database.services.patroni.enable
+          && pg.bootstrap.dcs.synchronous_mode_strict
+          && pg.bootstrap.dcs.postgresql.parameters.synchronous_commit == "remote_apply"
+          && pg.postgresql.parameters.ssl == "on"
+          && allowed "postgres,managed" "hydra_admin" "control1"
+          && !(allowed "postgres,managed" "hydra_admin" "worker1")
+          && allowed "managed" "hydra_worker" "worker1"
+          && !(allowed "hydra" "hydra" "worker1")
+          && all (
+            entry:
+            entry == "local all postgres trust" || builtins.match "hostssl .* scram-sha-256" entry != null
+          ) pg.postgresql.pg_hba
+        );
+      true;
+    controllers =
+      assert all validControl (map app controls);
+      assert (control.environment.etc ? "hydra-fleet/gate-interlock") == !patroni;
+      true;
+    services =
+      assert all (
+        name: validControl defaultGroup.applicationSystems.${name}.config
+      ) defaultGroup.summary.staging.hosts;
+      true;
+    roles =
+      assert !(elem "hydra-fleet.target" workerUnit.partOf);
+      assert all (units: units ? hydra-fleet-credentials && units ? hydra-fleet-config) [
+        controlServices
+        evaluatorServices
+        workerServices
+      ];
+      assert all
+        (
+          machine:
+          !(machine.systemd.timers ? hydra-host-group)
+          && !(machine.systemd.services ? hydra-ingress)
+          && writerRoute machine == patroni
+        )
+        [
+          evaluator
+          worker
+        ];
+      assert all (units: elem "multi-user.target" units.hydra-fleet-autostart.wantedBy) [
+        controlServices
+        evaluatorServices
+      ];
+      assert !(workerServices ? hydra-fleet-autostart) && workerUnit.wantedBy == [ ];
+      assert elem "hydra-fleet-config.service" workerUnit.requires;
+      assert elem "hydra-fleet-config.service" evaluatorServices.hydra-evaluator.requires;
+      assert workerUnit.serviceConfig.Restart == "no";
+      assert orderedProxy worker "hydra-worker";
+      assert !(workerUnit.environment ? AWS_SHARED_CREDENTIALS_FILE);
+      assert !(workerServices ? hydra-cloud-worker) && !(controlServices ? hydra-worker);
+      assert ports worker == [ 20070 ];
+      assert worker.networking.hosts.${nodes.control2.ip} == [ "control2" ];
+      assert worker.services.haproxy.enable;
+      true;
+    direct =
+      assert all (name: orderedProxy directControl name == patroni) proxyClients;
+      assert ports direct.applicationSystems.evaluator2.config == [ 20060 ];
+      assert directControl.services.haproxy.enable == patroni;
+      assert !patroni || poolLines directControl == [ ];
+      true;
+  }
+  # Includes both positive and negative pg_hba rules for each journal on HA.
+  // builtins.mapAttrs (
+    lane: names:
+    assert all (validListener lane) names;
+    true
+  ) pools
+  // lib.optionalAttrs patroni (
+    builtins.mapAttrs (
+      name: db:
+      let
+        original = hba db;
+      in
+      assert all (rule: builtins.match ".* hydra_receiver .*" rule == null) original;
+      assert hba withReceiver.databaseSystems.${name} == original ++ [ receiverHba ];
+      true
+    ) withoutReceiver.databaseSystems
+  );
 in
 # The grouped deployment has explicit pools, not a nullable single builder.
 assert all (plan: plan ? static_fleet && !(plan ? execution)) [
@@ -238,18 +351,7 @@ assert all (ip: rejected (fresh // { receiver_ipv4 = ip; })) [
   (if patroni then fresh.nodes.db1.ip else "10.42.1.200")
 ];
 assert
-  !patroni
-  || (
-    withReceiver.summary == withoutReceiver.summary // { receiver_ipv4 = "10.42.1.200"; }
-    && all (
-      name:
-      let
-        original = hba withoutReceiver.databaseSystems.${name};
-      in
-      all (rule: builtins.match ".* hydra_receiver .*" rule == null) original
-      && hba withReceiver.databaseSystems.${name} == original ++ [ receiverHba ]
-    ) (attrNames withoutReceiver.databaseSystems)
-  );
+  !patroni || withReceiver.summary == withoutReceiver.summary // { receiver_ipv4 = "10.42.1.200"; };
 # Database roles are separate from the application's SSH/receipt inventory.
 assert
   attrNames databaseSystems == (
@@ -262,80 +364,15 @@ assert
     else
       [ ]
   );
-assert
-  !patroni
-  || (
-    database.services.etcd.enable
-    && database.services.patroni.enable
-    && pg.bootstrap.dcs.synchronous_mode_strict
-    && pg.bootstrap.dcs.postgresql.parameters.synchronous_commit == "remote_apply"
-    && pg.postgresql.parameters.ssl == "on"
-    && allowed "postgres,managed" "hydra_admin" "control1"
-    && !(allowed "postgres,managed" "hydra_admin" "worker1")
-    && allowed "managed" "hydra_worker" "worker1"
-    && !(allowed "hydra" "hydra" "worker1")
-    && all (
-      entry:
-      entry == "local all postgres trust" || builtins.match "hostssl .* scram-sha-256" entry != null
-    ) pg.postgresql.pg_hba
-  );
 # Evaluate the actual EC2 application modules, not a list of desired ports.
 assert builtins.length (attrNames applicationSystems) == 8;
-assert all validControl (map app controls);
-assert validControl base && validControl standby;
+assert split || builtins.deepSeq checks true;
 assert grouped.inventory.evaluatorPools == pools;
-# Includes both positive and negative pg_hba rules for each journal on HA.
-assert all (lane: all (validListener lane) pools.${lane}) lanes;
 assert defaultGroup.summary.staging.hosts == controls ++ [ "control3" ];
 assert defaultGroup.summary.workerPlacements == a.workerPlacements;
 assert defaultGroup.inventory.evaluatorPools == grouped.inventory.evaluatorPools;
 assert extendsHosts a defaultGroup.summary;
-assert !(controlServices ? hydra-service-pool);
-assert !(elem "hydra-fleet.target" workerUnit.partOf);
-assert (control.environment.etc ? "hydra-fleet/gate-interlock") == !patroni;
-assert spare.hydra-service-pool.serviceConfig.User == "hydra-fleet";
-assert spare.hydra-service-pool.environment.HYDRA_POOL_PREVIOUS == "control1 control2";
-assert all (
-  unit:
-  floor.${unit}.serviceConfig.Type == "exec"
-  && spare.${unit}.serviceConfig.Type == "notify"
-  && spare.${unit}.serviceConfig.KillMode == "mixed"
-) pooled;
-assert controlServices ? hydra-host-group;
-assert all (units: units ? hydra-fleet-credentials && units ? hydra-fleet-config) [
-  controlServices
-  evaluatorServices
-  workerServices
-];
-assert all
-  (
-    machine:
-    !(machine.systemd.timers ? hydra-host-group)
-    && !(machine.systemd.services ? hydra-ingress)
-    && writerRoute machine == patroni
-  )
-  [
-    evaluator
-    worker
-  ];
-assert all (units: elem "multi-user.target" units.hydra-fleet-autostart.wantedBy) [
-  controlServices
-  evaluatorServices
-];
-assert !(workerServices ? hydra-fleet-autostart) && workerUnit.wantedBy == [ ];
-assert elem "hydra-fleet-config.service" workerUnit.requires;
-assert elem "hydra-fleet-config.service" evaluatorServices.hydra-evaluator.requires;
-assert elem "hydra-planner.service" controlServices.hydra-scheduler.after;
-assert orderedProxy worker "hydra-worker";
-assert all (name: orderedProxy directControl name == patroni) controlUnits;
-assert !(workerUnit.environment ? AWS_SHARED_CREDENTIALS_FILE);
-assert !(workerServices ? hydra-cloud-worker) && !(controlServices ? hydra-worker);
 assert a.ami == "ami-00000000000000001" && a.warm_workers == (if patroni then 2 else 1);
-assert ports direct.applicationSystems.evaluator2.config == [ 20060 ] && ports worker == [ 20070 ];
-assert worker.networking.hosts.${nodes.control2.ip} == [ "control2" ];
-assert directControl.services.haproxy.enable == patroni;
-assert !patroni || poolLines directControl == [ ];
-assert worker.services.haproxy.enable;
 assert a.staging.hosts == controls;
 assert a.writer == small.writer && a.cache.bucket == small.cache_bucket;
 assert a.cache.region == small.region;
@@ -374,7 +411,7 @@ assert
   && direct.summary.realizationLimits == a.realizationLimits;
 assert grouped.fleet.profiles == lanes;
 # receiver.nix also checks the exact endpoint map against independent fixtures.
-assert builtins.seq receivers (a.endpoints == defaultGroup.summary.endpoints);
+assert (split || builtins.seq receivers true) && a.endpoints == defaultGroup.summary.endpoints;
 assert
   b.endpoints.evaluators == a.endpoints.evaluators
   && b.endpoints.workers.slot-worker10.host == "worker10";
@@ -426,3 +463,4 @@ assert all rejected [
     control = control.services.haproxy.config;
   };
 }
+// lib.optionalAttrs split { inherit checks; }

@@ -13,7 +13,6 @@ import psycopg2
 import coordination as c
 import distributed
 import observer
-import service_pool
 
 
 def grant(db):
@@ -49,15 +48,15 @@ def fails(error, operation, message=None):
 
 
 with ExitStack() as stack:
-    def session(user='hydra_capacity', name=''):
-        db = psycopg2.connect(dbname='managed', user=user, application_name=name)
+    def session(user='hydra_capacity'):
+        db = psycopg2.connect(dbname='managed', user=user)
         stack.callback(db.close)
         db.autocommit = True
         return db.cursor()
 
     def disconnect(conn):
         # close() returns before the backend necessarily leaves pg_stat_activity
-        # or releases its session locks. Never retry the actual election/sample.
+        # or releases its session locks. Never retry the election.
         pid = conn.get_backend_pid()
         conn.close()
         deadline = time.monotonic() + 3
@@ -81,24 +80,9 @@ with ExitStack() as stack:
                 'UPDATE hydra_resource_reserved.slot_grants SET held=true'):
         fails(psycopg2.errors.InsufficientPrivilege, lambda: cb.execute(sql))
 
-    floor, timer = session('hydra_control', 'hydra-pool-first'), session('hydra_control')
+    timer = session('hydra_control')
     reader = session('hydra_observer')
     fails(psycopg2.errors.InsufficientPrivilege, lambda: reader.execute('SELECT * FROM hydra_resource_reserved.slot_grants'))
-
-    # Only heartbeat visibility depends on pg_stat_activity. The published
-    # Hydra checks cover demand across absent reservations and generations.
-    def peers(count):
-        timer.execute(service_pool.PEERS, (['hydra-pool-first'],))
-        assert timer.fetchone() == (True, ['hydra-pool-first'] * count)
-
-    floor.execute('SELECT 1')
-    peers(1)
-    duplicate = session('hydra_control', 'hydra-pool-first')
-    duplicate.execute('SELECT 1')
-    peers(2)
-    disconnect(duplicate.connection)
-    disconnect(floor.connection)
-    peers(0)
 
     def replica(cur):
         state = Path(stack.enter_context(TemporaryDirectory()))
@@ -271,5 +255,5 @@ with ExitStack() as stack:
     assert calls == ['provider', 'listener', 'gate', ('checkpoint', 'survivor')]
     assert run(b) == dict(active=1, desired=1, charged=0, pending=1, change=None)
     assert a.path.read_bytes() == b.path.read_bytes()
-    print('Verified independent locks, owner loss, stale CAS, rollback, grants and controller heartbeats')
+    print('Verified independent locks, owner loss, stale CAS, rollback, grants and timer interlock')
     print('Verified two lost replies, standby takeover, same-boot refusal and a single admission')

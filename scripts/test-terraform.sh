@@ -10,6 +10,47 @@ export TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
+
+# List lazy system and assertion keys once. Force one key per process so
+# Nix can release the entire module graph before evaluating the next host.
+check_vms() {
+  local -x HYDRA_PLANS="$scratch/$1" HYDRA_FIELD='' HYDRA_KEY=''
+  # shellcheck disable=SC2016
+  local -a evaluate=(nix --extra-experimental-features 'nix-command flakes' eval --impure --json --expr '
+    let
+      repo = builtins.getFlake '"$NIX_FLAKE"';
+      vm = builtins.getFlake '"$VM_FLAKE"';
+      plans = builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_PLANS"));
+      result = if plans ? provider then import '"$EC2_TESTS/cloud-vm.nix"' {
+        inherit repo vm; plan = plans; split = true;
+      } else import '"$EC2_TESTS/plan.nix"' {
+        inherit (repo.inputs.nixpkgs) lib;
+        inherit (vm.lib) mkStaticEc2;
+        inherit (repo.lib) mkEc2Receiver;
+        inherit plans; split = true;
+      };
+      fields = if plans ? provider then { inherit (result) systems; }
+        else { inherit (result) systems compact checks proxies; };
+      field = builtins.getEnv "HYDRA_FIELD";
+      key = builtins.getEnv "HYDRA_KEY";
+    in if field == "" then {
+      jobs = builtins.mapAttrs (_: builtins.attrNames) fields;
+      base = removeAttrs result (builtins.attrNames fields);
+    } else { ${field}.${key} = result.${field}.${key}; }')
+  "${evaluate[@]}" > "$scratch/parts"
+  jq -er '.jobs | to_entries[] | .key as $f | .value[] | [$f, .] | @tsv' "$scratch/parts" > "$scratch/tasks"
+  while read -r HYDRA_FIELD HYDRA_KEY; do
+    "${evaluate[@]}" </dev/null >> "$scratch/parts"
+  done < "$scratch/tasks"
+  jq -es '.[0].jobs as $jobs | reduce .[1:][] as $part (.[0].base; . * $part) |
+    select(. as $r | $jobs | to_entries | all(.[]; .value == ($r[.key] | keys))) |
+    select(all(.checks[]?; . == true)) | del(.checks) |
+    select(all(.systems, (.compact // empty);
+      all(.[]; test("^/nix/store/[a-z0-9]{32}-nixos-system-.*[.]drv$")) and ([.[]] | unique | length) == length))' \
+    "$scratch/parts" > "$scratch/checked"
+  PYTHONPATH="$EC2_PYTHON" python3 -BPs "$EC2_TESTS/test_canary.py" "$scratch/checked"
+}
+
 for dir in examples/azure/fleet examples/gcp/fleet examples/nixos-ha examples/managed-ec2 examples/eks-fleet examples/eks-fleet/dns modules/terraform/nixos-ec2; do
   echo "=== $dir ==="
   tofu -chdir="$dir" init -backend=false -input=false -upgrade=false
@@ -35,13 +76,7 @@ for dir in examples/azure/fleet examples/gcp/fleet examples/nixos-ha examples/ma
         jq -er '"\(.provider): \(.items | length) objects including private ingress, peak \(.requests.cpuMillis)m CPU, \(.requests.pods) Pods"' "$scratch/pods"
         continue
       fi
-      # shellcheck disable=SC2016
-      HYDRA_PLANS="$scratch/vms" nix --extra-experimental-features 'nix-command flakes' eval --impure --json --expr '
-        let repo = builtins.getFlake '"$NIX_FLAKE"'; in import '"$EC2_TESTS/cloud-vm.nix"' {
-          vm = builtins.getFlake '"$VM_FLAKE"';
-          inherit repo; plan = builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_PLANS"));
-        }' > "$scratch/checked"
-      PYTHONPATH="$EC2_PYTHON" python3 -BPs "$EC2_TESTS/test_canary.py" "$scratch/checked"
+      check_vms vms
       jq -er '(.systems|length) as $n | select($n == (if .summary.profile=="managed" then 9 else 12 end)) |
         "\(.summary.provider) \(.summary.profile): \($n) VM systems and both receiver modes passed"' "$scratch/checked"
     done
@@ -51,21 +86,9 @@ for dir in examples/azure/fleet examples/gcp/fleet examples/nixos-ha examples/ma
           .change.after | [.port, .health_check[0].path]] != [[8082, "/api/v1/ready"]]
       then error("ALB must target the filtered gateway and its readiness check") end |
       {key: .["@testrun"], value: .test_plan.output_changes.deployment.after}) | from_entries' "$scratch/plan" > "$scratch/inventories"
-    # shellcheck disable=SC2016
-    HYDRA_PLANS="$scratch/inventories" nix --extra-experimental-features 'nix-command flakes' eval --impure --json --expr '
-      let repo = builtins.getFlake '"$NIX_FLAKE"'; in import '"$EC2_TESTS/plan.nix"' {
-        inherit (repo.inputs.nixpkgs) lib;
-        inherit ((builtins.getFlake '"$VM_FLAKE"').lib) mkStaticEc2;
-        inherit (repo.lib) mkEc2Receiver;
-        plans = builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_PLANS"));
-      }
-    ' > "$scratch/checked"
-    PYTHONPATH="$EC2_PYTHON" python3 -BPs "$EC2_TESTS/test_canary.py" "$scratch/checked"
-    jq -e 'def systems($n): length == $n
-        and all(.[]; test("^/nix/store/[a-z0-9]{32}-nixos-system-.*[.]drv$"))
-        and ([.[]] | unique | length) == $n;
-      (if .summary.profile == "nixos-ha" then 12 else 9 end) as $n |
-      (.systems | systems($n)) and (.compact | systems($n - 1))
+    check_vms inventories
+    jq -e '(if .summary.profile == "nixos-ha" then 12 else 9 end) as $n |
+      (.systems | length) == $n and (.compact | length) == ($n - 1)
       and ((.systems | keys) - (.compact | keys) == ["control3"])' "$scratch/checked" >/dev/null
     jq -r '.proxies.worker' "$scratch/checked" > "$scratch/worker.cfg"
     haproxy -c -f "$scratch/worker.cfg"

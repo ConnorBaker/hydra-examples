@@ -15,21 +15,32 @@ python3 -IB tests/baseline/compare.py
 nix run --no-update-lock-file --builders '' --max-jobs 1 --cores 1 .#test-terraform
 ```
 
-The [plan command](../scripts/test-terraform.sh) initializes providers with backends disabled, validates, runs `tofu test` in seven roots (five fleet roots, EKS DNS and the EC2 module), evaluates all six VM profiles as NixOS systems, renders default, fixed/regular and warm/growing AKS and GKE workloads including private TLS, and runs TFLint. It writes local provider files and needs network access to providers or a prepopulated filesystem mirror (`TF_CLI_CONFIG_FILE`, `registry.terraform.io/hashicorp/{aws,archive,azurerm,google}`). Preserve the shared Azure/Google fleet layout symlink and both EC2 roots' [relative test links](../tests/ec2/shared.tftest.hcl). No cloud account is required. For just one provider, run `tofu init -backend=false`, `tofu validate` and `tofu test` in its directory.
+The [plan command](../scripts/test-terraform.sh) initializes providers with backends disabled, validates, runs `tofu test` in seven roots (five fleet roots, EKS DNS and the EC2 module), evaluates all six VM profiles one NixOS system or small assertion group per process, renders default, fixed/regular and warm/growing AKS and GKE workloads including private TLS, and runs TFLint. It writes local provider files and needs network access to providers or a prepopulated filesystem mirror (`TF_CLI_CONFIG_FILE`, `registry.terraform.io/hashicorp/{aws,archive,azurerm,google}`). Preserve the shared Azure/Google fleet layout symlink and both EC2 roots' [relative test links](../tests/ec2/shared.tftest.hcl). No cloud account is required. For just one provider, run `tofu init -backend=false`, `tofu validate` and `tofu test` in its directory.
+
+For a memory-constrained Linux workstation, use a cgroup for the **whole** plan command. Build `test-terraform` separately under an approved Nix builder budget (the Nix daemon is outside a caller’s cgroup); store the path to the installed program in `plan_check`. With a prepopulated provider mirror and Nix inputs, run from the checkout:
+
+```sh
+systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 -p CPUQuota=100% --   env NIX_CONFIG='max-jobs = 0
+builders =
+cores = 1
+substituters =' GOMAXPROCS=1 "$plan_check"
+```
+
+A limit is not a guarantee that a run fits. Check the exit status, cgroup peak and OOM events. Stop on pressure; never count interrupted roots. Do not force all `systems` and `compact` outputs with one unrestricted evaluation.
 
 The [flake checks](../nix/checks.nix) are ordinary Nix derivations, not steps in another runner. `nix flake check` on **aarch64-linux** runs the native checks; **x86_64-linux also includes three large guest tests**. Use `--no-build` for evaluation only. Select checks explicitly on a shared x86_64 builder:
 
 ```sh
 nix flake check --no-build --no-update-lock-file
 nix build --no-link --no-update-lock-file --builders '' --max-jobs 1 --cores 1 \
-  .#checks.x86_64-linux.{architecture,documentation,treefmt,nix-lint,terraform-lint,apps-shellcheck,hydra-commands} \
+  .#checks.x86_64-linux.{architecture,documentation,treefmt,nix-lint,terraform-lint,apps-shellcheck} \
   .#checks.x86_64-linux.{fleet-contracts,bootstrap-contract,eks-fleet-config,eks-fleet-credentials,kubernetes-releases,delivery-units,static-checkpoints} \
-  .#checks.x86_64-linux.{capacity-election,distributed-ec2,ec2-lifecycle,ec2-receiver,ec2-termination,static-operator,lambda-trigger,replay-guard}
+  .#checks.x86_64-linux.{capacity-election,distributed-ec2,ec2-lifecycle,ec2-receiver,ec2-termination,static-operator,lambda-trigger}
 ```
 
 These exercise the deployed parsers, installer receipts and refusals, credential isolation, controller election and transport, not live IAM or actual worker placement. `fleet-contracts` captures the requests at the public VM and Pod interfaces, using synthetic replies. It does not extract the upstream image entrypoint or simulate the initializer’s internal commands. Run [Hydra’s checks](#locked-hydra-checks) for provisioning behavior; validate both controller images separately for byte framing, duplicate rejection and termination-log behavior. The [grouped baseline](../tests/baseline/compare.py) and `eks-fleet-config` check the same ten profiles and five projections. The Nix check also exercises nondefault CPU targets, placement, capacity and invalid settings. The split-login check uses the same hash-checked paired and shared profiles as full object allowlists. It substitutes the expected staging key and the names of the seven content-addressed ConfigMaps, then checks the configuration payloads separately. Never refresh expected hashes to make a change pass without reviewing the rendered differences.
 
-On Linux, `replay-guard` exercises the pinned Patroni promotion predicate against an isolated PostgreSQL pair. It checks paused replay and an incomplete WAL record before and after losing the writer, not an actual promotion. The [Patroni guest drill](#grouped-aws-guest-checks) checks deployment-specific routing and failover.
+The [Patroni guest drill](#grouped-aws-guest-checks) exercises deployment routing and failover. The standalone [partial WAL counterexample](upstream.md#h7-incomplete-wal-before-promotion) and generic upstream `--help` checks are retired here; keep the recipe CLI checks and run native Hydra regressions separately.
 
 ## Locked Hydra checks
 
