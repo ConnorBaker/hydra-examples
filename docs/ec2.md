@@ -1,6 +1,6 @@
 # Grouped EC2 installation and recovery
 
-Use this runbook for a **new** [NixOS HA](../examples/nixos-ha/README.md) or [managed EC2](../examples/managed-ec2/README.md) installation. Both use the same [systemd roles](https://github.com/ConnorBaker/hydra/blob/67d9c6f4e08e9884d8e7da48c15219b19cf3e32a/nixos-modules/grouped-fleet.nix) for the fixed A/B demo, without Kubernetes. Check [release status](support.md) and [local tests](testing.md) first. These instructions are **not** evidence of a live deployment. Provider operations require authorization and incur costs.
+Use this runbook for a **new** [NixOS HA](../examples/nixos-ha/README.md) or [managed EC2](../examples/managed-ec2/README.md) installation. Both use the same [systemd roles](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/nixos-modules/grouped-fleet.nix) for the fixed A/B demo, without Kubernetes. Check [release status](support.md) and [local tests](testing.md) first. These instructions are **not** evidence of a live deployment. Provider operations require authorization and incur costs.
 
 | Task | Start here |
 | --- | --- |
@@ -99,7 +99,7 @@ Run the server checks before opening the forward; enable the temporary administr
 2. On that named member run `hydra-patroni-ready --standby NAME` as root. Check the **exit code**: require `/sync`, recovery mode, a streaming receiver, replay not paused and replay LSN caught up to receive LSN. Recheck the primary. These are samples, not promotion authorization. Never bypass the replay guard for a partial WAL tail or force a second writer.
 3. With `fleet forward control1` running, the DBA can now enable the separate temporary login. Through the verified operator route, check a read-only TLS connection to `postgres`: `SELECT host(inet_server_addr()), pg_is_in_recovery()` must identify the primary and return false for recovery. Routing can lag election. Retry the **read**, not the bootstrap write. Disable login and clear its password after bootstrap even on failure.
 
-A TCP route change doesn't move an open transaction. Reconnect and reconcile uncertain commits. [Hydra’s PostgreSQL session settings](https://github.com/ConnorBaker/hydra/blob/67d9c6f4e08e9884d8e7da48c15219b19cf3e32a/deploy/grouped/model/postgres.nix) use TCP keepalives to detect a silent peer, not to bound SQL execution time. Ordinary `remote_apply` waits for standby replay; journal provisioning with synchronous commit `on` waits for flush, not necessarily replay. Never infer worker death from a disconnected database session.
+A TCP route change doesn't move an open transaction. Reconnect and reconcile uncertain commits. [Hydra’s PostgreSQL session settings](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/grouped/model/postgres.nix) use TCP keepalives to detect a silent peer, not to bound SQL execution time. Ordinary `remote_apply` waits for standby replay; journal provisioning with synchronous commit `on` waits for flush, not necessarily replay. Never infer worker death from a disconnected database session.
 
 ## Registration and canary
 

@@ -23,7 +23,7 @@ does not configure [AKS IMDS restriction](https://learn.microsoft.com/azure/aks/
 Workload Identity alone doesn't block the kubelet identity. Require an
 independently enforced deny, not just one allow-list that another policy
 could widen. Deny host networking and limit privileged access to the
-reviewed [builder](https://github.com/ConnorBaker/hydra/blob/67d9c6f4e08e9884d8e7da48c15219b19cf3e32a/deploy/grouped/kubernetes/builders.nix) on dedicated nodes.
+reviewed [builder](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/grouped/kubernetes/builders.nix) on dedicated nodes.
 Treat that worker as node-trusted; Pod isolation isn't a defense against a
 compromised privileged workload. Keep the kubelet's grants minimal. Verify
 the block without requesting credentials and recheck after changes. If

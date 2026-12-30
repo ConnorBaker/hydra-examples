@@ -1,8 +1,8 @@
 # Hydra deployment recipes for AWS, Azure and Google Cloud
 
-To try Hydra without cloud infrastructure, start with [Hydra’s local example](https://github.com/ConnorBaker/hydra/tree/67d9c6f4e08e9884d8e7da48c15219b19cf3e32a/examples/local). These recipes cover distributed fleets with two jobsets, PostgreSQL and signed output recovery. Start from **fresh state** on one provider.
+To try Hydra without cloud infrastructure, start with [Hydra’s local example](https://github.com/ConnorBaker/hydra/tree/c5bde5aaa8b426bc448d0f76707c2df1098610bc/examples/local). These recipes cover distributed fleets with two jobsets, PostgreSQL and signed output recovery. Start from **fresh state** on one provider.
 
-> **Development checkout — do not deploy.** The recipes use one [locked](flake.lock), unmodified public Hydra revision (`67d9c6f4e`). Local checks are not release approval. Start with [local testing](docs/testing.md#start-locally); for an existing installation, see [support and compatibility](docs/support.md#if-you-already-operate-a-fleet).
+> **Development checkout — do not deploy.** The recipes use one [locked](flake.lock), unmodified public Hydra revision (`c5bde5aaa`). Local checks are not release approval. Start with [local testing](docs/testing.md#start-locally); for an existing installation, see [support and compatibility](docs/support.md#if-you-already-operate-a-fleet).
 
 [Architecture](docs/architecture.md) · [Local testing](docs/testing.md) · [Maintainer map](docs/upstream.md) · [Maintainer handoff](docs/handoff.md)
 
@@ -67,6 +67,6 @@ For a compatible release, use the recipe guide above and its **fresh** `example.
 
 ## Where to make changes
 
-[Hydra’s grouped interface](https://github.com/ConnorBaker/hydra/blob/67d9c6f4e08e9884d8e7da48c15219b19cf3e32a/deploy/grouped/README.md) owns the application: the shared two-lane specification, bootstrap and recovery commands, configuration validation, control and worker image builds, Helm chart, NixOS roles and protocol regressions. The examples consume **one revision** through [the lock](flake.lock).
+[Hydra’s grouped interface](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/grouped/README.md) owns the application: the shared two-lane specification, bootstrap and recovery commands, configuration validation, control and worker image builds, Helm chart, NixOS roles and protocol regressions. The examples consume **one revision** through [the lock](flake.lock).
 
 The recipes provide [site inventory](modules/ec2/inventory.nix), [cloud configuration](examples/eks-fleet/manifests.nix), [OpenTofu modules](modules/terraform/), [operator commands](scripts/) and [deployment checks](docs/testing.md). They keep credentials, independently retained writer and platform identities, and signed cold recovery outside the application. Check [support](docs/support.md) before using an older receipt or a new revision.

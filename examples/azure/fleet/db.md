@@ -30,7 +30,7 @@ SELECT now() + interval '1 hour' AS expiry \gset
 ALTER ROLE hydra_admin LOGIN VALID UNTIL :'expiry';
 ```
 
-Give only that temporary credential to the fleet bootstrap step. It connects as `hydra_admin` on `postgres`; the shared [bootstrap SQL](https://github.com/ConnorBaker/hydra/blob/67d9c6f4e08e9884d8e7da48c15219b19cf3e32a/deploy/postgres/bootstrap-grouped.sql) creates the seven databases and their roles. Never grant `azure_pg_admin` to these logins.
+Give only that temporary credential to the fleet bootstrap step. It connects as `hydra_admin` on `postgres`; the shared [bootstrap SQL](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/postgres/bootstrap-grouped.sql) creates the seven databases and their roles. Never grant `azure_pg_admin` to these logins.
 
 **Even on failure**, as `fleetdba` run `ALTER ROLE hydra_admin NOLOGIN NOCREATEDB NOCREATEROLE PASSWORD NULL;`, verify no sessions remain and remove the temporary credential. Reconcile partial state rather than retrying.
 
