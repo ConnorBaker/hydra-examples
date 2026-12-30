@@ -42,7 +42,7 @@ run_helper() {
   if [[ $name == hydra-cache-recover && -n ${CLOUD:-} ]]; then
     local reader
     timeout_args=(--pod-running-timeout=8m)
-    reader=$(IMAGE="$image" nix_eval 'f.cacheReader { inherit image; cache = cfg.cache; }') || return 1
+    reader=$(IMAGE="${CACHE_IMAGE:?}" nix_eval 'f.cacheReader { inherit image; cache = cfg.cache; }') || return 1
     ov=$(jq -ce --argjson r "$reader" '
       select(.spec.serviceAccountName == "hydra-cache-reader" and .spec.initContainers == null) |
       .spec.volumes += $r.volumes | .spec.initContainers = $r.initContainers' <<< "$ov") || return 1

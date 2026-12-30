@@ -21,13 +21,13 @@ Budget for two always-on [`e2-standard-32`](https://docs.cloud.google.com/comput
 service nodes (32 vCPU, 128 GB each), one per zone, and by default 0–2
 `e2-standard-4` builders **total per pool**, not per zone. Boot disks default to 128 GiB. Also allow for the temporary bootstrap pool, surge capacity,
 GKE, NAT, storage, registry, telemetry and transfer costs. Review
-[`site.shapes`, `builder_budget`, single-zone headroom and maintenance](../../../docs/cloud-scaling.md).
+[custom builder pools, shapes, budgets, single-zone headroom and maintenance](../../../docs/cloud-scaling.md).
 Service nodes allow 110 Pods each; builders allow 32. Their respective
 [Pod blocks](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/flexible-pod-cidr)
 are `/24` and `/26` so even 32 builder nodes fit the `/20` with surge room.
 
-GKE seeds both zones equally: an odd `min_nodes` starts one extra node
-until scale-down, so leave room in `max_nodes`. By default `burst` uses Spot with
+GKE seeds the selected zones equally: in two-zone pools an odd `min_nodes` starts one extra node
+until scale-down, so leave room in `max_nodes`. Spot pools (by default `burst`) use
 [ANY placement](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/cluster-autoscaler)
 at a zero minimum, otherwise BALANCED. Setting `burst_capacity_type = "ON_DEMAND"` uses regular nodes and BALANCED even at zero. Capacity, notice and even distribution
 aren't guaranteed. Regular-channel upgrades and auto-repair
@@ -59,14 +59,14 @@ k=(kubectl --context "$context")
 "${k[@]}" config view --minify
 "${k[@]}" auth whoami
 gcloud container node-pools list --cluster="$cluster" --project="$project" --region="$region" \
-  --format='yaml(name,locations,config.machineType,config.spot,config.labels,config.taints,autoscaling)'
+  --format='yaml(name,locations,config.machineType,config.diskSizeGb,config.spot,config.labels,config.taints,autoscaling)'
 "${k[@]}" get nodes -o wide -L topology.kubernetes.io/zone,hydra.io/service,hydra.io/builder,kubernetes.io/arch
 "${k[@]}" top nodes
 ```
 
 Require private API access only, Ready Linux amd64 `service1`/`service2` nodes
-in the two expected zones without external IPs and fresh metrics. Check the
-`steady` and `burst` pools for builder labels and taints even at zero nodes. Verify
+in the two expected zones without external IPs and fresh metrics. Check all
+configured builder pools for labels and taints even at zero nodes. Verify
 `kubectl --context "$context" -n hydra-fleet top pods` and, for elastic services, HPA targets after
 install. No separate node autoscaler or metrics-server installation is needed.
 
@@ -74,7 +74,7 @@ install. No separate node autoscaler or metrics-server installation is needed.
 
 Grant a separate trusted publisher `roles/artifactregistry.writer` **only on
 this repository**. Use `docker-credential-gcloud` on PATH with its verified
-active identity. Set `control_source` and `worker_source` to reviewed Linux
+active identity. Set `control_source`, `worker_source` and `cache_source` to reviewed Linux
 amd64 [Skopeo transport references](https://github.com/containers/image/blob/main/docs/containers-transports.5.md)
 (e.g. `docker-archive:/path/to/archive` or `oci-archive:/path/to/archive`),
 `policy` to the reviewed containers policy file and `release` to a unique tag
@@ -91,12 +91,14 @@ images=(skopeo --policy "${policy:?}" --override-os linux --override-arch amd64)
   "${control_source:?}" "docker://$repo:control-${release:?}"
 "${images[@]}" copy --dest-authfile "$auth" --digestfile "$record/worker.digest" \
   "${worker_source:?}" "docker://$repo:worker-$release"
-for image in control worker; do
+"${images[@]}" copy --dest-authfile "$auth" --digestfile "$record/cache.digest" \
+  "${cache_source:?}" "docker://$repo:cache-$release"
+for image in control worker cache; do
   digest=$("${images[@]}" inspect --authfile "$auth" --format '{{.Digest}}' "docker://$repo:$image-$release")
   [[ $digest == sha256:* && $digest == "$(cat "$record/$image.digest")" ]] || exit 1
   printf '%s %s@%s\n' "$image" "$repo" "$digest"
 done
 ```
 
-Install with the two verified `@sha256:…` references. Tags are immutable and
+Install with the three verified `@sha256:…` references. Tags are immutable and
 nodes pull with their own repository reader role; no pull Secret is required.

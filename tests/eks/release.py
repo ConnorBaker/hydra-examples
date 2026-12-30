@@ -286,10 +286,13 @@ schedule, = [o['data']['lane-a-schedule.json'] for o in items()['items'] if 'lan
 record.write_text(json.dumps({'version': 2, 'receipt_a': json.loads(schedule)}))
 
 
-def workers(phase, error=None):
-    result = subprocess.run(['bash', os.environ['workerTrial'], profile, phase], timeout=60,
+def workers(phase, error=None, fault=''):
+    result = subprocess.run(['bash', os.environ['workerTrial'], profile, phase, fault], timeout=60,
                             input=json.dumps(fleet['builders']), text=True, capture_output=True)
     assert (result.returncode == 0 if not error else result.returncode and error in result.stderr), result.stderr
+    patches = [json.loads(line) for line in result.stdout.splitlines()]
+    assert not fault or all(mode == '--dry-run=server' for mode, _ in patches)
+    return patches
 
 
 if profile == 'fixed':
@@ -382,20 +385,46 @@ cli('verify', items())
 print(profile, 'verified recovery without reseeding surviving targets', flush=True)
 
 if profile == 'fixed':
-    # Exercise repair with a real stale resourceVersion, not a fake PATCH reply.
+    # Race a real scale against the repair, after its preview.
     def current():
         return kube('get', 'deployment', worker, '-o', 'json')
 
+    desired = next(d for d in fleet['builders']['items'] if d['metadata']['name'] == worker)
+    template = deepcopy(desired['spec']['template'])
+    template['metadata']['labels'].update(active)
+
+    def patched(phase, error=None):
+        expected = [{'op': 'test', 'path': '/metadata/resourceVersion', 'value': current()['metadata']['resourceVersion']},
+                    {'op': 'replace', 'path': '/spec/template', 'value': template}]
+        preview = [['--dry-run=server', expected]]
+        patches = workers(phase, error)
+        assert patches == (preview if phase == 'preflight' else preview * 2 + [['write', expected]])
+
+    patched('preflight')
     kube('set', 'image', 'deployment/' + worker, 'worker=example.invalid/drift:test')
     ready(current())
-    workers('race', 'The request is invalid: the server rejected our request')
+    drift = current()
+    generation = drift['metadata']['generation']
+    for marker in (generation, generation + 1):
+        workers('preflight', 'Inconsistent Hydra activation labels',
+                f'(.metadata.labels,.spec.template.metadata.labels)["hydra.io/activation"]="active-{marker}"')
+    workers('apply', 'Unexpected ownership', '.metadata.labels["app.kubernetes.io/managed-by"]="Helm"')
+    workers('apply', 'Missing worker generation', 'del(.metadata.generation)')
+    # Isolate desired scale from stale status.
+    workers('apply', 'Drain worker-a', '.spec.replicas=1')
+    assert current() == drift
+    patched('race', 'The request is invalid: the server rejected our request')
     scaled = current()
     assert scaled['spec']['replicas'] == 1 and scaled['spec']['template']['spec']['containers'][0]['image'].endswith('drift:test')
-    workers('repair', 'Drain worker-a')
+    patched('preflight', 'Drain worker-a')
+    assert current() == scaled
     kube('scale', 'deployment/' + worker, '--replicas=0')
     ready(current())
-    workers('repair')
-    ready(current())
+    patched('repair')
+    repaired = current()
+    assert labels.items() <= repaired['metadata']['labels'].items()
+    assert active.items() <= repaired['spec']['template']['metadata']['labels'].items()
+    ready(repaired)
     cli('verify', items())
     print(profile, 'stale repair refused after concurrent scale; drained worker repaired with original activation')
 

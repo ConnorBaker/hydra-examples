@@ -37,16 +37,8 @@ in
         ProtectKernelModules = true;
         ProtectControlGroups = true;
         UMask = "0077";
-        # No RCLONE_* overrides or local application-default credentials.
         ExecStart = utils.escapeSystemdExecArgs (
-          [
-            "${pkgs.coreutils}/bin/env"
-            "-i"
-            "HOME=${pkgs.emptyDirectory}"
-            "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-            (lib.getExe pkgs.rclone)
-          ]
-          ++ args
+          [ (lib.getExe (import ../hydra/native-cache.nix { inherit pkgs; })) ] ++ args
         );
       };
       # After= waits for this GET, not just the local socket bind.

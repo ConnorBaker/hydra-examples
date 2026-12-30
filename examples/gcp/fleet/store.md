@@ -23,7 +23,7 @@ OpenTofu. The regional bucket uses Google-managed encryption at rest.
   in that VPC. Use Private Google Access, private DNS and HTTPS to Google APIs
   without a public proxy. Check the source address after any translation.
 - Review inherited IAM, default project grants, bucket IAM, impersonation and
-  network exemptions. Only trusted publishers get the writer (custom bucket-scoped read/list/create/update and delete for overwrite;
+  network exemptions. Only trusted publishers get the writer (custom bucket-scoped get/create only;
   the provisioner must be allowed to manage that role). Only independent
   receivers get the reader (bucket Object Viewer). Neither gets project roles here.
   Do not let untrusted code use the metadata server or the publisher mount.
@@ -32,7 +32,7 @@ OpenTofu. The regional bucket uses Google-managed encryption at rest.
 
 The VM receives the worker service account with `cloud-platform` scope. Use only the
 reader on the independent receiver. On GKE, the [KSA annotations](https://cloud.google.com/kubernetes-engine/docs/how-to/workload-identity)
-map `hydra-cache-writer` and `hydra-cache-reader` to the respective emails. Allow
+map `hydra-cache-writer` and `hydra-cache-reader` to the respective emails. Require the default metadata identity to return the expected service-account email on every refresh, including after token renewal; stop if the provider returns a different identifier. Allow
 [metadata egress](https://cloud.google.com/kubernetes-engine/docs/how-to/network-policy)
 (`169.254.169.254/32`, TCP 80 and 8080) from the trusted cache Pods. Restrict Pod creation
 and service-account use across all clusters sharing the project identity pool.

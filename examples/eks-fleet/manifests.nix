@@ -29,7 +29,10 @@ let
         "azure.workload.identity/tenant-id" = cache.tenant;
       }
     else
-      { "iam.gke.io/gcp-service-account" = cache.${role}; };
+      {
+        "iam.gke.io/gcp-service-account" = cache.${role};
+        "iam.gke.io/return-principal-id-as-email" = "true";
+      };
   inherit (cfg) gatewayName;
   inherit
     (app.constructors {

@@ -13,15 +13,16 @@ declare -Ar EKS_REQUIRED=(
   [recover-cache]='--image --lane --trigger-id --signing-public-key'
 )
 declare -Ar EKS_OPTIONAL=(
-  [install]='--stop-after-roster --staging-cache-url --staging-public-key --staging-netrc --staging-ca'
+  [install]='--cache-image --stop-after-roster --staging-cache-url --staging-public-key --staging-netrc --staging-ca'
   [status]='--port --url'
-  [smoke]='--image --port --url'
+  [smoke]='--image --cache-image --port --url'
+  [recover-cache]='--cache-image'
 )
 
 usage() {
   local cmd option
   local -A values=(
-    [--image]=DIGEST [--worker-image]=DIGEST [--signing-key]=PATH [--lane]='{a|b}' [--trigger-id]=ID
+    [--image]=DIGEST [--worker-image]=DIGEST [--cache-image]=DIGEST [--signing-key]=PATH [--lane]='{a|b}' [--trigger-id]=ID
     [--port]=18080 [--url]=HTTPS_URL [--signing-public-key]=KEY [--staging-cache-url]=URL
     [--staging-public-key]=KEY [--staging-netrc]=PATH [--staging-ca]=PATH
   )
@@ -34,6 +35,7 @@ usage() {
     echo
   done
   echo 'AKS/GKE: supply --cloud and --state-dir, use db-bootstrap and include --image for smoke.'
+  echo 'Only AKS/GKE: install, smoke and recover-cache require the distinct --cache-image digest.'
   echo 'Use --port for local forwarding or --url for an HTTPS origin, not both.'
   echo 'External staging requires both --staging-cache-url and --staging-public-key.'
   exit 0
@@ -62,7 +64,7 @@ parse_eks() {
     else
       [[ $# -gt 0 && $1 != --* ]] || usage >&2
       value=$1; shift
-      if [[ $option == --image || $option == --worker-image ]]; then
+      if [[ $option == --image || $option == --worker-image || $option == --cache-image ]]; then
         [[ $value =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]] || {
           echo "$option must be an immutable digest" >&2; exit 1; }
       fi
@@ -78,6 +80,7 @@ parse_eks() {
   [[ -n $CMD && -n ${seen[--context]-} ]] || usage >&2
   for option in ${EKS_REQUIRED[$CMD]}; do [[ -n ${seen[$option]-} ]] || usage >&2; done
   CONTEXT=${seen[--context]} STATE_DIR=${seen[--state-dir]-.aws-local/eks-fleet}
+  export CACHE_IMAGE=${seen[--cache-image]-}
   IMAGE=${seen[--image]-} WORKER_IMAGE=${seen[--worker-image]-}
   if [[ $CMD == install && ${IMAGE##*@} == "${WORKER_IMAGE##*@}" ]]; then
     echo 'Control and worker images require distinct digests.' >&2; exit 1
@@ -86,7 +89,13 @@ parse_eks() {
   if [[ -n $CLOUD ]]; then
     [[ $CLOUD =~ ^(azure|gcp)$ && -n ${seen[--state-dir]-} && $CMD != rds-bootstrap ]] || usage >&2
     [[ $CMD != smoke || -n $IMAGE ]] || usage >&2
-  elif [[ $CMD == db-bootstrap ]]; then usage >&2; fi
+    if [[ $CMD == install || $CMD == smoke || $CMD == recover-cache ]]; then
+      [[ -n $CACHE_IMAGE ]] || usage >&2
+      if [[ ${CACHE_IMAGE##*@} == "${IMAGE##*@}" || ${CACHE_IMAGE##*@} == "${WORKER_IMAGE##*@}" ]]; then
+        echo 'The cache adapter requires a distinct digest.' >&2; exit 1
+      fi
+    fi
+  elif [[ $CMD == db-bootstrap || -n $CACHE_IMAGE ]]; then usage >&2; fi
   SIGNING_KEY=${seen[--signing-key]-} PUB=${seen[--signing-public-key]-}
   STOP_AFTER_ROSTER=${seen[--stop-after-roster]-false}
   STAGING_URL=${seen[--staging-cache-url]-} STAGING_PUB=${seen[--staging-public-key]-}
@@ -116,7 +125,7 @@ render_workers() {
     let staging = json "HYDRA_STAGING";
     in f.mkBuilders {
       workerImage = getEnv "WORKER_IMAGE";
-      nativeCache = cfg.cache; cacheImage = image;
+      nativeCache = cfg.cache; cacheImage = optional (getEnv "CACHE_IMAGE");
       receiptA = r.receipt_a;
       cacheBucket = cfg.cache_bucket;
       inherit (cfg) region;
@@ -131,8 +140,8 @@ render_workers() {
 # A recovery Pod gets a database login. A repository match alone does not
 # authorize another digest, even for a historical trigger.
 release_images() {
-  jq -ce --arg rev "$HYDRA_REVISION" --arg image "$IMAGE" --arg repo "$REPO" '
-    .bindings.release | select(.revision==$rev and (.controller==$image or $image=="") and
+  jq -ce --arg rev "$HYDRA_REVISION" --arg image "$IMAGE" --arg repo "$REPO" --arg cache "$CACHE_IMAGE" '
+    .bindings.release | select((.cache // "")==$cache and .cache!=.worker and .cache!=.controller and .revision==$rev and (.controller==$image or $image=="") and
       .worker != .controller and all((.worker,.controller); startswith($repo+"@") and
         (ltrimstr($repo+"@") | test("^sha256:[a-f0-9]{64}\\z"))))' "$RECEIPTS" || {
       echo 'Missing or changed original Hydra revision or image pair.' >&2; exit 1; }
@@ -226,8 +235,11 @@ jq -es --arg cloud "$CLOUD" '
        (.service_groups | keys == ["service1","service2"]) and
        .zones == [.service_groups.service1,.service_groups.service2] and
        (.zones | (unique|length) == 2 and all(.[]; type == "string" and test("^[a-zA-Z0-9-]+\\z"))) and
-       (.builder_pools | map_values(.id) == {steady:1,burst:2} and .steady.capacity_type == "ON_DEMAND" and
-         (.burst.capacity_type | IN("SPOT","ON_DEMAND"))) and
+       (.builder_pools | type == "object" and (map(.id)|unique|length) == length and
+         (map(.max_nodes) | add) >= 2 and any(.[]; .capacity_type == "ON_DEMAND") and all(.[]; .capacity_type | IN("ON_DEMAND","SPOT")) and
+         all(keys[]; (IN("system","service1","service2","default-pool")|not) and
+           (if $cloud == "azure" then . != "aksmanagedap" and test("^[a-z][a-z0-9]{1,11}\\z")
+            else test("^[a-z][a-z0-9-]{0,29}[a-z0-9]\\z") end))) and
        .worker_capacity == (.builder_pools | map_values(. + {min_size:.min_nodes,max_size:.max_nodes})) and
        .certificate_arn == null and .route53_zone_id == null and
        .rds_admin_secret_arn == null and (.endpoint | startswith("https://")) end))' <<< "$SETTINGS" >/dev/null ||
@@ -242,6 +254,7 @@ check_digest() {
 }
 check_digest "$IMAGE" --image
 check_digest "$WORKER_IMAGE" --worker-image
+check_digest "$CACHE_IMAGE" --cache-image
 WRITER=$(setting .writer)
 BUCKET=$(setting .cache_bucket)
 ENDPOINT=$(setting .endpoint)
@@ -259,7 +272,7 @@ SCALING=$(jq -c '
   if .control_cpu_targets == null and .cache == null then {} else
     {controlScaling:{groups:.service_groups,profile:(if .control_cpu_targets == null then "fixed-v1"
       elif .listener_cpu_targets == null then "cpu-v1" else "grow-listeners-v1" end)}} end +
-  (if .cache == null then {} else {builderCapacity:(.builder_pools | map_values(.capacity_type))} end)' <<< "$SETTINGS")
+  (if .cache == null then {} else {builderCapacity:(.builder_pools | map_values({id,capacity_type}))} end)' <<< "$SETTINGS")
 
 STATE_DIR=$(realpath -m -- "$STATE_DIR")
 RECEIPTS=$STATE_DIR/fleet-receipts.json
@@ -268,6 +281,10 @@ TLS_CA=$STATE_DIR/ca.pem
 if [[ $CMD == install || $CMD == smoke ]]; then
   for record in "$RECEIPTS" "$PENDING"; do
     [[ -f $record && ! -L $record ]] || continue
+    if [[ -n $CLOUD ]]; then
+      jq -es --arg cache "$CACHE_IMAGE" 'length==1 and .[0].bindings.release.cache==$cache' "$record" >/dev/null ||
+        die 'Missing or changed original cache adapter image.'
+    fi
     jq -es --argjson scaling "$SCALING" '
       length == 1 and ((.[0].bindings | {controlScaling,builderCapacity}) == ($scaling | {controlScaling,builderCapacity}))' "$record" >/dev/null ||
       die 'Different service or builder profile. Restore the original settings.'
@@ -287,8 +304,8 @@ CONTEXT_SERVER=$("${KUBE[@]}" config view --minify -o jsonpath='{.clusters[0].cl
 # Check the native identity before any Secret, database or Pod write. An
 # existing installation cannot move to another registry, cache or cluster.
 if [[ -n $CLOUD ]]; then
-  if [[ -n $IMAGE ]]; then
-    IMAGE="$IMAGE" nix_eval 'f.cacheReader { inherit image; cache = cfg.cache; }' >/dev/null
+  if [[ -n $CACHE_IMAGE ]]; then
+    IMAGE="$CACHE_IMAGE" nix_eval 'f.cacheReader { inherit image; cache = cfg.cache; }' >/dev/null
   fi
   for record in "$RECEIPTS" "$PENDING"; do
     [[ -e $record || -L $record ]] || continue
@@ -530,10 +547,10 @@ case "$CMD" in
       stage_secret hydra-staging-key "--from-file=signing-key=$staging_key"
     fi
 
-    BINDINGS=$(jq -ce --argjson scaling "$SCALING" --arg revision "$HYDRA_REVISION" --arg controller "$IMAGE" --arg worker "$WORKER_IMAGE" \
+    BINDINGS=$(jq -ce --argjson scaling "$SCALING" --arg revision "$HYDRA_REVISION" --arg controller "$IMAGE" --arg worker "$WORKER_IMAGE" --arg cache "$CACHE_IMAGE" \
       --arg cacheKey "$CACHE_PUB" --arg stagingKey "$STAGING_PUB" \
       --arg url "$STAGING_URL" --argjson netrc "$INPUT_SECRET" --argjson ca "$INPUT_CA_SECRET" '
-      {cluster,endpoint,region,writer,cache_bucket,cacheKey:$cacheKey,release:{$revision,$controller,$worker},
+      {cluster,endpoint,region,writer,cache_bucket,cacheKey:$cacheKey,release:({$revision,$controller,$worker} + (if $cache=="" then {} else {cache:$cache} end)),
        staging:{key:$stagingKey,url:$url,netrc:$netrc,ca:$ca}} +
       (if .cache != null then {nativeCache:.cache,account,repository} else {} end) +
       $scaling' <<< "$SETTINGS")

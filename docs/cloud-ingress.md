@@ -3,7 +3,7 @@
 This is a separate release step, **not** installation. Keep clients, queue consumers and retries fenced. Don't rely on missing DNS or failed health checks to block traffic. Use an isolated private IPv4 network and trusted submitters; server TLS and source filtering don't authenticate a caller. No public frontend, public DNS or shared tenant. Use the [locked release](support.md); live operations require separate approval.
 
 1. Match the deployment, control hosts or cluster and namespace UID, receipts and `wireHistory` with independent records. Verify the **internal** gateway, admissions, canary, replay, settlement, independent signed recovery and any capacity checks first. Don't edit the installation descriptor, checkpoints or receipts to enable ingress.
-2. Choose an unused lowercase private FQDN (`host`), one canonical RFC1918 client network (prefer a dedicated `/32`, disjoint from nodes and Pods), and a linked **existing private DNS zone**. Check routing both ways, including same-region client access on GCP. Keep an independent client fence allowing only the verifier through rollout. Verify no broad VNet/VPC, peering or node rules bypass it.
+2. Choose an unused lowercase private FQDN (`host`), one canonical RFC1918 client network (prefer a dedicated `/32` unless using a managed delivery job, which requires its own exact private subnet, disjoint from nodes and Pods), and a linked **existing private DNS zone**. Check routing both ways, including same-region client access on GCP. Keep an independent client fence allowing only the verifier through rollout. Verify no broad VNet/VPC, peering or node rules bypass it.
 3. Request a server certificate for that exact DNS SAN from your approved CA, SHA-256 or stronger throughout. Generate and retain the key in an approved secret facility. Use protected files outside the checkout: `chain` (PEM leaf first, then intermediates), `key` (matching unencrypted PEM) and `ca` (independent trust anchor). No tracing, command-line key **values**, logs, Nix inputs, VM metadata or Terraform state. Check identity, expiry and chain before staging; compare the leaf fingerprint on **each** endpoint after deployment.
 
 For example, after generating the protected key, send only this CSR to your CA. Inspect the returned SAN and issuer before installing `chain`. Set `leaf` and `intermediates` to the corresponding separate certificate files for validation.
@@ -94,7 +94,7 @@ Rotate through the approved Secret manager, then roll `deployment/gateway-tls`; 
 
 ## Verify, publish, withdraw
 
-Set `vip` to the independently confirmed private LB IPv4 (VM `gateway_ip` or live Service address). From the allowed verifier, before DNS:
+Set `vip` to the independently confirmed private LB IPv4 (VM `gateway_ip` or live Service address). From the allowed verifier, before DNS (for a managed job use a short-lived trusted diagnostic workload on the exact dedicated execution subnet, not an ordinary VM on an Azure delegated subnet; remove it before enabling delivery):
 
 ```bash
 set -eo pipefail
@@ -102,7 +102,7 @@ curl --noproxy '*' -fsS --max-time 10 --cacert "$ca" --resolve "$host:443:$vip" 
   "https://$host/api/v1/ready" | jq -e '.ready == true'
 ```
 
-Require TLS failure with unrelated trust, rejection with a wrong Host, no service from an excluded source, no HTTP listener on 80 and no direct external gateway access. On VMs, check that an unsupported path never reaches the raw gateway. Never use `-k`. Recheck LB identity, private zone ID, links and absence of conflicting records or writers. After DNS approval, create **one** A record. Use only the matching example:
+Require TLS failure with unrelated trust, rejection with a wrong Host, no service from an excluded source, no HTTP listener on 80 and no direct external gateway access. On VMs, check that an unsupported path never reaches the raw gateway. Never use `-k`. Recheck LB identity, private zone ID, links and absence of conflicting records or writers. After DNS approval, create **one** A record. If you provisioned a dedicated [Azure](../examples/azure/network/README.md#publish-last) or [Google](../examples/gcp/network/README.md#separate-dns-approval) network root, **use its `gateway_ip` input instead of the commands below**. That zone is the exact host and the record is at its apex. Review a plan that only adds this record. Do not remove it or change the address without a separate fenced withdrawal plan. Otherwise, for an existing private zone, use only the matching command:
 
 ```bash
 # Azure: zoneId is the verified privateDnsZones resource ID, host = label.zone.

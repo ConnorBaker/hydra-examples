@@ -51,21 +51,31 @@ check_vms() {
   PYTHONPATH="$EC2_PYTHON" python3 -BPs "$EC2_TESTS/test_canary.py" "$scratch/checked"
 }
 
-for dir in examples/azure/fleet examples/gcp/fleet examples/nixos-ha examples/managed-ec2 examples/eks-fleet examples/eks-fleet/dns modules/terraform/nixos-ec2; do
+for dir in examples/azure/network examples/gcp/network examples/azure/fleet examples/gcp/fleet examples/azure/delivery examples/gcp/delivery examples/nixos-ha examples/managed-ec2 examples/eks-fleet examples/eks-fleet/dns modules/terraform/nixos-ec2; do
   echo "=== $dir ==="
   tofu -chdir="$dir" init -backend=false -input=false -upgrade=false
   tofu -chdir="$dir" validate
   echo "Validated: $dir"
   flags=(-json)
-  if [[ $dir == examples/nixos-ha || $dir == examples/managed-ec2 || $dir == examples/*/fleet ]]; then flags+=(-verbose); fi
+  if [[ $dir == examples/nixos-ha || $dir == examples/managed-ec2 || $dir == examples/*/fleet || $dir == examples/*/delivery ]]; then flags+=(-verbose); fi
   if ! tofu -chdir="$dir" test "${flags[@]}" > "$scratch/plan"; then
     jq -r 'select(.type == "diagnostic" or .type == "test_run") | .["@message"], (.diagnostic.detail // empty)' "$scratch/plan" >&2
     exit 1
   fi
   # Keep discovery, per-case status and result, not verbose plans or a human summary.
   jq -c 'select(.test_abstract or .test_run or .test_summary) | {(.type): .[.type]}' "$scratch/plan"
-  if [[ $dir == examples/*/fleet ]]; then
-    for run in ha managed kubernetes warm_and_growing fixed_services; do
+  provider=${dir#examples/}; provider=${provider%/*}
+  if [[ $dir == examples/*/delivery ]]; then
+    jq -es --slurpfile expected "$scratch/$provider-delivery" '
+      [.[] | select(.test_plan and (.["@testrun"]|startswith("manual"))) |
+        .test_plan.resource_changes[].change.after | .. | objects | select(.name?=="DELIVERY_JSON") | .value|fromjson]
+      == $expected and ($expected|length)==1' "$scratch/plan" >/dev/null
+  elif [[ $dir == examples/*/fleet ]]; then
+    jq -ce 'select(.test_plan and .["@testrun"]=="dispatch") | .test_plan.output_changes.delivery.after | select(type=="object")' \
+      "$scratch/plan" > "$scratch/$provider-delivery"
+    extra=one_regular_pool
+    if [[ $dir == examples/gcp/fleet ]]; then extra=three_pools; fi
+    for run in ha managed kubernetes warm_and_growing fixed_services custom_pools "$extra"; do
       jq -ce --arg run "$run" 'select(.test_plan and .["@testrun"] == $run) | .test_plan.output_changes.deployment.after' "$scratch/plan" > "$scratch/vms"
       if [[ $run != ha && $run != managed ]]; then
         # shellcheck disable=SC2016

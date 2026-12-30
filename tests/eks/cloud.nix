@@ -17,7 +17,9 @@ let
   annotation =
     if azure then "azure.workload.identity/client-id" else "iam.gke.io/gcp-service-account";
   bound =
-    a: a.metadata.annotations.${annotation} == cache.${lib.removePrefix "hydra-cache-" a.metadata.name};
+    a:
+    a.metadata.annotations.${annotation} == cache.${lib.removePrefix "hydra-cache-" a.metadata.name}
+    && (azure || a.metadata.annotations."iam.gke.io/return-principal-id-as-email" == "true");
   pools = plan.builder_pools;
   fixed = plan.control_cpu_targets == null;
   growing = (plan.listener_cpu_targets or null) != null;
@@ -28,8 +30,8 @@ let
       o: o.kind == "PodDisruptionBudget" && o.metadata.name == name && o.spec.maxUnavailable == 0
     ) services;
   image = "${plan.repository}@sha256:${lib.concatStrings (lib.replicate 64 "0")}";
-  # Distinct role wiring, inspired by Rio Build 59e832144. The control
-  # image provides the native storage sidecar, never the worker executable.
+  # Distinct role wiring, inspired by Rio Build 59e832144.
+  cacheImage = "${plan.repository}@sha256:${lib.concatStrings (lib.replicate 64 "2")}";
   workerImage = "${plan.repository}@sha256:${lib.concatStrings (lib.replicate 64 "1")}";
   ingress = import ../../modules/eks/cloud-ingress.nix {
     inherit lib provider image;
@@ -37,7 +39,10 @@ let
     inherit (plan) hostname;
     clientCidr = plan.client_cidr;
   };
-  reader = repo.lib.eksFleet.cacheReader { inherit cache image; };
+  reader = repo.lib.eksFleet.cacheReader {
+    inherit cache;
+    image = cacheImage;
+  };
   identityMount = m: m.name == "azure-identity";
   hasToken = lib.any (c: lib.any identityMount (c.volumeMounts or [ ]));
   # Lower bound for the 32 vCPU service nodes, including rollout overlap,
@@ -81,7 +86,10 @@ assert lib.all (
   && pod.serviceAccountName == "hydra-cache-writer"
   && side.restartPolicy == "Always"
   && (lib.head pod.containers).image == workerImage
-  && side.image == image
+  && side.image == cacheImage
+  && side.command == [ "/bin/native-cache" ]
+  && builtins.elem cache.writer side.args
+  && !(builtins.elem cache.reader side.args)
   && !(builtins.elem "--read-only" side.args)
   && !hasToken pod.containers
   && hasToken pod.initContainers == azure
@@ -99,6 +107,8 @@ assert lib.all (
 ) (lib.filter (o: o.kind == "ConfigMap") bundles.builders.items);
 assert
   builtins.elem "--read-only" (lib.head reader.initContainers).args
+  && (lib.head reader.initContainers).image == cacheImage
+  && builtins.elem cache.reader (lib.head reader.initContainers).args
   && hasToken reader.initContainers == azure;
 assert lib.all (
   d:

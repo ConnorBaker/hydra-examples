@@ -8,7 +8,7 @@
 | [Managed EC2](../examples/managed-ec2/README.md) | [VMs + Flexible Server](../examples/azure/fleet/managed.tfvars.json) | [VMs + Cloud SQL](../examples/gcp/fleet/managed.tfvars.json) | Nine application VMs across two zones, redundant PostgreSQL, two operator-supplied capacity supervisors, a warm floor and gated queue delivery. |
 | [EKS](../examples/eks-fleet/README.md) | [AKS](../examples/azure/fleet/kubernetes.tfvars.json) | [GKE Standard](../examples/gcp/fleet/kubernetes.tfvars.json) | Sample: two service pools, CPU scaling, two regular and two Spot builder slots, native node autoscaling from zero, no VM queue. |
 
-The [shared layout](../examples/azure/fleet/layout.tf) is also loaded by Google through a relative symlink. Check out the whole Git tree, not a copy of a cloud directory. The provider roots deliberately require existing private connectivity, DNS, outbound routing, organization policy and a trusted administrator; they do not create a general-purpose landing zone. Do not give arbitrary tenants access to the builders. Applications on the worker and its local cache endpoint share a trust boundary.
+The [shared layout](../examples/azure/fleet/layout.tf) is also loaded by Google through a relative symlink. Check out the whole Git tree, not a copy of a cloud directory. For a fresh fleet either supply private networking or first use the separate [Azure VNet](../examples/azure/network/README.md) or [Google VPC](../examples/gcp/network/README.md) root. Both can publish the verified internal gateway address later, without public DNS. They do not set up connectivity to your operator environment, a managed-job environment, peering or an outbound firewall. Independently verify those before provisioning the fleet. Do not give arbitrary tenants access to the builders. Applications on the worker and its local cache endpoint share a trust boundary.
 
 ## Before planning
 
@@ -49,9 +49,11 @@ Independently check actual IDs, network policies, storage grants, private endpoi
 
 ## Prepare the signed cache
 
-Use a **new** private container or bucket. Seed exactly `cache/nix-cache-info` once as in the storage guide. Revoke provisioning access, keep the reader separate and test actual permissions. The object store must support list and read for both identities, writes only for publishers. Verify the private endpoint, token renewal, concurrent publication, interrupted large transfers and independent cold readback before relying on it.
+Use a **new** private container or bucket. Seed exactly `cache/nix-cache-info` once as in the storage guide. Revoke provisioning access, keep publisher and reader identities separate, and test effective permissions. Both need GET; only the publisher needs create. Require independent backups and version retention. This is a fresh-install transport, **not** a migration of existing objects, grants or receipts.
 
-Use Hydra’s HTTP binary-cache policy via a loopback-only rclone process on each trusted publisher or receiver. This is **not** a public S3 service or a FUSE filesystem. Rclone's `serve s3` mode is experimental. No gateway should bind a non-loopback address. Signing belongs to Hydra, not the gateway; a read-only switch is not a substitute for cloud IAM. Never run an untrusted or network-capable build in the gateway's network namespace. A completed build alone does not establish that bytes can be retrieved after publisher loss.
+Hydra uses the Nix HTTP binary cache on `127.0.0.1:18082` only. The [transport](../modules/hydra/native_cache.py) talks directly to [Azure Blob](https://learn.microsoft.com/rest/api/storageservices/put-blob) or [Google Cloud Storage](https://docs.cloud.google.com/storage/docs/xml-api/put-object) over HTTPS. No S3 emulator, FUSE mount or static cloud credentials. The portable upstream controller still contains an unused rclone binary and checks it as part of its versioned capability probe. Do not expose the loopback endpoint, attach untrusted Pods or run network-capable untrusted builds beside it. On GKE the Pod shares its metadata identity. Protect workers and block all node-identity fallback.
+
+Only this release's xz profile is supported (5,000 MiB per compressed NAR, 1 MiB per metadata object). The adapter streams fixed-length objects and confines narinfo URLs to this cache. A create conflict requires a complete byte-digest match: never overwrite a different live object. On disagreement stop and investigate the original publication; do not delete/retry or rotate keys in place. The gateway does **not** sign, establish provenance or replace independent cold recovery. Require private routing, identity and token renewal checks, concurrent publication, interrupted large transfers and verified recovery after publisher loss on the actual provider before relying on it.
 
 Use [VM cold recovery](cloud-recovery.md) for the two VM profiles. Only after checking both lanes should you enable [private HTTPS](cloud-ingress.md).
 
@@ -97,18 +99,20 @@ Review the inventory. Use one operator, no concurrent edits, mode 0700 directori
 
 Use the same [Helm 4 release and recovery rules](../examples/eks-fleet/README.md#helm-release-ownership) as EKS. Use the `kubernetes` sample and read [pool sizing, listener growth and maintenance](cloud-scaling.md) before planning. Use a private supported cluster (Kubernetes 1.33+ with native sidecars), working metrics and enforced network policies. Use only trusted builds: the sandboxed Nix worker itself is a **privileged Pod**. Require network and admission policies on **every** pool before bootstrap. Block access to the AKS node identity; on GKE use the restricted Pod metadata service. Preserve required DNS, API, PostgreSQL, staging and storage routes. The namespace's ingress policies do not enforce outbound restrictions. Do not mistake GKE Pod identity for per-container isolation.
 
-Use a clean x86_64 Linux builder and the provider's registry guide above. Build **these two archives**, in this order, not `eks-fleet-image`. Verify the two distinct published digests by role before installation. The portable controller (`--image`) also runs the native cache sidecar; only `--worker-image` runs the sandboxed builder:
+Use a clean x86_64 Linux builder and the provider's registry guide above. Build **these three archives**, not `eks-fleet-image`. Verify the three distinct published digests by role before installation: portable controller, sandboxed worker and site storage adapter. Only the adapter runs the cache sidecar.
 
 ```bash
 set -euo pipefail
 umask 077
 control_image=$(nix build --no-link --print-out-paths .#cloud-fleet-image)
 worker_image=$(nix build --no-link --print-out-paths .#eks-fleet-worker-image)
+cache_image=$(nix build --no-link --print-out-paths .#cloud-cache-image)
+cache_source="docker-archive:$cache_image"
 control_source="docker-archive:$control_image"
 worker_source="oci-archive:$worker_image"
 ```
 
-Publish both, verify both digests and the private API endpoint. The portable controller also provides Pod-local Nix, input staging and the loopback cache sidecar. Pin the image provenance; a capability probe is not authentication. Use the matching checkout and initialized backend; the command reads the current `deployment` output in `examples/$cloud/fleet`. Select `cloud=azure` or `cloud=gcp`, an authenticated `context` and the protected registry `record` containing both digests. From the checkout root:
+Publish all three, verify each digest and the private API endpoint. The portable controller provides Pod-local Nix and input staging. Pin the image provenance; a capability probe is not authentication. Use the matching checkout and initialized backend; the command reads the current `deployment` output in `examples/$cloud/fleet`. Select `cloud=azure` or `cloud=gcp`, an authenticated `context` and the protected registry `record` containing all three digests. From the checkout root:
 
 ```bash
 set -euo pipefail
@@ -118,6 +122,7 @@ mkdir -m 700 "$state"
 repo=$(jq -er '.repository' "$record/deployment.json")
 control="$repo@$(cat "$record/control.digest")"
 worker="$repo@$(cat "$record/worker.digest")"
+cache="$repo@$(cat "$record/cache.digest")"
 cluster_op=(nix run .#deploy-eks-fleet -- --cloud "$cloud" --context "$context" --state-dir "$state")
 ```
 
@@ -132,11 +137,11 @@ umask 077
 ```
 
 ```bash
-"${cluster_op[@]}" install --image "$control" --worker-image "$worker" --signing-key "$state/signing-key"
+"${cluster_op[@]}" install --image "$control" --worker-image "$worker" --cache-image "$cache" --signing-key "$state/signing-key"
 ```
 
 3. Check that each evaluator passes both the gRPC and local Nix daemon readiness probes. A broken daemon withdraws readiness without killing an active producer; investigate before replacement. Verify the [staged receipts](../examples/eks-fleet/README.md#staged-bootstrap), original namespace UID, immutable Secrets, worker UIDs, HPA metrics (elastic profiles), listener placement and service readiness (`"${cluster_op[@]}" status`). Preserve the exact installer directory after each step. On failure follow the [receipt rules](../examples/eks-fleet/README.md#receipts-and-worker-checkpoints). No automatic recovery of a failed setup writer.
-4. Provision and pin the [restricted database reader](cloud-reader.md) in addition to the provider cache reader. Verify both baseline pools before **new work**. Capture the trigger IDs from stderr and the results from stdout privately. Run `"${cluster_op[@]}" smoke --image "$control" --signing-key "$state/signing-key"` once. Require the two exact replays and cold confirmations on distinct managed requests, followed by the [settlement audit](../examples/eks-fleet/README.md#verify-settlement). Never repeat a burst to repair a lost reply. For readback use `recover-cache` with the original lane, trigger, public key and image. Keep the same operator prefix for [read-only assignment inspection](../examples/eks-fleet/README.md#inspect-an-assignment); never use a missing Pod as sole evidence of physical termination.
+4. Provision and pin the [restricted database reader](cloud-reader.md) in addition to the provider cache reader. Verify all configured pools before **new work**. Capture the trigger IDs from stderr and the results from stdout privately. Run `"${cluster_op[@]}" smoke --image "$control" --cache-image "$cache" --signing-key "$state/signing-key"` once. Require the two exact replays and cold confirmations on distinct managed requests, followed by the [settlement audit](../examples/eks-fleet/README.md#verify-settlement). Never repeat a burst to repair a lost reply. For readback use `recover-cache` with the original lane, trigger, public key, `--image "$control"` and `--cache-image "$cache"`. Keep the same operator prefix for [read-only assignment inspection](../examples/eks-fleet/README.md#inspect-an-assignment); never use a missing Pod as sole evidence of physical termination.
 5. Verify placement and release through controlled node loss, service failover and scale-down before [opening private TLS](cloud-ingress.md#aks-or-gke). Leave `site.ingress` false on Kubernetes: the reviewed overlay owns this LB, not the VM root. Use no AWS add-ons, RDS bootstrap, S3 credentials or Route 53 commands.
 
 ## Release gates

@@ -78,7 +78,8 @@ let
         {
           inherit workerImage warmWorkers receiptA;
           inherit nativeCache;
-          cacheImage = image;
+          cacheImage =
+            if native then "${plan.repository}@sha256:${lib.concatStrings (lib.replicate 64 "2")}" else image;
           cacheBucket = if native then plan.cache_bucket else "hydra-bucket";
           region = if native then plan.region else "us-east-2";
           advertisedDerivationCaches.builder = if external then "https://staging.invalid" else f.stagingUrl;

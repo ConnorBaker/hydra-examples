@@ -100,6 +100,9 @@ refuse 2 "$usage" "${op[@]}" db-bootstrap --image "$image"
 refuse 1 'distinct digests' "${op[@]}" install --image "$image" --worker-image "$image" --signing-key path
 install=("${op[@]}" install --image "$image" --worker-image "${image%0}1" --signing-key path)
 refuse 2 'cannot adopt legacy workloads' "${install[@]}" --adopt-legacy
+refuse 2 "$usage" "${install[@]}" --cache-image "${image%0}2"
+refuse 2 "$usage" "${op[@]}" --cloud azure install --image "$image" --worker-image "${image%0}1" --signing-key path
+refuse 1 'distinct digest' "${op[@]}" --cloud gcp install --image "$image" --worker-image "${image%0}1" --cache-image "$image" --signing-key path
 refuse 2 'Legacy password repair' "${op[@]}" rds-bootstrap --image "$image" --repair-legacy-passwords
 refuse 2 'at most one --stop-after-roster' "${install[@]}" --stop-after-roster --stop-after-roster
 refuse 1 'Supply --staging-public-key' "${install[@]}" --staging-cache-url https://example.invalid

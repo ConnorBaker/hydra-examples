@@ -1,5 +1,7 @@
 # Pub/Sub delivery (managed VMs only)
 
+For [managed execution](../delivery/README.md) follow that guide in place of VM attachment, timer and VM shutdown steps. The broker checks, canary, independent settlement, redrive and shutdown fences below still apply.
+
 Use a fresh project and queue for one verified history. Follow the [delivery runbook](../../../docs/cloud-delivery.md) for approvals, the receiver, HTTPS checks and receipt reconciliation. These commands describe live operations, **not** the offline plan tests. Stop on errors or unexpected access.
 
 ## Before enabling delivery

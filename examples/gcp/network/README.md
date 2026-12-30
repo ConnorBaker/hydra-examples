@@ -1,0 +1,27 @@
+# Optional private Google network
+
+Fresh installations only. This is a separate OpenTofu root, **not** a fleet or a way to adopt an existing VPC, zone, record or service connection. Use the [fleet approval and state rules](../../../docs/cloud-fleet.md#before-planning) twice: distinct encrypted locked backends, reviewed plans, independent records and separate authorization. No live operation is implied by the mock plans.
+
+## Before the fleet
+
+1. Enable Compute Engine and Cloud DNS, and Service Networking for Cloud SQL. In a dedicated project, copy one [fleet sample](../../../docs/cloud-fleet.md) (`../fleet/*.tfvars.json`) outside Git (`$vars`). Replace placeholders, including the VM **public** key. Select unused `site.network` and `site.subnetwork` names, `site.hostname` (private FQDN, no trailing dot) and disjoint private ranges. Keep ingress and delivery closed. All `site` fields are public and passed through; never include credentials.
+2. For `managed` and `kubernetes` add a sibling of `site`, e.g. `"psa_cidr": "10.63.4.0/24"`, an unused [private services access](https://docs.cloud.google.com/sql/docs/postgres/configure-private-services-access) block dedicated to this regional writer. Omit for `nixos-ha`. Omit `gateway_ip`. Check every route including peers and reserve `10.244.0.0/20` exclusively for GKE Pods in that profile. The fleet manages the cluster secondary ranges and [Cloud SQL private DNS](../fleet/db.md), not this root.
+3. Here, review `tofu plan -var-file="$vars"` and require a custom VPC, one regional node `/24` with Private Google Access, a linked **private** exact-host zone without an A record, and only the needed PSA resources and egress rules. After approved apply, verify actual IDs, ranges, links and effective rules. Save the original network inputs unchanged. In Bash with `set -euo pipefail`, `umask 077` and a new private `$record` directory:
+
+   ```bash
+   tofu output -json site | jq -e '{site: .}' > "$record/fleet.tfvars.json"
+   ```
+
+   Compare to the original site. Use **that new file** in `../fleet` after the checks below; change later fleet gates only there.
+
+## Operator prerequisites
+
+- Provide separate trusted operator and client paths and private DNS resolution (including [DNS peering](https://cloud.google.com/dns/docs/zones/peering-zones) or forwarding as needed). VPC peering alone neither shares DNS nor transits to PSA. Use a separate operator subnet in this VPC for the admin `/32` and VM recovery host. Verify same-region private client and admin access both ways. For optional managed job delivery provide a **separate jobs subnet** equal to the entire trusted `client_cidr` (`/26` or larger); plan this before choosing `client_cidr`. No public interfaces, SSH grants, client ingress or LB here: follow [VM](../fleet/vm.md) or [GKE](../fleet/kube.md) checks.
+- Arrange filtered outbound routing before provisioning, including [Private Google Access](https://cloud.google.com/vpc/docs/configure-private-google-access), trusted DNS and [Cloud NAT](https://cloud.google.com/nat/docs/overview) or an approved equivalent for required external traffic (primary **and** GKE secondary ranges). Budget for NAT, DNS and transfer. Default outbound access is not a perimeter.
+- Audit inherited policy, [firewall precedence](https://cloud.google.com/firewall/docs/firewalls), address and tag control, IP forwarding, alternate routes and spoofing. Before SQL creation verify priority 1 denies egress to PSA except priority 0 TCP 5432 from the admin and tagged fleet VMs or GKE Pod range. On GKE verify no SNAT to node addresses and enforce egress NetworkPolicy for only the authorized clients. Test denial for other sources, including jobs and supervisors. Separately authorize a temporary priority 0 exception **only** from `receiver_ipv4/32` to the verified writer `/32` on TCP 5432 during [managed VM recovery](../../../docs/cloud-recovery.md); revoke and check closure immediately afterwards. Never broaden the rule to fix a route.
+
+## Separate DNS approval
+
+Follow [private HTTPS](../../../docs/cloud-ingress.md) through the pre-DNS checks, **including** the independent UID, private LB, TLS and negative checks. Instead of manual DNS creation, use this same network state and original closed `$vars` with `-var="gateway_ip=$vip"` on a new saved plan. Require exactly one A creation: verified VM `.10` or the actual GKE `gateway-tls` Service VIP. This input is not discovery or ownership evidence.
+
+The [pinned provider](https://registry.terraform.io/providers/hashicorp/google/7.46.2/docs/resources/dns_record_set) can overwrite an existing record on create. Require an empty apex A set, original zone ID and VPC binding, exclusive writer and a separate [create-only identity](https://cloud.google.com/dns/docs/access-control) for publication: read/refresh plus `dns.changes.create` and `dns.resourceRecordSets.create` on this zone, **no** effective update/delete or infrastructure write rights. Stop on conflict, drift or uncertain outcome; never import or retry blindly. Verify private-only answers and repeat the HTTPS checks by name. Keep the approved VIP input on subsequent plans. For separately authorized withdrawal, fence and reconcile first, lift `prevent_destroy` only for reviewed record removal with matching identity evidence, omit `gateway_ip` and wait out cached answers before releasing the VIP. Retire the network last, after dependents and PSA users are gone.

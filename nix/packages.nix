@@ -32,6 +32,24 @@ in
   cloud-delivery = import ./delivery.nix { inherit pkgs; };
 }
 // lib.optionalAttrs (system == "x86_64-linux") {
+  cloud-cache-image = pkgs.dockerTools.buildLayeredImage {
+    name = "hydra-native-cache";
+    tag = "example";
+    contents = [
+      (import ../modules/hydra/native-cache.nix { inherit pkgs; })
+      pkgs.curl
+      pkgs.bash
+      pkgs.dockerTools.fakeNss
+    ];
+    config = {
+      Entrypoint = [ "/bin/native-cache" ];
+      User = "1000:1000";
+    };
+  };
+  cloud-delivery-image = import ./delivery.nix {
+    inherit pkgs;
+    image = true;
+  };
   cloud-fleet-image = services.hydra-portable-fleet-controller-image;
   eks-fleet-image = services.hydra-fleet-controller-image;
   eks-fleet-worker-image = services.hydra-fleet-worker-image;

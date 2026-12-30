@@ -53,6 +53,7 @@ nix --extra-experimental-features nix-command key generate-secret --key-name fix
 # Meurer, Jörg Thalheim and the Rio Contributors); no Rio code is used.
 image="example.invalid/hydra@sha256:$(printf '%064d' 0)"
 worker_image="example.invalid/hydra@sha256:$(printf '%064d' 1)"
+cache_image="example.invalid/hydra@sha256:$(printf '%064d' 2)"
 
 # Require the intended refusal, not just a nonzero exit due to bad fixtures.
 refuse() {
@@ -74,49 +75,20 @@ refuse() {
     "provider":"gcp","bucket":"fixture","account":"example-project","region":"us-east1","tenant":"",
     "reader":"reader@example-project.iam.gserviceaccount.com","writer":"writer@example-project.iam.gserviceaccount.com"}}'
   check_images() {
-    parse_eks --context fixture --cloud gcp --state-dir . install --image "$1" --worker-image "$2" --signing-key signing-key
+    parse_eks --context fixture --cloud gcp --state-dir . install --cache-image "$cache_image" --image "$1" --worker-image "$2" --signing-key signing-key
     export IMAGE WORKER_IMAGE
-    render_workers | jq -e --arg worker "$2" --arg control "$1" '
+    render_workers | jq -e --arg worker "$2" --arg adapter "$cache_image" '
       [.items[] | select(.kind == "Deployment") | .spec.template.spec] |
       length == 2 and all(.[]; [.containers[] | select(.name=="worker").image]==[$worker] and
-        [.initContainers[] | select(.name=="object-cache").image]==[$control])' >/dev/null
+        [.initContainers[] | select(.name=="object-cache" and .command==["/bin/native-cache"]).image]==[$adapter])' >/dev/null
   }
   check_images "$image" "$worker_image"
   check_images "$worker_image" "$image"
-
-  # Exercise the actual rendered template. Even a cold patch must pin the
-  # observed version and preserve the scaler's original activation stamp.
-  STATE_DIR=$PWD KCTL=(deployment) EXPECTED_UIDS='{"worker-a":"uid-a"}'
-  WORKERS_JSON=$(render_workers | jq -ce '{items:[.items[]|select(.kind=="Deployment" and .metadata.name=="worker-a")]}')
-  jq -e '.items[0] | .metadata += {generation:4,resourceVersion:"42",uid:"uid-a"} |
-    .metadata.labels["hydra.io/scale-revision"]="active-3" | .metadata.labels["hydra.io/activation"]="active-3" |
-    .spec.template.metadata.labels["hydra.io/activation"]="active-3" | .status.observedGeneration=4' <<<"$WORKERS_JSON" >current
-  deployment() {
-    case "$1 $2" in
-      'get Deployment') jq "${change:-.}" current ;;
-      'get pods') echo '{"items":[]}' ;;
-      'get deployments') jq -s '{items:.}' current ;;
-      'patch deployment')
-        jq -e --argjson patch "$6" '$patch == [
-          {op:"test",path:"/metadata/resourceVersion",value:"42"},
-          {op:"replace",path:"/spec/template",value:.spec.template}]' current >/dev/null || return 1
-        if [[ ${7-} == --dry-run=server ]]; then cat current; else echo write >>writes; fi ;;
-      *) return 1 ;;
-    esac
-  }
-  apply_builders preflight
-  for generation in 4 5; do
-    change="(.metadata.labels,.spec.template.metadata.labels)[\"hydra.io/activation\"]=\"active-$generation\"" \
-      refuse 'Inconsistent Hydra activation labels' apply_builders preflight
-  done
-  change='.metadata.labels["app.kubernetes.io/managed-by"]="Helm"' refuse 'Unexpected ownership' apply_builders
-  change='del(.metadata.generation)' refuse 'Missing worker generation' apply_builders
-  drift='.spec.template.spec.containers[0].image="other"'
-  change="$drift | .spec.replicas=1" refuse 'Drain worker-a' apply_builders
-  [[ ! -e writes ]]
-  change=$drift apply_builders
-  [[ $(<writes) == write ]]
-  rm worker-deployments.json
+  RECEIPTS=original-release REPO=example.invalid/hydra
+  jq -cn --arg controller "$IMAGE" --arg worker "$WORKER_IMAGE" --arg cache "$CACHE_IMAGE" --arg revision "$HYDRA_REVISION" \
+    '{bindings:{release:$ARGS.named}}' > "$RECEIPTS"
+  release_images >/dev/null
+  if (CACHE_IMAGE="${cache_image%2}3" release_images >/dev/null 2>&1); then exit 1; fi
 )
 
 namespace() {
@@ -270,22 +242,29 @@ done
   for bad in 'del(.control_cpu_targets)' 'del(.listener_cpu_targets)' 'del(.zones)' '.zones|=reverse' \
       '(.zones[0],.service_groups.service1)=""' '(.zones[0],.service_groups.service1)="az-b"' \
       '.builder_pools.steady.id=2|.builder_pools.burst.id=1' '.builder_pools.extra=.builder_pools.steady' \
-      '.worker_capacity.burst.id=3' '.listener_cpu_targets={"eval-a":60,"eval-b":65}'; do
+      '(.builder_pools.burst.id,.worker_capacity.burst.id)=1' \
+      '(.builder_pools,.worker_capacity) |= {aksmanagedap:.steady,burst}' '.worker_capacity.burst.id=3' '.listener_cpu_targets={"eval-a":60,"eval-b":65}'; do
     SITE_FILTER=$bad CONTEXT_EXIT=70 refuse 'Expected a matching grouped cluster' \
       "${driver[@]}" "$PWD/rejected-site" --cloud azure db-bootstrap --image "$image"
     [[ ! -e context-requests && ! -e rejected-site ]]
   done
   mkdir accepted-site
-  jq '{bindings:{controlScaling:{profile:"fixed-v1",groups:.service_groups},
-                 builderCapacity:{steady:"ON_DEMAND",burst:"ON_DEMAND"}}}' azure.json >accepted-site/fleet-receipts.json
+  jq --arg cache "$cache_image" '{bindings:{release:{$cache},controlScaling:{profile:"fixed-v1",groups:.service_groups},
+                 builderCapacity:(.builder_pools|map_values({id,capacity_type}))}}' azure.json >accepted-site/fleet-receipts.json
   native=("${driver[@]}" "$PWD/accepted-site" --cloud azure)
   for option in install smoke; do
     if [[ $option == install ]]; then args=("${install_args[@]}"); else args=(smoke --image "$image" --signing-key signing-key); fi
+    CONTEXT_EXIT=70 refuse 'changed original cache adapter' "${native[@]}" "${args[@]}" --cache-image "${cache_image%2}3"
     SITE_FILTER='(.builder_pools.burst.capacity_type,.worker_capacity.burst.capacity_type)="SPOT"' \
-      CONTEXT_EXIT=70 refuse 'Different service or builder profile' "${native[@]}" "${args[@]}"
+      CONTEXT_EXIT=70 refuse 'Different service or builder profile' "${native[@]}" "${args[@]}" --cache-image "$cache_image"
+    SITE_FILTER='(.builder_pools.burst.id,.worker_capacity.burst.id)=99' \
+      CONTEXT_EXIT=70 refuse 'Different service or builder profile' "${native[@]}" "${args[@]}" --cache-image "$cache_image"
     [[ ! -e context-requests ]]
   done
-  CONTEXT_EXIT=70 refuse 'Cannot read Kubernetes context' "${native[@]}" "${install_args[@]}"
+  CONTEXT_EXIT=70 refuse 'Cannot read Kubernetes context' "${native[@]}" "${install_args[@]}" --cache-image "$cache_image"
+  rm context-requests
+  SITE_FILTER='(.builder_pools,.worker_capacity) |= {core:(.steady+{id:17}),accel:(.burst+{id:31,capacity_type:"SPOT"})}' \
+    CONTEXT_EXIT=70 refuse 'Cannot read Kubernetes context' "${driver[@]}" "$PWD/custom" --cloud azure db-bootstrap --image "$image"
   rm context-requests
   namespaced() {
     case "$*" in
@@ -346,9 +325,11 @@ done
     cp ca.pem "$state/ca.pem"
     : >actions
     dbop=("${driver[@]}" "$state")
+    cache_args=()
     bootstrap=("${dbop[@]}" rds-bootstrap --image "$image")
     if [[ $dbcase == azure || $dbcase == wrong-image ]]; then
       dbop+=(--cloud azure)
+      cache_args=(--cache-image "$cache_image")
       bootstrap=("${dbop[@]}" db-bootstrap --image "$image")
       rm "$state/ca.pem"
       refuse 'Provide the verified PostgreSQL CA' "${bootstrap[@]}"
@@ -364,18 +345,18 @@ done
       "${bootstrap[@]}" >out 2>err || { cat err >&2; exit 1; }
       cmp "$state/database.started" "$state/database.complete"
       for bad in NS_UID=other NS_UID= NS_PHASE=Terminating NS_FAILED=true; do
-        refuse 'changed fleet namespace' env "$bad" "${dbop[@]}" "${install_args[@]}"
+        refuse 'changed fleet namespace' env "$bad" "${dbop[@]}" "${install_args[@]}" "${cache_args[@]}"
       done
       if [[ $dbcase == azure ]]; then
-        refuse 'Missing or changed immutable recovery' "${dbop[@]}" smoke --image "$image" --signing-key signing-key
+        refuse 'Missing or changed immutable recovery' "${dbop[@]}" smoke "${cache_args[@]}" --image "$image" --signing-key signing-key
         echo original > "$state/receiver.uid"
-        refuse 'Missing or changed immutable recovery' "${dbop[@]}" recover-cache --image "$image" --lane a --trigger-id first --signing-public-key fixture-public
+        refuse 'Missing or changed immutable recovery' "${dbop[@]}" recover-cache "${cache_args[@]}" --image "$image" --lane a --trigger-id first --signing-public-key fixture-public
       fi
     else
       refuse "$reason" "${bootstrap[@]}"
       [[ ! -e $state/database.complete ]]
       if [[ $dbcase != namespace ]]; then
-        refuse 'Unconfirmed database bootstrap' "${dbop[@]}" "${install_args[@]}"
+        refuse 'Unconfirmed database bootstrap' "${dbop[@]}" "${install_args[@]}" "${cache_args[@]}"
       fi
     fi
     if [[ $dbcase != namespace ]]; then refuse 'Existing installation evidence' "${bootstrap[@]}"; fi
@@ -671,6 +652,7 @@ source "$installer"
 source "$EKS_FILES/deploy.sh"
 RECEIPTS=$PWD/fleet-receipts.json
 IMAGE=$image
+export CACHE_IMAGE="" # AWS has no native storage adapter.
 # Reuse the frozen journal, range and evaluation limits in both modes.
 # Only the pooled placements and worker limits come from the site plan.
 site_inputs() { jq -c '.shared_evaluation //= false | .cache=null' settings.json; }

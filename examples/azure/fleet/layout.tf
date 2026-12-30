@@ -22,8 +22,9 @@ variable "site" {
       worker    = optional(number, 2)
     }), {})
     # Preserve types and unknown keys for validation; object(...) drops typos.
-    shapes = optional(any, {})
-    # Keep omissions distinguishable from explicit VM settings. Pool IDs are fixed.
+    shapes               = optional(any, {})
+    custom_builder_pools = optional(any)
+    # Keep omissions distinguishable from explicit VM settings.
     builder_pools        = optional(map(map(number)))
     burst_capacity_type  = optional(string)
     fixed_services       = optional(bool)
@@ -75,27 +76,46 @@ variable "site" {
   }
   validation {
     condition = try(
-      length(setsubtract(keys(var.site.shapes), var.site.profile == "kubernetes" ? ["steady", "burst"] : keys(var.site.counts))) == 0 &&
+      length(setsubtract(keys(var.site.shapes), var.site.profile == "kubernetes" ? try(keys(var.site.custom_builder_pools), ["steady", "burst"]) : keys(var.site.counts))) == 0 &&
       alltrue([for role, shape in var.site.shapes : length(keys(shape)) > 0 && alltrue([for key, value in shape :
-        key == "instance_type" ? contains(local.instance_types[role], value) :
-        key == "disk_gib" && contains([local.disks[role], 256, 512], value)
+        key == "instance_type" ? contains(var.site.profile == "kubernetes" ? local.builder_types : local.vm_types[role], value) :
+        key == "disk_gib" && contains([var.site.profile == "kubernetes" ? 128 : local.vm_disks[role], 256, 512], value)
       ])]), false
     )
-    error_message = "Use only reviewed instance_type and/or disk_gib (default, 256 or 512) for control/evaluator/worker VMs or steady/burst Kubernetes builders. See docs/cloud-scaling.md."
+    error_message = "Use only reviewed instance_type and/or disk_gib (default, 256 or 512) for control/evaluator/worker VMs or configured Kubernetes builder pools. See docs/cloud-scaling.md."
   }
   validation {
     condition = var.site.builder_pools == null ? true : try(
       var.site.profile == "kubernetes" && keys(var.site.builder_pools) == tolist(["burst", "steady"]) &&
-      sum([for p in var.site.builder_pools : p.worker_slots]) <= 32 &&
-      alltrue([for p in var.site.builder_pools : (
-        keys(p) == tolist(["max_nodes", "min_nodes", "warm_workers", "worker_slots"]) &&
-        alltrue([for n in p : n == floor(n) && n >= 0]) &&
+      alltrue([for p in var.site.builder_pools : keys(p) == local.pool_sizes]), false
+    )
+    error_message = "Kubernetes builder_pools requires exactly steady and burst with worker_slots, warm_workers, min_nodes and max_nodes."
+  }
+  validation {
+    condition = var.site.custom_builder_pools == null ? true : try(
+      var.site.profile == "kubernetes" && var.site.builder_pools == null && var.site.burst_capacity_type == null &&
+      length(distinct([for p in var.site.custom_builder_pools : p.id])) == length(var.site.custom_builder_pools) &&
+      anytrue([for p in var.site.custom_builder_pools : p.capacity_type == "ON_DEMAND" && length(try(p.zone_indexes, [0, 1])) == 2]) &&
+      alltrue([for name, p in var.site.custom_builder_pools : (
+        (local.cloud != "azure" || name != "aksmanagedap") && can(regex(local.pool_pattern, name)) && !contains(["system", "service1", "service2", "default-pool"], name) &&
+        setsubtract(keys(p), ["zone_indexes"]) == toset(concat(local.pool_sizes, ["id", "capacity_type"])) &&
+        p.id == floor(p.id) && p.id >= 1 && p.id <= 999 && contains(["ON_DEMAND", "SPOT"], p.capacity_type) &&
+        contains(tolist([[0], [1], [0, 1], [1, 0]]), tolist(try(p.zone_indexes, [0, 1])))
+      )]), false
+    )
+    error_message = "Kubernetes custom_builder_pools replaces builder_pools and burst_capacity_type. Use nonreserved pool names, unique IDs 1–999, ON_DEMAND or SPOT and zone_indexes from [0,1]. At least one ON_DEMAND pool must span both zones."
+  }
+  validation {
+    # Both input forms share the node, slot and warm-floor limits.
+    condition = try(alltrue([for pools in concat(var.site.builder_pools[*], var.site.custom_builder_pools[*]) : (
+      sum([for p in pools : p.max_nodes]) >= 2 && sum([for p in pools : p.worker_slots]) <= 32 &&
+      alltrue([for p in pools : (
+        alltrue([for k in local.pool_sizes : p[k] == floor(p[k]) && p[k] >= 0]) &&
         p.max_nodes >= 1 && p.max_nodes <= p.worker_slots && p.min_nodes <= p.max_nodes &&
         p.warm_workers <= p.max_nodes && (p.warm_workers < p.max_nodes || p.max_nodes == p.worker_slots)
-      )]),
-      false
-    )
-    error_message = "Kubernetes needs steady and burst pools (2–32 slots combined). Use integer 0 <= min_nodes, warm_workers <= max_nodes <= worker_slots with max_nodes >= 1 and room for cold workers in each pool."
+      )])
+    )]), false)
+    error_message = "Allow at least two builder nodes and 2–32 slots combined. Use integer 0 <= min_nodes, warm_workers <= max_nodes <= worker_slots with max_nodes >= 1 and room for cold workers in each pool."
   }
   validation {
     condition = var.site.profile == "kubernetes" ? (
@@ -132,8 +152,9 @@ locals {
   vm             = !local.kube
   counts         = merge(var.site.counts, { database = local.ha ? 3 : 0 })
   offsets        = { control = 40, evaluator = 50, worker = 60, database = 30 }
-  disks          = { control = 40, evaluator = 64, worker = 200, database = 32, steady = 128, burst = 128 }
-  instance_types = merge(local.vm_types, { steady = local.builder_types, burst = local.builder_types })
+  vm_disks       = { control = 40, evaluator = 64, worker = 200, database = 32 }
+  disks          = local.kube ? { for name in keys(local.pools) : name => 128 } : local.vm_disks
+  instance_types = merge(local.vm_types, { for name in keys(local.pools) : name => local.builder_types })
   shapes = { for role, disk in local.disks : role => {
     instance_type = try(var.site.shapes[role].instance_type, local.instance_types[role][0])
     disk_gib      = try(var.site.shapes[role].disk_gib, disk)
@@ -159,10 +180,18 @@ locals {
     { for role in keys(local.counts) : "patroni-${role}" => { from = role, to = "database", port = 8008 } }) : {},
   var.site.ingress ? { https = { from = "client", to = "control", port = 443 } } : {})
   default_pool = { worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0 }
-  pools = { for name, identity in {
+  pool_sizes   = tolist(keys(local.default_pool))
+  standard_pools = { for name, identity in {
     steady = { id = 1, capacity_type = "ON_DEMAND" }
     burst  = { id = 2, capacity_type = coalesce(var.site.burst_capacity_type, "SPOT") }
   } : name => merge(var.site.builder_pools == null ? local.default_pool : var.site.builder_pools[name], identity) if local.kube }
+  pools = var.site.custom_builder_pools == null ? local.standard_pools : {
+    for name, p in var.site.custom_builder_pools : name => { for k, v in p : k => v if k != "zone_indexes" }
+  }
+  # Placement, like shape, belongs to the provider, not the logical roster.
+  pool_zones = { for name in keys(local.pools) : name => [
+    for i in try(var.site.custom_builder_pools[name].zone_indexes, [0, 1]) : local.zones[i]
+  ] }
 }
 
 output "builder_budget" {

@@ -41,7 +41,7 @@ assert builtins.match "[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[a-f0-9]{64}" 
       {
         name = "object-cache";
         inherit image;
-        command = [ "/bin/rclone" ];
+        command = [ "/bin/native-cache" ];
         args = import ../hydra/cache-gateway.nix {
           inherit lib cache reader;
           pod = true;

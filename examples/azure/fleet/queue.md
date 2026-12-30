@@ -1,5 +1,7 @@
 # Private Service Bus delivery (managed VMs only)
 
+For [managed execution](../delivery/README.md) follow that guide in place of VM attachment, timer and VM shutdown steps. The broker checks, canary, independent settlement, redrive and shutdown fences below still apply.
+
 Follow the [delivery runbook](../../../docs/cloud-delivery.md) for the consumer, message format, canary, history binding and receipt checks. **Premium (one messaging unit) is billable even with delivery off.** [Private Link](https://learn.microsoft.com/azure/service-bus-messaging/private-link-service) requires this tier. Delivery starts disabled: no sends, receives, sender grant or receiver grant. The receiver identity can be attached in advance.
 
 ## Before applying

@@ -15,12 +15,13 @@ python3 -IB tests/baseline/compare.py
 nix run --no-update-lock-file --builders '' --max-jobs 1 --cores 1 .#test-terraform
 ```
 
-The [plan command](../scripts/test-terraform.sh) initializes providers with backends disabled, validates, runs `tofu test` in seven roots (five fleet roots, EKS DNS and the EC2 module), evaluates all six VM profiles one NixOS system or small assertion group per process, renders default, fixed/regular and warm/growing AKS and GKE workloads including private TLS, and runs TFLint. It writes local provider files and needs network access to providers or a prepopulated filesystem mirror (`TF_CLI_CONFIG_FILE`, `registry.terraform.io/hashicorp/{aws,archive,azurerm,google}`). Preserve the shared Azure/Google fleet layout symlink and both EC2 roots' [relative test links](../tests/ec2/shared.tftest.hcl). No cloud account is required. For just one provider, run `tofu init -backend=false`, `tofu validate` and `tofu test` in its directory.
+The [plan command](../scripts/test-terraform.sh) initializes providers with backends disabled, validates, runs `tofu test` in eleven roots (five fleet roots, four optional private network and managed delivery roots, EKS DNS and the EC2 module), evaluates all six VM profiles one NixOS system or small assertion group per process, compares activated delivery with each managed job, renders sample and custom AKS/GKE builder pools including private TLS, and runs TFLint. It writes local provider files and needs network access to providers or a prepopulated filesystem mirror (`TF_CLI_CONFIG_FILE`, `registry.terraform.io/hashicorp/{aws,archive,azurerm,google}`). Preserve the shared Azure/Google fleet layout symlink and both EC2 roots' [relative test links](../tests/ec2/shared.tftest.hcl). No cloud account is required. For just one provider, run `tofu init -backend=false`, `tofu validate` and `tofu test` in its directory.
 
 For a memory-constrained Linux workstation, use a cgroup for the **whole** plan command. Build `test-terraform` separately under an approved Nix builder budget (the Nix daemon is outside a caller’s cgroup); store the path to the installed program in `plan_check`. With a prepopulated provider mirror and Nix inputs, run from the checkout:
 
 ```sh
-systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 -p CPUQuota=100% --   env NIX_CONFIG='max-jobs = 0
+systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 -p CPUQuota=100% -- \
+  env NIX_CONFIG='max-jobs = 0
 builders =
 cores = 1
 substituters =' GOMAXPROCS=1 "$plan_check"
@@ -34,7 +35,7 @@ The [flake checks](../nix/checks.nix) are ordinary Nix derivations, not steps in
 nix flake check --no-build --no-update-lock-file
 nix build --no-link --no-update-lock-file --builders '' --max-jobs 1 --cores 1 \
   .#checks.x86_64-linux.{architecture,documentation,treefmt,nix-lint,terraform-lint,apps-shellcheck} \
-  .#checks.x86_64-linux.{fleet-contracts,bootstrap-contract,eks-fleet-config,eks-fleet-credentials,kubernetes-releases,delivery-units,static-checkpoints} \
+  .#checks.x86_64-linux.{fleet-contracts,bootstrap-contract,eks-fleet-config,eks-fleet-credentials,kubernetes-releases,delivery-units,delivery-job,native-cache,static-checkpoints} \
   .#checks.x86_64-linux.{capacity-election,distributed-ec2,ec2-lifecycle,ec2-receiver,ec2-termination,static-operator,lambda-trigger}
 ```
 
@@ -68,6 +69,8 @@ Check exit status and the derivation logs, including whether the outputs were re
 Build `.#grouped-chart` for the versioned Helm archive. Verify serial releases with the [operator](../examples/eks-fleet/README.md#helm-release-ownership), not an unguarded upgrade. On a separately authorized disposable cluster, use the same pooled and elastic configuration as the deployment. Check that a three-replica HPA target stays at three across a no-change reinstall, that changing a live evaluator stops before mutation and that the worker image differs from the control image used for the native cache sidecar.
 
 The `kubernetes-releases` check runs the real Helm client and locked chart against disposable loopback etcd and kube-apiserver instances in a network-isolated Linux Nix sandbox. It exercises four renders: fixed EKS, elastic EKS, and portable fleets with growing listeners or fixed services and all-regular builders. Both portable profiles use native cache sidecars. It checks server defaults, release membership, UID continuity, scale preservation, interrupted upgrades and refusal of altered platform evidence. The worker installer creates the real objects. A concurrent scale change between server preview and a cold template repair must invalidate the patch; a drained repair must preserve the original activation marker. The trial supplies status updates instead of running nodes and controllers; it cannot establish actual readiness, IAM, autoscaling or node loss. Do not run its internal fixture directly on a workstation.
+
+The `native-cache` check uses isolated HTTP fixtures for conditional puts, conflict readback, credential renewal, strict addressing and cold-reader refusal. The `delivery-job` check exercises the packaged one-shot entrypoint without an image build or broker. Neither establishes live identity or token behavior. Verify the actual x86_64 Linux archives, TLS, first execution, object recovery and effective provider grants separately.
 
 The `delivery-units` check evaluates the [NixOS activation instructions](cloud-delivery.md#run-once-then-schedule) and inspects the packaged service and timer. On the intended receiver verify the installed units with `systemd-analyze verify cloud-delivery.service cloud-delivery.timer` before running the approved canary. These checks do not pull messages.
 

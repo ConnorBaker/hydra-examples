@@ -1,6 +1,6 @@
 # Deliver grouped triggers from Azure or Google Cloud
 
-Instead of Lambda, operate the [packaged poller](../nix/delivery.nix) on a dedicated trusted x86_64 Linux admin VM outside the fleet. `cloud-delivery FILE` makes **one real pull**. It cannot dry-run, publish, listen or provision. Readers can submit work: deny builders, Pods and other tenants VM and metadata access. Live use needs separate approval.
+Choose **one** receiver per fleet: a managed [Azure Container Apps Job](../examples/azure/delivery/README.md) or [Google Cloud Run Job](../examples/gcp/delivery/README.md), or the [packaged timer](../nix/delivery.nix) on a dedicated trusted x86_64 Linux VM. Each uses the same batch processor and accepts only a complete, matching submission receipt. A job start is not a delivery receipt. Unlike Lambda these jobs poll; they do not receive pushed events. A five-minute schedule pulls at most three messages per execution. Protect against overlap and budget for retries and backlog. `cloud-delivery FILE` makes **one real pull**. It cannot dry-run, publish, listen or provision. Readers can submit work: deny builders, Pods and other tenants VM and metadata access. Live use needs separate approval.
 
 ## Before enabling
 
@@ -17,7 +17,22 @@ tofu output -json delivery > "${record:?}/delivery.json"
 jq -e 'type == "object"' "$record/delivery.json" >/dev/null
 ```
 
-Stop on missing or `null`. Independently check `provider` (`azure` or `gcp`), `hostname` (DNS only), `history` (64 lowercase hex digits), `endpoint` (namespace hostname or project ID), `receiver` (UUID or email) and `source` (queue name or full subscription path) against deployment records. Transfer privately to the VM. Starting authorizes consumption; changing the output cannot stop it.
+Stop on missing or `null`. Independently check `provider` (`azure` or `gcp`), `hostname` (DNS only), `history` (64 lowercase hex digits), `endpoint` (namespace hostname or project ID), `receiver` (UUID or email) and `source` (queue name or full subscription path) against deployment records. Only for the timer, transfer privately to the VM. Starting authorizes consumption; changing the output cannot stop it.
+
+## Managed execution
+
+After the checks above, **instead** of installing the VM units, use the matching managed job guide. Build on a trusted clean x86_64 Linux checkout with `nix build .#cloud-delivery-image` and publish the Docker archive to the private registry. Verify the digest, Linux amd64 architecture, unprivileged user and `/bin/cloud-delivery-job` entrypoint. Configure only the six public `DELIVERY_JSON` fields and an optional versioned `GATEWAY_CA_PEM` reference. Do not override platform identity variables. Start with the manual canary, check lookup and settlement, then separately authorize scheduling. Disable scheduling and reconcile in-flight starts before withdrawing credentials. Never run the timer concurrently. With `record` private and unique, `repo` a reviewed dedicated private repository, and `REGISTRY_AUTH_FILE` already configured for a separate temporary publisher:
+
+```bash
+set -euo pipefail
+umask 077
+archive=$(nix build --no-link --print-out-paths .#cloud-delivery-image)
+skopeo --policy "${policy:?}" copy --digestfile "$record/delivery.digest" "docker-archive:$archive" "docker://${repo:?}:${tag:?}"
+image="$repo@$(cat "$record/delivery.digest")"
+skopeo inspect --config "docker://$image" | jq -e '.os=="linux" and .architecture=="amd64" and .config.User=="65534:65534" and .config.Entrypoint==["/bin/cloud-delivery-job"]'
+```
+
+Independently verify provenance, registry identity and digest. Do not reuse any Hydra application or cache image here. Remove the temporary publisher access.
 
 ## Run once, then schedule
 

@@ -16,7 +16,7 @@ To try Hydra without cloud infrastructure, start with [Hydra’s local example](
 | Managed PostgreSQL, elected VM capacity, messaging | [RDS + SQS](examples/managed-ec2/README.md) | [Flexible Server + Service Bus](examples/azure/fleet/managed.tfvars.json) | [Cloud SQL + Pub/Sub](examples/gcp/fleet/managed.tfvars.json) |
 | Kubernetes, elastic services and builders | [EKS](examples/eks-fleet/README.md) | [AKS](examples/azure/fleet/kubernetes.tfvars.json) | [GKE Standard](examples/gcp/fleet/kubernetes.tfvars.json) |
 
-Start with the [Azure and Google Cloud installation guide](docs/cloud-fleet.md) or the AWS guides below. Azure Blob and Google Cloud Storage use provider identities and a local cache adapter. Keep traffic closed through signed recovery. See [where the cloud recipes differ](docs/architecture.md#where-the-cloud-recipes-differ). Provider-specific failover, IAM and live parity have not been verified.
+Start with the [Azure and Google Cloud installation guide](docs/cloud-fleet.md) or the AWS guides below. For Azure and Google Cloud, start with an existing private network or the [VNet](examples/azure/network/README.md) or [VPC](examples/gcp/network/README.md) root. Optional [managed jobs](docs/cloud-delivery.md) poll Service Bus or Pub/Sub. Publication uses provider identity and a local adapter to the native Blob or Cloud Storage API. Keep traffic closed through signed recovery. See [where the cloud recipes differ](docs/architecture.md#where-the-cloud-recipes-differ). Provider-specific failover, IAM and live parity have not been verified.
 
 ### AWS reference profiles
 

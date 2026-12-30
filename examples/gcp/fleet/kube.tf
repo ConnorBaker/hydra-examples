@@ -1,4 +1,5 @@
 locals {
+  pool_pattern     = "^[a-z][a-z0-9-]{0,29}[a-z0-9]$"
   builder_types    = ["e2-standard-4", "e2-standard-8"]
   cluster_name     = one(google_container_cluster.fleet[*].name)
   cluster_endpoint = local.kube ? "https://${google_container_cluster.fleet[0].private_cluster_config[0].private_endpoint}" : null
@@ -97,7 +98,7 @@ resource "google_container_cluster" "fleet" {
 resource "google_container_node_pool" "kube" {
   for_each = merge(
     { for name, zone in local.service_groups : name => { zones = [zone], builder = null, spot = false } },
-    { for name, pool in local.pools : name => { zones = local.zones, builder = pool, spot = pool.capacity_type == "SPOT" } }
+    { for name, pool in local.pools : name => { zones = local.pool_zones[name], builder = pool, spot = pool.capacity_type == "SPOT" } }
   )
   depends_on     = [google_artifact_registry_repository_iam_member.kube_pull]
   name           = each.key
@@ -115,7 +116,7 @@ resource "google_container_node_pool" "kube" {
     ignore_changes = [initial_node_count]
     precondition {
       condition     = each.value.builder == null ? true : ceil(each.value.builder.min_nodes / length(each.value.zones)) * length(each.value.zones) <= each.value.builder.max_nodes
-      error_message = "GKE initializes both zones equally. For an odd min_nodes, leave room for one more node at startup."
+      error_message = "GKE initializes selected zones equally. For an odd min_nodes across two zones, leave room for one more node at startup."
     }
   }
   dynamic "autoscaling" {

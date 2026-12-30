@@ -75,10 +75,38 @@ in
     touch "$out"
   '';
   lambda-trigger = pkgs.runCommand "hydra-lambda-trigger" { } ''
+    export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
     export PYTHONPATH=${../examples/managed-ec2}:${../modules/hydra}:${../tests/ec2}
     ${pkgs.python3}/bin/python3 -BPs -m unittest -v test_delivery_handler test_cloud_delivery
     touch "$out"
   '';
+  delivery-job =
+    let
+      job = import ./delivery.nix {
+        inherit pkgs;
+        image = true;
+        executableOnly = true;
+      };
+    in
+    pkgs.runCommand "hydra-delivery-job" { } ''
+      cmd=${job}/bin/cloud-delivery-job
+      if env -i "$cmd" 2>reason; then exit 1; fi
+      grep -Fx 'Unconfirmed delivery (KeyError)' reason
+      if env -i DELIVERY_JSON='{"provider":"azure"}' "$cmd" 2>reason; then exit 1; fi
+      grep -Fx 'Unconfirmed delivery (ValueError)' reason
+      if env -i DELIVERY_JSON='{"provider":"gcp"}' GATEWAY_CA_PEM=bad "$cmd" 2>reason; then exit 1; fi
+      grep -Fx 'Unconfirmed delivery (SSLError)' reason
+      touch "$out"
+    '';
+  native-cache =
+    let
+      cache = import ../modules/hydra/native-cache.nix { inherit pkgs; };
+    in
+    pkgs.runCommand "hydra-native-cache" { PYTHONPATH = "${../modules/hydra}:${../tests/ec2}"; } ''
+      ${lib.getExe cache} --help
+      ${cache.python}/bin/python3 -BPs -m unittest -v test_native_cache
+      touch "$out"
+    '';
   apps-shellcheck = pkgs.runCommand "hydra-apps-shellcheck" { nativeBuildInputs = [ pkgs.jq ]; } ''
     test -x ${lib.getExe appsPkg.deployEksFleet}
     test -x ${lib.getExe appsPkg.deployEc2}

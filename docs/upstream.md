@@ -41,3 +41,9 @@ A standby can be **unpaused** with received WAL ending inside a record. In the a
 Keep protocol decisions in Hydra. Prefer a native counterexample and a packaged interface over duplicating schema-specific logic. Do not splice sources, patch binaries or add a second pin. Keep provider identity, manifests and independent observations here.
 
 The [deployment checks](testing.md) cover recipe-owned boundaries, not these protocols. Do not infer any proof, pass or provider guarantee from the existence of a test. Require an explicit refinement argument for the executable path and identify environmental assumptions separately.
+
+### Provider transport boundaries
+
+- The public grouped model supports S3 or a credential-free HTTP cache selector, not a Blob/GCS store URL with refreshable provider identity. A generic reverse proxy cannot add per-provider conditional creation or distinguish an already committed byte-identical upload from a conflicting object. The [site adapter](../modules/hydra/native_cache.py) does only this transport; Nix and Hydra own closure identity, signing and recovery. Remove it when a supported private store provides equivalent reader isolation, creation, renewal and conflict behavior.
+- A managed job replaces the consumer VM, not the acknowledgment rule. A successful scheduler invocation can precede a failed gateway response. Keep the existing one-batch receipt adapter until a managed delivery target can validate the exact durable wire receipt before acknowledging. No job is authority to override the installed roster.
+- No application service or shell wrapper can authorize a new installation from missing independent records. The public initializer still separates trusted all-login provisioning from split-login stages. The site supplies the original host and Pod identities and durable witnesses; keep manual repair outside ordinary deployment.

@@ -1,4 +1,5 @@
 locals {
+  pool_pattern     = "^[a-z][a-z0-9]{1,11}$"
   builder_types    = ["Standard_D4s_v5", "Standard_D8s_v5"]
   cluster_name     = one(azurerm_kubernetes_cluster.fleet[*].name)
   cluster_endpoint = local.kube ? "https://${azurerm_kubernetes_cluster.fleet[0].private_fqdn}" : null
@@ -116,7 +117,7 @@ resource "azurerm_kubernetes_cluster_node_pool" "kube_builder" {
   for_each               = local.pools
   name                   = each.key
   kubernetes_cluster_id  = azurerm_kubernetes_cluster.fleet[0].id
-  zones                  = local.zones
+  zones                  = local.pool_zones[each.key]
   vnet_subnet_id         = var.site.subnet_id
   node_public_ip_enabled = false
   vm_size                = local.shapes[each.key].instance_type

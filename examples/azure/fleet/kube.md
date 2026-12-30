@@ -3,12 +3,12 @@
 Use only for a **new** `kubernetes` site. Check [zone and SKU availability](https://learn.microsoft.com/azure/aks/availability-zones),
 quota and cost: Standard AKS, two dedicated `Standard_D4s_v5` system nodes,
 one [`Standard_D32s_v5`](https://learn.microsoft.com/azure/virtual-machines/sizes/general-purpose/dsv5-series)
-(32 vCPU, 128 GiB) service node per zone and two builder pools (`Standard_D4s_v5` by default). By default each builder pool scales from zero to two
+(32 vCPU, 128 GiB) service node per zone and, by default, two `Standard_D4s_v5` builder pools. Each scales from zero to two nodes
 **total** across zones, not two in each; allow for upgrade surge, application node disks (128 GiB by default), Premium ACR and Private Link. Zone balance and
 [Spot capacity](https://learn.microsoft.com/azure/aks/spot-node-pool) aren't guaranteed.
-The default Spot `burst` pool accepts up to regular price and can be evicted without draining. Use `burst_capacity_type = "ON_DEMAND"` for a second regular pool.
+Spot pools (by default `burst`) accept up to regular price and can be evicted without draining. Use `burst_capacity_type = "ON_DEMAND"` for a second regular pool.
 
-Review [`site.shapes`, `builder_budget`, single-zone headroom and maintenance](../../../docs/cloud-scaling.md).
+Review [custom builder pools, shapes, budgets, single-zone headroom and maintenance](../../../docs/cloud-scaling.md).
 [Kubernetes channel upgrades](https://learn.microsoft.com/azure/aks/auto-upgrade-cluster)
 and [automatic node OS updates](https://learn.microsoft.com/azure/aks/auto-upgrade-node-os-image)
 are disabled to avoid unattended drains of protected listeners. **You own
@@ -55,6 +55,8 @@ umask 077
 export KUBECONFIG="${KUBECONFIG:?}"
 context="${ARM_SUBSCRIPTION_ID:?}-${cluster:?}"
 az aks show --subscription "$ARM_SUBSCRIPTION_ID" -g "$cluster" -n "$cluster" --query '{id:id,server:privateFqdn}'
+az aks nodepool list --subscription "$ARM_SUBSCRIPTION_ID" -g "$cluster" --cluster-name "$cluster" \
+  --query '[].{name:name,zones:availabilityZones,vm:vmSize,disk:osDiskSizeGb,priority:scaleSetPriority,labels:nodeLabels,taints:nodeTaints,min:minCount,max:maxCount}'
 az aks get-credentials --subscription "$ARM_SUBSCRIPTION_ID" -g "$cluster" -n "$cluster" \
   --context "$context" --file "$KUBECONFIG" --format exec
 kubelogin convert-kubeconfig -l azurecli
@@ -71,14 +73,14 @@ and, for elastic services, `kubectl --context "$context" -n hydra-fleet describe
 expected service placement, builder taints (including the native Spot taint only on Spot nodes)
 and actual scale-up from the configured floor under approved load.
 
-## Publish both approved images
+## Publish all three approved images
 
 Use a dedicated publisher with `AcrPush` and Reader on this registry. With tracing off,
 [authenticate](https://learn.microsoft.com/azure/container-registry/container-registry-authentication)
 only into a temporary private `skopeo` auth file. Verify the approved registry's
 login and regional data names resolve to its endpoint before pushing. Use a
 fresh `tag`, a reviewed containers `policy`, a private `record` directory and
-the trusted amd64 `control_image` and `worker_image` archive paths. Keep the
+the trusted amd64 `control_image`, `worker_image` and `cache_image` archive paths. Keep the
 digests for immutable deployment; never give Pods a push credential.
 
 ```bash
@@ -95,7 +97,8 @@ digests for immutable deployment; never give Pods a push credential.
     skopeo login --username 00000000-0000-0000-0000-000000000000 --password-stdin "$registry"
   skopeo --policy "${policy:?}" copy --digestfile "${record:?}/control.digest" "docker-archive:${control_image:?}" "docker://$repo:control-${tag:?}"
   skopeo --policy "$policy" copy --digestfile "$record/worker.digest" "oci-archive:${worker_image:?}" "docker://$repo:worker-$tag"
-  for role in control worker; do
+  skopeo --policy "$policy" copy --digestfile "$record/cache.digest" "docker-archive:${cache_image:?}" "docker://$repo:cache-$tag"
+  for role in control worker cache; do
     digest=$(az acr repository show --subscription "$ARM_SUBSCRIPTION_ID" -n "$cluster" --image "hydra:$role-$tag" --query digest -o tsv)
     test -n "$digest" && test "$digest" = "$(cat "$record/$role.digest")" || exit 1
   done

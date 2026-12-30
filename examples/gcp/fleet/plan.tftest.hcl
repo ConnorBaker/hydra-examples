@@ -22,6 +22,14 @@ mock_provider "google" {
     defaults = { email = "consumer@example-project.iam.gserviceaccount.com", member = "serviceAccount:consumer@example-project.iam.gserviceaccount.com" }
   }
   override_resource {
+    target = google_service_account.queue_receiver
+    values = { email = "delivery-hydravmdemo42@example-project.iam.gserviceaccount.com" }
+  }
+  override_resource {
+    target = google_pubsub_subscription.queue["delivery"]
+    values = { id = "projects/example-project/subscriptions/delivery-hydravmdemo42" }
+  }
+  override_resource {
     target = google_service_account.writer
     values = { email = "writer@example-project.iam.gserviceaccount.com", name = "projects/example-project/serviceAccounts/writer@example-project.iam.gserviceaccount.com" }
   }
@@ -85,6 +93,10 @@ run "kubernetes" {
     error_message = "Require private GKE, autoscaling and separate recovery permissions."
   }
   assert {
+    condition     = toset(google_project_iam_custom_role.publisher.permissions) == toset(["storage.objects.get", "storage.objects.create"])
+    error_message = "Publisher may read or create, never delete or overwrite."
+  }
+  assert {
     condition = (alltrue([for n, p in google_container_node_pool.kube : contains(keys(local.service_groups), n) ?
       p.node_config[0].machine_type == "e2-standard-32" && p.node_count == 1 && p.max_pods_per_node == 110 :
       p.node_config[0].machine_type == "e2-standard-4" && p.node_config[0].boot_disk[0].size_gb == 128 && p.max_pods_per_node == 32 && p.initial_node_count == 0 && p.node_config[0].labels["hydra.io/builder"] == n &&
@@ -145,6 +157,85 @@ run "fixed_services" {
     )
     error_message = "Fix only services; retain both autoscaling builder pools without Spot scheduling or costs."
   }
+}
+run "custom_pools" {
+  command = plan
+  variables {
+    site = merge(jsondecode(file("kubernetes.tfvars.json")).site, {
+      shapes = { accel = { instance_type = "e2-standard-8", disk_gib = 256 } }
+      custom_builder_pools = {
+        core  = { id = 17, capacity_type = "ON_DEMAND", worker_slots = 4, min_nodes = 2, max_nodes = 3, warm_workers = 1 }
+        accel = { id = 31, capacity_type = "SPOT", worker_slots = 2, min_nodes = 1, max_nodes = 1, warm_workers = 0, zone_indexes = [1] }
+      }
+    })
+  }
+  assert {
+    condition = (
+      output.deployment.builder_pools.core == var.site.custom_builder_pools.core &&
+      output.deployment.builder_pools.accel == { id = 31, capacity_type = "SPOT", worker_slots = 2, min_nodes = 1, max_nodes = 1, warm_workers = 0 } &&
+      output.deployment.worker_capacity == { for n, p in output.deployment.builder_pools : n => merge(p, { min_size = p.min_nodes, max_size = p.max_nodes }) } &&
+      output.builder_budget.ON_DEMAND == { idle_nodes = 2, max_nodes = 3, max_root_gib = 384 } &&
+      output.builder_budget.SPOT == { idle_nodes = 1, max_nodes = 1, max_root_gib = 256 }
+    )
+    error_message = "Publish stable logical identities and capacity, not node placement or shape."
+  }
+  assert {
+    condition = (
+      toset(keys(google_container_node_pool.kube)) == toset(["core", "accel", "service1", "service2"]) &&
+      alltrue([for n, p in google_container_node_pool.kube : (
+        p.name == n && one(p.network_config).enable_private_nodes && p.node_config[0].labels["hydra.io/builder"] == n &&
+        one([for t in p.node_config[0].taint : t.key == "hydra.io/builder" && t.value == n && t.effect == "NO_SCHEDULE"]) &&
+        p.initial_node_count == 1 && p.autoscaling[0].total_min_node_count == var.site.custom_builder_pools[n].min_nodes &&
+        p.autoscaling[0].total_max_node_count == var.site.custom_builder_pools[n].max_nodes &&
+        (n == "core" ? !p.node_config[0].spot && toset(p.node_locations) == toset(var.site.zones) :
+        p.node_config[0].spot && one(p.node_locations) == var.site.zones[1] && p.node_config[0].machine_type == "e2-standard-8" && p.node_config[0].boot_disk[0].size_gb == 256)
+      ) if contains(keys(var.site.custom_builder_pools), n)])
+    )
+    error_message = "Seed only selected zones; keep private tainted pools, total autoscaling limits and fixed service groups."
+  }
+}
+run "refuse_duplicate_pool_ids" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { custom_builder_pools = {
+    core  = { id = 17, capacity_type = "ON_DEMAND", worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0 }
+    accel = { id = 17, capacity_type = "SPOT", worker_slots = 1, min_nodes = 0, max_nodes = 1, warm_workers = 0 }
+  } }) }
+  expect_failures = [var.site]
+}
+run "refuse_reserved_pool" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { custom_builder_pools = {
+    service1 = { id = 17, capacity_type = "ON_DEMAND", worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0 }
+  } }) }
+  expect_failures = [var.site]
+}
+run "refuse_large_custom_roster" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { custom_builder_pools = {
+    core = { id = 17, capacity_type = "ON_DEMAND", worker_slots = 33, min_nodes = 0, max_nodes = 2, warm_workers = 0 }
+  } }) }
+  expect_failures = [var.site]
+}
+run "refuse_bootstrap_pool" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { custom_builder_pools = {
+    default-pool = { id = 17, capacity_type = "ON_DEMAND", worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0 }
+  } }) }
+  expect_failures = [var.site]
+}
+run "refuse_single_zone_regular" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { custom_builder_pools = {
+    core = { id = 17, capacity_type = "ON_DEMAND", worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0, zone_indexes = [1] }
+  } }) }
+  expect_failures = [var.site]
+}
+run "refuse_invalid_pool_id" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { custom_builder_pools = {
+    core = { id = 1000, capacity_type = "ON_DEMAND", worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0 }
+  } }) }
+  expect_failures = [var.site]
 }
 run "refuse_fixed_listeners" {
   command = plan
@@ -260,4 +351,16 @@ run "refuse_text_disk" {
   command = plan
   variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { shapes = { steady = { disk_gib = "256" } } }) }
   expect_failures = [var.site]
+}
+run "three_pools" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { custom_builder_pools = {
+    fast = { id = 81, capacity_type = "ON_DEMAND", worker_slots = 3, min_nodes = 0, max_nodes = 2, warm_workers = 1 }
+    east = { id = 23, capacity_type = "ON_DEMAND", worker_slots = 1, min_nodes = 1, max_nodes = 1, warm_workers = 1, zone_indexes = [0] }
+    spot = { id = 7, capacity_type = "SPOT", worker_slots = 3, min_nodes = 0, max_nodes = 2, warm_workers = 0, zone_indexes = [1] }
+  } }) }
+  assert {
+    condition     = length(google_container_node_pool.kube) == 5 && output.builder_budget.ON_DEMAND == { idle_nodes = 2, max_nodes = 3, max_root_gib = 384 } && output.builder_budget.SPOT.max_nodes == 2 && one(google_container_node_pool.kube["east"].node_locations) == var.site.zones[0]
+    error_message = "Aggregate two regular pools separately from one Spot pool."
+  }
 }

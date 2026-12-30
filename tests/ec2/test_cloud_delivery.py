@@ -2,12 +2,14 @@
 import io
 import json
 import logging
+import os
 import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import cloud_delivery
+import delivery_job
 import grouped
 from test_delivery_handler import JOBSETS, WIRE, receipt, response, trigger
 
@@ -110,6 +112,44 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.queue.complete_message.call_count, 2)
         self.assertEqual(self.deliver.call_args_list, [call({"body": BODY}, JOBSETS, WIRE)] * 3)
         self.assertEqual(len({c.args[0].data for c in self.send.call_args_list}), 1)
+
+    @patch.object(sys, 'argv', ['cloud-delivery-job'])
+    def test_managed_job_drops_ambient_credentials_and_requires_azure_pair(self):
+        self.queue.receive_messages.return_value = []
+        self.subscription.pull.return_value.received_messages = []
+        ambient = dict(HTTPS_PROXY='invalid', PUBSUB_EMULATOR_HOST='invalid', GOOGLE_APPLICATION_CREDENTIALS='bad')
+        for provider in (AZURE, GCP):
+            with patch.dict(os.environ, ambient | {'DELIVERY_JSON': json.dumps(provider)}, clear=True):
+                if provider is AZURE:
+                    self.assertRaises(ValueError, delivery_job.start)
+                    self.dns.assert_not_called()
+                    os.environ['DELIVERY_JSON'] = json.dumps(provider)
+                os.environ.update(IDENTITY_ENDPOINT='injected', IDENTITY_HEADER='fixture')
+                delivery_job.start()
+                self.assertEqual(set(os.environ), {'SSL_CERT_FILE'} | (
+                    {'IDENTITY_ENDPOINT', 'IDENTITY_HEADER'} if provider is AZURE else set()))
+        self.queue.receive_messages.assert_called_once()
+        self.subscription.pull.assert_called_once()
+        with patch.dict(os.environ, DELIVERY_JSON=json.dumps(GCP), GATEWAY_CA_PEM='invalid'):
+            self.assertRaises(delivery_job.ssl.SSLError, delivery_job.start)
+        for empty in ('', '  '):
+            with patch.dict(os.environ, DELIVERY_JSON=json.dumps(GCP), GATEWAY_CA_PEM=empty):
+                self.assertRaises(ValueError, delivery_job.start)
+        self.subscription.pull.assert_called_once()
+        # Use a public test trust anchor from the environment, never a broker credential.
+        import ssl
+        from pathlib import Path
+        bundle = Path(ssl.get_default_verify_paths().cafile or '/missing')
+        if bundle.is_file():
+            anchor = bundle.read_text().split('-----BEGIN CERTIFICATE-----', 1)[1].split('-----END CERTIFICATE-----', 1)[0]
+            pem = f'-----BEGIN CERTIFICATE-----{anchor}-----END CERTIFICATE-----\n'
+            with (patch.dict(os.environ, DELIVERY_JSON=json.dumps(GCP), GATEWAY_CA_PEM=pem),
+                  patch.object(grouped, 'OPENER')):
+                delivery_job.start()
+                handlers = [h for h in grouped.OPENER.handlers if isinstance(h, grouped.ReceiptHandler)]
+                self.assertEqual(len(handlers), 1)
+                self.assertEqual(handlers[0]._context.cert_store_stats()['x509'], 1)
+            self.assertEqual(self.subscription.pull.call_count, 2)
 
     def test_partitioned_namespace(self):
         endpoint = 'demo.z12.servicebus.azure.net'

@@ -4,7 +4,7 @@
 
 ## What these recipes support
 
-All [nine grouped recipes](../README.md#choose-a-recipe) target **new grouped `registration-v2` installations**. The independent EC2 receiver and EKS private DNS root are add-ons, not additional Hydra installations. Use the same locked Hydra services for hosts, images and tests. Never mix binaries from different trials or depend on a neighboring Hydra checkout. Do not reuse state across profiles or providers. [Managed services, identity and recovery](cloud-fleet.md#release-gates) require separate live validation.
+All [nine grouped recipes](../README.md#choose-a-recipe) target **new grouped `registration-v2` installations**. The independent receiver, network, DNS and delivery roots are add-ons, not additional Hydra installations. Use the same locked Hydra services for hosts, images and tests. Never mix binaries from different trials or depend on a neighboring Hydra checkout. Do not reuse state across profiles or providers. [Managed services, identity and recovery](cloud-fleet.md#release-gates) require separate live validation.
 
 Start with distinct infrastructure and state, empty application databases, new journal identities, new storage and an empty operator directory. Set routing, worker slots, history bindings and access policy before installation. Record the exact release, lock, deployment inputs and external evidence privately. The following recovery rules apply to all grouped fleets. The examples are pre-release; changing the public interface does not grant permission to change persisted data.
 

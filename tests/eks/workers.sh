@@ -7,17 +7,21 @@ KCTL=(kubectl --context trial -n hydra-fleet)
 # shellcheck source=examples/eks-fleet/deploy.sh
 source "$EKS_FILES/deploy.sh"
 check_worker_set
-if [[ $2 == check ]]; then exit 0; fi
+trial=$2 fault=${3-}
+if [[ $trial == check ]]; then exit 0; fi
 WORKERS_JSON=$(cat)
-apply_builders preflight
-if [[ $2 == race ]]; then
-  # Use the real kubectl for *both* calls. Race the live patch, not its
-  # preview, with an HPA-like scale change to this same Deployment UID.
-  kubectl() {
-    if [[ ${5-} == patch && ${7-} == worker-a && ${11-} != --dry-run=server ]]; then
+# Alter only the requested real GET. Trace patches outside kubectl's stdout.
+exec 3>&1
+kubectl() {
+  if [[ -n $fault && $5 == get && $6 == Deployment && $7 == worker-a ]]; then
+    command kubectl "$@" | jq "$fault"; return
+  elif [[ $5 == patch && $7 == worker-a ]]; then
+    printf '["%s",%s]\n' "${11:-write}" "${10}" >&3
+    if [[ $trial == race && ${11-} != --dry-run=server ]]; then
       command kubectl "${@:1:4}" scale deployment/worker-a --replicas=1 >&2
     fi
-    command kubectl "$@"
-  }
-fi
-apply_builders
+  fi
+  command kubectl "$@"
+}
+if [[ $trial != apply ]]; then apply_builders preflight; fi
+if [[ $trial != preflight ]]; then apply_builders; fi

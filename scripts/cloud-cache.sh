@@ -18,4 +18,4 @@ argv=$(env -i NIX_CONF_DIR="$EMPTY" NIX_USER_CONF_FILES=/dev/null \
 NIX
 )
 mapfile -t args <<<"$argv"
-exec env -i HOME="$EMPTY" SSL_CERT_FILE="$CA" "$RCLONE" "${args[@]}"
+exec "$NATIVE" "${args[@]}"

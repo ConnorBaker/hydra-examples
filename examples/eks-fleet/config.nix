@@ -83,14 +83,18 @@ let
     };
   setupBConfig =
     { authorityB, receiptA }:
-    assert !sharedEvaluation || receiptA.managedWarmQueue.rule.authority != authorityB;
+    let
+      primary = fleet.primaryJournal "b";
+      authorityA = receiptA.managedWarmQueue.rule.authority;
+    in
+    assert primary == "b" || authorityA != authorityB;
     fleet.setup {
       lane = "b";
-      authority = if sharedEvaluation then receiptA.managedWarmQueue.rule.authority else authorityB;
+      authority = if primary == "b" then authorityB else authorityA;
       firstReceipt = receiptA;
     };
   fleetConfigs =
-    {
+    args@{
       receiptA,
       receiptB,
       authorities ? null,
@@ -100,20 +104,18 @@ let
       readinessBudgetMs ? 1000,
       intervalMs ? 1000,
     }:
-    fleet.fleetConfigs {
-      receipts = {
-        a = receiptA;
-        b = receiptB;
-      };
-      inherit
-        sources
-        authorities
-        psql
-        iets
-        readinessBudgetMs
-        intervalMs
-        ;
-    };
+    fleet.fleetConfigs (
+      removeAttrs args [
+        "receiptA"
+        "receiptB"
+      ]
+      // {
+        receipts = {
+          a = receiptA;
+          b = receiptB;
+        };
+      }
+    );
   # Only the provider-authenticated sidecar may use HTTP publication here.
   validCache =
     args:

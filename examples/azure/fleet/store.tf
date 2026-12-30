@@ -103,7 +103,7 @@ resource "azurerm_role_definition" "publisher" {
     actions = ["Microsoft.Storage/storageAccounts/blobServices/containers/read"]
     data_actions = [
       "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read",
-      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write"
+      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action"
     ]
   }
 }

@@ -38,7 +38,7 @@ mock_provider "azurerm" {
     defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.DBforPostgreSQL/flexibleServers/test", fqdn = "test.postgres.database.azure.com" }
   }
   mock_resource "azurerm_servicebus_namespace" {
-    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.ServiceBus/namespaces/test", endpoint = "https://sb-demo.servicebus.windows.net:443/" }
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.ServiceBus/namespaces/test", endpoint = "https://sb-hydravmdemo42-delivery.servicebus.windows.net:443/" }
   }
   mock_resource "azurerm_servicebus_queue" {
     defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.ServiceBus/namespaces/test/queues/test" }
@@ -117,6 +117,10 @@ run "kubernetes" {
     error_message = "Require private AKS, workload identity, autoscaling and a Blob reader."
   }
   assert {
+    condition     = toset(one(azurerm_role_definition.publisher.permissions).data_actions) == toset([for op in ["read", "add/action"] : "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/${op}"])
+    error_message = "Publisher may read or add a blob, never overwrite or delete."
+  }
+  assert {
     condition = (alltrue([for p in azurerm_kubernetes_cluster_node_pool.kube_service : p.vm_size == "Standard_D32s_v5" && p.node_count == 1 && p.max_pods == 110]) &&
       output.deployment.listener_cpu_targets == null && output.deployment.control_cpu_targets == tomap({ coordinator = 75, gateway = 65, highs = 70 }) &&
       alltrue([for p in output.deployment.worker_capacity : p.worker_slots == 2 && p.warm_workers == 0]) &&
@@ -171,6 +175,85 @@ run "fixed_services" {
     )
     error_message = "Fix only services; retain both autoscaling builder pools without Spot scheduling or costs."
   }
+}
+run "custom_pools" {
+  command = plan
+  variables {
+    site = merge(jsondecode(file("kubernetes.tfvars.json")).site, {
+      shapes = { accel = { instance_type = "Standard_D8s_v5", disk_gib = 256 } }
+      custom_builder_pools = {
+        core  = { id = 17, capacity_type = "ON_DEMAND", worker_slots = 4, min_nodes = 2, max_nodes = 3, warm_workers = 1 }
+        accel = { id = 31, capacity_type = "SPOT", worker_slots = 2, min_nodes = 1, max_nodes = 1, warm_workers = 0, zone_indexes = [1] }
+      }
+    })
+  }
+  assert {
+    condition = (
+      output.deployment.builder_pools.core == var.site.custom_builder_pools.core &&
+      output.deployment.builder_pools.accel == { id = 31, capacity_type = "SPOT", worker_slots = 2, min_nodes = 1, max_nodes = 1, warm_workers = 0 } &&
+      output.deployment.worker_capacity == { for n, p in output.deployment.builder_pools : n => merge(p, { min_size = p.min_nodes, max_size = p.max_nodes }) } &&
+      output.builder_budget.ON_DEMAND == { idle_nodes = 2, max_nodes = 3, max_root_gib = 384 } &&
+      output.builder_budget.SPOT == { idle_nodes = 1, max_nodes = 1, max_root_gib = 256 }
+    )
+    error_message = "Publish stable logical identities and capacity, not node placement or shape."
+  }
+  assert {
+    condition = (
+      toset(keys(azurerm_kubernetes_cluster_node_pool.kube_builder)) == toset(["core", "accel"]) &&
+      alltrue([for n, p in azurerm_kubernetes_cluster_node_pool.kube_builder :
+        p.name == n && !p.node_public_ip_enabled && p.auto_scaling_enabled && p.node_labels["hydra.io/builder"] == n &&
+        contains(p.node_taints, "hydra.io/builder=${n}:NoSchedule") &&
+        contains(p.node_taints, "kubernetes.azure.com/scalesetpriority=spot:NoSchedule") == (n == "accel") &&
+        p.min_count == var.site.custom_builder_pools[n].min_nodes && p.max_count == var.site.custom_builder_pools[n].max_nodes &&
+        (n == "core" ? p.priority == "Regular" && toset(p.zones) == toset(var.site.zones) :
+        p.priority == "Spot" && p.eviction_policy == "Delete" && one(p.zones) == var.site.zones[1] && p.vm_size == "Standard_D8s_v5" && p.os_disk_size_gb == 256)
+      ])
+    )
+    error_message = "Keep private tainted pools and scope Spot to the selected zone."
+  }
+}
+run "refuse_duplicate_pool_ids" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { custom_builder_pools = {
+    core  = { id = 17, capacity_type = "ON_DEMAND", worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0 }
+    accel = { id = 17, capacity_type = "SPOT", worker_slots = 1, min_nodes = 0, max_nodes = 1, warm_workers = 0 }
+  } }) }
+  expect_failures = [var.site]
+}
+run "refuse_reserved_pool" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { custom_builder_pools = {
+    system = { id = 17, capacity_type = "ON_DEMAND", worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0 }
+  } }) }
+  expect_failures = [var.site]
+}
+run "refuse_single_builder_node" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { custom_builder_pools = {
+    core = { id = 17, capacity_type = "ON_DEMAND", worker_slots = 2, min_nodes = 0, max_nodes = 1, warm_workers = 0 }
+  } }) }
+  expect_failures = [var.site]
+}
+run "refuse_invalid_aks_pool" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { custom_builder_pools = {
+    my-pool = { id = 17, capacity_type = "ON_DEMAND", worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0 }
+  } }) }
+  expect_failures = [var.site]
+}
+run "refuse_duplicate_zones" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { custom_builder_pools = {
+    core = { id = 17, capacity_type = "ON_DEMAND", worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0, zone_indexes = [0, 0] }
+  } }) }
+  expect_failures = [var.site]
+}
+run "refuse_mixed_capacity" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { burst_capacity_type = "SPOT", custom_builder_pools = {
+    core = { id = 17, capacity_type = "ON_DEMAND", worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0 }
+  } }) }
+  expect_failures = [var.site]
 }
 run "refuse_fixed_controls" {
   command = plan
@@ -278,4 +361,21 @@ run "refuse_empty_shape" {
   command = plan
   variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { shapes = { steady = {} } }) }
   expect_failures = [var.site]
+}
+run "reject_aks_reserved" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { custom_builder_pools = {
+    aksmanagedap = { id = 17, capacity_type = "ON_DEMAND", worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0 }
+  } }) }
+  expect_failures = [var.site]
+}
+run "one_regular_pool" {
+  command = plan
+  variables { site = merge(jsondecode(file("kubernetes.tfvars.json")).site, { custom_builder_pools = {
+    build = { id = 8, capacity_type = "ON_DEMAND", worker_slots = 2, min_nodes = 0, max_nodes = 2, warm_workers = 0 }
+  } }) }
+  assert {
+    condition     = length(azurerm_kubernetes_cluster_node_pool.kube_builder) == 1 && azurerm_kubernetes_cluster_node_pool.kube_builder["build"].priority == "Regular" && output.builder_budget.SPOT.max_nodes == 0
+    error_message = "One regional regular pool can serve both worker slots."
+  }
 }

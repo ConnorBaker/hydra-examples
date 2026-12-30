@@ -58,12 +58,11 @@ locals {
   }
 }
 
-# GCS replacement requires objects.delete; do not grant restore, bucket
-# administration or project-wide access to the publisher.
+# Publishers never overwrite a live object. Retain versioning and separate backups.
 resource "google_project_iam_custom_role" "publisher" {
   role_id     = "${local.name}Publisher"
   title       = "${local.name} Nix publisher"
-  permissions = ["storage.objects.get", "storage.objects.list", "storage.objects.create", "storage.objects.update", "storage.objects.delete"]
+  permissions = ["storage.objects.get", "storage.objects.create"]
 }
 
 resource "google_storage_bucket_iam_member" "cache" {
