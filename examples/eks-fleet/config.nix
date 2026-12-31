@@ -1,6 +1,7 @@
 {
   lib,
   groupedPostgres,
+  workload ? null,
   builderPools ? null,
   sharedEvaluation ? false,
   installer ? false,
@@ -35,7 +36,7 @@ let
   plannerHost = dnsHost plannerName;
   stagingUrl = "http://${dnsHost stagingName}:${toString stagingPort}";
 
-  demo = model.exampleSpec;
+  demo = import ../../modules/hydra/policy.nix { inherit lib groupedPostgres workload; };
   inventory =
     if builderPools == null then
       {

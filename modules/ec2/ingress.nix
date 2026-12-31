@@ -1,4 +1,5 @@
 # Only the filtered port is reachable through the grouped EC2 security group.
+{ project }:
 { pkgs, ... }:
 let
   python = pkgs.python3.withPackages (p: [ p.aiohttp ]);
@@ -10,6 +11,7 @@ in
 {
   networking.firewall.allowedTCPPorts = [ 8082 ];
   systemd.services.hydra-ingress = {
+    environment.PROJECT = project;
     wantedBy = [ "hydra-fleet.target" ];
     partOf = [ "hydra-fleet.target" ];
     requires = [ "hydra-fleet-config.service" ];

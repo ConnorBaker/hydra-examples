@@ -6,6 +6,7 @@
   sharedEvaluation ? false,
   installer ? false,
   portable ? false,
+  workload ? null,
 }:
 let
   cfg = import ./config.nix {
@@ -15,6 +16,7 @@ let
       builderPools
       sharedEvaluation
       installer
+      workload
       ;
   };
   app = import groupedKubernetes;

@@ -63,7 +63,12 @@ for dir in examples/azure/network examples/gcp/network examples/azure/fleet exam
     exit 1
   fi
   # Keep discovery, per-case status and result, not verbose plans or a human summary.
-  jq -c 'select(.test_abstract or .test_run or .test_summary) | {(.type): .[.type]}' "$scratch/plan"
+  suites='["plan.tftest.hcl"]'
+  if [[ $dir == examples/nixos-ha || $dir == examples/managed-ec2 ]]; then
+    suites='["plan.tftest.hcl","shared.tftest.hcl"]'
+  fi
+  jq -c 'select(.test_abstract or .test_run or .test_summary) | {(.type): .[.type]}' "$scratch/plan" |
+    jq -ces --argjson suites "$suites" -f "$EC2_TESTS/../results.jq"
   provider=${dir#examples/}; provider=${provider%/*}
   if [[ $dir == examples/*/delivery ]]; then
     jq -es --slurpfile expected "$scratch/$provider-delivery" '

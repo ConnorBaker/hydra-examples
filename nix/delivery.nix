@@ -1,6 +1,7 @@
 {
   pkgs,
   image ? false,
+  workload ? null,
   executableOnly ? false,
 }:
 let
@@ -10,17 +11,22 @@ let
     p.google-auth
     p.google-cloud-pubsub
   ]);
-  program = pkgs.linkFarm "cloud-delivery-python" {
-    "__main__.py" =
-      if image then
-        ../examples/managed-ec2/delivery_job.py
-      else
-        ../examples/managed-ec2/cloud_delivery.py;
-    "cloud_delivery.py" = ../examples/managed-ec2/cloud_delivery.py;
-    "grouped.py" = ../examples/managed-ec2/grouped.py;
-    "runner.py" = ../modules/hydra/runner.py;
-    "queue-policy.json" = ../examples/managed-ec2/queue-policy.json;
-  };
+  program = pkgs.linkFarm "cloud-delivery-python" (
+    {
+      "__main__.py" =
+        if image then
+          ../examples/managed-ec2/delivery_job.py
+        else
+          ../examples/managed-ec2/cloud_delivery.py;
+      "cloud_delivery.py" = ../examples/managed-ec2/cloud_delivery.py;
+      "grouped.py" = ../examples/managed-ec2/grouped.py;
+      "runner.py" = ../modules/hydra/runner.py;
+      "queue-policy.json" = ../examples/managed-ec2/queue-policy.json;
+    }
+    // pkgs.lib.optionalAttrs (workload != null) {
+      "workload.json" = pkgs.writeText "workload.json" (builtins.toJSON workload);
+    }
+  );
   client = pkgs.writeShellApplication {
     name = "cloud-delivery";
     text = ''

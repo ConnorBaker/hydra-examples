@@ -110,6 +110,11 @@ cat >settings.json <<'JSON'
                     "worker-b":{"min_size":0,"capacity_type":"SPOT"}}}
 JSON
 tofu() {
+  if [[ -n ${EXPECTED_ROOT:-} ]]; then
+    [[ $# == 4 && $1 == "-chdir=$EXPECTED_ROOT" && ${*:2} == "output -json $EXPECTED_OUTPUT" ]] || return 1
+    if [[ -n ${DNS_SETTINGS:-} ]]; then echo "$DNS_SETTINGS"; else echo '{}'; fi
+    return
+  fi
   if [[ -n ${dbcase:-} && $* == '-chdir=examples/azure/fleet output -json deployment' ]]; then jq "${SITE_FILTER:-.}" azure.json; return; fi
   [[ $* == '-chdir=examples/eks-fleet output -json eks_fleet' ]] || return 1
   if [[ -n ${DNS_SETTINGS:-} ]]; then printf '%s\n' "${CURRENT_FLEET:-$DNS_SETTINGS}"; return "${TOFU_EXIT:-0}"; fi
@@ -205,6 +210,19 @@ python3() {
 }
 export -f tofu kubectl namespaced python3
 
+# Resolve a relative external root once, preserving spaces and selecting the
+# right output. Never fall back to the valid in-tree fleet or deliver a Secret.
+mkdir 'separate root'
+touch 'separate root/main.tf'
+ln -s 'separate root' current
+for provider in aws azure gcp; do
+  args=() output=eks_fleet bootstrap=rds-bootstrap
+  if [[ $provider != aws ]]; then args=(--cloud "$provider"); output=deployment bootstrap=db-bootstrap; fi
+  EXPECTED_ROOT=$(realpath 'separate root') EXPECTED_OUTPUT=$output CONTEXT_EXIT=70 \
+    refuse 'Expected a matching grouped cluster' "${driver[@]}" external-state "${args[@]}" --root ./current "$bootstrap" --image "$image"
+  [[ ! -e context-requests && ! -e external-state && ! -e unexpected-operation ]]
+done
+
 # Matching stdout cannot authorize a failed context read. Stop before even
 # creating the operator directory, just as for a different endpoint.
 context_status=("${driver[@]}" "$PWD/failed-context" status --url https://example.invalid)
@@ -239,7 +257,7 @@ done
   export CONTEXT_REPLY=https://example.invalid:443 RECEIVER_UID=replacement
   dbcase=azure
   rm -f context-requests
-  for bad in 'del(.control_cpu_targets)' 'del(.listener_cpu_targets)' 'del(.zones)' '.zones|=reverse' \
+  for bad in '.workload={project:"foreign"}' '.site={}' 'del(.control_cpu_targets)' 'del(.listener_cpu_targets)' 'del(.zones)' '.zones|=reverse' \
       '(.zones[0],.service_groups.service1)=""' '(.zones[0],.service_groups.service1)="az-b"' \
       '.builder_pools.steady.id=2|.builder_pools.burst.id=1' '.builder_pools.extra=.builder_pools.steady' \
       '(.builder_pools.burst.id,.worker_capacity.burst.id)=1' \
@@ -422,6 +440,67 @@ SOURCE_REPLY=$(jq -nc --arg dir /nix/store/00000000000000000000000000000000-hydr
   {registration:"registration-v2",sources:{a:job("a"),b:job("b")}}')
 old_sources=$(jq .sources <<< "$SOURCE_REPLY")
 source_error='Expected a registration-v2 control image before bootstrap'
+# Exercise the same credential-free helpers with a fixed custom package
+# binding. Use a fresh shell: do not change the packaged readonly policy.
+(
+  # shellcheck source=scripts/deploy-eks-fleet.sh
+  source "$installer"
+  export EKS_FILES PG_PRIVATE FLEET_OBJECT EVALUATION_ARGS IMAGE="$image"
+  bash -euo pipefail <<'CUSTOM'
+readonly HYDRA_WORKLOAD='{"version":1,"project":"catalog","selection":{"name":["release","artifact"],"output":"out"},
+  "jobs":{"a":{"label":"manual","cpu":2,"name":"catalog-manual"},"b":{"label":"index","cpu":3,"name":"catalog-index"}},
+  "inputs":{"a":"/nix/store/11111111111111111111111111111111-site-a.nix","b":"/nix/store/22222222222222222222222222222222-site-b.nix"},
+  "directory":"/nix/store/00000000000000000000000000000000-hydra-fleet-jobs"}'
+source "$EKS_FILES/deploy.sh"
+KCTL=(probe)
+probe() {
+  case "$*" in
+    'delete pod hydra-fleet-'*) ;;
+    'run hydra-fleet-portable '*) check_probe "$5" sources-v2 cloud-store-v1 ;;
+    'logs hydra-fleet-portable') echo portable >>probes; echo '{"cloud":"cloud-store-v1"}' ;;
+    'run hydra-fleet-sources '*) check_probe "$5" sources-v2 ;;
+    'logs hydra-fleet-sources') echo sources >>probes; echo "$SOURCE_REPLY" ;;
+    *) echo unexpected >>probes; return 1 ;;
+  esac
+}
+check_sources
+[[ $(<probes) == $'portable\nsources' ]]
+jq -cn --argjson workload "$HYDRA_WORKLOAD" --argjson sources "$SOURCES" '{version:2,bindings:{$workload},$sources}' >custom-record
+check_workload custom-record
+# Stop at the first preflight, before the real installer could issue a Secret.
+(
+  BINDINGS='{"cluster":"fixture"}'
+  bootstrap_preflight() {
+    jq -e --argjson workload "$HYDRA_WORKLOAD" '. == {cluster:"fixture",$workload}' <<< "$BINDINGS" >/dev/null
+    exit 0
+  }
+  prepare_install
+)
+for bad in '.version=1' 'del(.bindings.workload)' '.bindings.workload.jobs.a.cpu=3' '.bindings.workload.inputs.b="other"' \
+           '(.sources[].source) |= sub("0000";"1000")' '.sources.b.evaluationArgs=[]'; do
+  jq "$bad" custom-record >changed-record
+  if check_workload changed-record; then exit 1; fi
+done
+# Neither different, individually valid paths nor different evaluator flags
+# authorize continuing. Both lanes still agree with one another here.
+for bad in '(.sources[].source) |= sub("0000";"1000")' '.sources[].evaluationArgs=[]'; do
+  changed=$(jq -c "$bad" <<< "$SOURCE_REPLY")
+  if SOURCE_REPLY=$changed check_sources; then exit 1; fi
+done
+[[ $(paste -sd' ' probes) == 'portable sources portable sources portable sources' ]]
+NS=hydra-fleet WRITER=127.0.0.1 CLUSTER=fixture ENDPOINT=https://example.invalid
+KUBE=(namespace)
+DB_BINDING=$(<database.started)
+if check_namespace; then exit 1; fi
+DB_BINDING=$(namespace | namespace_binding)
+jq -e --argjson workload "$HYDRA_WORKLOAD" '.workload == $workload' <<< "$DB_BINDING" >/dev/null
+check_namespace
+# Keep the scheduler projection physical even for a named custom project.
+python3 -IB "$EKS_FILES/assignment.py" catalog b build <<'ROW' | jq -e '.lane == "b" and .trigger == "build" and (has("project")|not)' >/dev/null
+{"project":"catalog","jobset":"b","trigger":"build","invocation":"1","request":"2","generation":"0","state":"pending","winning":null,"occupied":[],"assignments":[]}
+ROW
+CUSTOM
+)
 CONTROL_CASE=grow refuse_install 'Listener growth requires elastic controls and external staging'
 pub=$(nix --extra-experimental-features nix-command key convert-secret-to-public < signing-key)
 for url in https://cache.example.org./nix https://cache.example.org/nix//cache; do
@@ -437,6 +516,10 @@ for host in staging-cache staging-cache.hydra-fleet staging-cache.hydra-fleet.sv
 done
 CONTROL_CASE=grow SOURCE_REPLY=$old_sources refuse_install "$source_error" \
   --staging-public-key "$pub" --staging-cache-url 'https://cache.example.invalid:443/nix'
+refuse_install 'distinct staging and artifact' --staging-public-key "other:${pub#*:}" --staging-cache-url 'https://cache.example.invalid/nix'
+cp signing-key staging-signing-key
+refuse_install 'distinct staging and artifact'
+rm staging-signing-key
 for control in empty failed; do
   CONTROL_CASE=$control SOURCE_REPLY=$old_sources refuse_install 'Expected a working resource metrics API'
 done
@@ -599,7 +682,7 @@ jq 'del(.builder_pools.burst, .worker_capacity.burst) |
 refuse 'Installation requires capacity for at least two builder nodes' "${install[@]}"
 echo 'Refused two cold logical workers capped at one builder node'
 mv multi.json settings.json
-"${op[@]}" status --url https://example.invalid >status.log
+HYDRA_WORKLOAD='{"project":"foreign"}' PROJECT=foreign "${op[@]}" status --url https://example.invalid >status.log
 sed -n '/^\[$/,/^\]$/p' status.log | jq -e '
   map([.name,.claimant,.warm]) == [["worker-burst-1","1301",true],
     ["worker-steady-1","1701",false],["worker-steady-2","1702",false]]' >/dev/null
@@ -609,7 +692,7 @@ grep -Fxq 'fixture-worker-uid' status.log
 # must not leak a snapshot. Preserve original string IDs and actor evidence.
 : >dispatches
 inspect=("${op[@]}" inspect-assignment --lane b --trigger-id first)
-"${inspect[@]}" >snapshot
+HYDRA_WORKLOAD='{"project":"foreign"}' PROJECT=foreign "${inspect[@]}" >snapshot
 [[ $(<dispatches) == exec ]]
 jq -e '.lane == "b" and .trigger == "first" and (has("project") or has("jobset") | not) and
   .invocation == "100000000000000001" and .request == "9223372036854775809" and
@@ -658,13 +741,14 @@ export CACHE_IMAGE="" # AWS has no native storage adapter.
 site_inputs() { jq -c '.shared_evaluation //= false | .cache=null' settings.json; }
 HYDRA_RENDER=$(site_inputs) HYDRA_RECORD=$TEST_RECEIPTS nix_eval '
   f.setupAConfig { authorityA = r.receiptA.managedWarmQueue.rule.authority; }' >setup.json
-jq --arg pub "$pub" --arg revision "$HYDRA_REVISION" --arg controller "$image" --arg worker "$worker_image" \
+staging_pub=$(nix --extra-experimental-features nix-command key convert-secret-to-public <staging-signing-key)
+jq --arg pub "$pub" --arg stage "$staging_pub" --arg revision "$HYDRA_REVISION" --arg controller "$image" --arg worker "$worker_image" \
    --argjson sources "$old_sources" --slurpfile setup setup.json --slurpfile site settings.json '
   (.receiptA,.receiptB).managedWarmQueue |= (.wireHistory=("a"*64) |
     .rule.placements=$setup[0].rule.placements | .destination.resourceLimits=$setup[0].realizationResourceLimits) |
   .receiptB.managedWarmQueue.evaluator |= (.evaluationOrigin=("5"*64) | .realizationOrigin=("6"*64)) |
   {version:2,bindings:($site[0] | {cluster,endpoint,region,writer,cache_bucket,cacheKey:$pub,
-     release:{$revision,$controller,$worker},staging:{key:$pub,url:"",netrc:null,ca:null}}),
+     release:{$revision,$controller,$worker},staging:{key:$stage,url:"",netrc:null,ca:null}}),
    authorities:[.receiptA,.receiptB | .managedWarmQueue.rule.authority],successors:{a:"b",b:"a"},
    $sources,receipt_a:.receiptA,receipt_b:.receiptB}' "$TEST_RECEIPTS" >fixture-record
 seal_record() {
@@ -746,9 +830,12 @@ jq -n '["worker-steady-1","worker-steady-2","worker-burst-1"] | map({key:.,value
   export -f namespaced
   observe() { "$BASH" "$DNS_OBSERVER" fixture <<< "$DNS_SETTINGS"; }
   binding=$(observe)
+  EXPECTED_ROOT="$PWD/site root" EXPECTED_OUTPUT=eks_fleet "$BASH" "$DNS_OBSERVER" fixture "$PWD/site root" <<< "$DNS_SETTINGS" >site-dns
+  [[ $(<site-dns) == "$binding" ]]
   jq -e --argjson f "$DNS_SETTINGS" '. == {fleet:($f | del(.unrelated)),
     ingress:{uid:"uid-1",dns_name:"internal-fixture.us-east-2.elb.amazonaws.com"}}' <<< "$binding" >/dev/null
   refuse_dns() {
+    local binding
     if binding=$(observe 2>/dev/null) || [[ -n $binding ]]; then echo "Unexpected DNS inputs: $1" >&2; exit 1; fi
   }
   # Build each mutation outside the refusal check: a broken filter must fail the test.
@@ -770,6 +857,8 @@ jq -n '["worker-steady-1","worker-steady-2","worker-burst-1"] | map({key:.,value
     changed=$(jq 'def alb($key; $value): .metadata.annotations["alb.ingress.kubernetes.io/" + $key]=$value; '"$change" rendered-ingress)
     INGRESS=$changed refuse_dns "$change"
   done
+  [[ $(CONTEXT_REPLY=https://fixture.example.invalid:443 observe) == "$binding" ]]
+  CONTEXT_REPLY=https://fixture.example.invalid:8443 refuse_dns port
   CONTEXT_REPLY=https://other.example.invalid refuse_dns context
   WAIT_EXIT=1 refuse_dns timeout
   INGRESS_EXIT=1 refuse_dns lost_ingress
@@ -822,8 +911,8 @@ issue() {
 issue a 9223372036854775809-0-1
 receipt=$(<issued-a)
 path="/nix/store/$(printf '%032d' 0)-a"
-command python3 "$SMOKE_CLIENT" recover "$history" "$path" <<<"$receipt" | jq -es --argjson r "$receipt" '. == [$r]' >/dev/null
-refuse 'recovered output differs' command python3 "$SMOKE_CLIENT" recover "$history" "$path-other" <<<"$receipt"
+command python3 "$SMOKE_CLIENT" recover a "$history" "$path" <<<"$receipt" | jq -es --argjson r "$receipt" '. == [$r]' >/dev/null
+refuse 'recovered output differs' command python3 "$SMOKE_CLIENT" recover a "$history" "$path-other" <<<"$receipt"
 [[ ! -s out ]]
 recover_cmd=("${op[@]}" recover-cache --image "$image" --lane a --signing-public-key "$pub" --trigger-id)
 refuse_recovery() {
@@ -893,6 +982,18 @@ issue b 9223372036854775810-0-0
 echo 'Smoke verified both lanes and refused a lost second reply, path mismatch and repeated winner'
 rm recovered submitted
 cp fleet-receipts.json good-record
+# Even null is not a stock binding. Reject an unexpected workload before
+# consulting Kubernetes, with or without a recovery image or live witnesses.
+for change in '.workload={}' '.site={}' '.bindings.workload=null' '.bindings.site={}' '.bindings.workload={project:"other"}'; do
+  jq "$change" good-record >fleet-receipts.json
+  refuse_recovery 'original workload'
+  refuse_submission 'original workload'
+  refuse 'original workload' "${install[@]}"
+  [[ ! -e recovered && ! -e submitted ]]
+done
+mv fleet-receipts.json fleet-receipts.pending.json
+refuse 'original workload' "${install[@]}"
+rm fleet-receipts.pending.json
 reason='wrong lane|different execution group|recovery profile'
 for change in '.wireHistory = ("b"*64)' '.scope = ("a"*64)' '.destination.ledgerHistory = ("d"*32)' \
               '.evaluator.registry.service = "source_a"' '.evaluator.ledger.serviceFile = "other"' 'del(.rule)' '. = {wireHistory}'; do
@@ -927,6 +1028,7 @@ refuse_submission 'error:'
 cp different-key signing-key
 refuse_submission 'installation or signing key'
 cp real-key signing-key
+refuse_record '.bindings.staging.key=.bindings.cacheKey' 'distinct staging and artifact'
 refuse_record '.authorities |= reverse' 'wrong paired journal bindings'
 refuse_record '.successors.a="a"' 'wrong paired journal bindings'
 refuse_record '.bindings.release.revision=("0"*40)' 'original Hydra revision'

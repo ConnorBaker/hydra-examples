@@ -1,5 +1,7 @@
 # Grouped fleets on Azure and Google Cloud
 
+**Custom project?** The commands below use the stock sample. Follow the [site handoff](consumer.md#site-handoff) instead where indicated. Use the site’s `vm` or `kubernetes` app, explicit caller root, project-specific controller and delivery packages, capacity module and cold reader. Never combine stock and site bundles.
+
 **Development checkpoint, not deployment approval.** Start with [offline tests](testing.md) and the [support policy](support.md). Do not apply a fleet plan over another profile or an existing installation. Use the locked revision everywhere. Mock providers verify plans, **not** quotas, real identities, failover or service availability.
 
 | AWS reference | Azure | Google Cloud | What stays the same |

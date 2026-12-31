@@ -26,7 +26,7 @@ usage() {
     [--port]=18080 [--url]=HTTPS_URL [--signing-public-key]=KEY [--staging-cache-url]=URL
     [--staging-public-key]=KEY [--staging-netrc]=PATH [--staging-ca]=PATH
   )
-  echo 'Usage: nix run .#deploy-eks-fleet -- --context CTX [--cloud azure|gcp] [--state-dir DIR] COMMAND [ARGS...]'
+  echo 'Usage: nix run .#deploy-eks-fleet -- --context CTX [--cloud azure|gcp] [--root DIR] [--state-dir DIR] COMMAND [ARGS...]'
   if [[ ${1:-2} != 0 ]]; then exit 2; fi
   for cmd in "${!EKS_REQUIRED[@]}"; do
     printf '  %s' "$cmd"
@@ -34,6 +34,7 @@ usage() {
     for option in ${EKS_OPTIONAL[$cmd]-}; do printf ' [%s%s]' "$option" "${values[$option]:+ ${values[$option]}}"; done
     echo
   done
+  echo 'Use --root for a separate OpenTofu directory; also supply --state-dir.'
   echo 'AKS/GKE: supply --cloud and --state-dir, use db-bootstrap and include --image for smoke.'
   echo 'Only AKS/GKE: install, smoke and recover-cache require the distinct --cache-image digest.'
   echo 'Use --port for local forwarding or --url for an HTTPS origin, not both.'
@@ -42,7 +43,7 @@ usage() {
 }
 
 parse_eks() {
-  local option allowed='--context --state-dir --cloud' value
+  local option allowed='--context --state-dir --cloud --root' value
   local -A seen=()
   CMD=''
   while (($#)); do
@@ -80,6 +81,8 @@ parse_eks() {
   [[ -n $CMD && -n ${seen[--context]-} ]] || usage >&2
   for option in ${EKS_REQUIRED[$CMD]}; do [[ -n ${seen[$option]-} ]] || usage >&2; done
   CONTEXT=${seen[--context]} STATE_DIR=${seen[--state-dir]-.aws-local/eks-fleet}
+  TF_ROOT=${seen[--root]-}
+  [[ -z $TF_ROOT || -n ${seen[--state-dir]-} ]] || usage >&2
   export CACHE_IMAGE=${seen[--cache-image]-}
   IMAGE=${seen[--image]-} WORKER_IMAGE=${seen[--worker-image]-}
   if [[ $CMD == install && ${IMAGE##*@} == "${WORKER_IMAGE##*@}" ]]; then
@@ -214,6 +217,13 @@ die() { echo "$1" >&2; exit 1; }
 setting() { jq -er "$1" <<< "$SETTINGS"; }
 control_scaling() { jq -e '.control_cpu_targets != null' <<< "$HYDRA_CONTROL" >/dev/null; }
 public_key() { nix --extra-experimental-features nix-command key convert-secret-to-public < "$1"; }
+separate_keys() {
+  # Canonical 32-byte Nix public keys. A different name alone is not a
+  # different key; a reused name with different bytes is ambiguous too.
+  local key='^[A-Za-z0-9_.-]+:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$'
+  [[ $1 =~ $key && $2 =~ $key && ${1%%:*} != "${2%%:*}" && ${1#*:} != "${2#*:}" ]] ||
+    die 'Expected distinct staging and artifact public keys.'
+}
 
 TF_DIR="examples/eks-fleet"
 NS="hydra-fleet"
@@ -222,10 +232,17 @@ parse_eks "$@"
 
 output=eks_fleet
 if [[ -n $CLOUD ]]; then TF_DIR="examples/$CLOUD/fleet"; output=deployment; fi
-[[ -f "$TF_DIR/main.tf" ]] || die "Run from the repository root."
+if [[ -n $TF_ROOT ]]; then
+  if ! TF_DIR=$(realpath -e -- "$TF_ROOT") || [[ ! $TF_DIR -ef $TF_ROOT || ! -f $TF_DIR/main.tf ]]; then
+    die 'Expected --root to name an OpenTofu directory with main.tf.'
+  fi
+else
+  [[ -f "$TF_DIR/main.tf" ]] || die "Run from the repository root."
+fi
 SETTINGS=$(tofu -chdir="$TF_DIR" output -json "$output")
 jq -es --arg cloud "$CLOUD" '
-  length == 1 and (.[0] | (.worker_capacity | type == "object" and length > 0) and
+  length == 1 and (.[0] | ((has("workload") or has("site")) | not) and
+    (.worker_capacity | type == "object" and length > 0) and
     (.writer | type == "string" and test("^[a-zA-Z0-9.-]+\\z")) and
     (if $cloud == "" then .rds_admin_secret_arn and .vpc_cidr and .provider == null and .cache == null
      else .provider == $cloud and .profile == "kubernetes" and .cache.provider == $cloud and
@@ -278,9 +295,19 @@ STATE_DIR=$(realpath -m -- "$STATE_DIR")
 RECEIPTS=$STATE_DIR/fleet-receipts.json
 PENDING=$STATE_DIR/fleet-receipts.pending.json
 TLS_CA=$STATE_DIR/ca.pem
-if [[ $CMD == install || $CMD == smoke ]]; then
+KUBE=(kubectl --context "$CONTEXT")
+KCTL=("${KUBE[@]}" -n "$NS")
+source "$EKS_FILES/deploy.sh"
+PROJECT=$(jq -er 'if . == null then "demo" else .project end' <<< "$HYDRA_WORKLOAD")
+if [[ $CMD == install || $CMD == smoke || $CMD == recover-cache ]]; then
   for record in "$RECEIPTS" "$PENDING"; do
-    [[ -f $record && ! -L $record ]] || continue
+    # Historical reads need the original completed record, not live groups.
+    if [[ $CMD == recover-cache && $record == "$PENDING" ]]; then continue; fi
+    [[ -e $record || -L $record ]] || continue
+    if [[ ! -f $record || -L $record ]] || ! check_workload "$record"; then
+      die 'Missing or changed original workload binding or sources.'
+    fi
+    if [[ $CMD == recover-cache ]]; then continue; fi
     if [[ -n $CLOUD ]]; then
       jq -es --arg cache "$CACHE_IMAGE" 'length==1 and .[0].bindings.release.cache==$cache' "$record" >/dev/null ||
         die 'Missing or changed original cache adapter image.'
@@ -290,9 +317,6 @@ if [[ $CMD == install || $CMD == smoke ]]; then
       die 'Different service or builder profile. Restore the original settings.'
   done
 fi
-KUBE=(kubectl --context "$CONTEXT")
-KCTL=("${KUBE[@]}" -n "$NS")
-source "$EKS_FILES/deploy.sh"
 CONTEXT_SERVER=$("${KUBE[@]}" config view --minify -o jsonpath='{.clusters[0].cluster.server}') \
   || die "Cannot read Kubernetes context endpoint."
 # AKS kubeconfig can spell the same private HTTPS origin with port 443.
@@ -366,11 +390,13 @@ if [[ $CMD == recover-cache || ( $CMD == smoke && -n $IMAGE ) ]]; then
   fi
 fi
 
-check_portable_image() {
-  [[ -n $CLOUD ]] || return 0
-  run_helper hydra-fleet-portable "$IMAGE" '' nonroot nostdin '' sources-v2 cloud-store-v1 |
-    fleet_object | jq -e '. == {cloud:"cloud-store-v1"}' >/dev/null ||
-      die 'Expected cloud-fleet-image with portable Nix and object cache support.'
+read_admin_password() {
+  local admin=$STATE_DIR/admin-password
+  [[ -f $admin && ! -L $admin && $(stat -c %a "$admin") == 600 && -O $admin ]] ||
+    die 'Supply a private one-time hydra_admin password file.'
+  ADMIN_PW=$(cat "$admin")
+  [[ $ADMIN_PW =~ ^[a-f0-9]{64}$ && $(wc -c < "$admin") == 64 ]] ||
+    die 'Expected exactly 64 lowercase hex characters.'
 }
 
 recover_cache() {
@@ -388,7 +414,7 @@ recover_cache() {
     }")
   # A complete-looking line followed by a transport error is not a receipt.
   reply=$(run_helper hydra-cache-recover "$IMAGE" hydra-cache-reader root stdin hydra-postgres-receiver recover-cache "$tid" <<< "$profile")
-  python3 "$SMOKE_CLIENT" recover "$history" "$@" <<< "$reply"
+  python3 "$SMOKE_CLIENT" recover "$lane" "$history" "$@" <<< "$reply"
 }
 
 gateway_ready() {
@@ -406,7 +432,7 @@ gateway_ready() {
     kill -0 "$PF_PID" 2>/dev/null || return 1
   fi
   # The load balancer probe accepts any ready jobset. A burst needs both.
-  for route in ready jobsets/demo/a/ready jobsets/demo/b/ready; do
+  for route in ready "jobsets/$PROJECT/a/ready" "jobsets/$PROJECT/b/ready"; do
     if [[ $CMD == status ]]; then echo "=== Gateway /api/v1/$route ==="; fi
     curl -fsS "$BASE_URL/api/v1/$route" | jq -se 'if length == 1 and .[0].ready == true then .[0] else false end' ||
       die "Gateway not ready: /api/v1/$route"
@@ -420,22 +446,20 @@ case "$CMD" in
       [[ ! -e $record && ! -L $record ]] ||
         die 'Existing installation evidence; do not repeat database bootstrap.'
     done
-    if [[ -n $CLOUD ]]; then
-      admin=$STATE_DIR/admin-password
-      [[ -f $admin && ! -L $admin && $(stat -c %a "$admin") == 600 && -O $admin ]] ||
-        die 'Supply a private one-time hydra_admin password file.'
-      ADMIN_PW=$(cat "$admin")
-      [[ $ADMIN_PW =~ ^[a-f0-9]{64}$ && $(wc -c < "$admin") == 64 ]] ||
-        die 'Expected exactly 64 lowercase hex characters.'
-    fi
+    if [[ -n $CLOUD && $HYDRA_WORKLOAD == null ]]; then read_admin_password; fi
     for role in "${db_roles[@]}"; do
       file=$STATE_DIR/db-password-$role
       [[ -e $file || -L $file ]] || continue
-      prepare_db_passwords install
+      if [[ $HYDRA_WORKLOAD == null ]]; then prepare_db_passwords install; fi
       die 'Existing application credentials; do not repeat database bootstrap.'
     done
     create_namespace
-    check_portable_image
+    if [[ $HYDRA_WORKLOAD != null ]]; then
+      check_sources
+      if [[ -n $CLOUD ]]; then read_admin_password; fi
+    elif [[ -n $CLOUD ]]; then
+      check_portable_image
+    fi
     prepare_db_passwords bootstrap
     ensure_ca
     if [[ -z $CLOUD ]]; then
@@ -511,20 +535,33 @@ case "$CMD" in
     if [[ $STOP_AFTER_ROSTER == true ]]; then
       require_unstarted_fleet
     fi
+    # Custom jobs must match both exact image sources before credential access.
+    if [[ $HYDRA_WORKLOAD != null ]]; then check_sources "$CLOUD"; fi
     [[ -r "$SIGNING_KEY" ]] || die "Missing readable --signing-key"
     prepare_db_passwords install
-    check_portable_image
-    check_sources
+    if [[ $HYDRA_WORKLOAD == null ]]; then check_sources "$CLOUD"; fi
     ensure_ca
 
     HOSTNAME=$(setting '.hostname // ""')
     CERT_ARN=$(setting '.certificate_arn // ""')
     ZONE_ID=$(setting '.route53_zone_id // ""')
 
+    CACHE_PUB=$(public_key "$SIGNING_KEY")
+    if [[ -z $STAGING_URL ]]; then
+      staging_key=$STATE_DIR/staging-signing-key
+      if [[ ! -e $staging_key ]]; then
+        existing=$("${KCTL[@]}" get secret hydra-staging-key --ignore-not-found -o name)
+        [[ -z $existing && ! -e $RECEIPTS && ! -e $PENDING ]] ||
+          die 'Restore the original staging signing key before reinstalling.'
+        (set -o noclobber; nix --extra-experimental-features nix-command key generate-secret --key-name "$CLUSTER-staging-1" > "$staging_key")
+      fi
+      STAGING_PUB=$(public_key "$staging_key")
+    fi
+    separate_keys "$CACHE_PUB" "$STAGING_PUB"
+
     # rds-bootstrap owns namespace creation. Never update workloads,
     # install charts or publish permanent Secrets until admission passes.
     stage_credentials
-    CACHE_PUB=$(public_key "$SIGNING_KEY")
     INPUT_SECRET="null"; INPUT_CA_SECRET="null"
     if [[ -n "$STAGING_URL" ]]; then
       if [[ -n "$STAGING_NETRC" ]]; then
@@ -536,14 +573,6 @@ case "$CMD" in
         INPUT_CA_SECRET='"hydra-input-cache-ca"'
       fi
     else
-      staging_key=$STATE_DIR/staging-signing-key
-      if [[ ! -e $staging_key ]]; then
-        existing=$("${KCTL[@]}" get secret hydra-staging-key --ignore-not-found -o name)
-        [[ -z $existing && ! -e $RECEIPTS && ! -e $PENDING ]] ||
-          die 'Restore the original staging signing key before reinstalling.'
-        (set -o noclobber; nix --extra-experimental-features nix-command key generate-secret --key-name "$CLUSTER-staging-1" > "$staging_key")
-      fi
-      STAGING_PUB=$(public_key "$staging_key")
       stage_secret hydra-staging-key "--from-file=signing-key=$staging_key"
     fi
 
@@ -572,7 +601,7 @@ case "$CMD" in
     activate_fleet
 
     if [[ -z $CLOUD && ( -n "$HOSTNAME" || -n "$CERT_ARN" || -n "$ZONE_ID" ) ]]; then
-      DNS_INPUTS=$("$BASH" "$EKS_FILES/dns/observe.sh" "$CONTEXT" <<< "$SETTINGS")
+      DNS_INPUTS=$("$BASH" "$EKS_FILES/dns/observe.sh" "$CONTEXT" ${TF_ROOT:+"$TF_DIR"} <<< "$SETTINGS")
       echo 'Private DNS unchanged. Review the separate alias plan per examples/eks-fleet/dns/README.md:'
       printf '%s\n' "$DNS_INPUTS"
     fi
@@ -597,6 +626,7 @@ case "$CMD" in
     # before either trigger, even if no cold recovery has been requested.
     PUB=$(public_key "$SIGNING_KEY")
     RECOVERY_INPUTS=$(python3 "$SMOKE_CLIENT" submission-inputs "$STATE_DIR" "$PUB" <<< "$SETTINGS")
+    separate_keys "$PUB" "$(jq -er .bindings.staging.key "$RECEIPTS")"
     verify_bootstrap "$RECEIPTS"
     HYDRA_RECEIPTS="$RECOVERY_INPUTS" nix_eval '
       let r = json "HYDRA_RECEIPTS";
@@ -660,7 +690,7 @@ case "$CMD" in
     # Bound the whole read. Withhold even a valid snapshot if exec failed.
     snapshot=$("${KCTL[@]}" exec "$POD" -c scheduler -- /bin/timeout --kill-after=2s 30s \
       /bin/hydra-scheduler-postgres inspect-assignment-managed-warm-group "$schedule" "$TID" --single-selection |
-      python3 -IB "$EKS_FILES/assignment.py" "$LANE" "$TID") ||
+      python3 -IB "$EKS_FILES/assignment.py" "$PROJECT" "$LANE" "$TID") ||
       die 'Cannot verify assignment.'
     printf '%s\n' "$snapshot"
     ;;

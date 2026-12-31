@@ -64,6 +64,7 @@ run "managed_ec2" {
   assert {
     condition = (
       !contains(keys(output.deployment), "execution") &&
+      !contains(keys(output.deployment), "workload_project") &&
       output.deployment.warm_workers == 1 &&
       output.deployment.static_fleet == var.static_fleet && output.deployment.shared_evaluation &&
       length(output.deployment.nodes) == 9 &&
@@ -208,6 +209,50 @@ run "activated_group" {
     )
     error_message = "Expected isolated grouped machines, control-only ALB targets and stable AZ-spread routes."
   }
+}
+
+run "project_before_activation" {
+  command = plan
+  variables {
+    hydra_project = "x"
+  }
+  assert {
+    condition = (
+      output.deployment.workload_project == "x" &&
+      aws_lambda_function.delivery.environment[0].variables["JOBSETS"] == "https://hydra.example.invalid/api/v1/jobsets/x" &&
+      aws_lambda_function.delivery.environment[0].variables["FLEET_HISTORY"] == "inactive" &&
+      !aws_lambda_event_source_mapping.triggers.enabled && module.https_ingress.target_count == 0
+    )
+    error_message = "Choosing the project must not open ingress or start queue consumption."
+  }
+}
+
+run "project_delivery" {
+  command = plan
+  variables {
+    hydra_project     = "catalog"
+    shared_evaluation = true
+    fleet_history     = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+  assert {
+    condition = (
+      output.deployment.workload_project == "catalog" &&
+      output.deployment.nodes.evaluator1.lane == "a" && output.deployment.nodes.evaluator2.lane == "b" &&
+      aws_lambda_function.delivery.environment[0].variables["JOBSETS"] == "https://hydra.example.invalid/api/v1/jobsets/catalog" &&
+      aws_lambda_function.delivery.environment[0].variables["FLEET_HISTORY"] == var.fleet_history &&
+      aws_lambda_event_source_mapping.triggers.enabled && module.https_ingress.target_count == 3
+    )
+    error_message = "The deployment and Lambda route must agree on one project without changing lanes or history."
+  }
+}
+
+run "reject_project_path" {
+  command = plan
+  variables {
+    hydra_project = "catalog/other"
+    fleet_history = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+  expect_failures = [var.hydra_project]
 }
 
 run "reject_floor_above_ceiling" {

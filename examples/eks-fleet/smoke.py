@@ -8,7 +8,11 @@ from functools import partial
 from pathlib import Path
 from urllib.request import build_opener
 
-from runner import DemoRun, RejectRedirects, confirmed_recovery, http_request, require, unique_fields
+import runner
+from runner import (
+    DemoRun, RejectRedirects, check_job, check_workload,
+    confirmed_recovery, http_request, require, unique_fields,
+)
 
 
 def gateway(base_url):
@@ -19,12 +23,12 @@ def burst(request):
     runs = []
     for lane in ("a", "b"):
         tid = secrets.token_hex(16)
-        print(f"demo/{lane} trigger={tid}", file=sys.stderr, flush=True)
+        print(f"{runner.PROJECT}/{lane} trigger={tid}", file=sys.stderr, flush=True)
         runs.append(DemoRun(request, lane, tid))
     for run in runs:
         run.wait(900)
         run.replay()
-    require(runs[0].output != runs[1].output, "expected distinct demo outputs")
+    require(runs[0].output != runs[1].output, f"expected distinct {runner.PROJECT} outputs")
     return [{"lane": r.lane, "triggerId": r.trigger_id, "epoch": r.epoch,
              "runId": r.run_id, "path": r.output} for r in runs]
 
@@ -40,13 +44,15 @@ def recovery_inputs(raw):
 
 
 def checked_receipts(record):
+    require("site" not in record and "workload" not in record, "misplaced installation workload")
+    check_workload(record.get("bindings", {}))
     receipts = {}
     group = None
     service_file = None
     for lane in ("a", "b"):
         receipt = record["receipt_" + lane]
         q = receipt["managedWarmQueue"]
-        require(receipt["project"] == "demo" and receipt["jobset"] == lane
+        require(receipt["project"] == runner.PROJECT and receipt["jobset"] == lane
                 and all(isinstance(q.get(k), str) and re.fullmatch(r"[a-f0-9]{64}", q[k])
                         for k in ("wireHistory", "scope")), "wrong lane or execution history in fleet receipts")
         for key in ("destination", "evaluator", "rule", "evaluationPlacement"):
@@ -68,6 +74,8 @@ def checked_receipts(record):
                 and q["evaluator"].get("invocationRange", {}).get("owner") == "lane-" + lane
                 and q["rule"].get("profile") == "lane-" + lane and q["rule"].get("placements"),
                 f"wrong recovery placement: {lane}")
+        if runner.WORKLOAD is not None:
+            check_job(lane, q)
         current = json.dumps([q[k] for k in ("wireHistory", "scope", "destination")], sort_keys=True)
         require(group in (None, current), "different execution group in fleet receipts")
         group = current
@@ -83,7 +91,16 @@ def submission_inputs(state, settings, public_key):
     """
     raw = (state / "fleet-receipts.json").read_bytes()
     record = json.loads(raw, object_pairs_hook=unique_fields)
+    require("site" not in settings and "workload" not in settings, "unexpected workload in deployment settings")
     receipts = checked_receipts(record)
+    if runner.WORKLOAD is None:
+        for lane, receipt in receipts.items():
+            check_job(lane, receipt["managedWarmQueue"])
+    else:
+        sources = record.get("sources")
+        require(isinstance(sources, dict) and sources.keys() == receipts.keys()
+                and all(isinstance(src, dict) and src.get("source") == f"{runner.WORKLOAD['directory']}/{lane}.nix"
+                        for lane, src in sources.items()), "different workload sources")
     version = record.get("version")
     require(type(version) is int and version == 2, "expected a version 2 installation record")
     pending = state / "fleet-receipts.pending.json"
@@ -129,10 +146,13 @@ def submission_inputs(state, settings, public_key):
     return receipts | {"fingerprint": fingerprint}
 
 
-def recovered(log, history, expected=None):
+def recovered(log, history, expected=None, *, lane=None):
     # The issuer checks the trigger, winning grant and signatures. Check the
     # response binding without making recovery depend on a live coordinator.
     receipt = confirmed_recovery(log, history=history, directory="/tmp/recovery", destination="eks-fleet-receiver")
+    if runner.WORKLOAD is not None:
+        require(lane in ("a", "b") and runner.store_name(receipt["path"]) == runner.output_name(lane),
+                "recovered output belongs to a different workload lane")
     if expected is not None:
         require(receipt["path"] == expected, "recovered output differs from the selected build")
     return receipt
@@ -146,7 +166,7 @@ if __name__ == "__main__":
         print(json.dumps(submission_inputs(Path(sys.argv[2]), settings, sys.argv[3])))
     elif sys.argv[1] == "recovery-inputs":
         print(json.dumps(recovery_inputs(sys.stdin.read())))
-    elif sys.argv[1] == "recover" and len(sys.argv) in (3, 4):
-        print(json.dumps(recovered(sys.stdin.read(), *sys.argv[2:])))
+    elif sys.argv[1] == "recover" and len(sys.argv) in (4, 5) and sys.argv[2] in ("a", "b"):
+        print(json.dumps(recovered(sys.stdin.read(), *sys.argv[3:], lane=sys.argv[2])))
     else:
-        raise SystemExit("expected burst URL, submission-inputs STATE PUBLIC_KEY, recovery-inputs or recover HISTORY [EXPECTED_PATH]")
+        raise SystemExit("expected burst URL, submission-inputs STATE PUBLIC_KEY, recovery-inputs or recover LANE HISTORY [EXPECTED_PATH]")

@@ -31,6 +31,10 @@ variable "certificate_arn" { type = string }
 variable "static_fleet" { type = any }
 variable "shared_evaluation" { type = bool }
 variable "warm_workers" { type = number }
+variable "hydra_project" {
+  type    = string
+  default = "demo"
+}
 variable "fleet_history" {
   type    = string
   default = null
@@ -52,6 +56,7 @@ module "fleet" {
   static_fleet      = var.static_fleet
   shared_evaluation = var.shared_evaluation
   warm_workers      = var.warm_workers
+  hydra_project     = var.hydra_project
   fleet_history     = var.fleet_history
 }
 
@@ -65,8 +70,14 @@ output "trigger_dlq_url" { value = module.fleet.trigger_dlq_url }
 
 For another **fresh** site, use the same package convention:
 
-- [NixOS HA](../examples/nixos-ha/main.tf): select `//recipes/aws-self-managed`, omit `archive`, `warm_workers` and the last three outputs. Forward `receiver_ipv4` if using the [independent receiver](../examples/nixos-ha/README.md#independent-receiver). Choose it before provisioning.
+- [NixOS HA](../examples/nixos-ha/main.tf): select `//recipes/aws-self-managed`, omit `archive`, `warm_workers`, `hydra_project` and the last three outputs. Forward `receiver_ipv4` if using the [independent receiver](../examples/nixos-ha/README.md#independent-receiver). Choose it before provisioning.
 - [EKS](../examples/eks-fleet/main.tf): select `//recipes/aws-kubernetes`, omit `archive` and replace the EC2 arguments and outputs. Supply `eks_admin_principal_arn`. For the [elastic sample](../examples/eks-fleet/example.tfvars.json) forward `name`, `shared_evaluation`, `service_instance_type`, `control_cpu_targets`, `manage_metrics_server` and `builder_pools` explicitly. Omit `eks_admin_cidrs` for a private API. Only forward a reviewed nonempty list if a public API endpoint restricted to those CIDRs is authorized; the sample CIDR is a placeholder. For optional internal HTTPS pass both `hydra_hostname` and `certificate_arn`; [DNS](../examples/eks-fleet/dns/README.md) is a separate root. Re-export `eks_fleet` and `builder_budget` unchanged from `module.fleet`.
+
+## Managed EC2 project binding
+
+For the stock example omit `hydra_project` (`demo`). For a **fresh** custom fleet, set it in the first plan to the exact Hydra project from the site's pinned Nix workload, for example `"hydra_project": "catalog"`. Use 1–63 lowercase ASCII letters, digits or hyphens, starting with a letter and ending with a letter or digit. This sets **only** the Lambda route and its inventory binding. It does not define the workload, install jobsets, authorize a caller or prove the history. Use the matching site operator, not the stock operator.
+
+Check `deployment.workload_project` (omitted for `demo`) and Lambda's `JOBSETS` (`https://HOST/api/v1/jobsets/catalog` in this example) against the original workload before installation and again before activation. Stop on a mismatch. Keep the project fixed, including on every plan with `fleet_history` set. Never repoint an installed queue, reuse a history or edit the output to make it match.
 
 ## What the site owns
 
@@ -77,6 +88,4 @@ For another **fresh** site, use the same package convention:
 
 ## Operator handoff
 
-Use the site root for `tofu -chdir="$root" ...`. After separately approved provisioning, take the **value** of `output -json deployment` (EC2) or `output -json eks_fleet` (EKS), not the all-output envelope or a mock plan. The [EC2](../scripts/deploy-ec2.sh) and [EKS](../scripts/deploy-eks-fleet.sh) sample commands look for `examples/<profile>/main.tf` relative to their working directory. A site can put its own caller there and run the matching pinned operator from the site's top level. EKS reads `eks_fleet` from that initialized root on each invocation; `--state-dir` selects private operator evidence, not an OpenTofu root, workspace or cluster.
-
-Follow the [EC2](ec2.md) or [EKS](../examples/eks-fleet/README.md) gates. Outputs don't prove owner, writer, actor, image, UID or progress. Keep those original witnesses independently, separate bootstrap, runtime and recovery credentials, reconcile uncertain writes without repeating them, and verify settlement and independent signed recovery before traffic. Keep `fleet_history` null until [verified activation](ec2.md#opening-ingress): OpenTofu checks the format, not the installed history. A valid non-null value attaches targets behind the filtered internal ALB and on managed EC2 also enables queue consumption. The [sample handler](../examples/managed-ec2/grouped.py) is specific to the demo lanes and run allocations; do not enable it for a different workload.
+Use the site root for `tofu -chdir="$root" ...`. After separately approved provisioning, take the **value** of `output -json deployment` (EC2) or `output -json eks_fleet` (EKS), not the all-output envelope or a mock plan. The [VM operator](../scripts/deploy-ec2.sh) takes the reviewed deployment JSON, not a root directory. Pass the initialized site root to the [cluster operator](../scripts/deploy-eks-fleet.sh) with `--root "$root" --state-dir "$state"` before the command. `--state-dir` selects private operator evidence, not a backend, workspace or cluster. The DNS observer rechecks that same root. See [site operators](consumer.md).

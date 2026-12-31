@@ -172,8 +172,7 @@ object. `account` reflects input, **not** authenticated ownership. `builder_budg
 is Kubernetes-only; `delivery` exists only after activation (null outputs may
 be absent from state). For the separate [managed job](cloud-delivery.md#managed-execution)
 guide, read `deployment` and `delivery` from here instead of `../fleet`; verify
-`wire_history` independently. Use only operator commands that read this same
-root or its verified exports. Stop if a command assumes a standalone backend
+`wire_history` independently. Use the [site commands](consumer.md#site-handoff) with the reviewed deployment export (VMs) or explicit `--root` and `--state-dir` (Kubernetes). Stop if a command assumes a standalone backend
 in `examples/azure/fleet` or `examples/gcp/fleet`; do not copy state.
 
 Preserve the original [VM and disk pins](cloud-identities.md) or [cluster,

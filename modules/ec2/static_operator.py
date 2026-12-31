@@ -60,6 +60,20 @@ def require(condition, message):
         raise SystemExit(message)
 
 
+def workload_binding(data):
+    # Absent on the stock recipe. Null isn't an alias for an absent binding.
+    require(isinstance(data, dict) and 'site' not in data and
+            ('workload' not in data or isinstance(data['workload'], dict)), 'invalid VM workload binding')
+    return {'workload': data['workload']} if 'workload' in data else {}
+
+
+def check_packaged_workload(inventory):
+    # The wrapper pins this JSON, including on a capacity replica where the
+    # inventory comes from a private file rather than a fresh Nix evaluation.
+    workload = decode(os.environ.get('HYDRA_VM_WORKLOAD', 'null'))
+    require(matches(workload_binding(inventory).get('workload'), workload), 'wrong packaged VM workload')
+
+
 def occupied(path):
     # A dangling symlink is not permission to recreate an intent or witness.
     return path.exists() or path.is_symlink()
@@ -255,6 +269,7 @@ class Transport:
     def __init__(self, inventory, state, fixture, *, direct=False):
         # Only the grouped operator validates a native-provider inventory.
         require(direct == ('provider' in inventory) and not (direct and fixture), 'unexpected transport')
+        check_packaged_workload(inventory)
         self.state, self.inventory, self.fixture = state, inventory, fixture
         self.port = '5432' if fixture else '15432'
         self.targets = {name: name if fixture else host['ip' if direct else 'instance_id']
@@ -349,6 +364,7 @@ class Transport:
     def describe(self, name):
         expected = {k: self.inventory[k] for k in ('endpoints', 'writer', 'cache', 'staging')}
         expected.update(name=name, registration=REGISTRATION, host=self.inventory['hosts'][name])
+        expected.update(workload_binding(self.inventory))
         if 'shared_evaluation' in self.inventory:
             require(self.inventory['shared_evaluation'] is True, 'invalid shared evaluation inventory')
             expected['shared_evaluation'] = True
@@ -458,7 +474,7 @@ class Operator:
 
     def check_owner(self, keys):
         # Completed restores may replace hosts and SSH pins, not the cloud
-        # owner. Keep the original authenticated preparation with the backup.
+        # owner or workload. Keep the original authenticated preparation.
         if self.io.fixture:
             return
         require(self.preparing.is_file(), 'missing original preparation')
@@ -470,6 +486,8 @@ class Operator:
                 inventory.get('account') == self.io.inventory.get('account') and
                 matches(original, dict(current, inventory=inventory, hosts=original['hosts'])),
                 'changed preparation; restore the original VM owner')
+        require(matches(workload_binding(inventory), workload_binding(self.io.inventory)),
+                'changed preparation; restore the original VM workload')
 
     def _setup(self, verb, lane, authorities):
         payload = dict(zip('ab', authorities, strict=True))
@@ -586,6 +604,8 @@ class Operator:
         self._verified_progress = None
         data = load(self.completed if completed else self.pending)
         saved = data['record'] if completed else data
+        require(matches(workload_binding(saved['bindings']), workload_binding(self.io.inventory)),
+                'changed installation workload')
         keys = load(self.state / 'public.json')
         self.check_owner(keys)
         # Before first roster intent, even a valid pending receipt must still

@@ -10,12 +10,14 @@
   staging,
   cache,
   inputs,
+  workload ? null,
   controllerIntervalMs ? 1000,
   psql,
   iets,
 }:
 let
   fleet = (import groupedPostgres).mkFleet (settings // { inherit lib; });
+  binding = lib.optionalAttrs (workload != null) { inherit workload; };
   inherit (settings) endpoints;
   inherit (settings.spec) evaluationArgs;
   sources = lib.genAttrs fleet.profiles (lane: {
@@ -57,6 +59,13 @@ let
     }:
     assert lib.assertMsg (validKeys keys)
       "Expected separate publication and per-controller input public keys";
+    # The model checks the entire record. Also reject changes of JSON number
+    # type within the custom binding (Nix equality accepts 1.0 for 1).
+    assert lib.assertMsg (
+      saved == null
+      || workload == null
+      || builtins.toJSON (saved.bindings.workload or null) == builtins.toJSON workload
+    ) "Changed installation workload";
     fleet.installation {
       inherit
         live
@@ -77,7 +86,8 @@ let
           psql
           iets
           ;
-      };
+      }
+      // binding;
     };
   files =
     name:
@@ -156,7 +166,7 @@ in
     if boot ? receipt_a then
       fleet.firstSetup {
         inherit sources live boot;
-        bindings = { };
+        bindings = binding;
       }
     else
       (

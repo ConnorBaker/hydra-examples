@@ -1,3 +1,13 @@
+variable "hydra_project" {
+  description = "Hydra project from the installed workload. Choose before provisioning a fresh fleet; never retarget an existing queue."
+  type        = string
+  default     = "demo"
+  validation {
+    condition     = can(regex("^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$", var.hydra_project))
+    error_message = "Use 1–63 lowercase letters, digits or hyphens, starting with a letter and ending with a letter or digit."
+  }
+}
+
 locals {
   # Exercise the same delivery limits in the offline controller-loss drill.
   trigger_queue = jsondecode(file("${path.module}/queue-policy.json"))
@@ -94,7 +104,7 @@ resource "aws_lambda_function" "delivery" {
 
   environment {
     variables = {
-      JOBSETS       = "https://${module.https_ingress.hostname}/api/v1/jobsets/demo"
+      JOBSETS       = "https://${module.https_ingress.hostname}/api/v1/jobsets/${var.hydra_project}"
       FLEET_HISTORY = var.fleet_history == null ? "inactive" : var.fleet_history
     }
   }

@@ -89,13 +89,13 @@ def check_argv(argv, targets, apps, *, profile=None):
                     continue
                 assert args[i+1] == '--', argv
                 params = args[i+2:]
-                if label == 'deploy-eks-fleet':
+                if label in ('deploy-eks-fleet', 'kubernetes'):
                     sample = {f'$repo@$(cat $fleet/{role}.digest)': 'example.invalid/hydra@sha256:' + digit * 64
                               for role, digit in (('control', 'a'), ('worker', 'b'))}
                     subprocess.run(['bash', '--noprofile', '--norc', '-ec',
                                     'source scripts/deploy-eks-fleet.sh; parse_eks "$@"', 'guide',
                                     *(sample.get(v, v) for v in params)], check=True, timeout=10)
-                elif label == 'deploy-ec2':
+                elif label in ('deploy-ec2', 'vm'):
                     platform, *params = params
                     if platform == '$profile' and params[0] == 'fleet':
                         assert params == ['fleet', '$file', '$state', '$@'], argv

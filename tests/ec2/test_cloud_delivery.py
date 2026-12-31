@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, call, patch
 import cloud_delivery
 import delivery_job
 import grouped
-from test_delivery_handler import JOBSETS, WIRE, receipt, response, trigger
+from test_delivery_handler import CATALOG, JOBSETS, WIRE, receipt, response, trigger
 
 
 AZURE = dict(provider="azure", hostname="hydra.example.invalid", history=WIRE,
@@ -80,6 +80,27 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.deliver.call_args, call({"body": BODY}, JOBSETS, WIRE))
         self.assertEqual(self.send.call_args.args[0].full_url, JOBSETS + "/a/trigger")
         self.bus.ServiceBusClient.assert_not_called()
+
+    @patch("runner.PROJECT", "catalog")
+    @patch.dict(sys.modules)
+    def test_pull_and_managed_job_use_packaged_project(self):
+        # Import as a fresh process with the custom runner, not the stock module cached above.
+        del sys.modules["cloud_delivery"]
+        import cloud_delivery as custom
+
+        first = SimpleNamespace(body_type="data", body=BODY)
+        self.queue.receive_messages.return_value = [first]
+        self.subscription.pull.return_value.received_messages = [pubsub("second", trigger("two", lane="b").encode())]
+        self.send.side_effect = [receipt(1), receipt(1001)]
+        with patch.dict(os.environ, DELIVERY_JSON=json.dumps(GCP), PROJECT="other", JOBSETS=JOBSETS, clear=True):
+            custom.run(json.dumps(AZURE))
+            with patch.object(sys, "argv", ["cloud-delivery-job"]):
+                delivery_job.start()
+        self.assertEqual([c.args[0].full_url for c in self.send.call_args_list],
+                         [CATALOG + "/a/trigger", CATALOG + "/b/trigger"])
+        self.queue.complete_message.assert_called_once_with(first)
+        self.subscription.acknowledge.assert_called_once_with(subscription=GCP["source"], ack_ids=["second"],
+                                                             retry=None, timeout=5)
 
     def test_pubsub_acknowledgement_loss_is_not_success(self):
         self.subscription.pull.return_value.received_messages = [pubsub("uncertain")]
@@ -165,7 +186,8 @@ class DeliveryTests(unittest.TestCase):
                    dict(AZURE, hostname="evil.invalid#gateway"), dict(AZURE, hostname="127.0.0.1"),
                    dict(AZURE, endpoint="demo.servicebus.windows.net.attacker"), dict(AZURE, receiver="default"),
                    dict(AZURE, source="queue/$DeadLetterQueue"), dict(GCP, receiver="receiver@other.iam.gserviceaccount.com"),
-                   dict(GCP, endpoint="evil.example.invalid"), dict(GCP, source="projects/other/subscriptions/triggers")]
+                   dict(GCP, endpoint="evil.example.invalid"), dict(GCP, source="projects/other/subscriptions/triggers"),
+                   dict(AZURE, project="demo"), dict(GCP, workload={"project": "catalog"})]
         for raw in [*map(json.dumps, invalid), json.dumps(GCP)[:-1] + ', "provider": "gcp"}']:
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 cloud_delivery.run(raw)

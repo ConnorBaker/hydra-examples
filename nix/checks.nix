@@ -124,6 +124,14 @@ in
   '';
 }
 // lib.optionalAttrs (lib.hasSuffix "-linux" system) {
+  recipe-contract =
+    assert import ../tests/maintenance.nix { inherit lib; };
+    assert import ../tests/workload.nix { inherit pkgs hydra; };
+    pkgs.runCommand "hydra-recipe-contract" { } ''
+      test -x ${lib.getExe (import ./release.nix { inherit pkgs; })}
+      PATH=${lib.makeBinPath [ pkgs.jq ]}:$PATH bash ${../tests/results.sh} ${../tests/results.jq}
+      touch "$out"
+    '';
   architecture =
     pkgs.runCommand "hydra-architecture"
       {

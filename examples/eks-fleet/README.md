@@ -1,5 +1,7 @@
 # EKS fleet
 
+**Custom project?** The commands below use the stock sample. Follow the [site handoff](../../docs/consumer.md#site-handoff) instead where indicated. Use the site’s `kubernetes` app with `--root DIR --state-dir STATE` before the command and its portable `controller-image` even on EKS. Use the matching site worker and verify both original source identities.
+
 Use this [fresh profile](example.tfvars.json) for independent service autoscaling and cold On-Demand and Spot builders. OpenTofu creates EKS, Multi-AZ RDS PostgreSQL 18, ECR, a private versioned cache, Pod Identity associations and separate service and builder node groups across two zones. The sample has **two always-on service nodes, four logical worker slots and no ALB**. No EBS PVCs. [Local K3s drills](../../docs/testing.md) do not certify hosted failover.
 
 ## Fresh installation

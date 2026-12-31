@@ -8,16 +8,17 @@ from pathlib import Path
 from uuid import UUID
 
 import grouped
+from runner import PROJECT
 
 
 FIELDS = {"provider", "hostname", "history", "endpoint", "receiver", "source"}
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-PROJECT = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
+GCP_PROJECT = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
 PRIVATE = tuple(map(ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 
 
 def process(config, messages, body, acknowledge, abandon=None):
-    base = f"https://{config['hostname']}/api/v1/jobsets/demo"
+    base = f"https://{config['hostname']}/api/v1/jobsets/{PROJECT}"
     failed = False
     for message in messages:
         try:
@@ -87,8 +88,8 @@ def run(raw):
             raise ValueError("invalid Service Bus binding")
         pull = azure
     elif config["provider"] == "gcp":
-        if (not re.fullmatch(PROJECT, endpoint)
-                or not re.fullmatch(rf"{PROJECT}@{endpoint}\.iam\.gserviceaccount\.com", receiver)
+        if (not re.fullmatch(GCP_PROJECT, endpoint)
+                or not re.fullmatch(rf"{GCP_PROJECT}@{endpoint}\.iam\.gserviceaccount\.com", receiver)
                 or not re.fullmatch(rf"projects/{endpoint}/subscriptions/[a-zA-Z][a-zA-Z0-9._~+-]{{2,254}}", source)):
             raise ValueError("invalid Pub/Sub binding")
         pull = gcp

@@ -1,5 +1,7 @@
 # Verify both EC2 canaries on a cold receiver
 
+**Custom project?** The commands below use the stock sample. Follow the [site handoff](../../docs/consumer.md#site-handoff) instead where indicated. Evaluate the consumer flake instead of the Recipes flake, set `receiver = recipes.lib.mkReceiver;` in the expression below and use the matching consumer `cloud-recover` package. Do not use a stock receiver for a site-bound record.
+
 For grouped Azure or GCE VMs, use [cloud recovery](../../docs/cloud-recovery.md). Only the database grants, pair export and evidence checks below are shared.
 
 Keep ingress fenced. Do this after the [grouped EC2 canary](../../docs/ec2.md), before cutover, on **one additional, independent machine**. The canary proves replay and settlement, not that a new store can recover either output from S3. This is an operator procedure for an authorized fresh deployment, not another infrastructure root or evidence of an AWS run.
@@ -60,14 +62,13 @@ The receiver checks both saved handles against the completion record and the [fi
 
 ## Recover once on the receiver
 
-As root in the trusted recipes checkout (not the bundle), prepare the pinned wrapped issuer before installing any credentials. Use a clean administrative environment. Do not enable the fleet cache as a substituter.
+As root in the original locked checkout (not the bundle), prepare the packaged reader and pinned issuer before installing any credentials. Use the **consumer** checkout for a custom site and the Recipes checkout for the stock workload. Use a clean administrative environment. Do not enable the fleet cache as a substituter.
 
 ```sh
 set -eo pipefail
 umask 077
-issuer=$(nix build --no-link --print-out-paths --impure --expr '
-  (builtins.getFlake ("git+file://" + toString ./.)).inputs.hydra.packages.x86_64-linux.hydra-managed-warm-issuer-postgres')
-test -x "$issuer/bin/hydra-managed-warm-issuer-postgres"
+reader=$(nix build --no-update-lock-file --no-link --print-out-paths .#cloud-recover)
+test -x "$reader/bin/cloud-recover"
 mkdir -m 0700 /run/hydra-fleet
 ```
 
@@ -77,15 +78,14 @@ Set `bundle` to the absolute receiver-side directory. Stop on any error; a parti
 
 ```sh
 evidence=$(mktemp "${bundle:?}/evidence.XXXXXXXX")
-PATH="$issuer/bin:$PATH" PYTHONPATH="$PWD/modules/hydra" \
-  python3 -B examples/ec2-receiver/recover.py "$bundle" >"$evidence"
+"$reader/bin/cloud-recover" "$bundle" >"$evidence"
 cat "$evidence"
 ```
 
 ### Evidence checks
 
-Require exit zero and both lanes. For each original `triggerId`, `hydra-managed-warm-issuer-postgres --recover-published-from-cache` checks the installed group, winning result and signed closure. Each successful invocation must return exactly one JSON receipt on stdout. The two published realization request IDs must be distinct; the shared registry allocates them independently of parent run IDs. This demo requires generation zero, **not** assignment zero.
+Require exit zero and both lanes. For each original `triggerId`, `hydra-managed-warm-issuer-postgres --recover-published-from-cache` checks the installed group, winning result and signed closure. Each successful invocation must return exactly one JSON receipt on stdout. The two published realization request IDs must be distinct; the shared registry allocates them independently of parent run IDs. The canary requires generation zero, **not** assignment zero.
 
-Both outputs must start absent. An unrelated key **under the right name** must fail as untrusted for that exact path, leaving it absent. The real key must return `confirmed` and yield the exact local file (`a` or `b` plus newline). The wrong key must still fail after retention. The real key must then return the same receipt, including reference, NAR and closure digest, with only status changed to `skipped`. That replay verifies retention, **not** another cold import.
+Both outputs must start absent. An unrelated key **under the right name** must fail as untrusted for that exact path, leaving it absent. The real key must return `confirmed`. The stock sample requires the exact local file (`a` or `b` plus newline). For a custom site the adapter re-hashes the actual output tree against the confirmed NAR hash after import and every replay; compare the exact selected paths and project-specific bytes independently (manual and JSON index in the catalog template). The wrong key must still fail after retention. The real key must then return the same receipt, including reference, NAR and closure digest, with only status changed to `skipped`. That replay verifies retention, **not** another cold import.
 
 Secure the bundle, evidence, instance and access checks off-host. Recheck `fleet verify-settled` on the provisioner before continuing the EC2 guide. On failure keep traffic fenced, preserve disks and evidence and reconcile; use another authorized fresh receiver for a new cold trial. Never reset the registry or delete store paths to make a pass. Retire temporary access, login, instance and volumes only after approval and retention review.

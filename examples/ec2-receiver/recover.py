@@ -9,11 +9,15 @@ from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
 
+import runner
 from runner import (
     DEMO_RANGES,
     canary_triggers,
+    check_job,
+    check_workload,
     confirmed_reference,
     require,
+    same,
     unique_fields,
 )
 
@@ -27,13 +31,15 @@ def read(path):
     return json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
 
 
-def same(left, right):
-    # JSON booleans, floats and integer IDs must not compare interchangeably.
-    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+def wrong_key(key):
+    match = isinstance(key, str) and re.fullmatch(r'([A-Za-z0-9_.-]+):([A-Za-z0-9+/]{43}=)', key)
+    require(match and match[2] != OTHER_KEY, 'expected a distinct trusted artifact public key')
+    return f'{match[1]}:{OTHER_KEY}'
 
 
 def check_inputs(bundle):
     plan = read(bundle / 'profiles.json')
+    check_workload(plan)
     intent = read(bundle / 'canary.json')
     complete = read(bundle / 'canary-complete.json')
     require(isinstance(complete, dict), 'invalid canary result')
@@ -42,6 +48,7 @@ def check_inputs(bundle):
     wire, profiles = intent['wireHistory'], plan['profiles']
     require(set(profiles) == {'a', 'b'}, 'expected both canary profiles')
     primary = profiles['a']
+    wrong_key(primary.get('trustedPublicKey'))  # validate before preparing either registry
     if 'provider' in plan:
         provider, cache = plan['provider'], plan['cache']
         require(provider in ('azure', 'gcp') and cache['provider'] == provider
@@ -54,7 +61,8 @@ def check_inputs(bundle):
         route = {'privateS3Cache': primary['privateS3Cache']}
     for lane, profile in profiles.items():
         queue = profile['managedWarmQueue']
-        require(profile['project'] == 'demo' and profile['jobset'] == lane and profile['groupedManaged'] is True
+        check_job(lane, queue)
+        require(profile['project'] == runner.PROJECT and profile['jobset'] == lane and profile['groupedManaged'] is True
                 and queue['wireHistory'] == wire and re.fullmatch('[0-9a-f]{64}', queue['scope'])
                 and all(queue[k] == primary['managedWarmQueue'][k] for k in ('scope', 'destination'))
                 and profile['directory'] == str(WORK / lane) and profile['receiver'] == receiver
@@ -145,16 +153,23 @@ def issue(profile, run, *, reject=False):
 
 def recover_lane(profile, run):
     lane, path = profile['jobset'], Path(run['path'])
+    require(runner.store_name(run['path']) == runner.output_name(lane), f'{lane}: wrong canary path')
+    wrong = profile | {'trustedPublicKey': wrong_key(profile['trustedPublicKey'])}
     (WORK / lane).mkdir(mode=0o700)
-    name, material = profile['trustedPublicKey'].split(':')
-    require(re.fullmatch('[A-Za-z0-9_.-]+', name) and re.fullmatch('[A-Za-z0-9+/]{43}=', material)
-            and material != OTHER_KEY, 'expected a distinct trusted artifact public key')
-    wrong = profile | {'trustedPublicKey': f'{name}:{OTHER_KEY}'}
 
     def retained():
-        require(not path.is_symlink() and path.is_file() and path.stat().st_size == 2
-                and path.read_bytes() == f'{lane}\n'.encode(),
-                f'{lane}: wrong local demo output')
+        if runner.WORKLOAD is None:
+            require(not path.is_symlink() and path.is_file() and path.stat().st_size == 2
+                    and path.read_bytes() == f'{lane}\n'.encode(), f'{lane}: wrong local demo output')
+            return
+        # Re-hash the actual tree, not the Nix database or the signed narinfo.
+        require(path.exists(), f'{lane}: missing recovered output')
+        result = subprocess.run(
+            ['nix', '--extra-experimental-features', 'nix-command', 'hash', 'path', '--type', 'sha256', str(path)],
+            env={'HOME': str(WORK), 'PATH': os.environ['PATH']}, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, check=False, timeout=180)
+        require(result.returncode == 0 and result.stdout.removesuffix('\n') == first['narHash'],
+                f'{lane}: different recovered NAR')
 
     absent(path)
     cold = issue(wrong, run, reject=True)
@@ -162,7 +177,7 @@ def recover_lane(profile, run):
     first = issue(profile, run)
     ref = confirmed_reference(first, history=profile['managedWarmQueue']['wireHistory'],
                               directory=profile['directory'], destination=profile['receiver'])
-    # The demo settles generation zero; a later assignment can still win.
+    # The canary settles generation zero; a later assignment can still win.
     request, generation = ref['key'].split('-')[2:4]
     require(first['path'] == run['path'] and generation == '0', f'{lane}: wrong recovered output or generation')
     retained()

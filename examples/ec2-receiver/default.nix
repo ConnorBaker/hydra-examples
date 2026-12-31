@@ -18,6 +18,9 @@ let
   };
   route = lib.optionalAttrs cloud { cacheUrl = "http://127.0.0.1:18082/cache"; };
   inherit (group) fleet;
+  # Preserve absence for the stock recipe; even a null extra binding is foreign.
+  workloadBinding = builtins.intersectAttrs { workload = null; };
+  binding = workloadBinding group.summary;
   inherit (completed) record;
   inherit (record.bindings) cache writer;
   # Paired and shared installations can have identical physical endpoints.
@@ -53,7 +56,7 @@ let
     in
     assert lib.assertMsg (
       receipt.groupedManaged
-      && receipt.project == "demo"
+      && receipt.project == expected.project
       && receipt.jobset == lane
       && receipt.scalerElection
       && !(receipt.reserveWhileCold or false)
@@ -63,9 +66,10 @@ let
       && evaluator.registry == expected.source
       && evaluator.ledger == expected.ledger
       && evaluator.invocationRange == expected.invocationRange
+      && builtins.toJSON evaluator.resourceLimits == builtins.toJSON expected.evaluationResourceLimits
       && destination.registry == expected.managed
       && destination.ledger == expected.managed
-    ) "Expected the installed grouped demo receipt for ${lane}";
+    ) "Expected the installed grouped ${expected.project} receipt for ${lane}";
     fleet.recoveryConfig (
       route
       // {
@@ -94,6 +98,19 @@ assert lib.assertMsg (
   record.bindings.keys == keys
   && writer == deployment.writer
   && cache == group.summary.cache
+  && !(record.bindings ? site)
+  && builtins.toJSON (workloadBinding record.bindings) == builtins.toJSON binding
+  && (
+    binding ? workload
+    -> (
+      record.bindings.inputs == lib.mapAttrs (_: builtins.hashString "sha256") binding.workload.inputs
+      &&
+        record.sources == lib.genAttrs fleet.profiles (lane: {
+          source = "/run/hydra-fleet/sources/${lane}.nix";
+          inherit (group.spec) evaluationArgs;
+        })
+    )
+  )
   && (
     cloud
     ->
@@ -116,6 +133,7 @@ assert lib.assertMsg (
 ) "Installation, public trust and deployment disagree";
 # Refuse a mismatched pair even if a caller selects just one profile.
 builtins.deepSeq profiles { inherit instanceId writer profiles; }
+// binding
 // lib.optionalAttrs cloud {
   inherit provider cache;
   inherit (deployment) account receiver_ipv4;

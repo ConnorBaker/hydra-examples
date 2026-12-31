@@ -4,6 +4,7 @@
   lib,
   groupedPostgres,
   groupedKubernetes,
+  workload ? null,
 }:
 let
   source = lib.fileset.toSource {
@@ -14,6 +15,7 @@ let
       ../examples/eks-fleet/manifests.nix
       ../modules/eks/cloud-cache.nix
       ../modules/hydra/cache-gateway.nix
+      ../modules/hydra/policy.nix
     ];
   };
 in
@@ -23,6 +25,8 @@ in
     args: import ${source}/examples/eks-fleet/manifests.nix (args // {
       groupedPostgres = ${groupedPostgres};
       groupedKubernetes = ${groupedKubernetes};
+      workload = builtins.fromJSON ${lib.strings.escapeNixString (builtins.toJSON workload)};
+      portable = (args.portable or false) || ${lib.boolToString (workload != null)};
     })
   '';
 }

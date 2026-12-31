@@ -20,11 +20,11 @@ def identifier(value):
     return isinstance(value, str) and re.fullmatch('0|[1-9][0-9]*', value)
 
 
-def validate(row, lane, trigger):
+def validate(row, project, lane, trigger):
     require(isinstance(row, dict) and set(row) == {
         'project', 'jobset', 'trigger', 'invocation', 'request', 'generation',
         'state', 'winning', 'occupied', 'assignments',
-    } and row['project'] == 'demo' and lane in ('a', 'b') and row['jobset'] == lane and
+    } and row['project'] == project and lane in ('a', 'b') and row['jobset'] == lane and
         trigger and row['trigger'] == trigger and
         all(identifier(row[k]) for k in ('invocation', 'request')) and row['generation'] == '0' and
         row['state'] in ('unknown', 'pending', 'succeeded', 'failed', 'cancelled') and
@@ -60,11 +60,11 @@ def validate(row, lane, trigger):
 
 if __name__ == '__main__':
     try:
-        lane, trigger = sys.argv[1:]
+        project, lane, trigger = sys.argv[1:]
         raw = sys.stdin.buffer.read(65537)
         require(len(raw) <= 65536, 'Oversized assignment reply.')
         row = json.loads(raw.decode(), object_pairs_hook=distinct)
-        validate(row, lane, trigger)
+        validate(row, project, lane, trigger)
         del row['project']
         row['lane'] = row.pop('jobset')
         print(json.dumps(row, separators=(',', ':')))

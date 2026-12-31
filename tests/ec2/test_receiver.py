@@ -8,10 +8,16 @@ from pathlib import Path
 from unittest.mock import patch
 
 import recover
+import runner
 
 WIRE = 'a' * 64
 NONCE = 'b' * 20
 KEY = 'artifacts-1:' + 'A' * 43 + '='
+SITE = dict(version=1, project='catalog', selection=dict(name=['release', 'artifact'], output='out'),
+            jobs={'a': dict(label='manual', name='catalog-manual', cpu=2),
+                  'b': dict(label='index', name='catalog-index', cpu=3)},
+            inputs={k: f'/nix/store/{k * 32}-site-{k}.nix' for k in 'ab'},
+            directory=f"/nix/store/{'0' * 32}-hydra-fleet-jobs")
 RANGES = [{'authority': 'lane-a', 'first': 1, 'last': 1000},
           {'authority': 'lane-b', 'first': 1001, 'last': 2000}]
 
@@ -42,8 +48,10 @@ class ReceiverTest(unittest.TestCase):
             handle = {'triggerId': f'v2-{WIRE}-canary-{lane}-{NONCE}', 'epoch': epoch, 'runId': run_id, 'force': True}
             self.runs[lane] = dict(handle, path=f"/nix/store/{lane * 32}-hydra-fleet-{lane}")
             queue = {'wireHistory': WIRE, 'scope': 'f' * 64,
+                     'rule': dict(profile='lane-' + lane, name=['ci', 'job'], output='out'),
                      'destination': {'registry': target('managed'), 'ledger': target('managed')},
                      'evaluator': {'registry': target('source_' + lane), 'ledger': target('ledger_' + lane),
+                                   'resourceLimits': [dict(name='cpu', maximum=4)],
                                    'invocationRange': {'owner': 'lane-' + lane, 'ranges': RANGES}}}
             profiles[lane] = {'project': 'demo', 'jobset': lane, 'groupedManaged': True, 'managedWarmQueue': queue,
                               'directory': str(recover.WORK / lane), 'receiver': 'ec2-canary-receiver',
@@ -102,6 +110,112 @@ class ReceiverTest(unittest.TestCase):
         if fault == 'transport':
             return CompletedProcess(cmd, 1, stdout, 'failed')
         return CompletedProcess(cmd, 0, stdout, '')
+
+    def custom(self):
+        self.enterContext(patch.multiple(runner, PROJECT='catalog', WORKLOAD=SITE, SELECTION=SITE['selection']))
+        self.plan['workload'] = SITE
+        for lane, profile in self.plan['profiles'].items():
+            job = SITE['jobs'][lane]
+            profile['project'] = SITE['project']
+            q = profile['managedWarmQueue']
+            q['rule'] = dict(SITE['selection'], profile='lane-' + lane)
+            q['evaluator']['resourceLimits'] = [dict(name='cpu', maximum=job['cpu'])]
+            self.runs[lane]['path'] = f"/nix/store/{lane * 32}-{job['name']}"
+        self.save_runs(self.runs)
+        self.write('profiles', self.plan)
+
+    def test_workload_before_prepare(self):
+        for key in (None, 'invalid', 'name:' + recover.OTHER_KEY):
+            for profile in self.plan['profiles'].values():
+                profile['trustedPublicKey'] = key
+            self.write('profiles', self.plan)
+            self.refuse('public key')
+        for profile in self.plan['profiles'].values():
+            profile['trustedPublicKey'] = KEY
+        for change in (dict(workload=None), dict(workload=SITE), dict(site=SITE)):
+            self.write('profiles', self.plan | change)
+            self.refuse('workload')
+        q = self.plan['profiles']['b']['managedWarmQueue']
+        for field, change in [(q['rule'], dict(name=['release', 'artifact'])),
+                              (q['rule'], dict(profile='lane-a')),
+                              (q['evaluator']['resourceLimits'][0], dict(maximum=3))]:
+            with patch.dict(field, change):
+                self.write('profiles', self.plan)
+                self.refuse('workload')
+        self.custom()
+        plain = dict(self.plan)
+        del plain['workload']
+        self.write('profiles', plain)
+        self.refuse('workload')
+        b = self.plan['profiles']['b']
+        q = b['managedWarmQueue']
+        for target, change, error in [
+            (self.plan, dict(workload=SITE | dict(version=True)), 'workload'),
+            (self.plan, dict(workload=SITE | dict(inputs={})), 'workload'),
+            (b, dict(project='demo'), 'foreign profile'),
+            (b, dict(trustedPublicKey='other:' + 'A' * 43 + '='), 'foreign profile'),
+            (q['rule'], dict(name=['ci', 'job']), 'selection'),
+            (q['rule'], dict(profile='lane-a'), 'profile'),
+            (q['evaluator']['resourceLimits'][0], dict(maximum=3.0), 'CPU'),
+        ]:
+            with self.subTest(change=change), patch.dict(target, change):
+                self.write('profiles', self.plan)
+                self.refuse(error)
+        self.write('profiles', self.plan)
+        self.runs['b']['path'] += '-other'
+        self.save_runs(self.runs)
+        self.refuse('historical handle')
+
+    def test_workload_nar_bytes(self):
+        self.custom()
+        hashes = []
+
+        def run(cmd, **options):
+            if cmd[0] != 'nix':
+                return self.issuer(cmd, **options)
+            path = Path(cmd[-1])
+            self.assertEqual(cmd[:-1], ['nix', '--extra-experimental-features', 'nix-command',
+                                       'hash', 'path', '--type', 'sha256'])
+            self.assertTrue(path.is_file())
+            hashes.append(path)
+            return CompletedProcess(cmd, 0, 'sha256-' + 'A' * 43 + '=\n', '')
+
+        with patch('recover.subprocess.run', side_effect=run):
+            recover.recover(self.root)
+        self.assertEqual(hashes, [self.local(self.runs[k]['path']) for k in 'aaabbb'])
+        self.assertEqual(self.issuer.call_count, 8)
+
+    def test_missing_or_changed_output(self):
+        self.custom()
+        profile = self.plan['profiles']['a']
+        receipt = self.receipt(profile)
+        path = self.local(receipt['path'])
+        wrong = CompletedProcess([], 0, 'sha256-' + 'B' * 43 + '=', '')
+        valid = CompletedProcess([], 0, receipt['narHash'], '')
+        failed = CompletedProcess([], 1, receipt['narHash'], '')
+
+        def issue(policy, run, *, reject=False):
+            if not reject:
+                if path.exists():
+                    return receipt | dict(status='skipped')
+                if present:
+                    path.mkdir()
+                return receipt
+
+        recover.WORK.mkdir()
+        with patch('recover.issue', side_effect=issue):
+            for present, hashes, reason in [(False, [], 'missing recovered output'),
+                                            (True, [wrong], 'different recovered NAR'),
+                                            (True, [failed], 'different recovered NAR'),
+                                            (True, [valid, valid, wrong], 'different recovered NAR')]:
+                with self.subTest(hashes=hashes):
+                    self.issuer.reset_mock()
+                    self.issuer.side_effect = hashes
+                    self.assertRaisesRegex(AssertionError, reason, recover.recover_lane, profile, self.runs['a'])
+                    self.assertEqual(self.issuer.call_count, len(hashes))
+                    (recover.WORK / 'a').rmdir()
+                    if present:
+                        path.rmdir()
 
     def test_pair(self):
         result = recover.recover(self.root)
@@ -180,7 +294,7 @@ class ReceiverTest(unittest.TestCase):
         queue = self.plan['profiles']['b']['managedWarmQueue']
         for fields, error in [({'wireHistory': 'd' * 64}, 'foreign profile'),
                               ({'scope': 'd' * 64}, 'foreign profile'),
-                              ({'evaluator': {'registry': {}, 'ledger': {}}}, 'unexpected database target')]:
+                              ({'evaluator': queue['evaluator'] | {'registry': {}, 'ledger': {}}}, 'unexpected database target')]:
             with self.subTest(fields=fields), patch.dict(queue, fields):
                 self.write('profiles', self.plan)
                 self.refuse(error)

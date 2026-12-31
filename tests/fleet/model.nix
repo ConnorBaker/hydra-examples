@@ -125,6 +125,7 @@ assert rejected (
 assert
   builtins.attrNames (builtins.readDir "${source}/modules/hydra") == [
     "cache-gateway.nix"
+    "policy.nix"
   ];
 pkgs.runCommand "hydra-fleet-contract"
   {

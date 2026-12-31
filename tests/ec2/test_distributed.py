@@ -554,6 +554,25 @@ class ClosureTransfer(unittest.TestCase):
                     operation.assert_not_called()
                 self.assertFalse((self.state / 'databases-started.json').exists())
 
+    def test_source_prerequisites_precede_cohort_intent(self):
+        fleet = self.database()
+        directory = self.state / 'jobs'
+        directory.mkdir()
+        inputs = {k: str(directory / (k + '.nix')) for k in 'ab'}
+        fleet.inventory['workload'] = dict(inputs=inputs, directory=str(directory))
+        Path(inputs['a']).touch()
+        self.assertRaises(FileNotFoundError, self.install_databases)
+        Path(inputs['b']).symlink_to(inputs['a'])
+        self.assertRaisesRegex(SystemExit, 'unexpected workload', self.install_databases)
+        Path(inputs['b']).unlink()
+        Path(inputs['b']).touch()
+        self.sp.run.side_effect = OSError('invalid store')
+        self.assertRaisesRegex(OSError, 'invalid store', self.install_databases)
+        self.sp.run.assert_called_once_with(['nix-store', '--check-validity', str(directory), *inputs.values()],
+                                            check=True, timeout=30)
+        fleet.db.run.assert_not_called()
+        self.assertFalse((self.state / 'databases-started.json').exists())
+
     def test_database_cohort(self):
         import threading
         fleet = self.database()
@@ -897,13 +916,13 @@ class Power(unittest.TestCase):
         private_file(state / 'inputs/ca.pem', '-----BEGIN CERTIFICATE-----')
         d.publish(state / 'inputs/observer-password', 'independent')
         d.publish(state / 'public.json', {})
-        completed = dict(record={}, roster=[dict(lane=k, scope=k) for k in 'ab'])
+        completed = dict(record={'bindings': {}}, roster=[dict(lane=k, scope=k) for k in 'ab'])
         d.publish(fleet.operator.completed, completed)
         d.publish(fleet.operator.progress, progress_witness(completed, empty_progress()))
         projections = {n: {'worker.json': m} for n, m in models.items()}
         files = projections | {'ctl': {'host-group.json': policy}}
         fleet.operator.plan = Mock(side_effect=lambda n, phase, payload: {
-            'installation': {}, 'expected': projections, 'files': files[n]}[phase])
+            'installation': completed['record'], 'expected': projections, 'files': files[n]}[phase])
         events, proofs = [], []
         now = 0
         restart = False

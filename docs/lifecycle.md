@@ -2,11 +2,49 @@
 
 **Candidate runbook, not deployment approval.** For all [nine recipes](../README.md#choose-a-recipe), repair the original installation on its original release or build an independent fleet for **new work only**. [No mixed revisions, in-place upgrades, migration or rebinding](support.md).
 
+## Offline change review
+
+For a **custom site**, keep the approved recipe inputs as `baseline` at installation. Compare them with a proposal **before apply**; never reconstruct the baseline from live state or the new checkout. Older installations and stock samples without these identities stay on their original procedures.
+
+```nix
+{ recipes, baseline, site, evidence }:
+recipes.lib.reviewChange {
+  inherit baseline;
+  proposal = {
+    inherit (site) identity;
+    provider = "aws";
+    profile = "kubernetes";
+    inherit (evidence) release lock infrastructure credentialGenerations trustGenerations;
+    roles = { inherit (evidence) control worker; };
+  };
+}
+```
+
+Both records require exactly the fields shown. Use the **entire** `site.identity` from the corresponding clean, pinned evaluation or its retained JSON value. This includes `schema = 1`, `recipesRevision` and `hydraRevision` (40 lowercase hex digits each) and `workload` version 1. Preserve the project, ordered selection and `out`, both jobs (`a`, `b`) with distinct labels, CPU units and expected derivation names, both input store paths and the directory store path. A saved path is not a deployment input or a backup of the bytes.
+
+Use [support matrix](support.md#what-these-recipes-support) profile names and providers `aws`, `azure`, `gcp`. Each evidence reference is a nonzero `sha256:` digest (64 lowercase hex digits). First authenticate the referenced records independently and recompute the digests over their exact bytes. Use only references safe to disclose, never credentials, hashes of secrets, plans, state or operator files.
+
+| Evidence | Required binding |
+| --- | --- |
+| `release`, `lock` | Verified [release manifest](releases.md#before-publication) and Recipes `flake.lock`, respectively. Cross-check revisions, builds, provenance and scope. |
+| `roles` | Distinct digests keyed by **exact** role. Kubernetes: published `control`, `worker` images and, on Azure/Google only, `cache`. VMs: approved per-role build inventories for `control`, `evaluator`, `worker` and either `database` (`self-managed`) or `supervisor` (`managed-vm`). Include every host generation and closure. |
+| `infrastructure` | Approved **immutable** nonsecret site inputs and permitted commissioning/withdrawal plan, including consumer sources and lock, provider and placement, backend reference, topology, capacities, routes, access policy, image locations, chart and any add-ons. |
+| `credentialGenerations`, `trustGenerations` | Distinct nonsecret inventories of bound credential generation IDs by role and trust pins by purpose (including staging and artifact signing). Never hash key material or passwords to make generation IDs. |
+
+**Staged activation is not a software change.** The immutable inventory fixes the allowed routes, identities, actions and initial closed state, not the current on/off switches or the history that cannot exist until setup. For the [second AWS apply](ec2.md#opening-ingress) or [native activation](tofu-cloud.md), separately check that the only plan delta is the approved commissioning step. Pass `activation = { retained = original; requested = proposed; };` alongside `baseline` and `proposal`. Each side must contain exactly `history` (64 lowercase hex digits from the independently sealed `wireHistory`) and `route` (a `sha256:` digest of the exact approved public destination, sender, receiver and profile routing). Compare the proposed values with the actual plan. Missing or contradictory evidence blocks activation even with an otherwise identical baseline. For withdrawal retain the original evidence and check only the documented disabling actions. Never treat an omitted comparison as approval.
+
+The [pure comparison](../modules/hydra/maintenance.nix) rejects incomplete records. It returns `changed` (sorted top-level field names only) and a `classification`:
+
+- `unchanged-recipe-inputs`: these inputs match, nothing more.
+- `fresh-fleet-required`: **no in-place change**, even for a downgrade or a single changed digest. For an intended change, review [side-by-side installation](#maintenance-window-upgrade-and-rollback-boundary) for **new work only**.
+
+**Neither result authorizes operations.** The comparison checks shape and equality, not provenance, referenced contents, source validity, live state, freshness or quiescence. Missing evidence, malformed data, unexplained drift or a role swap means stop and investigate. Never use a match to replay, restore, migrate or roll back.
+
 ## Before a change
 
 1. **Authorize.** Name one operator. Agree with service, DBA and security owners on the installation, window, abort criteria, recovery objectives, retention and budget. Verify account and backend. Approve live drills, cutover and destruction separately.
 2. **Fence first.** Block submissions, retries, redrive and competing administration, including internal paths. DNS isn't a fence. Stop consumers; reconcile in-flight messages and dead letters. Drain accepted work, resolve pending power changes and quiesce writers, starts, publishers and supervisors. Verify producer quiescence independently. **On loss or compromise isolate immediately.**
-3. **Back up independently.** Preserve exact operator files, intents, receipts and progress at each boundary. Save [all seven databases](architecture.md#where-the-state-lives), roles and grants at a consistent quiescent point. Retain staging inputs, versioned artifacts, commit, lock, role builds, image provenance, infrastructure inputs and state, routes, ordered authorities, keys and the records below. Encrypt off-site under separate control. Keep secrets out of audit records, Git, Nix, plans and logs.
+3. **Back up independently.** Preserve exact operator files, original owners, actors, admissions, intents, receipts and progress witnesses at each boundary. Save [all seven databases](architecture.md#where-the-state-lives), roles and grants at a consistent quiescent point. Retain staging inputs, versioned artifacts, commit, lock, role builds, image provenance, infrastructure inputs and state, routes, ordered authorities, keys and the records below. Encrypt off-site under separate control. Keep secrets out of audit records, Git, Nix, plans and logs.
 
 ## Repair and capacity matrix
 

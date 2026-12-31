@@ -8,6 +8,15 @@ To try Hydra without cloud infrastructure, start with [Hydra’s local example](
 
 Start with the [support matrix](docs/support.md), [operational lifecycle](docs/lifecycle.md) and [qualification gates](docs/qualification.md). Use an independent OpenTofu root for [AWS](docs/tofu-aws.md) or [Azure and Google Cloud](docs/tofu-cloud.md). Maintainers: [manual CI](docs/ci.md), [release policy](docs/releases.md), [changelog](CHANGELOG.md) and [security](SECURITY.md).
 
+## Bring your own workload
+
+Use the [independent consumer](docs/consumer.md) to package a trusted two-job Nix project, without editing either repository. The original sample operators remain available. Their provider-neutral names use the same application entry points:
+
+```bash
+nix run .#vm -- managed-ec2 inventory "$file"
+nix run .#kubernetes -- --context "$context" --state-dir "$state" status
+```
+
 ## Choose a recipe
 
 ### Grouped fleets — three deployment models on each cloud

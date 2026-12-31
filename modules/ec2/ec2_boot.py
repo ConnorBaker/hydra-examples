@@ -9,13 +9,15 @@ import subprocess
 import tarfile
 import tempfile
 
-from static_operator import EC2_TARGET, decode, matches, occupied, private, public_key, publish, read, require
+from static_operator import (EC2_TARGET, check_packaged_workload, decode, matches, occupied, private, public_key,
+                             publish, read, require)
 
 
 DB_FILES = ('admin', 'replication', 'server.crt', 'server.key')
 
 
 def credentials(inventory, state):
+    check_packaged_workload(inventory)
     # Do not repair a missing subset by minting a new key on an old system.
     reserved = {'identity', 'known_hosts', 'expected-account', 'database'}
     require(not any(p.name not in reserved for p in state.iterdir()), 'use a new, empty operator state')
@@ -72,11 +74,15 @@ def database_bundle(state):
 
 # Re-evaluate the exact same pinned deployment for the NixOS system. The
 # inventory has all role endpoints but intentionally lacks the SSH public key.
+# The NixOS role roots each preflighted source. The package, not the
+# provider output, supplies the public workload paths.
 SYSTEM = '''
   let
     deployment = builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_SETTINGS"));
     f = builtins.getFlake (builtins.getEnv "HYDRA_FLAKE");
-    g = if deployment ? provider then f.lib.mkCloudFleet deployment else f.lib.mkStaticEc2 deployment;
+    supplied = builtins.getEnv "HYDRA_VM_WORKLOAD";
+    workload = if supplied == "" then null else builtins.fromJSON supplied;
+    g = f.lib.mkVmFleet { inherit deployment workload; };
     node = (g.applicationSystems // g.databaseSystems).${builtins.getEnv "HYDRA_HOST"};
   in assert g.summary == builtins.fromJSON (builtins.readFile (builtins.getEnv "HYDRA_EXPECTED"));
      node.config.system.build.toplevel
@@ -140,6 +146,16 @@ def switch(tx, name, closure):
 
 def install(io, name):
     io.operator.require_new()
+    # No VM or database intent until the provisioner has the site's exact
+    # source tree. Inventory/read-only recovery need only public identities.
+    if 'workload' in io.inventory:
+        workload = io.inventory['workload']
+        sources = Path(workload['directory'])
+        paths = [str(sources), *(workload['inputs'][lane] for lane in 'ab')]
+        require(all((sources / f'{lane}.nix').resolve(strict=True) == Path(path)
+                    for lane, path in zip('ab', paths[1:], strict=True)),
+                'unexpected workload sources; restore the original workload-sources closure')
+        subprocess.run(['nix-store', '--check-validity', *paths], check=True, timeout=30)
     if name != 'databases':
         require(name in io.inventory['hosts'], 'expected application host or databases (all three together)')
         switch(io, name, stage(io, name))

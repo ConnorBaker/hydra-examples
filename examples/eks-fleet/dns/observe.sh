@@ -2,7 +2,7 @@
 # Read the expected eks_fleet output on stdin. Emit just the DNS inputs, and
 # only after the live observation and the context/state rechecks succeed.
 set -euo pipefail
-[[ $# == 1 && -n $1 ]] || { echo 'Expected one Kubernetes context.' >&2; exit 2; }
+[[ ( $# == 1 || $# == 2 && -n $2 ) && -n $1 ]] || { echo 'Expected a Kubernetes context and optional OpenTofu root.' >&2; exit 2; }
 k=(kubectl --context "$1")
 
 fleet_inputs() {
@@ -17,7 +17,8 @@ endpoint=$(jq -er .endpoint <<< "$fleet")
 check_context() {
   local server
   server=$("${k[@]}" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
-  [[ $server == "$endpoint" ]] || { echo 'Wrong EKS endpoint for DNS observation.' >&2; exit 1; }
+  [[ $endpoint =~ ^https://[a-zA-Z0-9.-]+(:443)?$ &&
+     ( $server == "${endpoint%:443}" || $server == "${endpoint%:443}:443" ) ]] || { echo 'Wrong EKS endpoint for DNS observation.' >&2; exit 1; }
 }
 check_context
 "${k[@]}" -n hydra-fleet wait --timeout=5m --for=jsonpath='{.status.loadBalancer.ingress[0].hostname}' ingress/gateway >/dev/null
@@ -50,6 +51,6 @@ binding=$("${k[@]}" -n hydra-fleet get ingress gateway -o json | jq -cse --argjs
   then {fleet:$fleet, ingress:{uid:.metadata.uid, dns_name:$targets[0].hostname}}
   else error("Expected the internal gateway Ingress with one ALB hostname") end')
 check_context
-current=$(tofu -chdir=examples/eks-fleet output -json eks_fleet | fleet_inputs)
+current=$(tofu -chdir="${2-examples/eks-fleet}" output -json eks_fleet | fleet_inputs)
 [[ $current == "$fleet" ]] || { echo 'Fleet DNS inputs changed. Recheck the infrastructure state.' >&2; exit 1; }
 printf '%s\n' "$binding"

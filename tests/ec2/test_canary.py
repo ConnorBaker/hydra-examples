@@ -8,6 +8,7 @@ from unittest.mock import Mock, call, patch
 
 import distributed as d
 import recover
+import runner
 
 
 class Canary(unittest.TestCase):
@@ -39,7 +40,9 @@ class Canary(unittest.TestCase):
             response.status = 302
             self.assertRaisesRegex(AssertionError, 'invalid metadata', recover.check_instance, plan)
 
-    def fleet(self, wire='b' * 64):
+    def fleet(self, wire='b' * 64, *, project='demo', selection=None, names=None):
+        selection = selection or dict(name=['ci', 'job'], output='out')
+        names = names or {k: 'hydra-fleet-' + k for k in 'ab'}
         state = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         io = Mock(state=state, control='ctl', intent=state / 'canary.json', complete=state / 'canary-complete.json')
         io.witness = {k: state / f'canary-{k}.json' for k in 'ab'}
@@ -55,7 +58,7 @@ class Canary(unittest.TestCase):
 
         def run(controller, cmd, payload):
             url = cmd.split()[-1]
-            base = 'http://127.0.0.1:8082/api/v1/jobsets/demo/'
+            base = f'http://127.0.0.1:8082/api/v1/jobsets/{project}/'
             self.assertTrue(url.startswith(base), url)
             lane, path = url.removeprefix(base).split('/', 1)
             rid, epoch = {'a': (1, '21'), 'b': (1001, '23')}[lane]
@@ -88,11 +91,10 @@ class Canary(unittest.TestCase):
                 return json.dumps(data) + ('\n202' if path == 'trigger' else '\n200')
             self.assertEqual(path, f'runs/{epoch}/{rid}')
             io.reads.add((controller, lane))
-            selection = dict(name=['ci', 'job'], output='out')
-            build = dict(status='succeeded', selection=selection, reportedPath='/nix/store/' + '0'*32 + '-hydra-fleet-' + lane)
+            build = dict(status='succeeded', selection=selection, reportedPath='/nix/store/' + '0'*32 + '-' + names[lane])
             build.update(io.override.pop((controller, lane, 'build'), {}))
             item = dict(id=rid, evaluation=dict(status='succeeded'), status='succeeded', builds=[build])
-            return json.dumps(dict(project='demo', name=lane, epoch=epoch, run=item, selections=[selection])) + "\n200"
+            return json.dumps(dict(project=project, name=lane, epoch=epoch, run=item, selections=[selection])) + "\n200"
 
         io.run.side_effect = run
         return io
@@ -134,6 +136,23 @@ class Canary(unittest.TestCase):
             foreign = {lane: p | {'cache': 'http://other.invalid/cache'} for lane, p in profile['profiles'].items()}
             profiles.write_text(json.dumps(profile | {'profiles': foreign}))
             self.assertRaisesRegex(AssertionError, 'foreign profile', recover.check_inputs, io.state)
+
+    def test_workload_canary(self):
+        names = dict(a='catalog-manual', b='catalog-index')
+        selection = dict(name=['release', 'artifact'], output='out')
+        workload = dict(jobs={k: dict(name=v) for k, v in names.items()})
+        self.enterContext(patch.multiple(runner, PROJECT='catalog', WORKLOAD=workload, SELECTION=selection))
+        io = self.fleet(project='catalog', selection=selection, names=names)
+        self.interrupt(io, 'b', 'after')
+        result = d.canary(io)
+        self.assertTrue(result['runs']['b']['path'].endswith('-catalog-index'))
+        self.assertEqual(result, d.canary(io))
+        io.override = {('peer', 'b', 'build'): dict(reportedPath=result['runs']['a']['path'])}
+        self.refuse(io, 'wrong workload output')
+        result['runs']['b']['path'] += '-other'
+        io.complete.write_text(json.dumps(result))
+        self.refuse(io, 'historical handle')
+        self.assertFalse(io.lookups)
 
     def test_interrupted_pair(self):
         for fault in [('a', 'before'), ('b', 'before'), ('b', 'after')]:

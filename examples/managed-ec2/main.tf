@@ -60,7 +60,8 @@ module "postgres" {
 }
 
 output "deployment" {
-  value = merge(local.application, { writer = module.postgres.writer, warm_workers = var.warm_workers })
+  value = merge(local.application, { writer = module.postgres.writer, warm_workers = var.warm_workers },
+  var.hydra_project == "demo" ? {} : { workload_project = var.hydra_project })
   precondition {
     condition     = var.warm_workers <= var.static_fleet.worker.count
     error_message = "Worker floor exceeds the installed worker count."

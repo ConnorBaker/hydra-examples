@@ -10,12 +10,11 @@ for arg in "$@"; do
   case "$arg" in -h*|--help) exit 0 ;; esac
 done
 profile=$1 command=$2 file=$3; shift 3
-cloud='' root=examples/$profile renderer=mkStaticEc2
+cloud='' renderer=mkStaticEc2
 if [[ $profile == */* ]]; then
   cloud=${profile%/*} profile=${profile#*/}
-  root=examples/$cloud/fleet renderer=mkCloudFleet
+  renderer=mkCloudFleet
 fi
-[[ -f "$root/main.tf" ]] || { echo 'Run from the repository root.' >&2; exit 1; }
 HYDRA_SETTINGS=$(realpath -- "$file")
 export HYDRA_SETTINGS
 
@@ -26,7 +25,8 @@ layout_error() {
 
 # Validate one JSON value and give Nix the same input, not a path to reopen.
 # Fleet installation still needs HYDRA_SETTINGS for its separate closure check.
-deployment=$(jq -Rser --arg p "$profile" --arg cloud "$cloud" 'select(fromjson? |
+deployment=$(jq -Rser --arg p "$profile" --arg cloud "$cloud" --argjson workload "$HYDRA_VM_WORKLOAD" 'select(fromjson? |
+  (if $p == "managed-ec2" then (if has("workload_project") then .workload_project else "demo" end) == ($workload.project // "demo") else (has("workload_project")|not) end) and
   type == "object" and .profile == $p and
   (if $cloud == "" then has("provider") | not else .provider == $cloud end) and (has("execution") | not) and
   (.static_fleet | type == "object" and length > 0) and
@@ -37,15 +37,17 @@ deployment=$(jq -Rser --arg p "$profile" --arg cloud "$cloud" 'select(fromjson? 
 inventory=$(HYDRA_DEPLOYMENT="$deployment" nix --extra-experimental-features 'nix-command flakes' \
   eval --impure --json --expr '
     let deployment = builtins.fromJSON (builtins.getEnv "HYDRA_DEPLOYMENT");
-    in ((builtins.getFlake '"$NIX_FLAKE"').lib.'"$renderer"' deployment).summary
+        workload = builtins.fromJSON (builtins.getEnv "HYDRA_VM_WORKLOAD");
+    in if workload != null then ((builtins.getFlake '"$NIX_FLAKE"').lib.mkVmFleet { inherit deployment workload; }).summary
+    else ((builtins.getFlake '"$NIX_FLAKE"').lib.'"$renderer"' deployment).summary
   ')
 
 # The summary preserves every pool (including the static listener count) but
 # omits shared_evaluation when false. Check it before printing or dispatching.
-HYDRA_DEPLOYMENT="$deployment" jq -se '
+HYDRA_DEPLOYMENT="$deployment" jq -se --argjson workload "$HYDRA_VM_WORKLOAD" '
   ($ENV.HYDRA_DEPLOYMENT | fromjson) as $plan |
   length == 1 and (.[0] |
-    type == "object" and .profile == $plan.profile and (has("execution") | not) and
+    (if $workload == null then has("workload")|not else .workload == $workload end) and type == "object" and .profile == $plan.profile and (has("execution") | not) and
     has("receiver_ipv4") == ($plan | has("receiver_ipv4")) and .receiver_ipv4 == $plan.receiver_ipv4 and
     .provider == $plan.provider and .account == $plan.account and
     (if $plan.provider then .cache == $plan.cache and .image == $plan.image else true end) and

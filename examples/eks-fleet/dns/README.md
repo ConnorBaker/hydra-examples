@@ -6,13 +6,15 @@ Skip this root when ingress is off. For an [ingress-enabled fleet](../README.md#
 
 After successful activation (not `--stop-after-roster`), keep client traffic fenced. Exclude other operators, changes to either state, kubeconfig and controller rollouts until verification. Run from the repository root in the same trusted development shell as the install. Reuse `$fleet` (private operator directory) and `$cluster` (the verified context). Use the matching reviewed revision. Stop on any error or uncertainty.
 
+For an [independent caller](../../../docs/consumer.md#site-handoff), set `cluster_root` to the absolute directory of the original cluster backend (the same `--root` used at installation) and `project` to the exact project verified in the site identity. Run this guide from the matching Recipes checkout, not the caller. The observer re-reads the same cluster root.
+
 Select the original cluster backend/workspace and a **different, dedicated** alias backend key/workspace. For S3 configure `examples/eks-fleet/dns/backend.local.tf` from the [backend example](../../../backend.s3.tf.example) with a distinct key before `init`. Do not share `TF_DATA_DIR`, a state file or a lock with the cluster root. Verify the provider and retain the deployment lock, plans and state backups privately. An empty state is expected only on first use; don't initialize over missing state.
 
 ```bash
 set -euo pipefail
 umask 077
-infra=examples/eks-fleet
-dns=$infra/dns
+infra=${cluster_root:-examples/eks-fleet}
+dns=examples/eks-fleet/dns
 inputs=$(realpath "$fleet")/dns.tfvars.json
 aws sts get-caller-identity
 tofu -chdir="$infra" workspace show
@@ -21,7 +23,7 @@ tofu -chdir="$dns" init
 tofu -chdir="$dns" workspace show
 
 observe() {
-  tofu -chdir="$infra" output -json eks_fleet | bash "$dns/observe.sh" "$cluster"
+  tofu -chdir="$infra" output -json eks_fleet | bash "$dns/observe.sh" "$cluster" "$infra"
 }
 recheck() {
   local live
@@ -61,7 +63,8 @@ Review the newly refreshed plan at the prompt; approve only the exact change abo
 ```bash
 (
   set -eo pipefail
-  for route in ready jobsets/demo/a/ready jobsets/demo/b/ready; do
+  project=${project:-demo}
+  for route in ready "jobsets/$project/a/ready" "jobsets/$project/b/ready"; do
     curl -fsS "https://$host/api/v1/$route" | jq -se 'length == 1 and .[0].ready == true'
   done
 )

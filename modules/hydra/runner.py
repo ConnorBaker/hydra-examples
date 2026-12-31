@@ -1,4 +1,4 @@
-"""Platform-independent acceptance checks for the two demo jobsets.
+"""Platform-independent acceptance checks for the two installed jobsets.
 
 request(path, payload) checks gateway_status and returns decoded JSON (GET
 if payload is None). Confirm the registration against the retained trigger,
@@ -7,9 +7,9 @@ never a run listing or .latest, even after successful polling.
 import json
 import re
 import time
+from pathlib import Path
 from urllib.request import HTTPRedirectHandler, Request
 
-SELECTION = {"name": ["ci", "job"], "output": "out"}
 # Fixed by the public exampleSpec, not by a range supplied in a saved profile.
 DEMO_RANGES = {"a": {"authority": "lane-a", "first": 1, "last": 1000},
                "b": {"authority": "lane-b", "first": 1001, "last": 2000}}
@@ -50,14 +50,83 @@ def check_trigger(message, wire):
         raise ValueError("invalid trigger or wrong history")
 
 
+def _valid_name(name):
+    return (isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9+._?=-]{1,211}", name)
+            and name.partition("-")[0] not in (".", ".."))
+
+
 def store_name(path):
     """Return the name of an exact Nix store root, not a selector or subpath."""
     if not isinstance(path, str):
         return None
-    root = re.fullmatch(r"/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-([a-zA-Z0-9+._?=-]{1,211})", path)
-    if not root or root[1].partition("-")[0] in (".", ".."):
+    root = re.fullmatch(r"/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-(.{1,211})", path)
+    if not root or not _valid_name(root[1]):
         return None
     return root[1]
+
+
+def _workload():
+    # The Nix package, not an environment variable, selects the installation.
+    # runner.py itself may be a linkFarm symlink. A broken policy is not stock.
+    path = Path(__file__).with_name("workload.json")
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    w = decode(path.read_bytes())
+
+    def identifier(value):
+        return isinstance(value, str) and re.fullmatch("[A-Za-z0-9_][A-Za-z0-9_.-]*", value)
+
+    require(isinstance(w, dict) and set(w) == {"version", "project", "selection", "jobs", "inputs", "directory"}
+            and type(w["version"]) is int and w["version"] == 1 and identifier(w["project"])
+            and store_name(w["directory"]) == "hydra-fleet-jobs", "invalid packaged workload")
+    selection = w["selection"]
+    require(isinstance(selection, dict) and set(selection) == {"name", "output"} and selection["output"] == "out"
+            and isinstance(selection["name"], list) and selection["name"] and all(map(identifier, selection["name"])),
+            "invalid workload selection")
+    jobs, inputs = w["jobs"], w["inputs"]
+    require(all(isinstance(data, dict) and data.keys() == DEMO_RANGES.keys() for data in (jobs, inputs)),
+            "expected both workload lanes")
+    for lane, job in jobs.items():
+        source = store_name(inputs[lane])
+        require(isinstance(job, dict) and set(job) == {"label", "name", "cpu"} and identifier(job["label"])
+                and type(job["cpu"]) is int and 0 < job["cpu"] < 2**63
+                and _valid_name(job["name"]) and not job["name"].endswith(".drv")
+                and source and not source.endswith(".drv") and inputs[lane] != w["directory"],
+                f"invalid workload lane {lane}")
+    require(all(jobs["a"][key] != jobs["b"][key] for key in ("label", "name")) and inputs["a"] != inputs["b"],
+            "expected distinct workload jobs and inputs")
+    return w
+
+
+WORKLOAD = _workload()
+PROJECT = WORKLOAD["project"] if WORKLOAD else "demo"
+SELECTION = WORKLOAD["selection"] if WORKLOAD else {"name": ["ci", "job"], "output": "out"}
+
+
+def output_name(lane):
+    return WORKLOAD["jobs"][lane]["name"] if WORKLOAD else "hydra-fleet-" + lane
+
+
+def same(left, right):
+    # JSON booleans, floats and integer IDs must not compare interchangeably.
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def check_workload(bindings):
+    require(isinstance(bindings, dict) and "site" not in bindings
+            and ("workload" not in bindings if WORKLOAD is None else same(bindings.get("workload"), WORKLOAD)),
+            "different installation workload")
+
+
+def check_job(lane, queue):
+    rule = queue.get("rule")
+    cpu = WORKLOAD["jobs"][lane]["cpu"] if WORKLOAD else 4
+    require(isinstance(rule, dict) and rule.get("profile") == "lane-" + lane
+            and all(rule.get(k) == v for k, v in SELECTION.items())
+            and same(queue["evaluator"].get("resourceLimits"), [{"name": "cpu", "maximum": cpu}]),
+            f"{lane}: different workload selection, profile or CPU limit")
 
 
 def gateway_status(path):
@@ -127,13 +196,13 @@ def canary_triggers(intent, handles, complete=None):
                 and complete["runs"].keys() == handles.keys() == triggers.keys(),
                 "expected the completed pair from this canary")
     for lane, handle in handles.items():
-        error = f"{lane}: different trigger, historical handle or demo output"
+        error = f"{lane}: different trigger, historical handle or {PROJECT} output"
         require(isinstance(handle, dict) and set(handle) == {"triggerId", "epoch", "runId", "force"}
                 and handle["triggerId"] == triggers[lane] and handle["force"] is True
                 and durable_epoch(handle["epoch"]) and demo_run_id(lane, handle["runId"]), error)
         if complete is not None:
             run = complete["runs"][lane]
-            require(isinstance(run, dict) and store_name(run.get("path")) == "hydra-fleet-" + lane
+            require(isinstance(run, dict) and store_name(run.get("path")) == output_name(lane)
                     and demo_run_id(lane, run.get("runId")) and run.get("force") is True
                     and run == dict(handle, path=run["path"]), error)
     return triggers
@@ -154,14 +223,14 @@ class DemoRun:
     def __init__(self, request, lane, trigger_id, force=False, *, expect_replay=False, lookup_only=False):
         require(isinstance(lane, str) and lane in DEMO_RANGES and isinstance(trigger_id, str) and trigger_id.strip()
                 and type(force) is bool and type(expect_replay) is bool and type(lookup_only) is bool,
-                "invalid demo trigger")
+                f"invalid {PROJECT} trigger")
         self.request = request
         self.lane = lane
         self.trigger_id = trigger_id
         self._force = force
-        self.base = f"/api/v1/jobsets/demo/{lane}"
+        self.base = f"/api/v1/jobsets/{PROJECT}/{lane}"
         self.epoch, self.run_id = self._lookup() if lookup_only else self._submit(expect_replay)
-        require(demo_run_id(lane, self.run_id), f"{trigger_id}: run outside demo/{lane} allocation")
+        require(demo_run_id(lane, self.run_id), f"{trigger_id}: run outside {PROJECT}/{lane} allocation")
         if not lookup_only:
             self.check_lookup()
         self.output = None
@@ -183,7 +252,7 @@ class DemoRun:
                 f"{self.trigger_id}: lookup changed run identity")
 
     def _check_lane(self, body):
-        require(isinstance(body, dict) and body.get("project") == "demo" and body.get("name") == self.lane,
+        require(isinstance(body, dict) and body.get("project") == PROJECT and body.get("name") == self.lane,
                 f"{self.trigger_id}: wrong project or jobset")
 
     def replay(self):
@@ -217,7 +286,10 @@ class DemoRun:
             if ready and len(builds) == 1 and builds[0]["status"] == "succeeded":
                 require(builds[0].get("selection") == SELECTION, f"{self.trigger_id}: wrong build selection")
                 path = builds[0].get("reportedPath") or ""
-                require(store_name(path), f"{self.trigger_id}: invalid output path")
+                name = store_name(path)
+                require(name, f"{self.trigger_id}: invalid output path")
+                if WORKLOAD is not None:
+                    require(name == output_name(self.lane), f"{self.trigger_id}: wrong workload output")
                 self.output = path
                 return path
             require(time.monotonic() < deadline, f"{self.trigger_id}: timed out: {run}")

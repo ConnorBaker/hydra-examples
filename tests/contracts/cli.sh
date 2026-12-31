@@ -23,6 +23,7 @@ for app in "$ec2" "$eks"; do
   "$app" --help >out 2>err
   [[ -s out && ! -s err && ! -e calls ]]
   if [[ $app == "$eks" ]]; then
+    grep -Fq '[--root DIR]' out
     grep -Fq 'inspect-assignment --lane {a|b} --trigger-id ID' out
     if grep -Eq 'replan-|--claimant|--vanished-pod-uid|--fallback' out; then exit 1; fi
   fi
@@ -71,6 +72,13 @@ refuse 2 "$usage" "$eks" --context fixture
 refuse 2 "$usage" "$eks" --context --state-dir state status
 op=("$eks" --context fixture --state-dir state)
 refuse 2 "$usage" "${op[@]}" unknown
+refuse 2 "$usage" "$eks" --context fixture --root examples/eks-fleet status
+refuse 2 "$usage" "${op[@]}" --root '' status
+refuse 2 "$usage" "${op[@]}" status --root examples/eks-fleet
+refuse 2 'at most one --root' "${op[@]}" --root one --root two status
+refuse 1 'main.tf' "${op[@]}" --root . status
+refuse 1 'main.tf' "${op[@]}" --cloud azure --root absent status
+refuse 2 "$usage" "${op[@]}" --project other status
 refuse 2 'at most one --context' "${op[@]}" --context other status
 refuse 2 'at most one --state-dir' "${op[@]}" --state-dir state status
 refuse 2 "$usage" "${op[@]}" status --ur https://example.invalid

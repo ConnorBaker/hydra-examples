@@ -16,6 +16,44 @@ Version Recipes using [SemVer](https://semver.org/spec/v2.0.0.html), independent
 
 Interface compatibility is for **fresh installations**, not saved OpenTofu state, databases, operator directories, receipts or an installed fleet. Even a patch does not authorize an in-place upgrade, mixed binaries or rollback. Pin the exact commit and lock; follow the [recovery boundaries](support.md#recovery-boundaries) for existing installations.
 
+## Recompute the candidate manifest
+
+On Linux, use a **reviewed**, clean, full Git checkout of the Recipes commit, not a consumer flake or operator directory. Independently check the expected commit and lock digest. Use the [offline controls](ci.md#before-enabling-the-offline-job): preload the locked inputs, fetcher cache and CLI dependencies, deny network access to the client and daemon and disable substitutes and remote builders. `--offline` alone is not a firewall. Keep the checkout fixed and evidence outside it.
+
+```bash
+set -euo pipefail
+umask 077
+git rev-parse HEAD
+sha256sum flake.lock
+cli=$(nix build --offline --no-update-lock-file --no-write-lock-file --no-link \
+  --builders '' --max-jobs 1 --cores 1 --print-out-paths .#recipes-manifest)/bin/recipes-manifest
+evidence=$(mktemp -d)
+"$cli" create >"$evidence/candidate.json"
+"$cli" verify "$evidence/candidate.json"
+sha256sum "$evidence/candidate.json"
+```
+
+The [command](../scripts/release-manifest.sh) pins the lock at CLI build time. It evaluates the exact local Git revision, checks the lock and input identities and records `0.0.0-unreleased+git.<commit>` (a development identifier, not an allocated release), the source NAR hash, lock SHA-256, Hydra and nixpkgs revisions and NAR hashes, Nix version, and `x86_64-linux` Recipes packages and grouped Hydra services. `verify` recomputes and compares exact bytes including the final newline. Never take a revision, executable or key from the file being checked. To exercise refusals in a temporary Git repository run `bash tests/release.sh "$cli"` from the same root.
+
+`drv` and `out` are **evaluated paths**, not proof of builds, reproducibility, image digests or chart contents. This covers stock packages, not private site inputs or custom controller images. Separately record builder identity, build logs and reuse, measured closure NAR hashes, chart archive SHA-256 and the actual registry manifest digest per image role and platform. Bind the custom input lock, workload, adapter and image identities to private site evidence when applicable. No profile is promoted by this file.
+
+## Detached signatures
+
+**No release signing identity is designated here.** Keep publication on hold. Only with explicit approval, use an existing dedicated release key on the offline signer. For example, with GnuPG in the evidence directory:
+
+```bash
+gpg --batch --local-user "${release_fingerprint:?}" --armor --detach-sign candidate.json
+```
+
+On a separate trusted verifier, provision a keyring containing **only** the independently approved, current release identity. Check its full fingerprint, scope, expiry and revocation status out of band. At the independently reviewed commit, verify the signature, then recompute with the locally built CLI. Use absolute paths for the keyring, evidence directory and CLI:
+
+```bash
+gpgv --keyring "${approved_keyring:?}" "${evidence:?}/candidate.json.asc" "$evidence/candidate.json" &&
+  "${cli:?}" verify "$evidence/candidate.json"
+```
+
+Require success at each step. This authenticates the candidate bytes, **not** the separate build and [qualification records](qualification.md) or approval to publish. Bind their reviewed references and digests in the final signed release manifest.
+
 ## Before publication
 
 1. Complete the component license and notices review. Verify a working [private reporting channel](../SECURITY.md) before offering support. Review breaking changes, known limitations and the upstream pin. Identify each provider/profile and optional feature proposed for support.

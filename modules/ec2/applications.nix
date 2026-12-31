@@ -17,6 +17,7 @@ let
     inherit (deployment) writer;
     localWriterProxy = patroni;
     inherit (group.summary) cache;
+    workload = group.summary.workload or null;
     # Use the reserved private addresses directly at proxy startup. No
     # dependency on DNS, and the rendered file can be parsed off-host.
     # Signing keys and receipt bindings stay indexed by logical name.
@@ -45,7 +46,7 @@ let
       )
       ++ lib.optionals (node.role == "control") (
         [
-          ./ingress.nix
+          (import ./ingress.nix { inherit (group.spec) project; })
           (import ./evaluator-pool.nix {
             inherit inventory;
             addresses = lib.mapAttrs (_: h: h.ip) inventory.hosts;

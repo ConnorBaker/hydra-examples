@@ -6,6 +6,7 @@
   fleet,
   writer,
   cache,
+  workload ? null,
   stagingBackends ? inventory.staging.hosts,
   localWriterProxy ? false,
   fixtureCredentials ? false,
@@ -37,7 +38,21 @@ let
       worker = endpoints.workers.${host.slot}.port;
     }
     .${role};
-  source = hydra.lib.groupedJob { inherit pkgs; };
+  # Site VM builds use *realized* immutable inputs, never a second builder
+  # selected by an operator environment. Use the same store-path dependency
+  # for a direct flake evaluation and one through a JSON inventory.
+  source =
+    if workload == null then
+      hydra.lib.groupedJob { inherit pkgs; }
+    else
+      lane:
+      let
+        path = builtins.unsafeDiscardStringContext workload.inputs.${lane};
+      in
+      builtins.appendContext path { ${path}.path = true; };
+  binding = lib.optionalAttrs (workload != null) {
+    workload = builtins.fromJSON (builtins.unsafeDiscardStringContext (builtins.toJSON workload));
+  };
   # Both the live provisioning commands and the offline boot check use the
   # pinned paths from this very system, not the installer's ambient PATH.
   iets = packages.hydra-iets;
@@ -48,7 +63,8 @@ let
     inputs = lib.genAttrs lanes (lane: builtins.hashString "sha256" (toString (source lane)));
     iets = "${iets}/bin/iets";
     psql = "${pkgs.postgresql}/bin/psql";
-  };
+  }
+  // binding;
   model = pkgs.writeText "hydra-static.json" (builtins.toJSON settings);
   plan = pkgs.writeShellApplication {
     name = "hydra-fleet-plan";
@@ -78,6 +94,7 @@ let
       cache
       ;
   }
+  // binding
   // lib.optionalAttrs (inventory.settings.sharedEvaluation or false) { shared_evaluation = true; };
   spec = {
     inherit name role;

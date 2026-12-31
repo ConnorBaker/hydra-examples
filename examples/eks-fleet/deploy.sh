@@ -5,6 +5,10 @@ source "$EKS_FILES/db-credentials.sh"
 source "$EKS_FILES/helper.sh"
 source "$EKS_FILES/installation.sh"
 
+# Outside the packaged operator (e.g. a standalone worker check), never
+# interpret an ordinary environment variable as installation policy.
+if [[ ! -v HYDRA_WORKLOAD || ${HYDRA_WORKLOAD@a} != *r* ]]; then readonly HYDRA_WORKLOAD=null; fi
+
 nix_eval() {
   nix --extra-experimental-features 'nix-command' eval --store dummy:// --impure --json \
     --expr "let
@@ -44,11 +48,12 @@ delete_owned() {
 # CREATE, never from a later GET. Exclude concurrent namespace administration:
 # a GET cannot fence replacement after the check.
 namespace_binding() {
-  jq -ces --arg ns "$NS" --arg writer "$WRITER" --arg cluster "$CLUSTER" --arg endpoint "$ENDPOINT" '
+  jq -ces --argjson workload "$HYDRA_WORKLOAD" --arg ns "$NS" --arg writer "$WRITER" --arg cluster "$CLUSTER" --arg endpoint "$ENDPOINT" '
     select(length == 1) | .[0] |
     select(.kind == "Namespace" and .metadata.name == $ns and .metadata.deletionTimestamp == null and
       .status.phase == "Active" and (.metadata.uid | type == "string" and test("^[a-zA-Z0-9-]+$"))) |
-    {writer:$writer,cluster:$cluster,endpoint:$endpoint,namespace:$ns,uid:.metadata.uid}'
+    {writer:$writer,cluster:$cluster,endpoint:$endpoint,namespace:$ns,uid:.metadata.uid} +
+    (if $workload == null then {} else {$workload} end)'
 }
 
 check_namespace() {
@@ -71,17 +76,39 @@ create_namespace() {
   check_namespace
 }
 
-# No credentials in this Pod. Reject duplicate JSON fields before checking
-# the exact job paths and evaluation arguments for both lanes.
+check_portable_image() {
+  run_helper hydra-fleet-portable "$IMAGE" '' nonroot nostdin '' sources-v2 cloud-store-v1 |
+    fleet_object | jq -e '. == {cloud:"cloud-store-v1"}' >/dev/null || {
+      echo 'Expected cloud-fleet-image with portable Nix and object cache support.' >&2; return 1; }
+}
+
+# Check both the credential-free image probe and the persisted sources
+# against the package, not just against one another. Stock images retain
+# their original rule: a single well-formed store directory for both lanes.
+checked_sources() {
+  jq -ce --argjson workload "$HYDRA_WORKLOAD" --argjson args "$EVALUATION_ARGS" '
+    (.a.source | capture("^(?<dir>/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-hydra-fleet-jobs)/a\\.nix\\z").dir) as $dir |
+    def job($lane): {source:($dir + "/" + $lane + ".nix"),evaluationArgs:$args};
+    select(($workload == null or $workload.directory == $dir) and . == {a:job("a"),b:job("b")})'
+}
+
 check_sources() {
+  if [[ -n ${1:-} || $HYDRA_WORKLOAD != null ]]; then check_portable_image || return 1; fi
   if ! SOURCES=$(run_helper hydra-fleet-sources "$IMAGE" '' nonroot nostdin '' sources-v2 |
-    fleet_object | jq -ce --argjson args "$EVALUATION_ARGS" '
-      (.sources.a.source | capture("^(?<dir>/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-hydra-fleet-jobs)/a\\.nix\\z").dir) as $dir |
-      def job($lane): {source:($dir + "/" + $lane + ".nix"),evaluationArgs:$args};
-      select(. == {registration:"registration-v2",sources:{a:job("a"),b:job("b")}}) | .sources'); then
+    fleet_object | jq -ce 'select(. == {registration:"registration-v2",sources}) | .sources' | checked_sources); then
     echo 'Expected a registration-v2 control image before bootstrap.' >&2
     return 1
   fi
+}
+
+check_workload() {
+  local sources
+  sources=$(fleet_object < "$1" | jq -ce --argjson workload "$HYDRA_WORKLOAD" '
+    select((has("site") or has("workload")) | not) |
+    select(.bindings | type == "object" and (has("site") | not) and
+      (if $workload == null then has("workload") | not else .workload == $workload end)) |
+    if $workload == null then {} else select(.version == 2) | .sources end') || return 1
+  if [[ $HYDRA_WORKLOAD != null ]]; then checked_sources <<< "$sources" >/dev/null; fi
 }
 
 stage_credentials() {
@@ -106,6 +133,9 @@ stage_credentials() {
 
 prepare_install() {
   local created
+  if [[ $HYDRA_WORKLOAD != null ]]; then
+    BINDINGS=$(jq -ce --argjson workload "$HYDRA_WORKLOAD" '. + {$workload}' <<< "$BINDINGS")
+  fi
   bootstrap_preflight
   # Check the original worker bindings before granting temporary access,
   # then sample again inside prepare_fleet. Neither read is a lock.

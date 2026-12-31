@@ -1,5 +1,5 @@
 {
-  description = "Hydra deployment recipes for AWS, Azure and Google Cloud";
+  description = "Hydra Recipes: AWS, Azure and Google Cloud deployments";
 
   inputs = {
     hydra.url = "github:ConnorBaker/hydra/c5bde5aaa8b426bc448d0f76707c2df1098610bc";
@@ -17,9 +17,19 @@
         inherit (nixpkgs) lib;
         inherit (hydra.lib) groupedPostgres groupedKubernetes;
         groupedSystems =
-          deployment:
+          {
+            deployment,
+            workload ? null,
+          }:
           let
-            group = import ./modules/ec2/inventory.nix { inherit lib deployment groupedPostgres; };
+            group = import ./modules/ec2/inventory.nix {
+              inherit
+                lib
+                deployment
+                groupedPostgres
+                workload
+                ;
+            };
           in
           group
           // {
@@ -61,11 +71,35 @@
         imports = [ treefmt-nix.flakeModule ];
 
         flake = {
+          templates.project = {
+            path = ./templates/project;
+            description = "Independent Hydra Recipes consumer with two Nix builds";
+          };
           nixosModules.ec2-capacity = import ./modules/ec2/capacity-service.nix {
             inherit hydra;
           };
           lib = {
             inherit eksFleet;
+            mkWorkload =
+              { system, configuration }:
+              let
+                pkgs = nixpkgs.legacyPackages.${system};
+              in
+              assert lib.hasSuffix "-linux" system;
+              import ./nix/workload.nix { inherit groupedPostgres pkgs; } (configuration {
+                inherit pkgs;
+              });
+            reviewChange = import ./modules/hydra/maintenance.nix { inherit lib; };
+            mkSite = import ./nix/site.nix {
+              inherit hydra nixpkgs;
+              recipes = inputs.self;
+            };
+            mkVmFleet = groupedSystems;
+            mkKubernetes =
+              args:
+              import ./examples/eks-fleet/manifests.nix (
+                args // { inherit lib groupedPostgres groupedKubernetes; }
+              );
             mkEc2Receiver = import ./examples/ec2-receiver {
               inherit lib;
               inherit (inputs.self.lib) mkStaticEc2;
@@ -77,11 +111,11 @@
             mkStaticEc2 =
               deployment:
               assert !(deployment ? provider);
-              groupedSystems deployment;
+              groupedSystems { inherit deployment; };
             mkCloudFleet =
               deployment:
               assert deployment ? provider;
-              groupedSystems deployment;
+              groupedSystems { inherit deployment; };
             mkCloudImage =
               { provider, ssh_public_key }:
               assert builtins.elem provider [

@@ -23,7 +23,9 @@ let
 in
 {
   inherit ec2Python ec2Preflight;
-  apps = {
+  apps = rec {
+    vm = deploy-ec2;
+    kubernetes = deploy-eks-fleet;
     check-ec2-termination = mkApp "Read-only EC2 termination preflight for a grouped systemd fleet" ec2Preflight;
     deploy-eks-fleet = mkApp "Operate grouped EKS, AKS and GKE deployments" appsPkg.deployEksFleet;
     deploy-ec2 = mkApp "Install and verify grouped AWS, Azure and Google Cloud VMs" appsPkg.deployEc2;

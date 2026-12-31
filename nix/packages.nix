@@ -2,12 +2,14 @@
   pkgs,
   hydra,
   system,
+  workload ? null,
 }:
 let
   inherit (pkgs) lib;
   services = hydra.packages.${system};
 in
 {
+  recipes-manifest = import ./release.nix { inherit pkgs; };
   grouped-chart = services.hydra-grouped-chart;
   receiver-grants = pkgs.writeText "hydra-receiver-grants.sql" (
     builtins.readFile hydra.lib.fleetReceiverGrants
@@ -22,14 +24,19 @@ in
     ];
     text =
       let
-        client = pkgs.linkFarm "cloud-receiver" {
-          "__main__.py" = ../examples/ec2-receiver/recover.py;
-          "runner.py" = ../modules/hydra/runner.py;
-        };
+        client = pkgs.linkFarm "cloud-receiver" (
+          {
+            "__main__.py" = ../examples/ec2-receiver/recover.py;
+            "runner.py" = ../modules/hydra/runner.py;
+          }
+          // lib.optionalAttrs (workload != null) {
+            "workload.json" = pkgs.writeText "workload.json" (builtins.toJSON workload);
+          }
+        );
       in
       ''exec ${pkgs.python3}/bin/python3 -IB ${client} "$@"'';
   };
-  cloud-delivery = import ./delivery.nix { inherit pkgs; };
+  cloud-delivery = import ./delivery.nix { inherit pkgs workload; };
 }
 // lib.optionalAttrs (system == "x86_64-linux") {
   cloud-cache-image = pkgs.dockerTools.buildLayeredImage {
@@ -47,7 +54,7 @@ in
     };
   };
   cloud-delivery-image = import ./delivery.nix {
-    inherit pkgs;
+    inherit pkgs workload;
     image = true;
   };
   cloud-fleet-image = services.hydra-portable-fleet-controller-image;

@@ -1,14 +1,25 @@
 """Check each acceptance invariant with a deliberately inconsistent gateway."""
+import hashlib
 import io
 import json
+import tempfile
 import unittest
 from contextlib import contextmanager
 from http.client import HTTPMessage, IncompleteRead
+from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
+import runner
 from runner import DemoRun, confirmed_recovery, receipt_handle
-from smoke import burst, gateway, recovered, recovery_inputs
+from smoke import burst, gateway, recovered, recovery_inputs, submission_inputs
+
+
+SITE = dict(version=1, project="catalog", selection=dict(name=["release", "artifact"], output="out"),
+            jobs={"a": dict(label="manual", name="catalog-manual", cpu=2),
+                  "b": dict(label="index", name="catalog-index", cpu=3)},
+            inputs={k: f"/nix/store/{k * 32}-site-{k}.nix" for k in "ab"},
+            directory=f"/nix/store/{'0' * 32}-hydra-fleet-jobs")
 
 
 def malformed(record, changes=()):
@@ -19,7 +30,8 @@ def malformed(record, changes=()):
 
 
 class Gateway:
-    def __init__(self, **override):
+    def __init__(self, site=None, **override):
+        self.site = site
         self.triggers = {}
         self.submissions = []
         self.lookups = []
@@ -27,7 +39,8 @@ class Gateway:
         self.override = override
 
     def __call__(self, path, payload):
-        prefix = "/api/v1/jobsets/demo/"
+        project = self.site["project"] if self.site else "demo"
+        prefix = f"/api/v1/jobsets/{project}/"
         assert path.startswith(prefix)
         lane, tail = path.removeprefix(prefix).split("/", 1)
         handle = self.handles[lane]
@@ -44,11 +57,12 @@ class Gateway:
             return receipt | handle | self.override.get(tail.removeprefix("trigger/"), {})
         # Even the first observation must already name a complete handle.
         assert payload is None and tail == f"runs/{handle['epoch']}/{handle['runId']}"
-        selection = {"name": ["ci", "job"], "output": "out"}
-        build = dict(selection=selection, status="succeeded", reportedPath=f"/nix/store/{'0' * 32}-{lane}")
+        selection = self.site["selection"] if self.site else {"name": ["ci", "job"], "output": "out"}
+        name = self.site["jobs"][lane]["name"] if self.site else lane
+        build = dict(selection=selection, status="succeeded", reportedPath=f"/nix/store/{'0' * 32}-{name}")
         run = {"id": handle["runId"], "status": "succeeded", "evaluation": {"status": "succeeded"},
                "builds": [build | self.override.get("build", {})]} | self.override.get("run", {})
-        return {"project": "demo", "name": lane, "run": run, "epoch": handle["epoch"],
+        return {"project": project, "name": lane, "run": run, "epoch": handle["epoch"],
                 "selections": [selection]} | self.override.get("record", {})
 
 
@@ -64,6 +78,42 @@ class ContractTests(unittest.TestCase):
              "runId": rid, "path": f"/nix/store/{'0' * 32}-{lane}"}
             for lane, rid, epoch in [("a", 1, "21"), ("b", 1001, "23")]
         ])
+
+    @patch("runner.Path")
+    def test_packaged_workload(self, path):
+        self.assertEqual((runner.WORKLOAD, runner.PROJECT), (None, "demo"))
+        policy = path.return_value.with_name.return_value
+        policy.read_bytes.return_value = json.dumps(SITE).encode()
+        self.assertEqual(runner._workload(), SITE)
+        path.assert_called_once_with(runner.__file__)
+        path.return_value.with_name.assert_called_once_with("workload.json")
+        bad = [dict(version=True), dict(project="demo/other"), dict(site={}), dict(directory=SITE["inputs"]["a"]),
+               dict(selection=SITE["selection"] | {"output": "dev"}), dict(inputs={"a": "local"}),
+               dict(inputs=SITE["inputs"] | {"a": "local"})]
+        for job in [dict(cpu=True), dict(cpu=2.0), dict(cpu=0), dict(label="index"), dict(name="bad/path"),
+                    dict(name="catalog-manual.drv")]:
+            bad.append(dict(jobs=SITE["jobs"] | {"a": SITE["jobs"]["a"] | job}))
+        for item in [None, *malformed(SITE, bad)]:
+            policy.read_bytes.return_value = json.dumps(item).encode()
+            with self.subTest(item=item), self.assertRaises(AssertionError):
+                runner._workload()
+        policy.read_bytes.return_value = b'{"version":1,' + json.dumps(SITE).encode()[1:]
+        self.assertRaisesRegex(ValueError, "duplicate", runner._workload)
+        policy.read_bytes.side_effect = FileNotFoundError
+        self.assertRaises(FileNotFoundError, runner._workload)  # broken link, not absence
+
+    @patch.multiple(runner, WORKLOAD=SITE, PROJECT="catalog", SELECTION=SITE["selection"])
+    def test_custom_gateway(self):
+        api = Gateway(SITE)
+        paths = [run["path"] for run in burst(api)]
+        self.assertEqual(paths, [f"/nix/store/{'0' * 32}-catalog-{job}" for job in ("manual", "index")])
+        self.assertEqual(api.submissions, ["a", "b", "a", "b"])
+        self.assertEqual(api.lookups, api.submissions)
+        stock = {"name": ["ci", "job"], "output": "out"}
+        for change in [dict(record=dict(project="demo")), dict(record=dict(selections=[stock])),
+                       dict(build=dict(selection=stock)), dict(build=dict(reportedPath=paths[1]))]:
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                DemoRun(Gateway(SITE, **change), "a", "wrong").wait(0)
 
     def test_demo_handle_limits(self):
         api = Gateway()
@@ -177,6 +227,12 @@ class ContractTests(unittest.TestCase):
                       narHash="sha256-knb9U7Sdy/YWj4gjrvFIevLuTiMEt+5kEtunmYK5CoY=", reference=reference)
         line = json.dumps(report) + "\n"
         log = "warning: attaching\n" + line + "pod deleted\n"
+        with patch.multiple(runner, WORKLOAD=SITE, PROJECT="catalog", SELECTION=SITE["selection"]):
+            custom = report | {"path": f"/nix/store/{'0' * 32}-catalog-index"}
+            self.assertEqual(recovered(json.dumps(custom), history, lane="b"), custom)
+            for wrong in [None, "a"]:
+                with self.assertRaisesRegex(AssertionError, "different workload lane"):
+                    recovered(json.dumps(custom), history, lane=wrong)
         parsed = recovered(log, history, path)
         self.assertEqual(parsed, report)
         self.assertEqual(recovered(log, history), report)
@@ -246,19 +302,79 @@ class ContractTests(unittest.TestCase):
             with self.subTest(reference=bad), self.assertRaises(AssertionError):
                 recovered(json.dumps(report | dict(reference=json.dumps(bad))), history)
 
+    @staticmethod
+    def record(lane, history="a" * 64):
+        def binding(reg, ledger, ident):
+            return dict(registry=dict(service=reg, serviceFile="/pg"),
+                        ledger=dict(service=ledger, serviceFile="/pg"), ledgerHistory=ident,
+                        evaluationOrigin="1" * 64, realizationOrigin="2" * 64, pool="fixture",
+                        resourceLimits=[dict(name="cpu", maximum=1)])
+        owner = "lane-" + lane
+        queue = dict(wireHistory=history, scope="b" * 64, destination=binding("managed", "managed", "c" * 32),
+                     evaluator=binding("source_" + lane, "ledger_" + lane, lane * 32)
+                     | dict(invocationRange=dict(owner=owner)), rule=dict(profile=owner, placements=[{}]),
+                     evaluationPlacement=dict(worker="eval"))
+        return dict(project="demo", jobset=lane, groupedManaged=True, managedWarmQueue=queue)
+
+    def test_submission_binding(self):
+        settings = dict(cluster="cluster", endpoint="private", region="region", writer="writer", cache_bucket="cache")
+        bindings = dict(settings, cacheKey="key")
+        saved = dict(version=2, bindings=bindings, safety_fingerprint="f" * 64, successors={"a": "b", "b": "a"},
+                     authorities=[], sources={})
+        for lane in "ab":
+            receipt = self.record(lane) | dict(project="catalog")
+            saved["receipt_" + lane] = receipt
+            saved["sources"][lane] = dict(source=SITE["directory"] + f"/{lane}.nix")
+            queue = receipt["managedWarmQueue"]
+            authority = "hydra-journal-v1:" + lane * 64
+            saved["authorities"].append(authority)
+            queue["rule"].update(SITE["selection"], authority=authority)
+            queue["evaluator"]["resourceLimits"][0]["maximum"] = SITE["jobs"][lane]["cpu"]
+
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        intent = "e" * 64
+        (state / "fleet-roster.started").write_text(intent)
+        (state / "fleet-roster.uid").write_text("original")
+
+        def submit():
+            raw = json.dumps(saved).encode()
+            (state / "fleet-receipts.json").write_bytes(raw)
+            (state / "fleet-roster.complete").write_text(
+                hashlib.sha256(raw).hexdigest() + ":" + intent + ":original:" + "e" * 64)
+            return submission_inputs(state, settings, "key")
+
+        for extra in [dict(workload=SITE), dict(workload=None), dict(site=SITE)]:
+            for target in (bindings, saved, settings):
+                with patch.dict(target, extra):
+                    self.assertRaisesRegex(AssertionError, "workload", submit)
+        bindings["workload"] = SITE
+        with patch.multiple(runner, WORKLOAD=SITE, PROJECT="catalog", SELECTION=SITE["selection"]):
+            self.assertEqual(submit()["b"], saved["receipt_b"])
+            for change in [{}, dict(workload=SITE | {"version": True}), dict(workload=SITE | {"inputs": {}})]:
+                with patch.dict(bindings, change, clear=True):
+                    self.assertRaisesRegex(AssertionError, "workload", submit)
+            for lane in "ab":
+                receipt = saved["receipt_" + lane]
+                q = receipt["managedWarmQueue"]
+                limit = q["evaluator"]["resourceLimits"][0]
+                for target, change in [(receipt, dict(project="demo")), (q["rule"], dict(output="dev")),
+                                       (q["rule"], dict(profile="lane-x")), (q["rule"], dict(name=["ci", "job"])),
+                                       (limit, dict(maximum=float(limit["maximum"]))),
+                                       (saved["sources"][lane], dict(source=SITE["inputs"][lane]))]:
+                    with self.subTest(lane=lane, change=change), patch.dict(target, change):
+                        self.assertRaisesRegex(AssertionError, "lane|placement|workload", submit)
+            # Historical read-only recovery needs the original pair, not the new-work gate.
+            del saved["version"], saved["sources"]
+            self.assertEqual(recovery_inputs(json.dumps(saved))["a"], saved["receipt_a"])
+            for slot in "ab":
+                queue = saved["receipt_" + slot]["managedWarmQueue"]
+                for field, change in [(queue["rule"], {"output": "dev"}), (queue["rule"], {"name": ["ci", "job"]}),
+                                      (queue["evaluator"]["resourceLimits"][0], {"maximum": 8})]:
+                    with patch.dict(field, change):
+                        self.assertRaisesRegex(AssertionError, "workload", recovery_inputs, json.dumps(saved))
+
     def test_recovery_history(self):
-        def record(lane, history="a" * 64):
-            def binding(reg, ledger, ident):
-                return dict(registry=dict(service=reg, serviceFile="/pg"),
-                            ledger=dict(service=ledger, serviceFile="/pg"), ledgerHistory=ident,
-                            evaluationOrigin="1" * 64, realizationOrigin="2" * 64, pool="fixture",
-                            resourceLimits=[dict(name="cpu", maximum=1)])
-            owner = "lane-" + lane
-            queue = dict(wireHistory=history, scope="b" * 64, destination=binding("managed", "managed", "c" * 32),
-                         evaluator=binding("source_" + lane, "ledger_" + lane, lane * 32)
-                         | dict(invocationRange=dict(owner=owner)), rule=dict(profile=owner, placements=[{}]),
-                         evaluationPlacement=dict(worker="eval"))
-            return dict(project="demo", jobset=lane, groupedManaged=True, managedWarmQueue=queue)
+        record = self.record
         saved = dict(receipt_a=record("a"), receipt_b=record("b"))
         self.assertEqual(recovery_inputs(json.dumps(saved)), {"a": record("a"), "b": record("b")})
         with self.assertRaisesRegex(AssertionError, "duplicate JSON field"):

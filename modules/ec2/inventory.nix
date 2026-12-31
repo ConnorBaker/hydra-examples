@@ -4,6 +4,7 @@
   lib,
   deployment,
   groupedPostgres,
+  workload ? null,
 }:
 let
   inherit (deployment) profile region;
@@ -28,13 +29,13 @@ let
     builtins.isInt n && n >= 2 && n <= max && (!native || names pools.${role} == [ "count" ]);
   # Persisted IDs follow the slot number, not lexical order (worker10 sorts
   # before worker2), the provider's instance ID, the address or AZ.
-  demo = (import groupedPostgres).exampleSpec;
+  policy = import ../hydra/policy.nix { inherit lib groupedPostgres workload; };
   slot =
-    i: if i <= 2 then builtins.elemAt demo.placementOrder (i - 1) else "slot-worker${toString i}";
-  spec = demo // {
+    i: if i <= 2 then builtins.elemAt policy.placementOrder (i - 1) else "slot-worker${toString i}";
+  spec = policy // {
     placementOrder = map slot (indices pools.worker.count);
     slots =
-      demo.slots
+      policy.slots
       // builtins.listToAttrs (
         map (
           i:
@@ -210,6 +211,15 @@ assert lib.assertMsg (
     )
   )
   && !(deployment ? execution)
+  # The pinned package supplies the workload, never the provider output.
+  && !(deployment ? workload)
+  && !(deployment ? site)
+  && (
+    if !native && profile == "managed-ec2" then
+      (deployment.workload_project or "demo") == policy.project
+    else
+      !(deployment ? workload_project)
+  )
   && builtins.isAttrs (deployment.static_fleet or null)
   && builtins.isAttrs (deployment.nodes or null)
 ) "Not a grouped VM deployment";
@@ -294,5 +304,6 @@ assert lib.assertMsg (
       { ami = deployment.ami or null; }
   )
   // lib.optionalAttrs (deployment ? receiver_ipv4) { inherit (deployment) receiver_ipv4; }
+  // lib.optionalAttrs (workload != null) { inherit workload; }
   // lib.optionalAttrs sharedEvaluation { shared_evaluation = true; };
 }

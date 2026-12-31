@@ -8,6 +8,7 @@ from urllib.error import HTTPError
 import grouped
 
 JOBSETS = "https://hydra.example.invalid/api/v1/jobsets/demo"
+CATALOG = "https://hydra.example.invalid/api/v1/jobsets/catalog"
 WIRE = "b" * 64
 
 
@@ -108,13 +109,22 @@ class TriggerTests(unittest.TestCase):
             dict(qualified, triggerId="retry"),
             dict(qualified, triggerId="v2-" + "c" * 64 + "-retry"),
             dict(qualified, force=1), dict(qualified, force="true"), dict(qualified, url="x"),
-            dict(qualified, lane="hello"),
+            dict(qualified, lane="hello"), dict(qualified, project="demo"),
         ]
         records = [{"messageId": str(i), "body": json.dumps(body)} for i, body in enumerate(invalid)]
         self.assert_rejected(records)
         with patch.dict("os.environ", FLEET_HISTORY="inactive"):
             self.assert_rejected([record("off", "retry")])
         self.send.assert_not_called()
+
+    @patch.dict("os.environ", JOBSETS=CATALOG)
+    def test_project_keeps_physical_lanes_and_run_allocations(self):
+        self.send.side_effect = [receipt(1000), receipt(1000), receipt(1001)]
+        self.assert_batch([record("a", "first"), record("cross", "wrong", lane="b"),
+                           record("b", "last", lane="b")], "cross")
+        self.assert_rejected([record("label", "invalid", lane="manual")])
+        self.assertEqual([c.args[0].full_url for c in self.send.call_args_list],
+                         [f"{CATALOG}/{lane}/trigger" for lane in "abb"])
 
     def test_missing_trigger_id_does_not_interrupt_the_batch(self):
         self.send.side_effect = [receipt(1), receipt(1001)]

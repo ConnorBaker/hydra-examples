@@ -1,14 +1,10 @@
-"""Small private ALB adapter for fresh demo groups. No legacy submission path."""
+"""Small private ingress adapter for a single installed project. No legacy submission path."""
 import http.client
 import os
 from pathlib import Path
 import re
 
 from runner import check_trigger, check_wire, decode, gateway_status
-
-
-READ = re.compile(r'/api/v1/(?:ready|jobsets/demo/[ab]/runs(?:/[0-9]+/[1-9][0-9]*)?)')
-POST = re.compile(r'/api/v1/jobsets/demo/[ab]/trigger(?:/lookup)?')
 
 
 def trigger(raw, wire):
@@ -32,17 +28,20 @@ def forward(verb, path, body, port):
     return 502, b'{}'
 
 
-def guard(wire, port=8080):
+def guard(wire, port=8080, *, project='demo'):
     import asyncio
     from aiohttp import web
     check_wire(wire)
+    jobset = '/api/v1/jobsets/' + re.escape(project) + '/[ab]'
+    read = re.compile(jobset + r'/runs(?:/[0-9]+/[1-9][0-9]*)?')
+    post = re.compile(jobset + r'/trigger(?:/lookup)?')
     slots = asyncio.Semaphore(8)
 
     async def handle(request):
         path, verb = request.path, request.method
         if request.raw_path != path:
             raise web.HTTPBadRequest()
-        if verb == 'POST' and POST.fullmatch(path):
+        if verb == 'POST' and post.fullmatch(path):
             if (request.content_type != 'application/json' or len(request.headers.getall('Content-Type', [])) != 1
                     or 'Transfer-Encoding' in request.headers or 'Content-Encoding' in request.headers
                     or not 1 <= (request.content_length or 0) <= 1024):
@@ -51,7 +50,7 @@ def guard(wire, port=8080):
                 body = trigger(await asyncio.wait_for(request.read(), 5), wire)
             except (ValueError, RecursionError, OSError) as exc:
                 raise web.HTTPBadRequest() from exc
-        elif verb == 'GET' and READ.fullmatch(path):
+        elif verb == 'GET' and (path == '/api/v1/ready' or read.fullmatch(path)):
             body = None
         else:
             raise web.HTTPNotFound()
@@ -69,9 +68,12 @@ def guard(wire, port=8080):
 
 def installed():
     # LoadCredential copies the role's verified installed file at service start.
-    # Neither the Lambda environment nor a client chooses this value.
+    # The role also fixes the project in the unit, never in a client request.
+    project = os.environ['PROJECT']
+    if not re.fullmatch(r'[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?', project):
+        raise ValueError('invalid installed project')
     policy = decode((Path(os.environ['CREDENTIALS_DIRECTORY']) / 'group').read_bytes())
-    return guard(policy['wireHistory'])
+    return guard(policy['wireHistory'], project=project)
 
 
 if __name__ == '__main__':

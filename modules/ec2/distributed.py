@@ -495,7 +495,7 @@ class Capacity:
 
 def canary(io):
     """Submit one pair before opening traffic. Resume the exact pair after interruption."""
-    from runner import CURL_STATUS, DemoRun, canary_triggers, curl_reply, store_name
+    from runner import CURL_STATUS, DemoRun, canary_triggers, curl_reply, output_name, store_name
     wire = io.checked()['wireHistory']
     require(digest(wire), 'invalid installation')
     intent = io.state / 'canary.json'
@@ -586,7 +586,7 @@ def canary(io):
         controller = io.control
         run = runs[lane]
         output = run.wait(300)
-        require(store_name(output) == 'hydra-fleet-' + lane, 'unexpected canary output')
+        require(store_name(output) == output_name(lane), 'unexpected canary output')
         for controller in io.operator.controls:
             run.replay()
             require(run.wait(30) == output, 'controller result disagreement')

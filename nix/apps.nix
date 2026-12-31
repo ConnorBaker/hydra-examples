@@ -2,6 +2,7 @@
   pkgs,
   source,
   hydra,
+  workload ? null,
 }:
 let
   inherit (hydra.lib)
@@ -26,15 +27,28 @@ let
     ];
   };
   fleetOperator = import ../modules/ec2/static-operator.nix {
-    inherit pkgs hydra;
+    inherit pkgs hydra workload;
     fleetSource = vmSource;
   };
-  inherit (import ./eks-renderer.nix { inherit lib groupedPostgres groupedKubernetes; }) renderer;
+  inherit
+    (import ./eks-renderer.nix {
+      inherit
+        lib
+        groupedPostgres
+        groupedKubernetes
+        workload
+        ;
+    })
+    renderer
+    ;
   # Only include the operator client, not diagnostic SQL and test injectors.
   smoke = pkgs.runCommand "hydra-eks-smoke" { } ''
     mkdir "$out"
     cp ${../examples/eks-fleet/smoke.py} "$out/smoke.py"
     cp ${../modules/hydra/runner.py} "$out/runner.py"
+    ${lib.optionalString (
+      workload != null
+    ) ''cp ${pkgs.writeText "workload.json" (builtins.toJSON workload)} "$out/workload.json"''}
   '';
   # Keep the deployer's runtime inputs separate from the restricted renderer.
   # Neither needs the full checkout or the example's test fixtures.
@@ -61,6 +75,7 @@ let
     "--source-path=${eksFiles}"
   ];
   eksBindings = ''
+    readonly HYDRA_WORKLOAD=${lib.escapeShellArg (builtins.toJSON workload)}
     readonly HYDRA_REVISION=${lib.escapeShellArg (lib.importJSON ../flake.lock).nodes.hydra.locked.rev}
     readonly FLEET_OBJECT=${lib.escapeShellArg "${groupedJSON}"}
     readonly EKS_FILES=${lib.escapeShellArg "${eksFiles}"}
@@ -68,7 +83,12 @@ let
     readonly NIX_LIB=${lib.escapeShellArg "${pkgs.path}/lib"}
     export HYDRA_GROUPED_CHART=${lib.escapeShellArg "${groupedChart}"}
     readonly PG_PRIVATE=${lib.escapeShellArg (builtins.toJSON (import groupedKubernetes).privatePostgres)}
-    readonly EVALUATION_ARGS=${lib.escapeShellArg (builtins.toJSON (import groupedPostgres).exampleSpec.evaluationArgs)}
+    readonly EVALUATION_ARGS=${
+      lib.escapeShellArg (
+        builtins.toJSON
+          (import ../modules/hydra/policy.nix { inherit lib groupedPostgres workload; }).evaluationArgs
+      )
+    }
   '';
   deployEksFleet = pkgs.writeShellApplication {
     name = "hydra-deploy-eks-fleet";
@@ -108,6 +128,7 @@ let
       nix
     ];
     text = ''
+      declare -rx HYDRA_VM_WORKLOAD=${lib.escapeShellArg (builtins.toJSON workload)}
       readonly NIX_FLAKE=${flakeLiteral vmSource}
       readonly EC2_CLI=${lib.escapeShellArg "${../modules/ec2/cli.py}"}
       readonly FLEET_OPERATOR=${lib.escapeShellArg (lib.getExe fleetOperator)}

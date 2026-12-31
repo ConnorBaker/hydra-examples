@@ -103,11 +103,17 @@ jobs:
           python3 -IB tests/baseline/compare.py
           echo 'Native Linux checks only'
           nix build -L --max-jobs 1 --offline --no-link --no-update-lock-file --no-write-lock-file --json \
-            .#checks.x86_64-linux.{architecture,documentation,treefmt,nix-lint,terraform-lint,apps-shellcheck} \
+            .#checks.x86_64-linux.{recipe-contract,architecture,documentation,treefmt,nix-lint,terraform-lint,apps-shellcheck} \
             .#checks.x86_64-linux.{fleet-contracts,bootstrap-contract,eks-fleet-config,eks-fleet-credentials,kubernetes-releases} \
             .#checks.x86_64-linux.{delivery-units,delivery-job,native-cache,static-checkpoints} \
             .#checks.x86_64-linux.{capacity-election,distributed-ec2,ec2-lifecycle,ec2-receiver,ec2-termination,static-operator,lambda-trigger} \
             >"$EVIDENCE/outputs.json"
+          echo 'Independent consumer, input staging and candidate manifest'
+          bash tests/consumer.sh
+          cli=$(nix build --offline --no-link --no-update-lock-file --no-write-lock-file --print-out-paths .#recipes-manifest)/bin/recipes-manifest
+          bash tests/release.sh "$cli"
+          "$cli" create >"$EVIDENCE/candidate.json"
+          "$cli" verify "$EVIDENCE/candidate.json"
           echo 'Mocked OpenTofu roots and partitioned NixOS evaluations'
           mirror=/opt/recipes/providers
           nix hash path "$mirror" | tee "$EVIDENCE/providers.hash"

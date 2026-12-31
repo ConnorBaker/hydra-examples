@@ -17,6 +17,11 @@ DELIVERY = (*LEDGERS, 'journal_a', 'journal_b', 'source_a', 'source_b')
 DATABASES = ('managed', 'source_a', 'source_b', 'ledger_a', 'ledger_b', 'journal_a', 'journal_b')
 PSQL = ['psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-U']
 JOURNAL_MISMATCH = 'sealed journal .* differ: b'
+WORKLOAD = dict(version=1, project='catalog', selection=dict(name=['release', 'artifact'], output='out'),
+                jobs=dict(a=dict(label='manual', cpu=2, name='catalog-manual'),
+                          b=dict(label='index', cpu=3, name='catalog-index')),
+                inputs={lane: '/nix/store/' + lane * 32 + '-site-' + lane + '.nix' for lane in 'ab'},
+                directory='/nix/store/' + 'c' * 32 + '-hydra-fleet-jobs')
 
 
 def private_file(path, text):
@@ -240,7 +245,8 @@ class OperatorTests(unittest.TestCase):
         self.assertRaises(TimeoutError, register)
         return register
 
-    def reject_host(self, target, *, shared=False, actual=False, version='registration-v2'):
+    def reject_host(self, target, *, shared=False, actual=False, version='registration-v2',
+                    workload=None, installed=None):
         # Exercise the real inventory comparison on a mixed fleet before any transfer.
         deployment = dict(endpoints={}, writer='w', cache={}, staging={})
         hosts = self.io.inventory['hosts']
@@ -248,6 +254,9 @@ class OperatorTests(unittest.TestCase):
         def reply(name, command):
             self.assertEqual(command, 'hydra-fleet-install describe')
             result = dict(deployment, name=name, host=hosts[name])
+            model = installed if name == target else workload
+            if model is not None:
+                result['workload'] = model
             mode = actual if name == target else shared
             if mode:
                 result['shared_evaluation'] = mode
@@ -256,12 +265,29 @@ class OperatorTests(unittest.TestCase):
             return json.dumps(result)
 
         tx = Mock(spec=op.Transport, inventory=self.io.inventory | deployment, run=Mock(side_effect=reply))
+        if workload is not None:
+            tx.inventory['workload'] = workload
         if shared:
             tx.inventory['shared_evaluation'] = True
         with patch.object(self.io, 'describe', partial(op.Transport.describe, tx)):
             self.refuse('prepare', target + ': wrong installed host')
         self.assertEqual([c.args[0] for c in tx.run.call_args_list], ['c1'] if target == 'c1' else list(hosts))
         self.assertFalse(self.io.calls or self.preparing.exists())
+
+    def test_inventory_must_match_the_packaged_workload(self):
+        with patch.dict(os.environ, HYDRA_VM_WORKLOAD='null'):
+            op.check_packaged_workload({})
+            for foreign in (dict(workload=WORKLOAD), dict(workload=None), dict(site=WORKLOAD)):
+                self.refuse(partial(op.check_packaged_workload, foreign), 'workload')
+        with patch.dict(os.environ, HYDRA_VM_WORKLOAD=json.dumps(WORKLOAD)):
+            op.check_packaged_workload(dict(workload=WORKLOAD))
+            for foreign in ({}, dict(workload=dict(WORKLOAD, version=True))):
+                self.refuse(partial(op.check_packaged_workload, foreign), 'workload')
+
+    def test_mixed_workload_refused_before_first_credential_probe(self):
+        self.reject_host('w2', installed=WORKLOAD)
+        self.reject_host('w2', workload=WORKLOAD)
+        self.reject_host('w2', workload=WORKLOAD, installed=dict(WORKLOAD, inputs=WORKLOAD['inputs'] | {'b': 'other'}))
 
     def test_mixed_evaluator_routing_refused_before_provisioning(self):
         for expected, actual in ((True, False), (False, True), (True, 1)):
@@ -313,6 +339,28 @@ class OperatorTests(unittest.TestCase):
         self.refuse('restore-services', 'missing original preparation')
         self.assertEqual(self.progress.read_bytes(), before)
         self.assert_inspections_only()
+
+    def test_completed_restore_requires_both_original_workload_bindings(self):
+        self.io.inventory = dict(self.io.inventory, workload=WORKLOAD)
+        self.record['bindings']['workload'] = WORKLOAD
+        self.installed()
+        floor = self.progress.read_bytes()
+        for path, reason in [(self.preparing, 'changed preparation'), (self.completed, 'changed installation workload')]:
+            original = path.read_text()
+            data = json.loads(original)
+            binding = data['inventory'] if path == self.preparing else data['record']['bindings']
+            for change in ({}, dict(workload=dict(WORKLOAD, directory='other'))):
+                binding.pop('workload', None)
+                binding.update(change)
+                path.write_text(json.dumps(data))
+                for action in ('restore-controllers', 'checkpoint', 'verify', 'reinstall'):
+                    self.refuse(action, reason)
+            path.write_text(original)
+        self.assert_inspections_only()
+        self.assertEqual(self.progress.read_bytes(), floor)
+        self.io.calls.clear()
+        with patch.object(self.io, 'pins', [['replacement']]):
+            self.assert_restored('restore-controllers', ['c1', 'c2'])
 
     def test_native_replacement_must_keep_original_subscription(self):
         self.io.owner = '11111111-1111-1111-1111-111111111111'

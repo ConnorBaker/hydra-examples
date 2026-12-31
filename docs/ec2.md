@@ -1,5 +1,7 @@
 # Grouped EC2 installation and recovery
 
+**Custom project?** The commands below use the stock sample. Follow the [site handoff](consumer.md#site-handoff) instead where indicated. Build and retain the site’s `workload-sources` on the provisioner before commissioning. Use the locked consumer’s `vm` app and capacity module, not the stock commands or modules.
+
 Use this runbook for a **new** [NixOS HA](../examples/nixos-ha/README.md) or [managed EC2](../examples/managed-ec2/README.md) installation. Both use the same [systemd roles](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/nixos-modules/grouped-fleet.nix) for the fixed A/B demo, without Kubernetes. Check [release status](support.md) and [local tests](testing.md) first. These instructions are **not** evidence of a live deployment. Provider operations require authorization and incur costs.
 
 | Task | Start here |
