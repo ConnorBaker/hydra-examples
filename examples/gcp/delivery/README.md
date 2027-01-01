@@ -11,24 +11,26 @@ Optional add-on to a **fresh GCP managed VM** installation, not another fleet. N
 
 ## Manual first
 
-Only **after** the reviewed fleet activation (`ingress` and `delivery` true), verify the original installed identities and independent `wireHistory`, with publishing, readers and redrive still fenced. In this directory prepare a separate encrypted, locked backend and fresh private absolute `$record` outside Git. Set `history` from the admissions witness, `image` as above, `subnet` to the execution subnet name, `operator` to one authorized canary user's email and optionally `ca_version`. Use authenticated, approved principals. Stop on discrepancies.
+Only **after** the reviewed fleet activation (`ingress` and `delivery` true), verify the original installed identities and independent `wireHistory`, with publishing, pulls and redrive still fenced. In this directory prepare a separate encrypted, locked backend and fresh private absolute `$record` outside Git. Set `history` from the admissions witness, `image` as above, `subnet` to the execution subnet name, `operator` to one authorized canary user's email and optionally `gateway_ca_version`. Use authenticated, approved principals. Stop on discrepancies.
+
+Set `fleet_root` to `../fleet` for the standalone sample or to the absolute [caller directory](../../../docs/tofu-cloud.md) for a separate root. Verify its active backend and workspace. Read both **enabled** outputs from that one fleet, not the closed installation export. For a custom site use the [consumer delivery image](../../../docs/cloud-delivery.md#bind-the-receiver-to-one-workload); the six fields do not select or verify the Hydra project.
 
 ```bash
 set -euo pipefail
 umask 077
 test -d "${record:?}"
-tofu -chdir=../fleet output -json deployment > "$record/deployment.json"
-tofu -chdir=../fleet output -json delivery > "$record/delivery.json"
+tofu -chdir="${fleet_root:?}" output -json deployment > "$record/deployment.json"
+tofu -chdir="$fleet_root" output -json delivery > "$record/delivery.json"
 jq -n --slurpfile d "$record/deployment.json" --slurpfile q "$record/delivery.json" \
   --arg wire_history "${history:?}" --arg image "${image:?}" --arg subnetwork "${subnet:?}" \
-  --arg canary_operator "${operator:?}" --arg ca "${ca_version:-}" \
+  --arg canary_operator "${operator:?}" --arg ca "${gateway_ca_version:-}" \
   '{deployment:$d[0], delivery:$q[0], $wire_history, $image, $subnetwork, $canary_operator,
     gateway_ca_version:(if $ca=="" then null else $ca end)}' > "$record/job.tfvars.json"
 tofu init
 tofu plan -var-file="$record/job.tfvars.json" -out="$record/manual.plan"
 ```
 
-Review and separately approve before `tofu apply "$record/manual.plan"`. Set `project`, `region`, `job=delivery-NAME`. Inspect `gcloud run jobs describe "$job" --project="$project" --region="$region"` and `get-iam-policy` for the same job. Compare these to the approved plan and archive the evidence privately. Verify image, env, attached `delivery-NAME@PROJECT.iam.gserviceaccount.com`, network tag/subnet, all-traffic egress and absence of a schedule. Check inherited access too: receiver Subscriber on that source only, separate publisher, no keys, impersonation, override, cache, signing or DB rights. Only the verifier should initially have [job invocation](https://docs.cloud.google.com/iam/docs/roles-permissions/run).
+Review and separately approve before `tofu apply "$record/manual.plan"`. Set `project` to the Google project ID, `region` to the fleet region and `job=delivery-NAME`. Inspect `gcloud run jobs describe "$job" --project="$project" --region="$region"` and `get-iam-policy` for the same job. Compare these to the approved plan and archive the evidence privately. Verify image, env, attached `delivery-NAME@PROJECT.iam.gserviceaccount.com`, network tag/subnet, all-traffic egress and absence of a schedule. Check inherited access too: receiver Subscriber on that source only, separate publisher, no keys, impersonation, override, cache, signing or DB rights. Only the verifier should initially have [job invocation](https://docs.cloud.google.com/iam/docs/roles-permissions/run).
 
 Publish one saved canary as the sender. As verifier [execute once](https://docs.cloud.google.com/run/docs/execute/jobs) without overrides:
 

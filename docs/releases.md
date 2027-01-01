@@ -35,7 +35,21 @@ sha256sum "$evidence/candidate.json"
 
 The [command](../scripts/release-manifest.sh) pins the lock at CLI build time. It evaluates the exact local Git revision, checks the lock and input identities and records `0.0.0-unreleased+git.<commit>` (a development identifier, not an allocated release), the source NAR hash, lock SHA-256, Hydra and nixpkgs revisions and NAR hashes, Nix version, and `x86_64-linux` Recipes packages and grouped Hydra services. `verify` recomputes and compares exact bytes including the final newline. Never take a revision, executable or key from the file being checked. To exercise refusals in a temporary Git repository run `bash tests/release.sh "$cli"` from the same root.
 
-`drv` and `out` are **evaluated paths**, not proof of builds, reproducibility, image digests or chart contents. This covers stock packages, not private site inputs or custom controller images. Separately record builder identity, build logs and reuse, measured closure NAR hashes, chart archive SHA-256 and the actual registry manifest digest per image role and platform. Bind the custom input lock, workload, adapter and image identities to private site evidence when applicable. No profile is promoted by this file.
+`drv` and `out` are **evaluated paths**, not proof of builds, reproducibility, image digests or chart contents. `create` covers stock packages only. Separately record builder identity, build logs and reuse, measured closure NAR hashes, chart archive SHA-256 and the actual registry manifest digest per image role and platform. Bind the custom input lock, workload, adapter and image identities to private site evidence when applicable. No profile is promoted by this file.
+
+## Private site manifest
+
+Use the same Linux CLI and offline controls, still at the **Recipes** root. Set `project` to a separate, reviewed, clean, full Git checkout of the [consumer](consumer.md) with the template interface: `project.nix`, `lib.identity`, `lib.lanes`, the site packages and both `x86_64-linux` apps. The committed `flake.nix` must pin `recipes` to the full Recipes commit (`github:ConnorBaker/hydra-recipes/REV` or `git+file:///absolute/path?rev=REV` for a local trial). Keep the original committed consumer lock and preload its exact inputs, including the Recipes source. Do not regenerate the lock, override inputs or change a recorded local URL for verification.
+
+```bash
+git -C "${project:?}" rev-parse HEAD
+sha256sum "$project/flake.lock"
+"$cli" create-site "$project" >"$evidence/site.json"
+"$cli" verify-site "$project" "$evidence/site.json"
+sha256sum "$evidence/site.json"
+```
+
+Independently check **both** revisions and lock digests. The site commands check the CLI store path, the consumer’s Recipes pin and the full nested Recipes lock against the stock checkout. They compare the exported identity, lanes and `x86_64-linux` package and operator program paths with `recipes.lib.mkSite (import ./project.nix)` recomputed from those sources. The stock fields remain; `site` adds the consumer `source` (revision, NAR hash and lock SHA-256), `recipes` (revision and NAR hash), `identity`, `lanes`, `operators` and `packages`, including the site controller, worker and workload sources. Only canonical site role names are recorded. Extra apps or packages are not verified. Keep this evidence **private**. This does not audit the consumer code, check app behavior, build jobs or prove what was staged or deployed. Retain the [site handoff evidence](consumer.md#site-handoff) separately.
 
 ## Detached signatures
 
@@ -53,6 +67,17 @@ gpgv --keyring "${approved_keyring:?}" "${evidence:?}/candidate.json.asc" "$evid
 ```
 
 Require success at each step. This authenticates the candidate bytes, **not** the separate build and [qualification records](qualification.md) or approval to publish. Bind their reviewed references and digests in the final signed release manifest.
+
+For `site.json` use the same detached-signature procedure with a **separately approved site provenance identity** and its own verifier keyring, not a staging, cache or release key. On the offline signer in the evidence directory, then independently at the reviewed Recipes root:
+
+```bash
+gpg --batch --local-user "${site_fingerprint:?}" --armor --detach-sign site.json
+```
+
+```bash
+gpgv --keyring "${site_keyring:?}" "${evidence:?}/site.json.asc" "$evidence/site.json" &&
+  "${cli:?}" verify-site "${project:?}" "$evidence/site.json"
+```
 
 ## Before publication
 

@@ -7,7 +7,9 @@
 Set `REV` to a reviewed full **Recipes** Git revision containing the template. Create an empty directory and use Nix with flakes enabled. Resolve dependencies only from approved sources. The consumer's lock is separate from the distribution lock; compare the actual Hydra and nixpkgs revisions and hashes before use.
 
 ```bash
-repo="github:ConnorBaker/hydra-recipes/${REV:?}"
+set -euo pipefail
+[[ ${REV:?} =~ ^[0-9a-f]{40}$ ]]
+repo="github:ConnorBaker/hydra-recipes/$REV"
 nix flake init -t "$repo#project"
 sed -i "s|github:ConnorBaker/hydra-recipes|$repo|" flake.nix
 nix flake lock
@@ -17,13 +19,23 @@ nix eval --no-update-lock-file --json .#lib.identity
 nix eval --no-update-lock-file --json .#lib.lanes
 ```
 
-Review, commit and archive these inputs before commissioning. Maintainers can run [the offline consumer check](../tests/consumer.sh) from a clean Recipes checkout with preloaded native Linux inputs. It creates an independent flake, validates the journal configuration, compares Iets' selected derivations with both staging roots, signs the input cache with a disposable key, checks both output files and rejects a missing input. This is not hosted deployment evidence.
+Review and commit the six files. Verify the clean commit and both locks against independently reviewed revisions; do not rely on the mutable default branch. From the matching **Recipes** checkout, [recompute the private site manifest](releases.md#private-site-manifest). For the unchanged template, follow [catalog qualification](testing.md#catalog-qualification) before modifying any project or provisioning anything.
 
 ## Define the workload
 
-`recipes.lib.mkSite (import ./project.nix)` takes a function of `{ pkgs }` using the target's pinned package set. Edit [project.nix](../templates/project/project.nix), not the recipe operators:
+`recipes.lib.mkSite (import ./project.nix)` takes a function of `{ pkgs }` using the target's pinned package set. Edit [project.nix](../templates/project/project.nix), not the operators. For example, these are the two bindings in the catalog:
 
-- `project` and each distinct job `label` are 1–63 lowercase ASCII letters, digits or hyphens, starting with a letter and ending with a letter or digit. The wire routes are `/api/v1/jobsets/catalog/a` and `/api/v1/jobsets/catalog/b` for the sample. `lib.lanes` maps `manual → a`, `index → b`. Job labels are **not** additional API names. The upstream grouped protocol fixes two physical journals, jobset IDs `a,b`, allocations and a single common selection.
+```nix
+{ inputs }:
+{
+  jobsets.manual = { lane = "a"; cpu = 2; source = ./manual.nix; inherit inputs; };
+  jobsets.index = { lane = "b"; cpu = 3; source = ./index.nix; inherit inputs; };
+}
+```
+
+Choose one spelling: `jobsets.<label>.lane` as above, **or** the original `jobs.<lane>.label` (e.g. `jobs.a.label = "manual"` with the same source, inputs and CPU). Both normalize to the same physical workload for identical values. Both slots must be present exactly once. The compiler rejects a third jobset, duplicate lane, missing lane, label override or simultaneous definitions. It never assigns slots by sorting labels. A new consumer commit still needs review even when the workload is unchanged.
+
+- `project` and each distinct job label are 1–63 lowercase ASCII letters, digits or hyphens, starting with a letter and ending with a letter or digit. The wire routes are `/api/v1/jobsets/catalog/a` and `/api/v1/jobsets/catalog/b` for the sample. `lib.lanes` maps `manual → a`, `index → b`. Job labels are **not** additional API names. This grouped deployment fixes two physical journals, jobset IDs `a,b`, allocations and a single common selection.
 - `selection` is an ordered nonempty list of up to sixteen Nix attribute names. Each is 1–63 ASCII letters, digits, `_` or `-`, starting with a letter or `_`. `__functor` is reserved at every depth. Output is `out`. A job's positive integer `cpu` is its evaluation admission limit (default 4), not machine sizing. Account for both lanes and successor attempts; verify the actual evaluation and database budgets separately.
 - Each `source` is a tracked, self-contained Nix file accepting `{ name, system, inputs }`, returning **one** ordinary derivation with those exact name and system, and only `out`. The site assigns `PROJECT-LABEL` as the store name. Declare tools as package outputs and data as tracked paths under `inputs`. The input names `outPath` and `__toString` are reserved by Nix. No undeclared imports, ambient paths, network, IFD, plugins, dynamic derivations or assumed caches. See [manual](../templates/project/manual.nix) and [index](../templates/project/index.nix). `builtins.storePath` binds the declared inputs; Nix computes and transports their transitive store references. Check that the job actually references the intended data.
 
@@ -37,4 +49,4 @@ Use the [AWS](tofu-aws.md) or [Azure/Google Cloud](tofu-cloud.md) child modules 
 - Use `kubernetes --context CTX [--cloud azure|gcp] --root DIR --state-dir STATE COMMAND ...`. `DIR` must contain the caller's `main.tf` and its initialized backend. `STATE` is separate private evidence. Expose `eks_fleet` on AWS or `deployment` on the other clouds. Publish the **site's** x86_64 `controller-image` (portable Nix on every cloud) with its matching `worker-image` and, on AKS/GKE, `cloud-cache-image`. Retain role-specific registry manifest digests, not tags or archive hashes. The operator checks exact source paths and evaluator arguments before delivering setup credentials; an image response alone does not establish provenance. `lib.mkKubernetes {}` projects the same workload. For external staging populate the exact same signed input closure, not a re-evaluated revision.
 - For Azure and Google use the site's `cloud-delivery` or `cloud-delivery-image` and the original history-qualified queue contract. For AWS, check Lambda's project route. Use the same authenticated trigger on reconciliation, never a new smoke submission. Run both independent signed recovery checks. Keep publication and staging trust distinct.
 
-Record the consumer Git SHA and lock, `lib.identity`, the actual controller and worker closure or image identities, source hashes and provider evidence. `lib.identity` binds the workload, not the entire deployment. Compare proposals with [offline change review](lifecycle.md#offline-change-review). No profile has been qualified for live upgrades or hosted use by this example.
+Record the [verified private site manifest](releases.md#private-site-manifest), consumer Git SHA and lock, `lib.identity`, the actual controller and worker closure or image identities, source hashes and provider evidence. `lib.identity` binds the workload, not the entire deployment. Compare proposals with [offline change review](lifecycle.md#offline-change-review). No profile has been qualified for live upgrades or hosted use by this example.

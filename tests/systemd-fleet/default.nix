@@ -1,10 +1,16 @@
-{ hydra, pkgs }:
+{
+  hydra,
+  pkgs,
+  workload ? null,
+}:
 let
   inherit (pkgs) lib;
   inherit (hydra.lib) groupedPostgres;
+  binding = lib.optionalAttrs (workload != null) { inherit workload; };
   inventory = import ../../modules/nixos/fleet-inventory.nix {
     inherit lib groupedPostgres;
     hosts = import ./hosts.nix;
+    spec = import ../../modules/hydra/policy.nix { inherit lib groupedPostgres workload; };
     sharedEvaluation = true;
   };
   fleet = (import groupedPostgres).mkFleet (inventory.settings // { inherit lib; });
@@ -24,11 +30,12 @@ let
       writer
       cache
       ;
+    inherit workload;
     fixtureCredentials = true;
   };
   operator = import ../../modules/ec2/static-operator.nix {
-    inherit pkgs hydra;
-    fixture = {
+    inherit pkgs hydra workload;
+    fixture = binding // {
       inherit cache writer;
       inherit (inventory) hosts endpoints staging;
       shared_evaluation = inventory.settings.sharedEvaluation;
@@ -106,11 +113,19 @@ let
     evaluator.virtualisation.memorySize = lib.mkForce 6144;
     worker.systemd.services.hydra-worker.environment = awsEnv;
   };
-  scripts = pkgs.linkFarm "hydra-systemd-fleet-smoke" {
-    "smoke.py" = ./driver.py;
-    "bootstrap.py" = ../fleet/bootstrap.py;
-    "runner.py" = ../../modules/hydra/runner.py;
-  };
+  scripts = pkgs.linkFarm "hydra-systemd-fleet-smoke" (
+    {
+      "smoke.py" = ./driver.py;
+      "bootstrap.py" = ../fleet/bootstrap.py;
+      "runner.py" = ../../modules/hydra/runner.py;
+      "assignment.py" = ../../examples/eks-fleet/assignment.py;
+      "host_identity.py" = ../../modules/ec2/host_identity.py;
+      "static_operator.py" = ../../modules/ec2/static_operator.py;
+    }
+    // lib.optionalAttrs (workload != null) {
+      "workload.json" = pkgs.writeText "catalog-policy.json" (builtins.toJSON workload);
+    }
+  );
   inputs = (pkgs.formats.json { }).generate "systemd-fleet-inputs.json" {
     applications = builtins.attrNames inventory.hosts;
     workers = inventory.endpoints.workers;
@@ -122,7 +137,7 @@ let
   };
 in
 pkgs.testers.runNixOSTest {
-  name = "hydra-systemd-fleet";
+  name = "hydra-systemd-fleet" + lib.optionalString (workload != null) "-catalog";
   nodes =
     lib.mapAttrs (name: host: {
       imports = [

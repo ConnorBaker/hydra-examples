@@ -6,13 +6,17 @@
 
 [Public Hydra `c5bde5aaa`](https://github.com/ConnorBaker/hydra/tree/c5bde5aaa8b426bc448d0f76707c2df1098610bc) supplies the unmodified services. The [deployment model, ordered roster and systemd roles](architecture.md#what-the-platforms-share) are upstream. Check Hydra’s [pre-roster reads](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/grouped/observe.sh), [observer projections](ec2.md#observer-provisioning) and [strict scheduler preflight](architecture.md#scheduling-and-worker-identity) at the pin. None requires an upstream patch.
 
+### Known compatibility constraint at this pin
+
+Hydra recorded a PostgreSQL launch-pool reopen versus fresh grant deadlock (`40P01`, L10) on `c5bde5aaa`. The upstream lock-order correction in `08e063336` is **not included** here. Do not infer quiescence from one successful reopen or a transient SQL error. Stop, preserve the original intent and reconcile its outcome. Do not mix old and new pool openers. A future candidate must use one matching initializer, controller, portable controller and worker set and rerun the [qualification gates](qualification.md). This is not a rolling upgrade procedure.
+
 ## Recovery cases
 
 These are test sources, **not pass reports**. The linked native cases run under Hydra’s [postgres-core shard](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/lean-tests/default.nix#L932-L984) (`checks.<system>.lean-laws.shards.postgres-core`). Use the [locked native commands](testing.md#locked-hydra-checks); run the [recipe checks](testing.md) separately.
 
 ### H7 Incomplete WAL before promotion
 
-Hydra owns the promotion predicate. The [isolated PostgreSQL pair](https://github.com/ConnorBaker/hydra-recipes/blob/78e88adf9229fca64be4574f3982439d0ed91cdf/tests/ec2/replay.nix) and [original counterexample](https://github.com/ConnorBaker/hydra-recipes/blob/78e88adf9229fca64be4574f3982439d0ed91cdf/tests/ec2/replay.py) are archived at `78e88ad` (check `replay-guard` on Linux in that checkout only). Upstream accepted the case for conformance coverage. This is not a claim of equivalent coverage in the current pin.
+Hydra owns the promotion predicate. The [isolated PostgreSQL pair](https://github.com/ConnorBaker/hydra-recipes/blob/78e88adf9229fca64be4574f3982439d0ed91cdf/tests/ec2/replay.nix) and [original counterexample](https://github.com/ConnorBaker/hydra-recipes/blob/78e88adf9229fca64be4574f3982439d0ed91cdf/tests/ec2/replay.py) are archived at `78e88ad` (check `replay-guard` on Linux in that checkout only). Hydra published both files unchanged at `b8a7df4957070713a2640a52aadf01e175a1a27e` as `examples/nixos-ha/automatic/replay.{nix,py}` with the Linux `postgres-replay-guard` check. That later change is **not in this lock**.
 
 A standby can be **unpaused** with received WAL ending inside a record. In the archived control, `pg_walinspect` on both members subsequently showed `0/3008B10 < 0/300C000 < 0/300D9A0` for a 20,064-byte record. A second open transaction lost its writer at `replay=0/30154D0`, `received=0/301A000`. Require refusal both immediately and after a failed reconnect. Separately check refusal for a complete but paused commit and acceptance after replay. Only in the isolated control, **without any promotion**, the original writer recovered on its original timeline; the interrupted marker was absent and a later commit replayed. Never force promotion to bridge the gap. The [Patroni deployment drill](testing.md#grouped-aws-guest-checks) still checks actual failover and routing, not this cut point.
 

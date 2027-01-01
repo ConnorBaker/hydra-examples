@@ -75,6 +75,9 @@ api() {
     # Use the packaged run_helper for every read. A successful attach may
     # miss output, and neither a failed attach nor a failed log is evidence.
     delete)
+      if [[ $2 == pod && $3 == hydra-fleet-scopes && $scenario =~ ^(create|attach|error)$ ]]; then
+        touch unexpected; return 1
+      fi
       [[ $* == 'delete pod hydra-fleet-observe --ignore-not-found' ||
          $* == 'delete pod hydra-fleet-scopes --ignore-not-found' ]] || { touch unexpected; return 1; }
       return 0 ;;

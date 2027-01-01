@@ -4,10 +4,13 @@ import json
 import re
 import shlex
 from datetime import timedelta
-from functools import partial
 
+import assignment
+import host_identity
+import runner
 from bootstrap import provision_garage, start_storage, transfer
-from runner import CURL_STATUS, DemoRun, confirmed_recovery, curl_reply, store_name
+from runner import CURL_STATUS, DemoRun, confirmed_recovery, curl_reply, output_name, store_name
+from static_operator import registration_receipt
 
 STATE = "/root/operator"
 OPERATOR = f"hydra-fleet-operator {STATE} "
@@ -71,6 +74,11 @@ def install(admin, applications, infra, password):
     )
     record = json.loads(admin.succeed(f"cat {STATE}/completed.json"))["record"]
     assert record["evaluationRouting"] == "shared-v1"
+    runner.check_workload(record["bindings"])
+    for lane in "ab":
+        receipt = record["receipt_" + lane]
+        assert (receipt["project"], receipt["jobset"]) == (runner.PROJECT, lane)
+        runner.check_job(lane, receipt["managedWarmQueue"])
     infra.succeed("su - postgres -c 'psql -Xq -v ON_ERROR_STOP=1 -f /etc/observer-grants.sql'")
     transfer(admin, f"{STATE}/inputs/observer-password", password)
     assert "missing progress witness" in admin.fail(OPERATOR + "activate 2>&1")
@@ -114,6 +122,8 @@ def start_workers(nodes, data):
         vm.wait_for_open_port(route["port"], timeout=timedelta(seconds=60))
         actors[vm.name] = vm.succeed("systemctl show -p InvocationID --value hydra-worker").strip()
     assert len(set(actors.values())) == 2 and all(re.fullmatch("[0-9a-f]{32}", actor) for actor in actors.values())
+    group = runner.decode(control.succeed(f"cat {RUNTIME}/host-group.json"))
+    seats = {}
     for slot, route in data["workers"].items():
         worker = route["host"]
         claimant = data["slots"][slot]["claimant"]
@@ -122,33 +132,67 @@ def start_workers(nodes, data):
             assert status and "route did not confirm the expected systemd invocation" in error, error
         status, reply = challenge(control, worker, claimant, actors[worker])
         assert status == 0, reply
-        registration = json.loads(reply)
-        assert registration["status"] == "registered" and registration["admitted"] == actors[worker], registration
+        registration = runner.decode(reply)
+        registration_receipt(registration, group | {"claimant": claimant}, actors[worker])
+        assert registration["gateOpenedUnadvertised"] is True
+        seats[claimant] = (data["slots"][slot]["operation"], actors[worker], nodes[worker])
     # Advertise via the installed service, never by editing the live policies.
     control.succeed("systemctl start hydra-host-group")
-    peer.succeed(
-        f"hydra-scheduler-postgres inspect-managed-host-group {RUNTIME}/host-group.json | "
-        "jq -e '.members | length == 2 and all(.[]; .readyForLaunch)'"
-    )
+    report = runner.decode(peer.succeed(f"hydra-scheduler-postgres inspect-managed-host-group {RUNTIME}/host-group.json"))
+    assert len(report["members"]) == len(seats) == len(data["workers"])
+    for slot, route in data["workers"].items():
+        claimant = data["slots"][slot]["claimant"]
+        member = host_identity.member(report, claimant)
+        actor = actors[route["host"]]
+        host_identity.check_route(member, actor)
+        host_identity.exclusive(report, member, actor)
+        assert member["host"] == route["host"] and member["port"] == route["port"]
+        assert member["live"] == actor and member["readyForLaunch"] is True and member["held"] is False
     nodes["admin"].succeed(OPERATOR + "checkpoint")
     for vm in (control, peer):
         vm.succeed("systemctl start hydra-fleet.target", "hydra-fleet-ready")
+    return seats
 
 
 def request(host, path, payload):
     body = "" if payload is None else "--json " + shlex.quote(json.dumps(payload))
-    output = host.succeed(f"curl -q -fsS --max-time 15 {CURL_STATUS} {body} http://localhost:8080{path}")
+    output = host.succeed(f"curl -q -sS --max-time 15 {CURL_STATUS} {body} http://localhost:8080{path}")
     return curl_reply(path, output)
 
 
-def workload(admin, control, peer, workers, staging_url):
+def contents(lane, path):
+    if runner.WORKLOAD is None:
+        text = lane + "\n"
+    else:
+        text = {"a": "* Reproducible builds (build)\n* Signed storage (storage)\n",
+                "b": '{"build":"Reproducible builds","storage":"Signed storage"}\n'}[lane]
+    lines = shlex.join(text.splitlines())
+    return f"test -f {path} && test ! -L {path} && printf '%s\\n' {lines} | cmp - {path}"
+
+
+def winner(peer, run, seats):
+    schedule = f"{RUNTIME}/lane-{run.lane}-schedule.json"
+    row = runner.decode(peer.succeed(
+        f"timeout 30 hydra-scheduler-postgres inspect-assignment-managed-warm-group "
+        f"{schedule} {shlex.quote(run.trigger_id)} --single-selection"))
+    assignment.validate(row, runner.PROJECT, run.lane, run.trigger_id)
+    assert row["invocation"] == str(run.run_id) and row["state"] == "succeeded" and not row["occupied"]
+    grant, = (g for g in row["assignments"] if g["operation"] == row["winning"])
+    operation, actor, worker = seats[grant["claimant"]]
+    assert grant["operation"] == operation and grant["actor"] == actor and not grant["held"]
+    assert grant["launch"] == "retired-claimed" and grant["quiet"] == "whole-action-joined"
+    worker.succeed(contents(run.lane, run.output))
+    return row["request"], row["generation"], str(grant["assignment"])
+
+
+def workload(admin, control, peer, workers, staging_url, history):
     expected = {}
     for lane in "ab":
         drv = control.succeed(f"readlink -f {RUNTIME}/sources/{lane}.drv").strip()
-        assert store_name(drv) == f"hydra-fleet-{lane}.drv"
+        assert store_name(drv) == output_name(lane) + ".drv"
         output = control.succeed(f"nix-store -q --outputs {drv}").strip()
-        assert store_name(output) == f"hydra-fleet-{lane}"
-        expected[lane] = output
+        assert store_name(output) == output_name(lane)
+        expected[lane] = drv, output
         for worker in workers:
             worker.succeed(f"test ! -e {drv}", f"test ! -e {output}")
 
@@ -161,11 +205,21 @@ def workload(admin, control, peer, workers, staging_url):
     def send(path, payload):
         return request(gateway, path, payload)
 
-    first = DemoRun(send, "a", "probe-a", force=True)
+    trigger = f"v2-{history}-probe-a"
+    if runner.WORKLOAD is None:
+        first = DemoRun(send, "a", trigger, force=True)
+    else:
+        # Discard the receipt; the peer must recover it from the original intent.
+        payload = shlex.quote(json.dumps({"triggerId": trigger, "force": True}))
+        status = control.succeed(f"curl -q -fsS --max-time 15 -o /dev/null -w '%{{http_code}}' --json {payload} "
+                                 f"http://localhost:8080/api/v1/jobsets/{runner.PROJECT}/a/trigger")
+        assert status.strip() == "202"
     process = control.process
     control.crash()
     assert process is not None and process.poll() is not None
     gateway = peer
+    if runner.WORKLOAD is not None:
+        first = DemoRun(send, "a", trigger, force=True, lookup_only=True)
     first.replay()
     # Both cold workers must still have a route to signed derivations via
     # their unchanged local HAProxy address, now backed only by the peer.
@@ -174,20 +228,27 @@ def workload(admin, control, peer, workers, staging_url):
             f"curl -fsS --max-time 5 {staging_url}/nix-cache-info", timeout=timedelta(seconds=45)
         )
     peer.succeed("systemctl start hydra-reconcile-a", "hydra-fleet-ready")
-    second = DemoRun(send, "b", "probe-b", force=True)
+    second = DemoRun(send, "b", f"v2-{history}-probe-b", force=True)
     for run in (first, second):
-        assert run.wait(300) == expected[run.lane]
+        drv, output = expected[run.lane]
+        assert run.wait(300) == output
+        assert run.read()["builds"][0]["derivationPath"] == drv
         run.replay()
-        assert any(
-            vm.execute(f"test -f {run.output} && echo {run.lane} | cmp - {run.output}")[0] == 0 for vm in workers
-        )
+        try:
+            send(run.base + "/trigger/lookup", run.payload | {"force": False})
+        except runner.UnexpectedStatus as error:
+            assert error.status == 409 and runner.decode(error.body)["code"] == "trigger_conflict"
+        else:
+            raise AssertionError("changed force matched the original trigger")
     # A completed build can precede the last release. Retry only the read.
     admin.wait_until_succeeds(OPERATOR + "verify-released --controller peer", timeout=timedelta(seconds=120))
     admin.succeed(OPERATOR + "checkpoint --controller peer", OPERATOR + "verify-settled --controller peer")
+    facts = runner.decode(admin.succeed(f"cat {STATE}/progress.json"))["facts"]
+    assert len(facts["source_a"]) == len(facts["source_b"]) == 1
     return first, second
 
 
-def recover(receiver, record, profiles, output, lane, trigger):
+def recover(receiver, record, profiles, output, lane, trigger, coordinates):
     directory = f"/tmp/recovery-{lane}"
     receiver.succeed(f"mkdir -m 700 {directory}")
     profile = f"{RUNTIME}/recover.json"
@@ -196,18 +257,28 @@ def recover(receiver, record, profiles, output, lane, trigger):
     # receiver must still be cold for the actual import.
     keys = record["bindings"]["keys"]
     wrong_key = keys["artifact"].split(":")[0] + ":" + keys["staging"]["control"].split(":")[1]
-    transfer(receiver, profile, json.dumps(profiles[lane] | {"trustedPublicKey": wrong_key}))
-    error = receiver.fail(command + " 2>&1")
-    assert f"path '{output}' is untrusted" in error and '"confirmed"' not in error and '"skipped"' not in error, error
+
+    def reject_wrong_key():
+        transfer(receiver, profile, json.dumps(profiles[lane] | {"trustedPublicKey": wrong_key}))
+        error = receiver.fail(command + " 2>&1")
+        assert f"path '{output}' is untrusted" in error and '"confirmed"' not in error and '"skipped"' not in error, error
+        transfer(receiver, profile, json.dumps(profiles[lane]))
+
+    reject_wrong_key()
     receiver.succeed(f"test ! -e {output}")
-    transfer(receiver, profile, json.dumps(profiles[lane]))
+    profile_data = record["receipt_" + lane]["managedWarmQueue"]
     confirmed = confirmed_recovery(
         receiver.succeed(command),
-        history=record["receipt_" + lane]["managedWarmQueue"]["wireHistory"],
+        history=profile_data["wireHistory"],
         directory=directory,
         destination="systemd-receiver",
     )
-    return confirmed["path"]
+    assert confirmed["path"] == output
+    assert runner.decode(confirmed["reference"])["key"] == "-".join(("published", profile_data["wireHistory"], *coordinates))
+    assert receiver.succeed(f"nix hash path --type sha256 {output}").strip() == confirmed["narHash"]
+    reject_wrong_key()
+    assert runner.same(runner.decode(receiver.succeed(command)), confirmed | {"status": "skipped"})
+    receiver.succeed(contents(lane, output))
 
 
 def run(data, nodes, subtest):
@@ -226,9 +297,12 @@ def run(data, nodes, subtest):
     with subtest("Install over SSH, recover the roster receipt and require a checkpoint before activation"):
         record = install(admin, applications, infra, data["observer_password"])
     with subtest("Challenge real worker invocations before advertising either route"):
-        start_workers(nodes, data)
-    with subtest("Lose the accepting controller, replay on its peer and build both demo jobsets"):
-        runs = workload(admin, nodes["control"], nodes["peer"], workers, data["staging_url"])
+        seats = start_workers(nodes, data)
+    with subtest("Lose the accepting controller, replay on its peer and build both jobsets"):
+        history = record["receipt_a"]["managedWarmQueue"]["wireHistory"]
+        runs = workload(admin, nodes["control"], nodes["peer"], workers, data["staging_url"], history)
+        winners = {run.lane: winner(nodes["peer"], run, seats) for run in runs}
+        assert winners["a"][0] != winners["b"][0]
     with subtest("Recover both signed outputs on a separate cold, read-only receiver"):
         infra.succeed("su - postgres -c 'psql -Xq -v ON_ERROR_STOP=1 -f /etc/receiver-grants.sql'")
         profiles = json.loads(admin.succeed("nix-instantiate --eval --strict --json /etc/recovery.nix"))
@@ -241,5 +315,4 @@ def run(data, nodes, subtest):
         )
         for run in runs:
             receiver.succeed(f"test ! -e {run.output}")
-            run.recover(partial(recover, receiver, record, profiles, run.output))
-            receiver.succeed(f"echo {run.lane} | cmp - {run.output}")
+            recover(receiver, record, profiles, run.output, run.lane, run.trigger_id, winners[run.lane])

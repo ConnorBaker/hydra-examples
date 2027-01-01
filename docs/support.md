@@ -1,6 +1,6 @@
 # Support and compatibility
 
-**Hydra Recipes is unreleased. All nine deployments are candidates, not supported for production. Do not deploy this checkout.** See the [release policy and license](releases.md), [changelog](../CHANGELOG.md) and [private security reporting policy](../SECURITY.md).
+**Hydra Recipes is unreleased. All nine deployments are candidates, not supported for production. Do not deploy this checkout.** Observe the [known launch-pool limitation](upstream.md#known-compatibility-constraint-at-this-pin). See the [release policy and license](releases.md), [changelog](../CHANGELOG.md) and [private security reporting policy](../SECURITY.md).
 
 ## What these recipes support
 

@@ -50,15 +50,81 @@ done
 cp ../candidate.json ../changed
 printf '\n' >>../changed
 refuse 'candidate manifest mismatch' verify ../changed
+
+# The only generated lock is in the independent, disposable template.
+project=$tmp/project
+cp -R templates/project "$project"
+url=$(jq -rn --arg d "$PWD" '$d | split("/") | map(@uri) | join("/")')
+rev=$(git rev-parse HEAD)
+(
+  cd "$project"
+  sed -i "s|github:ConnorBaker/hydra-recipes|git+file://$url?rev=$rev|" flake.nix
+  nix --extra-experimental-features 'nix-command flakes' flake lock --offline --builders '' --max-jobs 0
+  git init -q --template=
+  commit
+)
+siteRev=$(git -C "$project" rev-parse HEAD)
+"$cli" create-site "$project" >../site.json
+"$cli" verify-site "$project" ../site.json
+jq -e --arg rev "$siteRev" --arg lock "$(sha256sum < "$project/flake.lock" | cut -d' ' -f1)" \
+  --slurpfile stock ../candidate.json '
+  del(.site) == $stock[0] and .site.source.rev == $rev and .site.source.lockSha256 == $lock and
+  .site.recipes == (.source | {rev,narHash}) and .site.identity.recipesRevision == .source.rev and
+  .site.identity.hydraRevision == .inputs.hydra.rev and .site.identity.workload.project == "catalog" and
+  .site.lanes == {manual:"a",index:"b"} and (.site.operators | keys) == ["kubernetes","vm"] and
+  .site.packages["workload-sources"].out == .site.identity.workload.directory and
+  .site.packages["worker-image"] == .packages["eks-fleet-worker-image"] and
+  .site.packages["controller-image"].drv != .packages["cloud-fleet-image"].drv
+' ../site.json >/dev/null
+jq -cS '.site.packages["controller-image"] = .site.packages["worker-image"]' ../site.json >../changed
+refuse 'candidate manifest mismatch' verify-site "$project" ../changed
+cp "$cli" ../copied-cli
+cli=../copied-cli refuse 'wrong CLI' create-site "$project"
+printf '\n' >>"$project/project.nix"
+refuse 'need a clean Git checkout' create-site "$project"
+# Extra consumer outputs are not Hydra roles and must not be represented as verified.
+(
+  cd "$project"
+  git restore --source="$siteRev" -- project.nix
+  sed -i 's|inherit (site) packages apps nixosModules;|inherit (site) apps nixosModules; packages = site.packages // { x86_64-linux = site.packages.x86_64-linux // { default = site.packages.x86_64-linux.controller-image; }; };|' flake.nix
+  commit
+)
+"$cli" create-site "$project" | jq -e --slurpfile original ../site.json '
+  .site.packages == $original[0].site.packages and .site.operators == $original[0].site.operators' >/dev/null
+# Substitution must fail even when creating a *new* manifest on a clean tree.
+for field in 'identity = built.identity // { recipesRevision = "wrong"; };' \
+             'identity = built.identity // { schema = 1.0; };' \
+             'apps.x86_64-linux = built.apps.x86_64-linux // { vm = built.apps.x86_64-linux.kubernetes; };' \
+             'packages.x86_64-linux = built.packages.x86_64-linux // { controller-image = built.packages.x86_64-linux.worker-image; };'; do
+  (
+    cd "$project"
+    git restore --source="$siteRev" -- project.nix flake.nix
+    sed -i "s|site = recipes.lib.mkSite (import ./project.nix);|built = recipes.lib.mkSite (import ./project.nix); site = built // { $field };|" flake.nix
+    commit
+  )
+  refuse 'site identity or packages mismatch' create-site "$project"
+done
+(
+  cd "$project"
+  git restore --source="$siteRev" -- flake.nix
+  jq '.nodes[.nodes[.nodes[.root].inputs.recipes].inputs.hydra].locked.lastModified += 1' flake.lock >changed
+  mv changed flake.lock
+  commit
+)
+refuse 'wrong Recipes pin or input override' create-site "$project"
+# Restore the original project; a new Recipes commit with identical files is not its pin.
+(cd "$project"; git restore --source="$siteRev" -- flake.lock; commit)
+
 printf '\n' >>flake.nix
 refuse 'need a clean Git checkout' create
 git add flake.nix
 refuse 'need a clean Git checkout' verify ../candidate.json
 git restore --staged --worktree flake.nix
 commit --allow-empty
+refuse 'wrong Recipes pin or input override' verify-site "$project" ../site.json
 refuse 'candidate manifest mismatch' verify ../candidate.json
 printf '\n' >>flake.lock
 commit
 refuse 'wrong flake.lock' create
 refuse 'wrong flake.lock' verify ../candidate.json
-echo 'Candidate manifest checks passed'
+echo 'Stock and site candidate manifest checks passed'

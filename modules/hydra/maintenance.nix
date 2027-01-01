@@ -1,5 +1,9 @@
 # Compare public recipe inputs, never installation records or live state.
-{ lib }:
+{
+  lib,
+  groupedPostgres,
+  recipesRevision,
+}:
 {
   baseline,
   proposal,
@@ -15,35 +19,16 @@ let
   revision = value: matches "[0-9a-f]{40}" value && !(matches "0{40}" value);
   digest = value: matches "sha256:[0-9a-f]{64}" value && !(matches "sha256:0{64}" value);
   v1 = n: builtins.isInt n && n == 1;
-  name = matches "[A-Za-z0-9+._?=-]+";
-  store = matches "/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+._?=-]+";
-  lanes =
-    check:
-    exact {
-      a = check;
-      b = check;
-    };
-  # Accept the public identity and its JSON round-trip. The site factory, not
-  # this comparison, is responsible for evaluating and validating the jobs.
+  # Use mkSite's policy for both evaluated identities and retained JSON. Null
+  # would select the stock sample, not a custom workload. No job is imported.
   identity = exact {
     schema = v1;
     recipesRevision = revision;
     hydraRevision = revision;
-    workload = exact {
-      version = v1;
-      project = name;
-      selection = exact {
-        name = path: builtins.isList path && path != [ ] && lib.all name path;
-        output = out: out == "out";
-      };
-      jobs = lanes (exact {
-        label = name;
-        cpu = n: builtins.isInt n && n > 0;
-        name = drv: name drv && !lib.hasSuffix ".drv" drv;
-      });
-      inputs = lanes store;
-      directory = store;
-    };
+    workload =
+      workload:
+      builtins.isAttrs workload
+      && builtins.seq (import ./policy.nix { inherit lib groupedPostgres workload; }) true;
   };
   roles =
     row:
@@ -73,7 +58,6 @@ let
       credentialGenerations = digest;
       trustGenerations = digest;
     } row
-    && row.identity.workload.jobs.a.label != row.identity.workload.jobs.b.label
     && row.credentialGenerations != row.trustGenerations
     && lib.allUnique (builtins.attrValues row.roles);
   # A phase-specific history is not an immutable infrastructure change.
@@ -83,6 +67,9 @@ let
     history = matches "[0-9a-f]{64}";
     route = digest;
   };
+  # Cross-release proposals are comparable. Commission only with the
+  # matching Recipes revision, lock and Hydra pin. Not a provenance check.
+  lock = builtins.readFile ../../flake.lock;
   changed = builtins.attrNames (lib.filterAttrs (key: value: value != proposal.${key}) baseline);
 in
 assert lib.assertMsg (valid baseline) "reviewChange: invalid baseline";
@@ -95,8 +82,12 @@ assert lib.assertMsg (
       requested = phase;
     } activation
     && activation.retained == activation.requested
+    && changed == [ ]
+    && baseline.identity.recipesRevision == recipesRevision
+    && baseline.lock == "sha256:${builtins.hashString "sha256" lock}"
+    && baseline.identity.hydraRevision == (builtins.fromJSON lock).nodes.hydra.locked.rev
   )
-) "reviewChange: missing or conflicting commissioning history or route";
+) "reviewChange: commissioning requires this release, unchanged recipe inputs, history and route";
 {
   inherit changed;
   classification = if changed == [ ] then "unchanged-recipe-inputs" else "fresh-fleet-required";

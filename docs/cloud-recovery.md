@@ -13,33 +13,37 @@ Provision a separate trusted x86_64 Linux VM in an independent private operator 
 
 ## Provisioner: preserve and export
 
-Use the installation's original `fleet` command, deployment output `file`, private directory `private` and operator directory `state` (absolute paths).
+Use the original [VM operator function](cloud-fleet.md#install-grouped-vms), including `vm_op`, and verified forward. Keep `file` set to the **original** `$record/pinned.json` on Azure or `$record/deployment.json` on Google. Keep `state` at `$record/operator` and set `private=$record` for the pair export (absolute paths).
 
-1. After registration but before dispatch save successful `fleet admissions` output off-host. Verify each admitted invocation independently. Complete managed `fleet track` once if required.
-2. Run `fleet canary`, then `fleet verify-settled`. On interruption follow the [original-intent and read-only lookup checks](ec2.md#registration-and-canary); never infer freshness from an incomplete backup. Compare `wireHistory` in `canary-complete.json` with admissions.
+1. Before dispatch check the saved `fleet admissions` output off-host. Verify every admitted invocation independently. Only on `managed`, run `fleet track` **once** with all hosts up; never repeat tracking.
+2. Run `fleet canary`, then `fleet verify-settled`. These are forced triggers (`force: true`) on the installed project and lanes `a`, `b` in that order; the [operator](../modules/ec2/distributed.py) records the intent before submission. On interruption follow the [original-intent and read-only lookup checks](ec2.md#registration-and-canary); never infer freshness from an incomplete backup. Compare `wireHistory` in `canary-complete.json` with admissions.
 3. With writers and supervisors quiescent, snapshot `$file` and all of `$state` together to encrypted off-host storage. Verify the backup against the original credentials, trust, inventory, receipts, progress and all four `canary*.json` files. Repeat after export because `fleet canary` advances the checkpoint. Retain consistent PostgreSQL backups and WAL/PITR coverage for all databases, HA quorum state where applicable, and versioned cache objects. Restore only the original matching installation, login and credentials; never repeat setup or manufacture a new nonce to repair missing evidence.
 
-Follow [export the exact pair](../examples/ec2-receiver/README.md#export-the-exact-pair-on-the-provisioner) through hash verification. This repeats the same triggers against every controller and uses `lib.mkCloudReceiver` for the sample or the consumer’s `lib.mkReceiver` for a [custom site](consumer.md). In addition to those five files, send the reviewed **public** `deployment.json` output separately for the reader and authenticate its hash too. Never send state, plan, variables or credentials. Compare `provider`, `account`, `writer`, `receiver_ipv4` and the entire `cache` in `profiles.json` against that deployment and independent records. Check the instance ID, artifact public key and both selectors (`http://127.0.0.1:18082/cache`).
+Follow [export the exact pair](../examples/ec2-receiver/README.md#export-the-exact-pair-on-the-provisioner) through hash verification. It requires all four canary files, checks the original handles and replays those same triggers against every controller. For stock, evaluate at the Recipes Git root (`lib.mkCloudReceiver`). For a [custom site](consumer.md#site-handoff) evaluate at the locked **consumer Git root** and replace the expression’s entire `receiver = …;` line with `receiver = recipes.lib.mkReceiver;` (`recipes` then denotes the consumer). Compare the resulting `profiles.json` top-level `workload` to the retained `lib.identity.workload` (absent for stock).
+
+In addition to those five files, send the original **public** `$record/deployment.json` output (even on Azure) separately for the reader and authenticate its hash too. Never send state, plan, variables or credentials. Compare `provider`, `account`, `writer`, `receiver_ipv4` and the entire `cache` in `profiles.json` against that deployment and independent records. Check the instance ID, artifact public key and both selectors (`http://127.0.0.1:18082/cache`).
 
 ## Receiver: one cold run
 
-For a custom site run both package commands from the site’s original locked checkout, **not** the Recipes root. Use clean administrative sessions in the trusted checkout, with no ambient credential files, proxy, provider environment or fleet substituter. Prepare both packages before supplying database credentials. Reserve loopback 18082 exclusively. Set `bundle` to the absolute path of the verified five-file directory in both sessions. In the first session verify that the reader will use the installed cache, then start the read-only adapter in the foreground:
+Use clean administrative sessions in the trusted Recipes checkout (stock) or original locked consumer checkout (custom), with no ambient credential files, proxy, provider environment or fleet substituter. Reserve loopback 18082 exclusively. Set `bundle` to the absolute path of the verified five-file directory in both sessions and `deployment` to the separate public export. **Before supplying any database credentials**, prepare both packages, record and verify their store paths and confirm the exact cache binding. In the first session run the read-only adapter in the foreground:
 
-```sh
-set -eo pipefail
-file=/path/to/deployment.json
+```bash
+set -euo pipefail
+cache=$(nix build --no-update-lock-file --no-link --print-out-paths .#cloud-cache)
+reader=$(nix build --no-update-lock-file --no-link --print-out-paths .#cloud-recover)
+printf '%s\n' "$cache" "$reader"
 jq -es 'length == 2 and (map({provider,account,writer,receiver_ipv4,cache}) | .[0] == .[1])' \
-  "$file" "${bundle:?}/profiles.json"
-nix run .#cloud-cache -- "$file"
+  "${deployment:?}" "${bundle:?}/profiles.json"
+"$cache/bin/cloud-cache" "$deployment"
 ```
 
-Confirm the listener and reader identity. In the second session supply only `ca.pem` and `pgpass` separately [as for EC2](../examples/ec2-receiver/README.md#recover-once-on-the-receiver) in a new root-owned `/run/hydra-fleet` (0700). Use the exact private writer, five `hydra_receiver` entries and root-owned regular files mode 0600. No credentials on the command line. Use a clean `sudo` environment without credential variables. Run the packaged issuer adapter, not the EC2 launch commands:
+Confirm the listener and reader identity. In the second session **as root**, set `reader` to the independently verified `cloud-recover` store path above. Supply only `ca.pem` and `pgpass` separately [as for EC2](../examples/ec2-receiver/README.md#recover-once-on-the-receiver) in a new root-owned `/run/hydra-fleet` (0700). Use the exact private writer, five `hydra_receiver` entries and root-owned regular files mode 0600. No credentials on the command line. Run the prepared issuer adapter without credential variables, not the EC2 launch commands:
 
-```sh
-set -eo pipefail
+```bash
+set -euo pipefail
 umask 077
 evidence=$(mktemp "${bundle:?}/evidence.XXXXXXXX")
-sudo -H nix run .#cloud-recover -- "$bundle" >"$evidence"
+"${reader:?}/bin/cloud-recover" "$bundle" >"$evidence"
 ```
 
-Require the [same evidence checks](../examples/ec2-receiver/README.md#evidence-checks) for **both** lanes: absent → wrong-key rejection → confirmed exact output → retained wrong-key rejection → unchanged skipped receipt. For custom jobs compare the retained tree NAR and the project-specific outputs, not the demo bytes. Stop the reader. Archive evidence and independent identity checks privately off-host. Recheck `fleet verify-settled` on the provisioner before cutover. On failure preserve disks and logs, keep traffic fenced and reconcile; never reset a registry or delete outputs to retry. Revoke temporary access and retire resources only after approval.
+Require the [same evidence checks](../examples/ec2-receiver/README.md#evidence-checks) for **both** lanes: absent → wrong-key rejection → confirmed exact output → retained wrong-key rejection → unchanged skipped receipt. For custom jobs compare the retained tree NAR and the project-specific outputs, not the demo bytes. Stop the adapter. Close temporary writer access and verify denial. Archive evidence and independent identity checks privately off-host. Recheck `fleet verify-settled` on the provisioner before cutover. On failure preserve disks and logs, keep traffic fenced and reconcile; never reset a registry or delete outputs to retry. Revoke temporary access and retire resources only after approval.

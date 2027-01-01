@@ -125,7 +125,10 @@ in
 }
 // lib.optionalAttrs (lib.hasSuffix "-linux" system) {
   recipe-contract =
-    assert import ../tests/maintenance.nix { inherit lib; };
+    assert import ../tests/maintenance.nix {
+      inherit lib;
+      inherit (hydra.lib) groupedPostgres;
+    };
     assert import ../tests/workload.nix { inherit pkgs hydra; };
     pkgs.runCommand "hydra-recipe-contract" { } ''
       test -x ${lib.getExe (import ./release.nix { inherit pkgs; })}

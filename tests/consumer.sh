@@ -57,9 +57,9 @@ nix eval --offline --impure --json -f check.nix journal >journal.json
 "$worker/bin/hydra-evaluator-worker" --validate-journal "$PWD/journal.json"
 jq -er '.profiles[0].evaluationArgs[]' journal.json >args
 mapfile -t args <args
-nix key generate-secret --key-name recipe-check >key
-nix key convert-secret-to-public <key >public
-drvs=()
+nix key generate-secret --key-name recipe-check >staging.key
+nix key convert-secret-to-public <staging.key >public
+drvs=() outputs=()
 for lane in a b; do
   source=$sources/$lane.nix
   drv=$(nix-instantiate --impure --add-root "$PWD/$lane.drv" "$source" -A ci.job)
@@ -70,14 +70,15 @@ for lane in a b; do
   drvs+=("$drv")
 done
 cache="file://$PWD/inputs"
-nix copy --derivation --to "$cache?secret-key=$PWD/key&compression=none" "${drvs[@]}"
-rm key
+nix copy --derivation --to "$cache?secret-key=$PWD/staging.key&compression=none" "${drvs[@]}"
+rm staging.key
 nix store verify --store "$cache" --recursive --sigs-needed 1 --option trusted-public-keys "$(<public)" "${drvs[@]}"
 nix path-info --store "$cache" --recursive "${drvs[@]}" >closure
 for lane in a b; do
   result=$(nix build "${opts[@]}" "$(realpath "$lane.drv")^out")
   [[ $result == "$(jq -er .outputs.out "$lane.report")" ]]
   if grep -Fxq "$result" closure; then exit 1; fi
+  outputs+=("$result")
   cp "$result" "$lane.output"
 done
 printf '%s\n' '* Reproducible builds (build)' '* Signed storage (storage)' | cmp - a.output
@@ -86,4 +87,28 @@ catalog=$(grep -E '^/nix/store/[a-z0-9]{32}-catalog.json$' closure)
 rm "inputs/${catalog:11:32}.narinfo"
 if XDG_CACHE_HOME="$work/new" nix path-info --store "$cache" --recursive "${drvs[@]}" >out 2>err; then exit 1; fi
 grep -Fq "$catalog" err
-echo 'Independent catalog consumer: both selected derivations, signed inputs, outputs and missing input checked'
+# A separate local artifact publication check, not Hydra or provider evidence.
+# Drop both private keys before recovery and never trust the publisher store.
+for key in publisher wrong; do
+  nix key generate-secret --key-name catalog-results >"$key.key"
+  nix key convert-secret-to-public <"$key.key" >"$key.pub"
+done
+artifacts="file://$PWD/artifacts"
+nix copy --offline --to "$artifacts?secret-key=$PWD/publisher.key&compression=none" "${outputs[@]}"
+rm publisher.key wrong.key
+for path in "${outputs[@]}"; do
+  if nix store verify --store "$artifacts" --sigs-needed 1 --option trusted-public-keys "$(<wrong.pub)" "$path" >log 2>&1; then exit 1; fi
+  if ! grep -Fq "$path" log || ! grep -Eq 'untrusted|signature' log; then
+    cat log >&2
+    exit 1
+  fi
+  nix store verify --store "$artifacts" --sigs-needed 1 --option trusted-public-keys "$(<publisher.pub)" "$path"
+  reader=$(mktemp -d "$work/reader.XXXXXXXX")
+  nix copy --offline --from "$artifacts" --to "local?root=$reader" --option require-sigs true \
+    --option trusted-public-keys "$(<publisher.pub)" "$path"
+  cmp "$path" "$reader$path"
+  original=$(nix hash path --type sha256 "$path")
+  restored=$(nix hash path --type sha256 "$reader$path")
+  [[ -n $original && $original == "$restored" ]]
+done
+echo 'Independent catalog consumer: selected derivations, signed inputs, missing input, wrong key and cold output recovery checked'

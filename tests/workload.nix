@@ -4,7 +4,17 @@
 let
   inherit (pkgs) lib;
   inherit (hydra.lib) groupedPostgres groupedKubernetes;
-  config = import ../templates/project/project.nix { inherit pkgs; };
+  named = import ../templates/project/project.nix { inherit pkgs; };
+  # Same consumer expressed in the original physical-slot form. Lexical
+  # order of logical names is deliberately the reverse of lane order.
+  job = label: removeAttrs named.jobsets.${label} [ "lane" ] // { inherit label; };
+  config = {
+    inherit (named) project selection;
+    jobs = {
+      a = job "manual";
+      b = job "index";
+    };
+  };
   compile = import ../nix/workload.nix { inherit pkgs groupedPostgres; };
   inherit (compile config) workload spec;
   failed =
@@ -61,6 +71,18 @@ let
     check "a" 2 && check "b" 3;
 in
 assert verify false && verify true;
+assert (compile named).workload == workload && (compile named).spec == spec;
+assert lib.all
+  (candidate: !(builtins.tryEval (builtins.deepSeq (compile candidate).workload true)).success)
+  [
+    (removeAttrs named [ "jobsets" ])
+    (named // { inherit (config) jobs; })
+    (named // { jobsets = removeAttrs named.jobsets [ "index" ]; })
+    (lib.recursiveUpdate named { jobsets.extra = named.jobsets.manual; })
+    (lib.recursiveUpdate named { jobsets.manual.lane = "b"; })
+    (lib.recursiveUpdate named { jobsets.manual.lane = "c"; })
+    (lib.recursiveUpdate named { jobsets.manual.label = "collision"; })
+  ];
 assert workload.inputs.a != workload.inputs.b;
 assert
   (compile (lib.recursiveUpdate config { jobs.b.inputs.catalog = ../templates/project/manual.nix; }))

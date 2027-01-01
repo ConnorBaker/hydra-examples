@@ -6,7 +6,13 @@
 
 - [Grouped deployments](architecture.md) on AWS, [Azure and Google Cloud](cloud-fleet.md): verify the real operator boundary, not internal scheduler or journal transitions. Keep identity, independently retained intent, placement, external evidence of termination, and recovery of signed bytes here. A controller cannot infer these from a queue report. Do not give administrative credentials to the application.
 
-## What to simplify next
+## What to qualify next
+
+1. Check both spelling variants of the [catalog](consumer.md), the independent [site manifest](releases.md#private-site-manifest) and the [change review rehearsal](lifecycle.md#rehearse-with-the-catalog). Run the mock caller and all standalone suites. Preserve exact deployment lock identities; see the [known pin limitation](upstream.md#known-compatibility-constraint-at-this-pin).
+2. Use the [opt-in reference drill](testing.md#catalog-qualification) on a separately approved x86_64 KVM builder. An evaluated target, synthetic status or signed local build is not a completed service run.
+3. Qualify a disposable managed VM and Kubernetes site first, then each remaining combination [individually](qualification.md). Keep candidate status until there is independent provider, lifecycle, cost and release evidence. No hosted or signing environment is configured here.
+
+## Ownership boundaries to preserve
 
 [Architecture checks](../tests/architecture.py) reject literal private Hydra schema references in deployment code. Use the public `hydra.lib.fleetObserver` directory as a unit, not a copy of the adapter. Never add an unpublished override or a second implementation to bypass a refusal. The [upstream map](upstream.md) identifies historical failure classes.
 

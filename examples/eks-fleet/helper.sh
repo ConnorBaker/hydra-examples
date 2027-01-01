@@ -53,16 +53,15 @@ run_helper() {
     "${KCTL[@]}" run "$name" -i --quiet --restart=Never "--image=$image" "--overrides=$ov"
     return
   fi
-  "${KCTL[@]}" delete pod "$name" --ignore-not-found >/dev/null 2>&1 || true
+  # Never clear an occupied name. A failed create/attach may have left a Pod;
+  # without confirmed ownership leave it for independent reconciliation.
   if [[ "$mode" == "nostdin" ]]; then
     # An attach can miss early output. Use the exit status (restart=Never),
     # then consume the entire completed log, not the attached stream.
-    local rc=0
     "${KCTL[@]}" run "$name" --restart=Never "--image=$image" "--overrides=$ov" \
-      --attach --quiet --pod-running-timeout=5m >/dev/null || rc=$?
-    if ((rc == 0)); then "${KCTL[@]}" logs "$name" || rc=$?; fi
-    "${KCTL[@]}" delete pod "$name" --ignore-not-found >/dev/null 2>&1 || true
-    return "$rc"
+      --attach --quiet --pod-running-timeout=5m >/dev/null || return 1
+    "${KCTL[@]}" logs "$name" || return 1
+    "${KCTL[@]}" delete pod "$name" --ignore-not-found >/dev/null
   else
     "${KCTL[@]}" run "$name" --rm -i --quiet --restart=Never "--image=$image" "--overrides=$ov" "${timeout_args[@]}"
   fi

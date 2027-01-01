@@ -38,8 +38,8 @@ protection is off. Retire only after separate approval and backup.
 
 ## Verify access after provisioning
 
-From this root set `vars` to the reviewed JSON input and `record` to a private
-new directory outside Git. Install `gke-gcloud-auth-plugin`. Use Bash, stop on
+Use the original fleet `vars` (reviewed JSON) and private `record` directory
+containing `deployment.json`. Require a **new** `kubeconfig` path there. Install `gke-gcloud-auth-plugin`. Use Bash, stop on
 any error and compare the account, cluster, endpoints, zones and repository with
 the reviewed `deployment` output before writes.
 
@@ -51,6 +51,7 @@ region=$(jq -er .site.region "$vars")
 cluster=$(jq -er .site.name "$vars")
 context="gke_${project}_${region}_${cluster}"
 export KUBECONFIG="${record:?}/kubeconfig"
+test ! -e "$KUBECONFIG" && test ! -L "$KUBECONFIG" || exit 1
 gcloud auth list --filter=status:ACTIVE
 gcloud container clusters describe "$cluster" --project="$project" --region="$region" \
   --format='yaml(name,location,controlPlaneEndpointsConfig,privateClusterConfig,masterAuthorizedNetworksConfig)'
@@ -74,9 +75,10 @@ install. No separate node autoscaler or metrics-server installation is needed.
 
 Grant a separate trusted publisher `roles/artifactregistry.writer` **only on
 this repository**. Use `docker-credential-gcloud` on PATH with its verified
-active identity. Set `control_source`, `worker_source` and `cache_source` to reviewed Linux
-amd64 [Skopeo transport references](https://github.com/containers/image/blob/main/docs/containers-transports.5.md)
-(e.g. `docker-archive:/path/to/archive` or `oci-archive:/path/to/archive`),
+active identity. Use `control_source`, `worker_source` and `cache_source` from the
+[approved amd64 archives](../../../docs/cloud-fleet.md#install-aks-or-gke) (`docker-archive:`,
+`oci-archive:`, `docker-archive:` respectively). For a custom site build the
+**consumer** `controller-image`, `worker-image` and `cloud-cache-image` packages. Set
 `policy` to the reviewed containers policy file and `release` to a unique tag
 suffix. The helper config references [short-lived authentication](https://docs.cloud.google.com/artifact-registry/docs/docker/authentication);
 never pass a publisher credential to Pods or OpenTofu.
@@ -84,17 +86,18 @@ never pass a publisher credential to Pods or OpenTofu.
 ```bash
 set -euo pipefail
 repo="${region}-docker.pkg.dev/${project}/${cluster}/hydra"
+test "$repo" = "$(jq -er .repository "$record/deployment.json")"
 auth="$record/registry.json"
 jq -n --arg host "${repo%%/*}" '{credHelpers:{($host):"gcloud"}}' > "$auth"
-images=(skopeo --policy "${policy:?}" --override-os linux --override-arch amd64)
-"${images[@]}" copy --dest-authfile "$auth" --digestfile "$record/control.digest" \
+registry_cmd=(skopeo --policy "${policy:?}" --override-os linux --override-arch amd64)
+"${registry_cmd[@]}" copy --dest-authfile "$auth" --digestfile "$record/control.digest" \
   "${control_source:?}" "docker://$repo:control-${release:?}"
-"${images[@]}" copy --dest-authfile "$auth" --digestfile "$record/worker.digest" \
+"${registry_cmd[@]}" copy --dest-authfile "$auth" --digestfile "$record/worker.digest" \
   "${worker_source:?}" "docker://$repo:worker-$release"
-"${images[@]}" copy --dest-authfile "$auth" --digestfile "$record/cache.digest" \
+"${registry_cmd[@]}" copy --dest-authfile "$auth" --digestfile "$record/cache.digest" \
   "${cache_source:?}" "docker://$repo:cache-$release"
 for image in control worker cache; do
-  digest=$("${images[@]}" inspect --authfile "$auth" --format '{{.Digest}}' "docker://$repo:$image-$release")
+  digest=$("${registry_cmd[@]}" inspect --authfile "$auth" --format '{{.Digest}}' "docker://$repo:$image-$release")
   [[ $digest == sha256:* && $digest == "$(cat "$record/$image.digest")" ]] || exit 1
   printf '%s %s@%s\n' "$image" "$repo" "$digest"
 done

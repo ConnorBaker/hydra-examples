@@ -1,6 +1,6 @@
 # Azure and Google Cloud fleets from your own OpenTofu root
 
-For a **fresh** `nixos-ha`, `managed` or `kubernetes` installation, use the [Azure](../recipes/azure/) or [Google](../recipes/gcp/) child module. These share the declarations of the [six samples](cloud-fleet.md) but inherit your provider, unlike the standalone roots. This provisions
+**Unreleased candidate; do not deploy this checkout.** For a **fresh** `nixos-ha`, `managed` or `kubernetes` installation, use the [Azure](../recipes/azure/) or [Google](../recipes/gcp/) child module. These share the declarations of the [six samples](cloud-fleet.md) but inherit your provider, unlike the standalone roots. This provisions
 infrastructure, not Hydra. The [support limits](support.md) and separate live
 approvals still apply. Do not apply a module to a standalone root's state (or
 the reverse): the caller adds `module.fleet.` to addresses. Keep one encrypted,
@@ -9,8 +9,7 @@ locked backend per installation, separate from network and job state.
 ## Consumer `main.tf`
 
 Use OpenTofu ≥1.11. In this example `../recipes` is the **whole** verified Git
-checkout at the same recipes commit as your Nix input. Preserve the Google
-[layout symlink](../examples/gcp/fleet/layout.tf) to the Azure file. Both queues
+checkout at the same recipes commit as your Nix input. Preserve the relative symlinks in [recipes/](../recipes/) into `examples/`; both modules use the [same layout](../examples/azure/fleet/layout.tf). Both queues
 read [queue-policy.json](../examples/managed-ec2/queue-policy.json) relative to
 `path.module`, not the caller. Don't vendor just the fleet folder. A Git module
 source may instead select the subdirectory of that same package, e.g.
@@ -22,7 +21,7 @@ providers, not module content.
 Use this common section, **one** of the two sections below and your own approved
 backend. Pass the complete public `site` object through; narrowing the type in
 the caller can silently discard settings before the [shared schema and
-validation](../examples/azure/fleet/layout.tf) see them.
+validation](../examples/azure/fleet/layout.tf) see them. Review keys against the schema too: even the child’s `object` conversion can drop unknown keys. `-var-file` and `TF_VAR_*` address the root only.
 
 ```hcl
 variable "site" {
@@ -111,7 +110,7 @@ module "fleet" {
 }
 ```
 
-`site` is the **only** input. No DBA password passes through OpenTofu. Configure
+`site` is the **only** input. `site.project` is the Google Cloud project ID, **not** the Hydra project. No DBA password passes through OpenTofu. Configure
 [Cloud SQL](../examples/gcp/fleet/db.md) separately. On both clouds bootstrap
 managed PostgreSQL with the temporary `hydra_admin` login, never the provider
 principal or permanent DBA; revoke even on failure.
@@ -163,6 +162,16 @@ effective grants independently before provisioning.
 | Kubernetes | No VM credentials. Optional `shapes`, `builder_pools` and `burst_capacity_type` or instead `custom_builder_pools`; `fixed_services`, `control_cpu_targets`, `listener_cpu_targets` per [scaling rules](cloud-scaling.md). |
 | Gates | Start with `ingress` and `delivery` false; omit `history` and `sender`. `ingress` is VM-only. Delivery requires managed VMs, verified private ingress, `history` from independently verified installed `wireHistory` (64 lowercase hex digits) and a separate `sender` (Entra object ID or Google service account email). |
 
+## Review the caller
+
+For an isolated schema check, use a local pin and a trusted filesystem mirror
+through `TF_CLI_CONFIG_FILE`. In a fresh disposable root with no credentials,
+metadata or external connectivity, run `tofu -chdir="$root" init -backend=false -input=false`
+then `tofu -chdir="$root" validate`. Backend disabling does not mock providers.
+The [caller check](../tests/module-consumer.sh) uses root-level `mock_provider`
+blocks with the public child paths; it cannot certify tenant access, provider
+permissions, private connectivity or live service behavior.
+
 Run the [planning and review procedure](cloud-fleet.md#before-planning) in the
 **consumer root**. The [sample tests](testing.md) run in their own roots;
 `tofu test` in a caller does not automatically run the child's tests.
@@ -172,8 +181,22 @@ object. `account` reflects input, **not** authenticated ownership. `builder_budg
 is Kubernetes-only; `delivery` exists only after activation (null outputs may
 be absent from state). For the separate [managed job](cloud-delivery.md#managed-execution)
 guide, read `deployment` and `delivery` from here instead of `../fleet`; verify
-`wire_history` independently. Use the [site commands](consumer.md#site-handoff) with the reviewed deployment export (VMs) or explicit `--root` and `--state-dir` (Kubernetes). Stop if a command assumes a standalone backend
-in `examples/azure/fleet` or `examples/gcp/fleet`; do not copy state.
+`wire_history` independently. The [site delivery package](cloud-delivery.md)
+selects the Hydra project; neither cloud takes `hydra_project`. Compare the
+[approved activation](lifecycle.md#offline-change-review) with the original
+installation and exact route before changing either gate. Do not copy state.
+
+Use the [site commands](consumer.md#site-handoff), not standalone operators:
+
+- **VMs:** first [pin VM and disk identities](cloud-identities.md). Use the
+  independently verified Azure `pinned.json` (includes disk GUIDs), not raw
+  `deployment.json`; on Google use the verified `deployment.json`. Select
+  `azure/nixos-ha`, `azure/managed`, `gcp/nixos-ha` or `gcp/managed`.
+- **Clusters:** keep `main.tf` in the initialized caller directory. Pass
+  `--context "$context" --cloud "$cloud" --root "$root" --state-dir "$state"`
+  before the command (`cloud=azure` or `cloud=gcp`). The operator reads
+  `deployment` from that backend, not the standalone example or a JSON file.
+  Keep the private evidence directory separate from the OpenTofu root.
 
 Preserve the original [VM and disk pins](cloud-identities.md) or [cluster,
 namespace and workload evidence](cloud-fleet.md#install-aks-or-gke), including

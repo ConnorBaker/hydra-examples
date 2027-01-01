@@ -388,6 +388,11 @@ if [[ $CMD == recover-cache || ( $CMD == smoke && -n $IMAGE ) ]]; then
         .type == "Opaque" and (.data | keys) == ["ca.pem","pg_service.conf"])' >/dev/null; then
     die 'Missing or changed immutable recovery login. Check receiver.uid before dispatch.'
   fi
+  # Do not dispatch a fresh burst if cold recovery is already blocked. The
+  # create-only run still must succeed; the lookup is not a reservation.
+  helper=$("${KCTL[@]}" get pod hydra-cache-recover --ignore-not-found -o name) ||
+    die 'Cannot inspect recovery helper.'
+  [[ -z $helper ]] || die 'Existing recovery helper. Reconcile before dispatch.'
 fi
 
 read_admin_password() {

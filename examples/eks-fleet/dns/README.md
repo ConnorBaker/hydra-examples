@@ -6,14 +6,15 @@ Skip this root when ingress is off. For an [ingress-enabled fleet](../README.md#
 
 After successful activation (not `--stop-after-roster`), keep client traffic fenced. Exclude other operators, changes to either state, kubeconfig and controller rollouts until verification. Run from the repository root in the same trusted development shell as the install. Reuse `$fleet` (private operator directory) and `$cluster` (the verified context). Use the matching reviewed revision. Stop on any error or uncertainty.
 
-For an [independent caller](../../../docs/consumer.md#site-handoff), set `cluster_root` to the absolute directory of the original cluster backend (the same `--root` used at installation) and `project` to the exact project verified in the site identity. Run this guide from the matching Recipes checkout, not the caller. The observer re-reads the same cluster root.
+Keep `cluster_root` from the [installation](../README.md#provision-and-install): the absolute directory of the original initialized OpenTofu root, including for an [independent caller](../../../docs/tofu-aws.md). Run this guide from the matching Recipes checkout, not the caller. Set `project` explicitly to `demo` for stock or the exact [site project](../../../docs/consumer.md#site-handoff) from the original workload. The observer re-reads the same root; it checks infrastructure, not workload identity or caller authorization.
 
 Select the original cluster backend/workspace and a **different, dedicated** alias backend key/workspace. For S3 configure `examples/eks-fleet/dns/backend.local.tf` from the [backend example](../../../backend.s3.tf.example) with a distinct key before `init`. Do not share `TF_DATA_DIR`, a state file or a lock with the cluster root. Verify the provider and retain the deployment lock, plans and state backups privately. An empty state is expected only on first use; don't initialize over missing state.
 
 ```bash
 set -euo pipefail
 umask 077
-infra=${cluster_root:-examples/eks-fleet}
+infra=${cluster_root:?}
+: "${project:?}"
 dns=examples/eks-fleet/dns
 inputs=$(realpath "$fleet")/dns.tfvars.json
 aws sts get-caller-identity
@@ -58,14 +59,13 @@ recheck
 tofu -chdir="$dns" apply -var-file="$inputs"
 ```
 
-Review the newly refreshed plan at the prompt; approve only the exact change above. Don't use automatic approval or a stale saved plan. Back up `tofu -chdir="$dns" output -json binding` with the original inputs. From an authorized private client verify private DNS and TLS, then check both lanes before admitting traffic. The aggregate readiness probe succeeds for **any** ready lane; `evaluate_target_health` does not check both jobsets.
+Review the newly refreshed plan at the prompt; approve only the exact change above. Don't use automatic approval or a stale saved plan. Back up `tofu -chdir="$dns" output -json binding` with the original inputs. From an authorized private client verify private DNS and TLS, then check both lanes before admitting traffic. The aggregate readiness probe succeeds for **any** ready lane; `evaluate_target_health` does not check both jobsets. The Ingress matches `/api/v1/` by prefix: enforce the [private caller and history boundary](../README.md#open-traffic) independently, even without DNS.
 
 ```bash
 (
   set -eo pipefail
-  project=${project:-demo}
   for route in ready "jobsets/$project/a/ready" "jobsets/$project/b/ready"; do
-    curl -fsS "https://$host/api/v1/$route" | jq -se 'length == 1 and .[0].ready == true'
+    curl -q --noproxy '*' -fsS "https://$host/api/v1/$route" | jq -se 'length == 1 and .[0].ready == true'
   done
 )
 ```

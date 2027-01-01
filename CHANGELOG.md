@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added named jobsets with explicit physical lane bindings, retaining the original `jobs` input. See [workload configuration](docs/consumer.md#define-the-workload).
+- Added an opt-in [catalog fleet drill](docs/testing.md#catalog-qualification), cold local signature controls, a disposable OpenTofu caller and [site manifests](docs/releases.md#private-site-manifest).
+- Tightened commissioning review to require matching release, lock, role and workload evidence. Corrected cloud runbooks for independent consumers, reader identity, queue activation and recovery. Cluster helpers no longer pre-delete occupied names; reconcile interrupted helpers before proceeding.
+
 - Renamed the GitHub repository from `ConnorBaker/hydra-examples` to `ConnorBaker/hydra-recipes`. New consumers should use the new URL. Keep existing installation state, backend keys, working releases and original locks intact.
 - Licensed original Recipes code and documentation under [MIT](LICENSE). Third-party terms remain separate.
 

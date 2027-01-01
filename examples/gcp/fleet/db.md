@@ -20,19 +20,22 @@ On a **fresh, empty** instance only, set a vaulted password for the [default DBA
 
 ```bash
 gcloud sql users set-password postgres --instance="$instance" --project="$project" --prompt-for-password
-env -i PATH="$PATH" PGHOST="$writer" PGPORT=5432 PGSSLMODE=verify-full PGSSLROOTCERT="$ca" \
+env -i PATH="$PATH" PGHOST="$writer" PGPORT=5432 PGSSLMODE=verify-full PGSSLROOTCERT="$ca" PGTARGETSESSIONATTRS=read-write \
   psql -X -W -v ON_ERROR_STOP=1 -U postgres -d postgres
 ```
 
-Check `\conninfo` and require `SELECT pg_is_in_recovery();` to return false. Create a short-lived login in `psql`, **not** via the Cloud SQL users API (which can grant `cloudsqlsuperuser`). Prompt with a separate random password.
+Check `\conninfo` and require `SELECT pg_is_in_recovery();` to return false. Create a short-lived login in `psql`, **not** via the Cloud SQL users API (which can grant `cloudsqlsuperuser`). At the prompt use a separate random 64-character lowercase hexadecimal password, not the `postgres` password.
 
 ```sql
 CREATE ROLE hydra_admin NOLOGIN CREATEDB CREATEROLE;
+SET password_encryption = 'scram-sha-256';
 \password hydra_admin
 SELECT format('ALTER ROLE hydra_admin LOGIN VALID UNTIL %L', now() + interval '30 minutes') \gexec
 ```
 
-Use the temporary login, never `postgres`, and the verified CA for the profile's bootstrap. Keep password files mode 0600 without trailing newlines. Run it once as `hydra_admin` on `postgres`; [shared SQL](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/postgres/bootstrap-grouped.sql) creates all seven databases and separates application logins. **Even on failure**, stop the installer, revoke temporary access as `postgres` (`ALTER ROLE hydra_admin NOLOGIN NOCREATEDB NOCREATEROLE PASSWORD NULL;`), check no `hydra_admin` sessions remain and remove the temporary password. Reconcile partial writes; never bootstrap over a restore.
+Use the temporary login, never `postgres`, and the verified CA for the profile's bootstrap. Supply `$state/admin-password` as an operator-owned regular file mode 0600 without a trailing newline. Run it once as `hydra_admin` on `postgres`; [shared SQL](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/postgres/bootstrap-grouped.sql) creates all seven databases and separates application logins. **Even on failure**, stop the installer, revoke temporary access as `postgres` (`ALTER ROLE hydra_admin NOLOGIN NOCREATEDB NOCREATEROLE PASSWORD NULL;`), check no `hydra_admin` sessions remain and remove the temporary password. Reconcile partial writes; never bootstrap over a restore.
+
+Before `fleet prepare` or GKE `install`, check all seven databases, effective grants including `PUBLIC`, and cross-role denials. Verify that the [observer installers](../../../docs/ec2.md#observer-provisioning) can read `pg_control_system()` as the actual schema owners, not as `postgres`. If unavailable, stop; do not elevate the observer or substitute the bootstrap login.
 
 ## Operations
 

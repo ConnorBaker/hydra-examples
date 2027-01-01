@@ -6,7 +6,7 @@
 
 Pin `site.image` to a regional, reviewed, generalized x86-64 NixOS **managed image ID**, not a gallery alias or `latest`. Archive build and digest. The [pinned NixOS image](https://github.com/NixOS/nixpkgs/blob/58ac2f0e900fb9d4929b18f4e4c5864aeabeb978/nixos/modules/virtualisation/azure-image.nix) defaults to Gen1; use the recipe’s **Gen2** configuration with Secure Boot disabled. Check [provisioning](https://learn.microsoft.com/azure/virtual-machines/linux/create-upload-generic), boot compatibility, DHCP, fresh SSH host keys, fit on the smallest disk and root filesystem growth at first boot.
 
-Azure [forbids root provisioning](https://learn.microsoft.com/azure/virtual-machines/linux/faq#what-are-the-username-requirements-when-creating-a-vm). Authorize the `hydraops` key (`site.ssh_public_key`) separately for root in the sealed guest. Disable password and interactive authentication. No private keys, shared host keys, credentials, Hydra state or database contents in the image. Verify root SSH from `admin_cidr` and, for `managed`, from both external private `site.supervisors` to every application VM. Extensions are disabled. Isolate builds from the worker-only cache identity token endpoint.
+Azure [forbids root provisioning](https://learn.microsoft.com/azure/virtual-machines/linux/faq#what-are-the-username-requirements-when-creating-a-vm). The VM resource declares `hydraops` for the Azure API. The [sealed guest](../../../modules/nixos/cloud.nix) authorizes that same `site.ssh_public_key` for **root only**; do not rely on injected keys or a `hydraops` login. Disable password and interactive authentication. No private keys, shared host keys, credentials, Hydra state or database contents in the image. Verify root SSH from `admin_cidr` and, for `managed`, from both external private `site.supervisors` to every application VM. Extensions are disabled. Isolate builds from the worker-only cache identity token endpoint.
 
 ## Before admitting or resuming a node
 
@@ -17,7 +17,7 @@ az vm show --ids "$resource" --query '{id:id,instance:vmId,size:hardwareProfile.
 az disk show --ids "$root_volume" --query '{id:id,incarnation:uniqueId,owner:managedBy,zone:zones,size:diskSizeGb,sku:sku.name}'
 ```
 
-Check role and generation too. Stop on drift or missing evidence: pin `vmId` and disk `uniqueId`, not just reusable ARM IDs. Premium SSD OS disks use read-only host caching, not ephemeral storage. Never use temporary disks for state. The [provider](main.tf) retains OS disks on VM deletion; deleting the resource group can still destroy them. Protect it, keep independent backups and disk IDs, budget retention and approve disposal separately.
+Check role and generation too. Stop on drift or missing evidence: pin `vmId` and disk `uniqueId`, not just reusable ARM IDs. Premium SSD OS disks use read-only host caching, not ephemeral storage. Never use temporary disks for state. The [standalone provider](provider.tf) retains OS disks on VM deletion; the [caller provider](../../../docs/tofu-cloud.md#azure) must retain that setting. Deleting the resource group can still destroy them. Protect it, keep independent backups and disk IDs, budget retention and approve disposal separately.
 
 ## Open private HTTPS only after admission
 

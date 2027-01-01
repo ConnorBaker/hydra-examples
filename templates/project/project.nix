@@ -11,16 +11,16 @@ in
     "release"
     "artifact"
   ];
-  jobs = {
-    a = {
+  jobsets = {
+    manual = {
       inherit inputs;
-      label = "manual";
+      lane = "a";
       cpu = 2;
       source = ./manual.nix;
     };
-    b = {
+    index = {
       inherit inputs;
-      label = "index";
+      lane = "b";
       cpu = 3;
       source = ./index.nix;
     };

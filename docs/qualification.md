@@ -8,6 +8,18 @@
 | `managed-vm` · `systemd-fleet` | [RDS + SQS/Lambda](../examples/managed-ec2/README.md) | [Flexible Server + Service Bus](../examples/azure/fleet/managed.tfvars.json) | [Cloud SQL + Pub/Sub](../examples/gcp/fleet/managed.tfvars.json) |
 | `kubernetes` · `eks-fleet-k3s` | [EKS + RDS](../examples/eks-fleet/README.md) | [AKS + Flexible Server](../examples/azure/fleet/kubernetes.tfvars.json) | [GKE Standard + Cloud SQL](../examples/gcp/fleet/kubernetes.tfvars.json) |
 
+## First reference trial
+
+Start with a [pinned catalog](consumer.md) on a fresh `managed-vm` site, then a separate `kubernetes` site. Verify the [private site manifest](releases.md#private-site-manifest), native plans, [local build and catalog guest](testing.md#catalog-qualification) and matching profile guests first. Record the inputs, expected `.drv` and output paths and independently expected bytes on the **target** system. Do not reuse evaluation or output paths from a different architecture. Qualify the other cells separately; neither the stock demo nor a second profile inherits the result.
+
+| Stage | What a pass establishes | What it leaves open |
+| --- | --- | --- |
+| Independent flake and OpenTofu caller | Locked inputs, site policy, evaluated package and infrastructure bindings | Realized image contents, live provider grants |
+| Local Nix and Iets | Exact selection, signing and fresh-store recovery using local keys | Execution authority, native cloud storage |
+| PostgreSQL and gateway | Durable handles, replay, journal delivery and independent progress | Pending work is **not** a successful build or release |
+| Catalog systemd guest | Actual SSH installation, managed execution, original actor, publication and receiver | Provider IAM, managed failover and costs |
+| Hosted profile | Only the exact live configuration and lifecycle drills that passed | Other providers, profiles and upgrades |
+
 ## Before live work
 
 - Verify the candidate manifest signature and artifact digests. Run [local, mocked, native and locked Hydra checks](testing.md) and applicable guests. Record derivations, peak resources and whether built, reused or substituted. None establishes live IAM or failover.
@@ -34,6 +46,14 @@ Verify independent backups first. Record accepted work on both lanes. Inject one
 - **Managed VM delivery.** Drill [SQS](../examples/managed-ec2/README.md#check-queue-delivery) or [polling delivery](cloud-delivery.md): mixed batch, lost reply, quarantine and authorized dead-letter recovery. Confirm durable delivery before HTTP retry; reconcile both backlogs.
 - **Lifecycle.** Rehearse [backup, isolated restore, upgrade, rollback limits and credential/key rotation](lifecycle.md). Match restored history to original witnesses. Verify old signed outputs, denial of retired access and acceptance under new trust. For unsupported transitions require refusal before mutation, not conversion.
 - **Teardown.** Fence, drain, repeat acceptance and archive before reviewing destruction in the original states. Revoke access. Reconcile provider inventory and actual bills against estimates including add-ons, snapshots and object versions. Require zero unexplained resources or costs; document owner, expiry and rate for each retention exception.
+
+## Restore freshness control
+
+On a separately approved, isolated fixture, preserve two consistent backups of the **same** fleet: one before the test pair and one after both registrations and their selected children. Keep all seven databases together. Retain the newer authenticated [progress floor](ec2.md#progress-floor) independently of **both** backups. Restore one at a time in a fenced environment with no production routes, automation or publishing rights. Never start an old writer alongside the original.
+
+1. Compare the older restore using the restricted observer. Check that the original installation and both roster scopes still match; otherwise the test did not isolate freshness. The newer progress witness must **reject** the older restore. Keep the original witness byte-for-byte; never regenerate it from this copy.
+2. Repeat with the matching restore, rechecking both journal authorities, all retained facts, directory revisions and the original handles via exact lookup. A changed `force` lookup must conflict, not register new work. If dispatch was withheld, require two selected pending requests and refusal of settlement. Don't mistake zero worker charges for successful delivery.
+3. Separately verify the fully settled backup, retained objects, access restrictions and cold recovery per the [lifecycle runbook](lifecycle.md). An observer match does not establish physical quiescence, backup completeness or authority to resume. Retain independent recovery times and point-in-time evidence for each provider.
 
 ## Private review record
 

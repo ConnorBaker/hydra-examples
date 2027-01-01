@@ -4,7 +4,8 @@
 {
   project,
   selection,
-  jobs,
+  jobs ? null,
+  jobsets ? null,
 }:
 let
   inherit (pkgs) lib;
@@ -59,7 +60,29 @@ let
            { ci.job = target; }
       '';
     };
-  built = lib.mapAttrs lane jobs;
+  # Names are for users. Never infer durable lane identities from name order,
+  # or let listToAttrs silently discard an entry with a duplicate binding.
+  slots =
+    if jobsets == null then
+      jobs
+    else
+      assert lib.assertMsg (
+        builtins.isAttrs jobsets
+        && lib.length (builtins.attrNames jobsets) == 2
+        && lib.all (
+          job:
+          builtins.isAttrs job
+          && !(job ? label)
+          && builtins.elem (job.lane or null) [
+            "a"
+            "b"
+          ]
+        ) (builtins.attrValues jobsets)
+      ) "Expected two named jobsets with explicit lane bindings and no label override";
+      lib.mapAttrs' (
+        label: job: lib.nameValuePair job.lane ((removeAttrs job [ "lane" ]) // { inherit label; })
+      ) jobsets;
+  built = lib.mapAttrs lane slots;
   sources = pkgs.linkFarm "hydra-fleet-jobs" (
     lib.mapAttrs' (k: v: lib.nameValuePair "${k}.nix" v.file) built
   );
@@ -76,11 +99,15 @@ let
   };
   spec = import ../modules/hydra/policy.nix { inherit lib groupedPostgres workload; };
 in
-assert
-  builtins.attrNames jobs == [
-    "a"
-    "b"
-  ];
+assert lib.assertMsg ((jobsets == null) != (jobs == null)) "Specify jobs or jobsets, not both";
+assert lib.assertMsg (
+  builtins.isAttrs slots
+  &&
+    builtins.attrNames slots == [
+      "a"
+      "b"
+    ]
+) "Expected exactly one binding for each physical jobset a, b";
 builtins.seq spec {
   inherit spec workload sources;
   job = laneName: built.${laneName}.file;

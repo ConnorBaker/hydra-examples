@@ -10,11 +10,13 @@ Start with the [support matrix](docs/support.md), [operational lifecycle](docs/l
 
 ## Bring your own workload
 
-Use the [independent consumer](docs/consumer.md) to package a trusted two-job Nix project, without editing either repository. The original sample operators remain available. Their provider-neutral names use the same application entry points:
+Use the [catalog template](docs/consumer.md#local-preflight) from a pinned Recipes revision to package your own trusted Nix jobs. Give each jobset a name and explicitly assign it to `a` or `b`. The catalog maps `manual → a` and `index → b` in project `catalog`, both selecting `release.artifact/out`. It is a consumer, not another deployment profile.
+
+**Which checkout matters.** Run the following in Recipes for the stock `demo` workload. For a custom site run the apps from the locked consumer instead, with its reviewed inventory or caller root. Keep the [site manifest](docs/releases.md#private-site-manifest) and operator evidence outside both trees:
 
 ```bash
 nix run .#vm -- managed-ec2 inventory "$file"
-nix run .#kubernetes -- --context "$context" --state-dir "$state" status
+nix run .#kubernetes -- --context "$context" --root "$infrastructure" --state-dir "$state" status
 ```
 
 ## Choose a recipe
@@ -44,7 +46,7 @@ Both EC2 examples use an internal HTTPS load balancer and the same [EC2 installa
 ## How a grouped request runs
 
 ```text
-                     demo/a or demo/b
+                    PROJECT/a or PROJECT/b
                             │
                    gateway registration
                             │
@@ -61,7 +63,7 @@ Both EC2 examples use an internal HTTPS load balancer and the same [EC2 installa
                               independent reader
 ```
 
-Both jobsets can use the same evaluator machines. Each still has its own registration history and four evaluation units in the demo configuration. Sharing listeners does **not** let one jobset borrow the other's unused units. A peer can serve committed reports but cannot resume an arbitrary interrupted computation. See [architecture and failure behavior](docs/architecture.md).
+This diagram shows **shared** routing. With paired routing each jobset starts on its own journal. Both jobsets can use the same evaluator machines in shared mode. Each still has its own registration history and four evaluation units in the demo configuration. Sharing listeners does **not** let one jobset borrow the other's unused units. A peer can serve committed reports but cannot resume an arbitrary interrupted computation. See [architecture and failure behavior](docs/architecture.md).
 
 ## From an AWS plan to a verified installation
 
@@ -73,6 +75,8 @@ For a compatible release, use the recipe guide above and its **fresh** `example.
 4. Open traffic deliberately. For EKS private ingress, review the [separate DNS plan](examples/eks-fleet/dns/README.md). Before retirement fence new work, drain, audit, back up and review teardown.
 
 ## Local checks
+
+Start with the [independent consumer check](docs/testing.md#catalog-qualification). It tests selected derivations, signed staging and cold local reads. The optional catalog guest adds real service execution and controller loss; hosted qualification remains separate.
 
 `nix develop` supplies the local tools. Run `nix run .#test-terraform` from a clean checkout for mocked infrastructure plans. See [testing](docs/testing.md) for offline package checks, the shared chart and resource requirements for opt-in guest builds. Local results do not certify hosted behavior.
 

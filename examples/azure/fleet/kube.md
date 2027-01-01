@@ -79,8 +79,11 @@ Use a dedicated publisher with `AcrPush` and Reader on this registry. With traci
 [authenticate](https://learn.microsoft.com/azure/container-registry/container-registry-authentication)
 only into a temporary private `skopeo` auth file. Verify the approved registry's
 login and regional data names resolve to its endpoint before pushing. Use a
-fresh `tag`, a reviewed containers `policy`, a private `record` directory and
-the trusted amd64 `control_image`, `worker_image` and `cache_image` archive paths. Keep the
+fresh `tag`, a reviewed containers `policy`, the same private `record` holding
+`deployment.json`, and the three [approved amd64 archives](../../../docs/cloud-fleet.md#install-aks-or-gke).
+For a custom site use the **consumer** `controller-image`, `worker-image` and
+`cloud-cache-image` packages for `control_image`, `worker_image` and `cache_image`.
+Only the worker uses `oci-archive:`; both others use `docker-archive:`. Keep the
 digests for immutable deployment; never give Pods a push credential.
 
 ```bash
@@ -89,6 +92,7 @@ digests for immutable deployment; never give Pods a push credential.
   umask 077
   registry=$(az acr show --subscription "$ARM_SUBSCRIPTION_ID" -n "$cluster" --query loginServer -o tsv)
   test "${repo:?}" = "$registry/hydra"
+  test "$repo" = "$(jq -er .repository "${record:?}/deployment.json")"
   auth=$(mktemp -d)
   trap 'rm -f "$auth/login.json"; rmdir "$auth"' EXIT
   export REGISTRY_AUTH_FILE="$auth/login.json"

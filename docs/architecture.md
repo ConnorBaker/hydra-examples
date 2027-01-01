@@ -32,6 +32,22 @@ flowchart TB
 
 These are alternatives, **not** two writers for one installation. Each fleet owns its databases and cache. NixOS HA operates its own Patroni writer and always-on workers. Managed VMs elect one capacity supervisor to change worker power. On Kubernetes, Hydra changes the number of builder Pods; the cluster autoscaler supplies nodes. See [what scales](#what-scales).
 
+## Workload and installation identity
+
+The [site factory](../nix/site.nix) turns one [trusted consumer configuration](consumer.md#define-the-workload) into a public workload identity, matching applications and per-role packages. OpenTofu supplies infrastructure and endpoint information, **not** job definitions. Use the same Recipes revision and lock for both. The stock apps are not interchangeable with the consumer's apps.
+
+| Binding | Stock | Catalog consumer |
+| --- | --- | --- |
+| Project and physical jobsets | `demo/a`, `demo/b` | `catalog/a`, `catalog/b` |
+| Logical jobs | A, B | `manual → a`, `index → b` |
+| Staging attribute → selected attribute | `ci.job → ci.job` | `ci.job → release.artifact` via Iets |
+| Output names | `hydra-fleet-a`, `hydra-fleet-b` | `catalog-manual`, `catalog-index` |
+| Evaluation admission limits | 4, 4 | 2, 3 |
+
+The selected output is `out`. The two immutable source files, their declared dependencies, selection and limits must agree across the VM role, controller image, stage requests and recovered records. A logical name never determines an ordered slot implicitly. There is no arbitrary project count, per-lane selection or live rebinding at this pin.
+
+Keep three kinds of evidence separate: [source and artifact provenance](releases.md#private-site-manifest), original platform and application installation records, and [independent progress witnesses](ec2.md#progress-floor). Re-evaluating a flake can reproduce a package identity, not a lost roster seal. Even an unchanged installation and roster can describe an older backup.
+
 ## Follow one request
 
 Suppose a client asks `demo/b` to build `ci.job` and loses its connection during submission.
@@ -47,10 +63,10 @@ The two demo jobsets can produce the same outputs on many runs. Six receipts may
 
 ## What the platforms share
 
-The [VM inventory](../modules/ec2/inventory.nix) and [Kubernetes adapter](../examples/eks-fleet/config.nix) use one [Hydra model](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/grouped/model/README.md). `journalSlots` names the physical pools; `mkFleet` binds the [demo](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/grouped/model/spec.nix) to endpoints for setup and reconciliation. The [pinned Hydra packages](../flake.nix) supply the services, images, observer definitions and installer. These recipes use its split-login stages; they retain the transport intent and independent platform evidence.
+The [VM inventory](../modules/ec2/inventory.nix) and [Kubernetes adapter](../examples/eks-fleet/config.nix) use one [Hydra model](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/grouped/model/README.md). `journalSlots` names the physical pools; `mkFleet` binds the [site policy](../modules/hydra/policy.nix) or [stock policy](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/grouped/model/spec.nix) to endpoints for setup and reconciliation. The [pinned Hydra packages](../flake.nix) supply the services, images, observer definitions and installer. These recipes use its split-login stages; they retain the transport intent and independent platform evidence.
 
-- **VMs:** `lib.mkStaticEc2` (AWS) or `lib.mkCloudFleet` (Azure and Google) returns the inventory and configured fleet. The [systemd units](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/nixos-modules/grouped-fleet.nix) run the gateway, HiGHS planner, scheduler and A/B reconcilers on controllers, with evaluators and workers on separate hosts. A worker admission is tied to its invocation, not just the host.
-- **Kubernetes:** `lib.eksFleet` defaults to paired routing and two slots. The [public phase reader](../scripts/deploy-eks-fleet.sh) supplies `sharedEvaluation` and `builderPools` to the [renderer](../examples/eks-fleet/manifests.nix). Bind `deploymentUids` by worker name, not position. Use `pgSecretControl` for the control Secret and the configured renderer’s `installationFingerprint` for either routing mode. Shared routing must bind the recovery authority too.
+- **VMs:** The site’s `lib.mkVmFleet deployment` (or stock `lib.mkStaticEc2` on AWS and `lib.mkCloudFleet` on Azure and Google) returns the inventory and configured fleet. The [systemd units](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/nixos-modules/grouped-fleet.nix) run the gateway, HiGHS planner, scheduler and A/B reconcilers on controllers, with evaluators and workers on separate hosts. A worker admission is tied to its invocation, not just the host.
+- **Kubernetes:** The site’s `lib.mkKubernetes` binds its workload and portable controller. Stock `lib.eksFleet` defaults to paired routing and two slots. The [cluster operator](../scripts/deploy-eks-fleet.sh) supplies `sharedEvaluation` and `builderPools` to the [renderer](../examples/eks-fleet/manifests.nix). Bind `deploymentUids` by worker name, not position. Use `pgSecretControl` for the control Secret and the configured renderer’s `installationFingerprint` for either routing mode. Shared routing must bind the recovery authority too.
 
 Both [VM](../modules/nixos/static-plan.nix) and [Kubernetes](../examples/eks-fleet/installation.sh) installers set up A before attaching B. The [public phase reader](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/grouped/observe.sh) asks Hydra to verify both journals, no work on A and fresh B source and ledger databases. Before the first roster write, even on a resumed pending installation, it requires both lanes to remain unused. It checks the existing physical identities instead of replaying a started writer. The [installation validator](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/grouped/model/installation.nix) checks A’s receipt against live state before the [configuration](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/grouped/model/fleet.nix) takes seven group bindings from it for B. The Kubernetes installer records intent before each create-only writer Pod. Keep [operator evidence](../examples/eks-fleet/README.md#staged-bootstrap) separately; never replay an uncertain setup.
 
@@ -64,7 +80,7 @@ The [nine grouped recipes](../README.md#choose-a-recipe) share the two-jobset po
 | --- | --- | --- |
 | VM fleet | The root creates networking; SSM transports SSH. EC2 exposes per-role machine and disk settings. | Use the [private network roots](cloud-fleet.md) or an existing network, a sealed image and [pinned SSH and disk identities](cloud-identities.md). Choose from [reviewed VM sizes and disks](cloud-scaling.md#machine-and-disk-choices); database nodes are fixed. Self-managed HA needs a controller per zone. |
 | Managed VM delivery | An SQS event-source mapping invokes Lambda. | [Container Apps Jobs and Cloud Run Jobs](cloud-delivery.md) poll private queues on a schedule, or run the same puller on a separate VM. This is not event-driven Lambda invocation. |
-| Cluster placement | EKS supports fixed or elastic services, configurable pools and host Nix for service nodes. | AKS and GKE use Pod-local Nix, fixed or elastic services and [stable custom builder pools](cloud-scaling.md). Choose regular or Spot burst nodes, slots, warm floors, sizes and disks. AKS needs system nodes; GKE node floors need zonal headroom. |
+| Cluster placement | EKS supports fixed or elastic services and configurable pools. Stock controllers use host Nix; custom controllers use Pod-local Nix. | AKS and GKE use Pod-local Nix, fixed or elastic services and [stable custom builder pools](cloud-scaling.md). Choose regular or Spot burst nodes, slots, warm floors, sizes and disks. AKS needs system nodes; GKE node floors need zonal headroom. |
 | Private cluster ingress | ALB and a [separate DNS root](../examples/eks-fleet/dns/README.md). | Release the [internal TLS overlay and private DNS](cloud-ingress.md#aks-or-gke) separately; `site.ingress` is VM-only. |
 | Signed cache | Native Nix S3 publication. | Blob Storage or Cloud Storage via the [experimental loopback adapter](cloud-fleet.md#prepare-the-signed-cache). Test writer and reader identities and token renewal independently. |
 
@@ -120,7 +136,7 @@ A journal is not a checkpoint of the evaluator's stack, heap or pending I/O. A l
 
 ### Why a shared pool still has separate limits
 
-In a fresh group each originating ledger admits up to **four logical CPU units**. Each demo attempt demands one. A successor charges the original ledger too, so takeover needs headroom. An older B ledger with a one-unit limit cannot fund overlap. These units are not physical cores, Pod requests or a count of listeners.
+In the **stock** group each originating ledger admits up to **four logical CPU units**. Site configuration sets the limits independently at initial provisioning. Each attempt demands one. A successor charges the original ledger too, so takeover needs headroom. An older B ledger with a one-unit limit cannot fund overlap. These units are not physical cores, Pod requests or a count of listeners.
 
 If A holds four units while B is idle, a fifth A request waits even though B could start. Raising both limits to eight could admit sixteen; it does not implement a shared budget.
 
@@ -139,7 +155,7 @@ The [slot inventory](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc4
 
 Independent schedulers can observe the same work. An optimistic conflict is not evidence of two launches. Verify the winning reservation and claim in PostgreSQL. On a missing reply, inspect before issuing another mutation. A previously unused assignment can become claimed between a read and an attempted retirement. The writer must preserve that claim. A pending request whose last assignment has already been released needs a new placement decision, not a second assertion of death.
 
-On Kubernetes, [use `inspect-assignment`](../examples/eks-fleet/README.md#inspect-an-assignment) with the original lane and trigger. For this single-selection demo, require the same registration in the lane’s `source_a` or `source_b` before and after one `managed` snapshot, with exactly one matching realization. Inspect the winner, holds, earlier retirements and launch identity. This operator never requests a retirement or replacement. If a read or check fails, stop. Never substitute the latest run, a different lane or an unchecked scheduler call. A successful read does not lock the assignment.
+On Kubernetes, [use `inspect-assignment`](../examples/eks-fleet/README.md#inspect-an-assignment) with the original lane and trigger. For these single-selection recipes, require the same registration in the lane’s `source_a` or `source_b` before and after one `managed` snapshot, with exactly one matching realization. Inspect the winner, holds, earlier retirements and launch identity. This operator never requests a retirement or replacement. If a read or check fails, stop. Never substitute the latest run, a different lane or an unchecked scheduler call. A successful read does not lock the assignment.
 
 Hosts use elected registration and advertisement; Kubernetes activates a separate worker Deployment per slot. An unavailable worker may still own a live build. Preserve the charge on a partition, timeout, missing Pod or disconnected SSH or SSM route. A provider must independently attest termination of the exact actor when the recovery path requires it. See [EC2 proof requirements](ec2.md#termination-evidence), [Azure and GCE deletion evidence](cloud-identities.md#read-only-loss-preflight) and [Kubernetes assignment inspection](../examples/eks-fleet/README.md#inspect-an-assignment).
 

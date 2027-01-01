@@ -17,7 +17,7 @@ nix run --no-update-lock-file --builders '' --max-jobs 1 --cores 1 .#test-terraf
 
 Each root needs nonempty native discovery, one passing result for every discovered test and an exact clean summary. An empty suite, a duplicate, a skipped run or an incomplete reply is a failure.
 
-The [plan command](../scripts/test-terraform.sh) initializes providers with backends disabled, validates, runs `tofu test` in eleven roots (five fleet roots, four optional private network and managed delivery roots, EKS DNS and the EC2 module), evaluates all six VM profiles one NixOS system or small assertion group per process, compares activated delivery with each managed job, renders sample and custom AKS/GKE builder pools including private TLS, and runs TFLint. It writes local provider files and needs network access to providers or a prepopulated filesystem mirror (`TF_CLI_CONFIG_FILE`, `registry.terraform.io/hashicorp/{aws,archive,azurerm,google}`). Preserve the shared Azure/Google fleet layout symlink and both EC2 roots' [relative test links](../tests/ec2/shared.tftest.hcl). No cloud account is required. For just one provider, run `tofu init -backend=false`, `tofu validate` and `tofu test` in its directory.
+The [plan command](../scripts/test-terraform.sh) initializes providers with backends disabled, validates, runs `tofu test` in eleven roots (five fleet roots, four optional private network and managed delivery roots, EKS DNS and the EC2 module), evaluates all six VM profiles one NixOS system or small assertion group per process, compares activated delivery with each managed job, renders sample and custom AKS/GKE builder pools including private TLS, and runs TFLint. A separate [disposable caller](../tests/module-consumer.sh) exercises all five public module paths, a closed custom-project Lambda route and the actual caller-local ZIP. Its single plan is additional to the eleven standalone suites. It writes local provider files and needs network access to providers or a prepopulated filesystem mirror (`TF_CLI_CONFIG_FILE`, `registry.terraform.io/hashicorp/{aws,archive,azurerm,google}`). Preserve the shared Azure/Google fleet layout symlink and both EC2 roots' [relative test links](../tests/ec2/shared.tftest.hcl). No cloud account is required. For just one provider, run `tofu init -backend=false`, `tofu validate` and `tofu test` in its directory.
 
 For a memory-constrained Linux workstation, use a cgroup for the **whole** plan command. Build `test-terraform` separately under an approved Nix builder budget (the Nix daemon is outside a caller’s cgroup); store the path to the installed program in `plan_check`. With a prepopulated provider mirror and Nix inputs, run from the checkout:
 
@@ -45,9 +45,43 @@ These exercise the deployed parsers, installer receipts and refusals, credential
 
 The [Patroni guest drill](#grouped-aws-guest-checks) exercises deployment routing and failover. The standalone [partial WAL counterexample](upstream.md#h7-incomplete-wal-before-promotion) and generic upstream `--help` checks are retired here; keep the recipe CLI checks and run native Hydra regressions separately.
 
+## Catalog qualification
+
+**Local Linux, no guests:** from a clean Recipes Git root, with the [offline prerequisites](ci.md#before-enabling-the-offline-job), run:
+
+```bash
+bash tests/consumer.sh
+```
+
+The [consumer test](../tests/consumer.sh) creates a separate catalog flake pinned to that Git commit. It compares the deployment identity to the x86_64 workload, then tests local-architecture builds. Iets must select exactly the staged `.drv` for each lane. A missing declared input must break the signed input closure. The manual and index must match independent bytes. A different signing key publishes the outputs to a disposable file cache. After removing both private output keys, the verifier must reject a wrong key with the same name and recover each signed result into a fresh local store with matching bytes and NAR hash. Check the daemon logs for cache reuse. This does **not** schedule a distributed build or exercise provider storage.
+
+**Opt-in distributed test:** use the unmodified [catalog consumer](consumer.md#local-preflight), not the Recipes root. First verify both clean commits and the [site manifest](releases.md#private-site-manifest). Reserve the [systemd guest budget](#grouped-aws-guest-checks) on a separate authorized x86_64 Linux KVM host. Do not run these commands on an operator host. Use a private, empty, absolute `evidence` directory outside Git. Preload dependencies, disable remote builders and substitutes, and keep the source link for the entire drill. Evaluating a package path does not realize the inputs that a machine must install.
+
+```bash
+set -euo pipefail
+umask 077
+[[ $(uname -sm) == 'Linux x86_64' && -c /dev/kvm && ${evidence:?} == /* ]]
+status=$(git status --porcelain)
+[[ -z $status && -d $evidence && ! -e $evidence/sources && ! -L $evidence/sources ]]
+consumer="git+file://$PWD?rev=$(git rev-parse HEAD)"
+export consumer
+opts=(--offline --builders '' --max-jobs 1 --cores 1 --no-update-lock-file --no-write-lock-file --option substitute false)
+nix build "${opts[@]}" --out-link "$evidence/sources" "$consumer#workload-sources"
+expected=$(nix eval --offline --no-update-lock-file --raw "$consumer#lib.identity.workload.directory")
+test "$(readlink -e "$evidence/sources")" = "$expected"
+nix build "${opts[@]}" --no-link -L --json --impure --expr '
+  let
+    consumer = builtins.getFlake (builtins.getEnv "consumer");
+    recipes = consumer.inputs.recipes;
+  in import (recipes.outPath + "/tests/systemd-fleet/catalog.nix") { inherit consumer; }
+' >"$evidence/guest.json" 2>"$evidence/guest.log"
+```
+
+Use a checkout path without spaces or URL metacharacters. Require a successful **fresh execution**, not just a cached output; record the exact derivation and logs. The [catalog entry point](../tests/systemd-fleet/catalog.nix) checks the consumer's identities and sources, then reuses the [systemd drill](../tests/systemd-fleet/driver.py). It discards the first 202 body, loses the accepting controller, recovers the original handle through the peer and requires one registration per lane. Check the staged derivations, selected names, winning worker invocations, independent settlement and both cold results. A wrong key must also fail **after** retention. This uses disposable PostgreSQL and Garage, not a hosted database or a provider-managed identity. It does not qualify other consumer workloads.
+
 ## Locked Hydra checks
 
-When changing the Hydra pin or a deployment adapter, also run the dependency's own checks. The managed worker check exercises strict assignment, later-generation demand, both PostgreSQL transports, seven-service evidence, HiGHS and signed recovery. The two PostgreSQL shards cover [protocol regressions](upstream.md#recovery-cases), not the cloud operators. These are existing Hydra derivations, not a second copy of its tests. No guest or cloud credentials are needed. Start from the clean Git checkout root on Linux; allow for a large first build and run serially on a shared machine.
+When changing the Hydra pin or a deployment adapter, also run the dependency's own checks. The managed worker check exercises strict assignment, later-generation demand, both PostgreSQL transports, seven-service evidence, HiGHS and signed recovery. The two PostgreSQL shards cover [protocol regressions](upstream.md#recovery-cases), not the cloud operators. These are existing Hydra derivations, not a second copy of its tests. No cloud credentials are needed. Some Nix integration cases need a host with working nested namespaces or a separately approved guest. Do not weaken sandboxing to get a pass. Start from the clean Git checkout root on Linux; allow for a large first build and run serially on a shared machine.
 
 ```bash
 nix build --no-link --no-update-lock-file --max-jobs 1 --cores 1 --builders '' --impure --expr '
@@ -68,7 +102,7 @@ Check exit status and the derivation logs, including whether the outputs were re
 
 ## Cluster verification
 
-Build `.#grouped-chart` for the versioned Helm archive. Verify serial releases with the [operator](../examples/eks-fleet/README.md#helm-release-ownership), not an unguarded upgrade. On a separately authorized disposable cluster, use the same pooled and elastic configuration as the deployment. Check that a three-replica HPA target stays at three across a no-change reinstall, that changing a live evaluator stops before mutation and that the worker image differs from the control image used for the native cache sidecar.
+Build `.#grouped-chart` for the versioned Helm archive. Verify serial releases with the [operator](../examples/eks-fleet/README.md#helm-release-ownership), not an unguarded upgrade. On a separately authorized disposable cluster, use the same pooled and elastic configuration as the deployment. Check that a three-replica HPA target stays at three across a no-change reinstall, that changing a live evaluator stops before mutation and that the controller and worker run their distinct approved images. On AKS/GKE also verify the separate `cloud-cache-image` digest on the `object-cache` sidecar of workers and cold readers. The controller is not the sidecar; EKS uses S3 directly.
 
 The `kubernetes-releases` check runs the real Helm client and locked chart against disposable loopback etcd and kube-apiserver instances in a network-isolated Linux Nix sandbox. It exercises four renders: fixed EKS, elastic EKS, and portable fleets with growing listeners or fixed services and all-regular builders. Both portable profiles use native cache sidecars. It checks server defaults, release membership, UID continuity, scale preservation, interrupted upgrades and refusal of altered platform evidence. The worker installer creates the real objects. A concurrent scale change between server preview and a cold template repair must invalidate the patch; a drained repair must preserve the original activation marker. The trial supplies status updates instead of running nodes and controllers; it cannot establish actual readiness, IAM, autoscaling or node loss. Do not run its internal fixture directly on a workstation.
 

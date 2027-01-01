@@ -89,7 +89,10 @@
               import ./nix/workload.nix { inherit groupedPostgres pkgs; } (configuration {
                 inherit pkgs;
               });
-            reviewChange = import ./modules/hydra/maintenance.nix { inherit lib; };
+            reviewChange = import ./modules/hydra/maintenance.nix {
+              inherit lib groupedPostgres;
+              recipesRevision = inputs.self.rev or null;
+            };
             mkSite = import ./nix/site.nix {
               inherit hydra nixpkgs;
               recipes = inputs.self;

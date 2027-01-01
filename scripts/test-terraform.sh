@@ -175,5 +175,7 @@ for dir in examples/azure/network examples/gcp/network examples/azure/fleet exam
     )
   fi
 done
+echo "=== independent module caller ==="
+bash "$EC2_TESTS/../module-consumer.sh"
 echo "=== tflint ==="
 tflint --recursive --config "$PWD/.tflint.hcl"

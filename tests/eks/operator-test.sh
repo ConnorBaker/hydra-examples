@@ -595,7 +595,10 @@ namespaced() {
       return "${SCOPE_EXIT:-0}" ;;
     'get deployments,pods -o wide') ;;
     'get pods -l hydra.io/autoscale=true -o custom-columns='*'UID:.metadata.uid') echo 'fixture-worker-uid' ;;
-    'delete pod hydra-cache-recover --ignore-not-found') ;;
+    'get pod hydra-cache-recover --ignore-not-found -o name')
+      if [[ ${BUSY_READER:-} == conflict ]]; then echo pod/hydra-cache-recover; fi
+      [[ ${BUSY_READER:-} != error ]] ;;
+    'delete pod hydra-cache-recover '*) touch unexpected-delete; return 1 ;;
     'run hydra-cache-recover --rm -i --quiet '*)
       local lane tid="${FIRST_TRIGGER:-first}"
       lane=$(jq -er --arg first "$tid" --argjson pod "${8#--overrides=}" '
@@ -923,6 +926,11 @@ refuse_recovery 'Missing or changed immutable recovery'
 echo changed >receiver.uid
 refuse_recovery 'Missing or changed immutable recovery'
 echo reader >receiver.uid
+BUSY_READER=conflict refuse_recovery 'Existing recovery helper'
+BUSY_READER=error refuse_recovery 'Cannot inspect recovery helper'
+BUSY_READER=conflict refuse_smoke 'Existing recovery helper' --image "$image"
+BUSY_READER=error refuse_smoke 'Cannot inspect recovery helper' --image "$image"
+[[ ! -e unexpected-delete ]]
 ACCOUNT_FILTER=' | .metadata.annotations["iam.gke.io/gcp-service-account"]="wrong"' refuse_recovery 'changed cache reader identity'
 refuse 'original Hydra revision' "${recover_cmd[@]/$image/$worker_image}" first
 refuse 'Different recovery site or signing key' "${recover_cmd[@]/$pub/wrong-key}" first
@@ -934,6 +942,7 @@ check_recovery() {
   printf '%s\n' "$id" | cmp - recovered
 }
 check_recovery
+[[ ! -e unexpected-delete ]]
 if LOST_REPLY=first "${recover_cmd[@]}" first >out 2>err || [[ -s out ]]; then exit 1; fi
 [[ $(wc -l < recovered) == 2 ]]
 # Compare the whole argv in the Pod override, including trailing newlines.
