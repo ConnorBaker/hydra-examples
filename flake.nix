@@ -2,7 +2,7 @@
   description = "Hydra Recipes: AWS, Azure and Google Cloud deployments";
 
   inputs = {
-    hydra.url = "github:ConnorBaker/hydra/c5bde5aaa8b426bc448d0f76707c2df1098610bc";
+    hydra.url = "github:ConnorBaker/hydra/56441ee330387873ec0cc9cd9ee85a71bd30229d";
     nixpkgs.follows = "hydra/nixpkgs";
     flake-parts.url = "github:hercules-ci/flake-parts";
     flake-parts.inputs.nixpkgs-lib.follows = "nixpkgs";

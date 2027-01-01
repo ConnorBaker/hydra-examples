@@ -72,6 +72,8 @@ jq -e --arg rev "$siteRev" --arg lock "$(sha256sum < "$project/flake.lock" | cut
   .site.recipes == (.source | {rev,narHash}) and .site.identity.recipesRevision == .source.rev and
   .site.identity.hydraRevision == .inputs.hydra.rev and .site.identity.workload.project == "catalog" and
   .site.lanes == {manual:"a",index:"b"} and (.site.operators | keys) == ["kubernetes","vm"] and
+  (.site.capacity.supervisor.drv | endswith("-hydra-fleet-operator.drv")) and
+  (.site.capacity.unit.drv | endswith("-unit-hydra-capacity.service.drv")) and
   .site.packages["workload-sources"].out == .site.identity.workload.directory and
   .site.packages["worker-image"] == .packages["eks-fleet-worker-image"] and
   .site.packages["controller-image"].drv != .packages["cloud-fleet-image"].drv
@@ -90,10 +92,13 @@ refuse 'need a clean Git checkout' create-site "$project"
   commit
 )
 "$cli" create-site "$project" | jq -e --slurpfile original ../site.json '
-  .site.packages == $original[0].site.packages and .site.operators == $original[0].site.operators' >/dev/null
+  .site.packages == $original[0].site.packages and .site.operators == $original[0].site.operators and
+  .site.capacity == $original[0].site.capacity' >/dev/null
 # Substitution must fail even when creating a *new* manifest on a clean tree.
 for field in 'identity = built.identity // { recipesRevision = "wrong"; };' \
              'identity = built.identity // { schema = 1.0; };' \
+             'nixosModules.capacity = recipes.nixosModules.ec2-capacity;' \
+             'nixosModules.capacity = { imports = [ built.nixosModules.capacity ]; systemd.services.hydra-capacity.environment.SITE = "other"; };' \
              'apps.x86_64-linux = built.apps.x86_64-linux // { vm = built.apps.x86_64-linux.kubernetes; };' \
              'packages.x86_64-linux = built.packages.x86_64-linux // { controller-image = built.packages.x86_64-linux.worker-image; };'; do
   (

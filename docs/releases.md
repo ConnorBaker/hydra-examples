@@ -4,7 +4,7 @@
 
 ## License and distribution
 
-The original Recipes code and documentation are [MIT licensed](../LICENSE). Include the copyright and license notice with copies or substantial portions. That grant does not relicense [Hydra](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/COPYING), third-party binaries, inputs or consumer workloads. Before distributing any assembled artifact, inventory what it contains and meet each component’s source, notice and redistribution requirements. The project has **not** authorized an official release or registry publication.
+The original Recipes code and documentation are [MIT licensed](../LICENSE). Include the copyright and license notice with copies or substantial portions. That grant does not relicense [Hydra](https://github.com/ConnorBaker/hydra/blob/56441ee330387873ec0cc9cd9ee85a71bd30229d/COPYING), third-party binaries, inputs or consumer workloads. Before distributing any assembled artifact, inventory what it contains and meet each component’s source, notice and redistribution requirements. The project has **not** authorized an official release or registry publication.
 
 ## Versions and compatibility
 
@@ -39,7 +39,7 @@ The [command](../scripts/release-manifest.sh) pins the lock at CLI build time. I
 
 ## Private site manifest
 
-Use the same Linux CLI and offline controls, still at the **Recipes** root. Set `project` to a separate, reviewed, clean, full Git checkout of the [consumer](consumer.md) with the template interface: `project.nix`, `lib.identity`, `lib.lanes`, the site packages and both `x86_64-linux` apps. The committed `flake.nix` must pin `recipes` to the full Recipes commit (`github:ConnorBaker/hydra-recipes/REV` or `git+file:///absolute/path?rev=REV` for a local trial). Keep the original committed consumer lock and preload its exact inputs, including the Recipes source. Do not regenerate the lock, override inputs or change a recorded local URL for verification.
+Use the same Linux CLI and offline controls, still at the **Recipes** root. Set `project` to a separate, reviewed, clean, full Git checkout of the [consumer](consumer.md) with the template interface: `project.nix`, `lib.identity`, `lib.lanes`, `nixosModules.capacity`, the site packages and both `x86_64-linux` apps. The committed `flake.nix` must pin `recipes` to the full Recipes commit (`github:ConnorBaker/hydra-recipes/REV` or `git+file:///absolute/path?rev=REV` for a local trial). Keep the original committed consumer lock and preload its exact inputs, including the Recipes source. Do not regenerate the lock, override inputs or change a recorded local URL for verification.
 
 ```bash
 git -C "${project:?}" rev-parse HEAD
@@ -49,7 +49,7 @@ sha256sum "$project/flake.lock"
 sha256sum "$evidence/site.json"
 ```
 
-Independently check **both** revisions and lock digests. The site commands check the CLI store path, the consumer’s Recipes pin and the full nested Recipes lock against the stock checkout. They compare the exported identity, lanes and `x86_64-linux` package and operator program paths with `recipes.lib.mkSite (import ./project.nix)` recomputed from those sources. The stock fields remain; `site` adds the consumer `source` (revision, NAR hash and lock SHA-256), `recipes` (revision and NAR hash), `identity`, `lanes`, `operators` and `packages`, including the site controller, worker and workload sources. Only canonical site role names are recorded. Extra apps or packages are not verified. Keep this evidence **private**. This does not audit the consumer code, check app behavior, build jobs or prove what was staged or deployed. Retain the [site handoff evidence](consumer.md#site-handoff) separately.
+Independently check **both** revisions and lock digests. The site commands check the CLI store path, the consumer’s Recipes pin and the full nested Recipes lock against the stock checkout. They compare the exported identity, lanes and `x86_64-linux` package and operator program paths with `recipes.lib.mkSite (import ./project.nix)` recomputed from those sources. The stock fields remain; `site` adds the consumer `source` (revision, NAR hash and lock SHA-256), `recipes` (revision and NAR hash), `identity`, `lanes`, `operators` and `packages`, including the site controller, worker and workload sources. `site.capacity` records the default supervisor package and generated unit for a minimal x86_64 NixOS host with the exported module enabled. A stock module substituted for the site module, or a changed unit with the same package, must fail. Check actual host overrides and effective permissions separately; this does not verify arbitrary Nix functions, unrelated exports or a complete host. Keep this evidence **private**. This does not audit the consumer code, check app behavior, build jobs or prove what was staged or deployed. Retain the [site handoff evidence](consumer.md#site-handoff) separately.
 
 ## Detached signatures
 

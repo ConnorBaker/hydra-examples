@@ -9,7 +9,7 @@ import assignment
 import host_identity
 import runner
 from bootstrap import provision_garage, start_storage, transfer
-from runner import CURL_STATUS, DemoRun, confirmed_recovery, curl_reply, output_name, store_name
+from runner import CURL_STATUS, DemoRun, confirmed_reference, curl_reply, output_name, store_name
 from static_operator import registration_receipt
 
 STATE = "/root/operator"
@@ -84,7 +84,7 @@ def install(admin, applications, infra, password):
     assert "missing progress witness" in admin.fail(OPERATOR + "activate 2>&1")
     for vm in applications:
         vm.fail("systemctl is-active hydra-fleet.target")
-    admin.succeed(OPERATOR + "checkpoint", OPERATOR + "activate", OPERATOR + "preflight")
+    admin.succeed(OPERATOR + "checkpoint", OPERATOR + "verify-settled", OPERATOR + "preflight")
     return record
 
 
@@ -104,16 +104,24 @@ def challenge(controller, worker, claimant, invocation):
     )
 
 
+def wait_for_lanes(vm):
+    # The aggregate /ready route needs only one jobset. We need both.
+    for lane in "ab":
+        path = f"/api/v1/jobsets/{runner.PROJECT}/{lane}/ready"
+        result = vm.wait_until_succeeds(
+            f"curl -q -fsS --max-time 5 {CURL_STATUS} http://localhost:8080{path}", timeout=timedelta(seconds=60)
+        )
+        assert runner.same(curl_reply(path, result), {"ready": True})
+
+
 def start_workers(nodes, data):
     control, peer = nodes["control"], nodes["peer"]
+    # As for first-start, never stop already-armed controllers to simulate
+    # a virgin fleet. Startup must advertise through the installed timers.
     for vm in (control, peer):
-        vm.succeed("systemctl stop hydra-fleet.target")
-        # PartOf propagates the stop; target completion need not wait for
-        # every poller. Wait also for any independent in-flight host pass.
-        for unit in ("planner", "gateway", "scheduler", "host-group.timer", "reconcile-a", "reconcile-b", "host-group"):
-            vm.wait_until_succeeds(
-                f'test "$(systemctl is-active hydra-{unit})" = inactive', timeout=timedelta(seconds=90)
-            )
+        vm.succeed("test ! -e /var/lib/hydra-fleet-install/armed")
+        for unit in ("gateway", "scheduler", "host-group.timer", "host-group"):
+            vm.succeed(f'test "$(systemctl is-active hydra-{unit})" = inactive')
     actors = {}
     for route in data["workers"].values():
         vm = nodes[route["host"]]
@@ -136,9 +144,19 @@ def start_workers(nodes, data):
         registration_receipt(registration, group | {"claimant": claimant}, actors[worker])
         assert registration["gateOpenedUnadvertised"] is True
         seats[claimant] = (data["slots"][slot]["operation"], actors[worker], nodes[worker])
-    # Advertise via the installed service, never by editing the live policies.
-    control.succeed("systemctl start hydra-host-group")
-    report = runner.decode(peer.succeed(f"hydra-scheduler-postgres inspect-managed-host-group {RUNTIME}/host-group.json"))
+    inspect = f"hydra-scheduler-postgres inspect-managed-host-group {RUNTIME}/host-group.json"
+    initial = runner.decode(peer.succeed(inspect))
+    for claimant, (_, actor, _) in seats.items():
+        member = host_identity.member(initial, claimant)
+        assert member["admitted"] == actor and member["action"] == "advertise" and member["directoryRevision"] == 0
+    nodes["admin"].succeed(OPERATOR + "activate")
+    for vm in (control, peer):
+        vm.wait_for_unit("hydra-host-group.timer", timeout=timedelta(seconds=60))
+        wait_for_lanes(vm)
+    peer.wait_until_succeeds(
+        f"{inspect} | jq -e 'all(.members[]; .readyForLaunch == true)'", timeout=timedelta(seconds=90)
+    )
+    report = runner.decode(peer.succeed(inspect))
     assert len(report["members"]) == len(seats) == len(data["workers"])
     for slot, route in data["workers"].items():
         claimant = data["slots"][slot]["claimant"]
@@ -149,8 +167,6 @@ def start_workers(nodes, data):
         assert member["host"] == route["host"] and member["port"] == route["port"]
         assert member["live"] == actor and member["readyForLaunch"] is True and member["held"] is False
     nodes["admin"].succeed(OPERATOR + "checkpoint")
-    for vm in (control, peer):
-        vm.succeed("systemctl start hydra-fleet.target", "hydra-fleet-ready")
     return seats
 
 
@@ -218,6 +234,7 @@ def workload(admin, control, peer, workers, staging_url, history):
     control.crash()
     assert process is not None and process.poll() is not None
     gateway = peer
+    wait_for_lanes(peer)
     if runner.WORKLOAD is not None:
         first = DemoRun(send, "a", trigger, force=True, lookup_only=True)
     first.replay()
@@ -228,6 +245,7 @@ def workload(admin, control, peer, workers, staging_url, history):
             f"curl -fsS --max-time 5 {staging_url}/nix-cache-info", timeout=timedelta(seconds=45)
         )
     peer.succeed("systemctl start hydra-reconcile-a", "hydra-fleet-ready")
+    wait_for_lanes(peer)
     second = DemoRun(send, "b", f"v2-{history}-probe-b", force=True)
     for run in (first, second):
         drv, output = expected[run.lane]
@@ -260,24 +278,29 @@ def recover(receiver, record, profiles, output, lane, trigger, coordinates):
 
     def reject_wrong_key():
         transfer(receiver, profile, json.dumps(profiles[lane] | {"trustedPublicKey": wrong_key}))
-        error = receiver.fail(command + " 2>&1")
+        assert not receiver.fail(f"{command} 2>{directory}.err").strip()
+        error = receiver.succeed(f"cat {directory}.err")
         assert f"path '{output}' is untrusted" in error and '"confirmed"' not in error and '"skipped"' not in error, error
         transfer(receiver, profile, json.dumps(profiles[lane]))
 
     reject_wrong_key()
-    receiver.succeed(f"test ! -e {output}")
+    receiver.succeed(f"test ! -e {output} && test ! -L {output}")
     profile_data = record["receipt_" + lane]["managedWarmQueue"]
-    confirmed = confirmed_recovery(
-        receiver.succeed(command),
-        history=profile_data["wireHistory"],
-        directory=directory,
-        destination="systemd-receiver",
+    confirmed = runner.decode(receiver.succeed(command))
+    reference = confirmed_reference(
+        confirmed, history=profile_data["wireHistory"], directory=directory, destination="systemd-receiver"
     )
     assert confirmed["path"] == output
-    assert runner.decode(confirmed["reference"])["key"] == "-".join(("published", profile_data["wireHistory"], *coordinates))
-    assert receiver.succeed(f"nix hash path --type sha256 {output}").strip() == confirmed["narHash"]
+    assert reference["key"] == "-".join(("published", profile_data["wireHistory"], *coordinates))
+
+    def retained():
+        assert receiver.succeed(f"nix hash path --type sha256 {output}").strip() == confirmed["narHash"]
+
+    retained()
     reject_wrong_key()
+    retained()
     assert runner.same(runner.decode(receiver.succeed(command)), confirmed | {"status": "skipped"})
+    retained()
     receiver.succeed(contents(lane, output))
 
 
@@ -314,5 +337,5 @@ def run(data, nodes, subtest):
             f"test ! -e {RUNTIME}/input-key",
         )
         for run in runs:
-            receiver.succeed(f"test ! -e {run.output}")
+            receiver.succeed(f"test ! -e {run.output} && test ! -L {run.output}")
             recover(receiver, record, profiles, run.output, run.lane, run.trigger_id, winners[run.lane])

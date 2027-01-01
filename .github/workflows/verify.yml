@@ -31,6 +31,13 @@ jobs:
           git checkout -q --detach "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           sha256sum flake.lock
+      - name: Check the independent Hydra release approval
+        if: inputs.offline
+        env:
+          APPROVED_HYDRA: ${{ vars.RECIPES_HYDRA_PIN }}
+        run: |
+          jq -e --arg pin "$APPROVED_HYDRA" '
+            .nodes[.nodes[.root].inputs.hydra].locked | .rev + " " + .narHash == $pin' flake.lock
       - name: Parse tracked files without running the recipes
         run: |
           git ls-files -z '*.sh' | xargs -0 -n1 bash -n --

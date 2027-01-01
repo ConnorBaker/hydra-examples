@@ -34,7 +34,7 @@ SET password_encryption = 'scram-sha-256';
 \q
 ```
 
-Have the authorized owner review [the shared grants](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/postgres/grant-grouped-receiver.sql). Confirm `hydra_control` owns both sources and ledgers and inherits `hydra_managed_owner` on `managed` as [bootstrapped](https://github.com/ConnorBaker/hydra/blob/c5bde5aaa8b426bc448d0f76707c2df1098610bc/deploy/postgres/bootstrap-grouped.sql). Supply its password only at the prompt here.
+Have the authorized owner review [the shared grants](https://github.com/ConnorBaker/hydra/blob/56441ee330387873ec0cc9cd9ee85a71bd30229d/deploy/postgres/grant-grouped-receiver.sql). Confirm `hydra_control` owns both sources and ledgers and inherits `hydra_managed_owner` on `managed` as [bootstrapped](https://github.com/ConnorBaker/hydra/blob/56441ee330387873ec0cc9cd9ee85a71bd30229d/deploy/postgres/bootstrap-grouped.sql). Supply its password only at the prompt here.
 
 ```bash
 grants=$(nix build --no-update-lock-file --no-link --print-out-paths .#receiver-grants) || exit 1

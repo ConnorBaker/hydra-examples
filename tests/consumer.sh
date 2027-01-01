@@ -4,6 +4,7 @@ set -euo pipefail
 umask 077
 rev=$(git rev-parse HEAD)
 [[ -z $(git status --porcelain) && -f templates/project/project.nix ]]
+stock_lock=$PWD/flake.lock
 root=$(jq -rn --arg dir "$PWD" '$dir | split("/") | map(@uri) | join("/")')
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -15,8 +16,12 @@ git archive "$rev:templates/project" | tar -xf - -C "$work"
 cd "$work"
 sed -i "s|github:ConnorBaker/hydra-recipes|git+file://$root?rev=$rev|" flake.nix
 nix flake lock --offline
-nix eval --offline --no-update-lock-file --json .#lib.identity | jq -e --arg rev "$rev" '
-  .recipesRevision == $rev and .workload.project == "catalog" and .workload.jobs.b.cpu == 3' >/dev/null
+nix eval --offline --no-update-lock-file --json .#lib.identity | jq -e --arg rev "$rev" \
+  --slurpfile stock "$stock_lock" --slurpfile project flake.lock '
+  $stock[0].nodes.hydra.locked as $hydra | $project[0] as $p |
+  $p.nodes[$p.nodes[$p.nodes[$p.root].inputs.recipes].inputs.hydra].locked == $hydra and
+  .hydraRevision == $hydra.rev and .recipesRevision == $rev and
+  .workload.project == "catalog" and .workload.jobs.b.cpu == 3' >/dev/null
 nix eval --offline --json .#lib.lanes | jq -e '. == {manual:"a",index:"b"}' >/dev/null
 # Test the local architecture without ever changing the x86 deployment.
 cat >check.nix <<'NIX'

@@ -72,8 +72,19 @@ manifest=$(nix --extra-experimental-features 'nix-command flakes' eval --json --
     # Compare JSON in Nix before jq can equate 1 and 1.0. Restrict the
     # projection to the public site roles, not unrelated consumer outputs.
     projectRoles = site: exports: builtins.intersectAttrs canonical.${exports}.${system} site.${exports}.${system};
+    # Compare the actual enabled NixOS service, not a function or its name.
+    capacity = site: let
+      host = repo.inputs.nixpkgs.lib.nixosSystem {
+        inherit system;
+        modules = [ site.nixosModules.capacity { services.hydra-capacity.enable = true; } ];
+      };
+    in paths {
+      supervisor = host.config.services.hydra-capacity.package;
+      unit = host.config.systemd.units."hydra-capacity.service".unit;
+    };
     projection = site: {
       inherit (site) identity lanes;
+      capacity = capacity site;
       packages = paths (projectRoles site "packages");
       operators = builtins.mapAttrs (_: app: app.program) (projectRoles site "apps");
     };

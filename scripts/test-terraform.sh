@@ -3,13 +3,23 @@
 set -euo pipefail
 readonly EC2_TESTS="$RECIPE_SOURCE/tests/ec2"
 readonly EC2_PYTHON="$RECIPE_SOURCE/modules/ec2:$RECIPE_SOURCE/modules/hydra:$RECIPE_SOURCE/examples/ec2-receiver"
-cache_dir="${TF_PLUGIN_CACHE_DIR:-$PWD/.aws-local/tf-plugin-cache}"
-mkdir -p "$cache_dir"
-export TF_PLUGIN_CACHE_DIR="$cache_dir"
-export TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true
-
+umask 077
 scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
+scratch=$(realpath -e -- "$scratch")
+trap 'rm -rf -- "$scratch"' EXIT
+cache_dir=${TF_PLUGIN_CACHE_DIR:-$scratch/plugins}
+mkdir -p -- "$cache_dir"
+TF_PLUGIN_CACHE_DIR=$(realpath -e -- "$cache_dir")
+export TF_PLUGIN_CACHE_DIR TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true
+if [[ -n ${TF_CLI_CONFIG_FILE:-} ]]; then
+  TF_CLI_CONFIG_FILE=$(realpath -e -- "$TF_CLI_CONFIG_FILE")
+fi
+# Use the same source as the Nix evaluators. Never open a caller's roots,
+# local state, variable files or generated Lambda archives.
+unset TF_DATA_DIR TF_WORKSPACE TF_CLI_ARGS TF_CLI_ARGS_init TF_CLI_ARGS_validate TF_CLI_ARGS_test
+cp -R -- "$RECIPE_SOURCE" "$scratch/source"
+chmod -R u+w "$scratch/source"
+cd "$scratch/source"
 
 # List lazy system and assertion keys once. Force one key per process so
 # Nix can release the entire module graph before evaluating the next host.

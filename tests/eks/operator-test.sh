@@ -1041,6 +1041,10 @@ refuse_record '.bindings.staging.key=.bindings.cacheKey' 'distinct staging and a
 refuse_record '.authorities |= reverse' 'wrong paired journal bindings'
 refuse_record '.successors.a="a"' 'wrong paired journal bindings'
 refuse_record '.bindings.release.revision=("0"*40)' 'original Hydra revision'
+# The signed artifact reader also requires the original release, even when
+# the supplied repository, digest, signing key and both lane receipts match.
+refuse_recovery 'original Hydra revision'
+[[ ! -e recovered ]]
 for field in cluster endpoint region writer cache_bucket cacheKey; do
   refuse_record ".bindings.$field=\"other\"" 'installation or signing key'
 done
