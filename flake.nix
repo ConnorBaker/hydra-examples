@@ -16,48 +16,7 @@
         inherit (inputs) hydra nixpkgs;
         inherit (nixpkgs) lib;
         inherit (hydra.lib) groupedPostgres groupedKubernetes;
-        groupedSystems =
-          {
-            deployment,
-            workload ? null,
-          }:
-          let
-            group = import ./modules/ec2/inventory.nix {
-              inherit
-                lib
-                deployment
-                groupedPostgres
-                workload
-                ;
-            };
-          in
-          group
-          // {
-            databaseSystems = lib.mapAttrs (
-              name: node:
-              nixpkgs.lib.nixosSystem {
-                system = "x86_64-linux";
-                modules = [
-                  (import ./modules/nixos/ec2.nix {
-                    inherit name node;
-                    settings = deployment;
-                  })
-                  (import ./modules/nixos/patroni.nix {
-                    inherit hydra name;
-                    settings = deployment;
-                  })
-                ];
-              }
-            ) group.databases;
-            applicationSystems = import ./modules/ec2/applications.nix {
-              inherit
-                hydra
-                nixpkgs
-                deployment
-                group
-                ;
-            };
-          };
+        groupedSystems = import ./modules/ec2/systems.nix { inherit hydra nixpkgs; };
         eksFleet = import ./examples/eks-fleet/manifests.nix {
           inherit lib groupedPostgres groupedKubernetes;
         };
@@ -169,6 +128,9 @@
               import ./nix/packages.nix { inherit pkgs hydra system; }
             );
             checks = import ./nix/checks.nix {
+              releaseTargets = lib.genAttrs [ "apps" "checks" "packages" ] (
+                kind: builtins.attrNames inputs.self.${kind}.x86_64-linux
+              );
               inherit
                 pkgs
                 system

@@ -2,6 +2,7 @@
   pkgs,
   system,
   config,
+  releaseTargets,
   lib,
   hydra,
   appsPkg,
@@ -131,7 +132,7 @@ in
     };
     assert import ../tests/workload.nix { inherit pkgs hydra; };
     pkgs.runCommand "hydra-recipe-contract" { } ''
-      test -x ${lib.getExe (import ./release.nix { inherit pkgs; })}
+      test -x ${lib.getExe config.packages.recipes-manifest}
       PATH=${lib.makeBinPath [ pkgs.jq ]}:$PATH bash ${../tests/results.sh} ${../tests/results.jq}
       touch "$out"
     '';
@@ -154,6 +155,7 @@ in
         touch "$out"
       '';
   fleet-contracts = import ../tests/contracts {
+    inherit (base) renderer;
     profiles = render null;
     inherit pkgs hydra;
     inherit (config) apps;
@@ -186,7 +188,7 @@ in
     inherit (appsPkg.deployEksFleet) eksFiles;
   };
   eks-fleet-credentials = import ../tests/eks/credentials-test.nix {
-    inherit pkgs hydra;
+    inherit pkgs;
     inherit (appsPkg) deployEksFleet;
   };
   eks-fleet-config = import ../tests/eks/config.nix {
@@ -199,9 +201,7 @@ in
     inherit (appsPkg) smoke;
     profiles = render null;
   };
-}
-// lib.optionalAttrs x86 {
-  # The guide checks the named x86_64 targets, including images and guests.
+  # Check the names of all release targets on either Linux host.
   documentation =
     pkgs.runCommand "hydra-guides"
       {
@@ -212,11 +212,7 @@ in
           pkgs.shfmt
           (pkgs.python3.withPackages (p: [ p.markdown-it-py ]))
         ];
-        targets = builtins.toJSON (
-          builtins.mapAttrs (_: builtins.attrNames) {
-            inherit (config) apps checks packages;
-          }
-        );
+        targets = builtins.toJSON releaseTargets;
       }
       ''
         export HOME=$TMPDIR NIX_CONFIG='store = dummy://' RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=1
@@ -224,6 +220,8 @@ in
         python3 -IB tests/guides.py "$targets"
         touch "$out"
       '';
+}
+// lib.optionalAttrs x86 {
   grouped-patroni = import ../tests/ec2/patroni.nix { inherit hydra pkgs; };
   systemd-fleet = import ../tests/systemd-fleet { inherit hydra pkgs; };
   eks-fleet-k3s = import ../tests/eks/k3s-test.nix {

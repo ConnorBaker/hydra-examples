@@ -6,13 +6,11 @@ export PGSSLMODE=verify-full PGSSLROOTCERT="$PWD/ca.pem" PGPASSFILE="$PWD/pgpass
 STATE_DIR=$PWD tmp=$PWD WRITER=$PGHOST TMP_SECRET=bootstrap IMAGE=test db_pod=initializer pod_uid=fixture
 KCTL=(kubectl)
 # shellcheck source=examples/eks-fleet/db-credentials.sh
-source "${DB_CREDENTIALS}"
+source "$EKS_FILES/db-credentials.sh"
 nix_eval() {
   # Keep runtime values outside the Nix store. Override only the CA mount location.
   nix --extra-experimental-features nix-command eval --store dummy:// --json --impure \
-    --expr "let renderer = import ${TEST_EKS_RENDERER};
-      lib = import ${NIXPKGS_LIB};
-      cfg = renderer { inherit lib; };
+    --expr "let cfg = import $EKS_RENDERER { lib = import $NIX_LIB; };
       f.roleServiceConf = args: cfg.roleServiceConf (args // { caPath = builtins.getEnv \"PGSSLROOTCERT\"; }); in $1"
 }
 
@@ -59,7 +57,7 @@ reject_passwords
 mv original db-password-worker
 
 # The installer uses the guarded SQL from the Pod's immutable Secret.
-bootstrap_pod "${BOOTSTRAP_LOGIN}" "$db_pod" > pod.json
+bootstrap_pod "$EKS_FILES/bootstrap-login.sh" "$db_pod" > pod.json
 bootstrap_secret "$db_pod" "$pod_uid" > secret.json
 python3 -I "${CREDENTIAL_POD}"
 PGPASSWORD=fixture DB_PASSWORDS=$PWD bash "$ACCESS"
@@ -95,9 +93,11 @@ echo >> candidate.conf
 if stage_secret "${secret[@]}" 2>denial; then exit 1; fi
 grep -q 'Restore the original credentials for Secret control' denial
 
-python3 -I "${CONTROL_TEST}" "${CONTROL_INSTALL}" "${CONTROL_CAPACITY}"
-# Supply the sourced helpers only, never the deployer under test.
-FLEET_OBJECT="$TEST_FLEET_OBJECT" PG_PRIVATE="$TEST_PG_PRIVATE" \
-  bash "${ROSTER_TEST}" "${INSTALLATION_SCRIPT}" "${HELPER_SCRIPT}"
-bash "${OPERATOR_TEST}" "${DEPLOY_EKS_FLEET}"
+python3 -I "$CONTROL_TEST" "$EKS_FILES/control-install.py" "$EKS_FILES/control-capacity.json"
+# Only the roster helpers need these bindings; exercise the deployer's own environment separately.
+(
+  export FLEET_OBJECT PG_PRIVATE
+  bash "$ROSTER_TEST" "$EKS_FILES/installation.sh" "$HELPER_SCRIPT"
+)
+env -u HYDRA_GROUPED_CHART bash "$OPERATOR_TEST" "$DEPLOY_EKS_FLEET"
 touch "${out:?}"

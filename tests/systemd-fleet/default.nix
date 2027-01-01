@@ -5,12 +5,15 @@
 }:
 let
   inherit (pkgs) lib;
+  inherit (pkgs.stdenv.hostPlatform) system;
   inherit (hydra.lib) groupedPostgres;
   binding = lib.optionalAttrs (workload != null) { inherit workload; };
   inventory = import ../../modules/nixos/fleet-inventory.nix {
     inherit lib groupedPostgres;
     hosts = import ./hosts.nix;
-    spec = import ../../modules/hydra/policy.nix { inherit lib groupedPostgres workload; };
+    spec =
+      (import ../../modules/hydra/policy.nix { inherit lib groupedPostgres workload; })
+      // lib.optionalAttrs (system != "x86_64-linux") { workerSystems = [ system ]; };
     sharedEvaluation = true;
   };
   fleet = (import groupedPostgres).mkFleet (inventory.settings // { inherit lib; });
@@ -127,6 +130,7 @@ let
     }
   );
   inputs = (pkgs.formats.json { }).generate "systemd-fleet-inputs.json" {
+    inherit system;
     applications = builtins.attrNames inventory.hosts;
     workers = inventory.endpoints.workers;
     staging_url = inventory.staging.url;
@@ -185,7 +189,7 @@ pkgs.testers.runNixOSTest {
           };
           variables = awsEnv;
           systemPackages = [
-            hydra.packages.${pkgs.stdenv.hostPlatform.system}.hydra-managed-warm-issuer-postgres
+            hydra.packages.${system}.hydra-managed-warm-issuer-postgres
             pkgs.postgresql
           ];
         };

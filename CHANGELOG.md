@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Share catalog preflight with an opt-in native ARM Linux guest. Cloud targets and the x86_64 release gates are unchanged. Check all active guides on either Linux host.
+- Require the original manifest executable for stock checks as well as site checks. Reuse the checked VM inventory on every Patroni voter and test journal and receiver access on each provider.
+
 - Pinned Hydra `56441ee33` for fresh candidates, including the launch-pool lock ordering fix and the upstream partial-WAL regression. [Keep older openers separate](docs/upstream.md#known-compatibility-constraint-at-this-pin); this is not a migration.
 
 - Check both jobsets on every VM controller before a new canary registration. Keep lookup and replay on the original guarded route. The systemd drill now tests registration before controller activation and timer-driven advertisement.

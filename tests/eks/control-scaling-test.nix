@@ -10,11 +10,7 @@
   blds,
 }:
 let
-  controls = {
-    gateway = 65;
-    highs = 70;
-    coordinator = 75;
-  };
+  controls = (lib.importJSON ../../examples/eks-fleet/example.tfvars.json).control_cpu_targets;
   settings = {
     service_groups = {
       fleet-0 = "az-a";

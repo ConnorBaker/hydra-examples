@@ -13,34 +13,30 @@ let
     loadPools
     freshPools
     ;
+  example = lib.importJSON (repo.outPath + "/examples/eks-fleet/example.tfvars.json");
+  service_groups = {
+    fleet-0 = "us-east-2a";
+    fleet-1 = "us-east-2b";
+  };
+  repository = if native then plan.repository else "example.invalid/hydra";
+  pinned = digit: "${repository}@sha256:${lib.concatStrings (lib.replicate 64 digit)}";
+  image = pinned "0";
+  workerImage = pinned "1";
+  inherit (base.shared.inputs) authorities;
   inherit
-    (import (repo.outPath + "/nix/eks-renderer.nix") {
+    (import ./paired.nix {
       inherit lib;
-      inherit (repo.inputs.hydra.lib) groupedPostgres groupedKubernetes;
+      inherit (repo.lib) eksFleet;
     })
-    renderer
+    sources
     ;
   run =
     sharedEvaluation: builderPools: external:
     let
-      f = import renderer {
+      f = import base.renderer {
         inherit lib sharedEvaluation builderPools;
         portable = native;
       };
-      inherit
-        (import ./paired.nix {
-          inherit lib;
-          eksFleet = repo.lib.eksFleet;
-        })
-        sources
-        ;
-      image = "${
-        if native then plan.repository else "example.invalid/hydra"
-      }@sha256:${lib.concatStrings (lib.replicate 64 "0")}";
-      workerImage = "${
-        if native then plan.repository else "example.invalid/hydra"
-      }@sha256:${lib.concatStrings (lib.replicate 64 "1")}";
-      inherit (base.shared.inputs) authorities;
       setup = f.setupAConfig { authorityA = builtins.head authorities; };
       withRoster =
         r:
@@ -65,21 +61,13 @@ let
       };
       evals = f.mkEvaluators {
         inherit image sources authorities;
-        zones =
-          if native then
-            plan.zones
-          else
-            [
-              "us-east-2a"
-              "us-east-2b"
-            ];
+        zones = if native then plan.zones else builtins.attrValues service_groups;
       };
       builders = f.mkBuilders (
         {
           inherit workerImage warmWorkers receiptA;
           inherit nativeCache;
-          cacheImage =
-            if native then "${plan.repository}@sha256:${lib.concatStrings (lib.replicate 64 "2")}" else image;
+          cacheImage = if native then pinned "2" else image;
           cacheBucket = if native then plan.cache_bucket else "hydra-bucket";
           region = if native then plan.region else "us-east-2";
           advertisedDerivationCaches.builder = if external then "https://staging.invalid" else f.stagingUrl;
@@ -116,60 +104,35 @@ let
     };
   # example.tfvars.json, and its opt-in growth variant. The installer overlays
   # services after rendering; builders must not pass through the overlay.
+  elastic = {
+    inherit (example) control_cpu_targets;
+    inherit service_groups;
+    listener_cpu_targets = null;
+  };
   fresh =
-    grow:
+    settings:
     let
+      grow = (settings.listener_cpu_targets or null) != null;
       bundles =
         if native then
-          run plan.shared_evaluation plan.builder_pools ((plan.listener_cpu_targets or null) != null)
+          run plan.shared_evaluation plan.builder_pools grow
         else
-          run true freshPools grow;
+          run example.shared_evaluation freshPools grow;
       overlay = import (repo.outPath + "/examples/eks-fleet/control-scaling.nix") {
-        inherit lib;
-        settings =
-          if native then
-            plan // { inherit native; }
-          else
-            {
-              service_groups = {
-                fleet-0 = "us-east-2a";
-                fleet-1 = "us-east-2b";
-              };
-              control_cpu_targets = {
-                gateway = 65;
-                highs = 70;
-                coordinator = 75;
-              };
-              listener_cpu_targets =
-                if grow then
-                  {
-                    eval-a = 55;
-                    eval-b = 70;
-                  }
-                else
-                  null;
-            };
+        inherit lib settings;
       };
     in
     lib.mapAttrs (k: bundle: if k == "builders" then bundle else overlay bundle) bundles;
-  profiles = lib.cartesianProduct {
-    shared = [
+  profiles = lib.cartesianProduct (
+    lib.genAttrs [ "shared" "load" "external" ] (_: [
       true
       false
-    ];
-    load = [
-      true
-      false
-    ];
-    external = [
-      true
-      false
-    ];
-  };
+    ])
+  );
   name = args: lib.concatStringsSep "-" (lib.mapAttrsToList (k: v: if v then k else "no${k}") args);
 in
 if native then
-  fresh false
+  fresh (plan // { inherit native; })
 else
   builtins.listToAttrs (
     map (
@@ -180,6 +143,14 @@ else
     ) profiles
   )
   // {
-    elastic = fresh false;
-    listener-growth = fresh true;
+    elastic = fresh elastic;
+    listener-growth = fresh (
+      elastic
+      // {
+        listener_cpu_targets = {
+          eval-a = 55;
+          eval-b = 70;
+        };
+      }
+    );
   }

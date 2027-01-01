@@ -76,7 +76,7 @@ For a compatible release, use the recipe guide above and its **fresh** `example.
 
 ## Local checks
 
-Start with the [independent consumer check](docs/testing.md#catalog-qualification). It tests selected derivations, signed staging and cold local reads. The optional catalog guest adds real service execution and controller loss; hosted qualification remains separate.
+Start with the [independent consumer check](docs/testing.md#catalog-qualification). It tests selected derivations, signed staging and cold local reads. The [opt-in catalog guest](docs/testing.md#native-catalog-guests) exercises service execution and controller loss. An ARM trial is development evidence only; deployed systems still require x86_64 and hosted qualification.
 
 `nix develop` supplies the local tools. Run `nix run .#test-terraform` from a clean checkout for mocked infrastructure plans. See [testing](docs/testing.md) for offline package checks, the shared chart and resource requirements for opt-in guest builds. Local results do not certify hosted behavior.
 

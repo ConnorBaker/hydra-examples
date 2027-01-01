@@ -81,7 +81,10 @@ jq -e --arg rev "$siteRev" --arg lock "$(sha256sum < "$project/flake.lock" | cut
 jq -cS '.site.packages["controller-image"] = .site.packages["worker-image"]' ../site.json >../changed
 refuse 'candidate manifest mismatch' verify-site "$project" ../changed
 cp "$cli" ../copied-cli
+cli=../copied-cli refuse 'wrong CLI' create
+cli=../copied-cli refuse 'wrong CLI' verify ../candidate.json
 cli=../copied-cli refuse 'wrong CLI' create-site "$project"
+cli=../copied-cli refuse 'wrong CLI' verify-site "$project" ../site.json
 printf '\n' >>"$project/project.nix"
 refuse 'need a clean Git checkout' create-site "$project"
 # Extra consumer outputs are not Hydra roles and must not be represented as verified.

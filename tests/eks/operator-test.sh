@@ -524,7 +524,6 @@ for control in empty failed; do
   CONTROL_CASE=$control SOURCE_REPLY=$old_sources refuse_install 'Expected a working resource metrics API'
 done
 CONTROL_CASE=ready SOURCE_REPLY=$old_sources refuse_install "$source_error"
-CONTROL_CASE=ready refuse_install 'cannot adopt legacy workloads' --adopt-legacy
 SOURCE_REPLY=$old_sources refuse_install "$source_error"
 for change in '.registration="registration-v1"' '., {}' '.sources={a:{},b:{}}' '.sources.b=.sources.a' \
     '.sources.b.source |= sub("0000";"1000")' '.sources.b.evaluationArgs[2]="2"' '.sources.a.extra=null'; do
@@ -785,7 +784,8 @@ jq -n '["worker-steady-1","worker-steady-2","worker-burst-1"] | map({key:.,value
   # The packaged DNS observer is also the operator's read-only recheck. Do not
   # let a late transport error, a changed binding or multiple targets leak an
   # apparently usable tfvars document. No Route 53 writer belongs in install.
-  if grep -Fq 'change-resource-record-sets' "$installer" "${DNS_OBSERVER:?}"; then exit 1; fi
+  DNS_OBSERVER=$EKS_FILES/dns/observe.sh
+  if grep -Fq 'change-resource-record-sets' "$installer" "$DNS_OBSERVER"; then exit 1; fi
   export DNS_SETTINGS='{"cluster":"fixture","region":"us-east-2","endpoint":"https://fixture.example.invalid",
     "vpc_id":"vpc-12345678","vpc_cidr":"10.42.0.0/16","alb_role_arn":"arn:aws:iam::123456789012:role/fixture-alb",
     "hostname":"hydra.example.internal","route53_zone_id":"ZPRIVATE","unrelated":"omit",
@@ -891,7 +891,7 @@ for gw in ' | .items=[]' ' | del(.items[0].metadata.annotations)' \
           ' | .items[].status.conditions[0].status="False"' ' | .metadata.continue="more"'; do
   GATEWAY_FILTER=$gw refuse_smoke 'Expected ready registration-v2 gateways'
 done
-echo "Refused three old coordinator writes and five unconfirmed gateway rollouts"
+echo "Refused unready jobsets on both lanes and five unconfirmed gateway rollouts"
 "${smoke[@]}" >smoke.log
 # Real client and profile renderer. Stub the helper, including a lost reply
 # after it emitted the complete expected output, and the burst above.

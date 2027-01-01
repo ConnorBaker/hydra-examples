@@ -31,7 +31,7 @@ substituters =' GOMAXPROCS=1 "$plan_check"
 
 A limit is not a guarantee that a run fits. Check the exit status, cgroup peak and OOM events. Stop on pressure; never count interrupted roots. Do not force all `systems` and `compact` outputs with one unrestricted evaluation.
 
-The [flake checks](../nix/checks.nix) are ordinary Nix derivations, not steps in another runner. `nix flake check` on **aarch64-linux** runs the native checks; **x86_64-linux also includes three large guest tests**. Use `--no-build` for evaluation only. Select checks explicitly on a shared x86_64 builder:
+The [flake checks](../nix/checks.nix) are ordinary Nix derivations, not steps in another runner. `nix flake check` on **aarch64-linux** runs native checks, including the guide checker against the x86_64 release target names; **x86_64-linux also includes three large guest tests**. Use `--no-build` for evaluation only. Select checks explicitly on a shared x86_64 builder:
 
 ```sh
 nix flake check --no-build --no-update-lock-file
@@ -55,29 +55,55 @@ bash tests/consumer.sh
 
 The [consumer test](../tests/consumer.sh) creates a separate catalog flake pinned to that Git commit. It compares the deployment identity to the x86_64 workload, then tests local-architecture builds. Iets must select exactly the staged `.drv` for each lane. A missing declared input must break the signed input closure. The manual and index must match independent bytes. A different signing key publishes the outputs to a disposable file cache. After removing both private output keys, the verifier must reject a wrong key with the same name and recover each signed result into a fresh local store with matching bytes and NAR hash. Check the daemon logs for cache reuse. This does **not** schedule a distributed build or exercise provider storage.
 
-**Opt-in distributed test:** use the unmodified [catalog consumer](consumer.md#local-preflight), not the Recipes root. First verify both clean commits and the [site manifest](releases.md#private-site-manifest). Reserve the [systemd guest budget](#grouped-aws-guest-checks) on a separate authorized x86_64 Linux KVM host. Do not run these commands on an operator host. Use a private, empty, absolute `evidence` directory outside Git. Preload dependencies, disable remote builders and substitutes, and keep the source link for the entire drill. Evaluating a package path does not realize the inputs that a machine must install.
+### Native catalog guests
+
+Use the unmodified [catalog consumer](consumer.md#local-preflight), not the Recipes root. Verify both clean commits and the [site manifest](releases.md#private-site-manifest) first. The [same workload compiler](../tests/catalog.nix) checks the exported x86_64 site and the **native** workload against the pinned template. The default guest target remains `x86_64-linux`. On `aarch64-linux` this is a separate, opt-in development drill with ARM inputs, worker capabilities and installation fingerprint. It does **not** qualify x86_64, change any deployment or authorize reusing a backup, host, image or artifact across architectures.
+
+On a trusted native Linux host with cached dependencies and a separately authorized resource budget, take a preview first. No emulation, substitutes or remote builders. Keep an empty, absolute, private `evidence` directory outside Git. A dry run can require substantial evaluation memory.
 
 ```bash
 set -euo pipefail
 umask 077
-[[ $(uname -sm) == 'Linux x86_64' && -c /dev/kvm && ${evidence:?} == /* ]]
+case $(uname -sm) in
+  'Linux aarch64') system=aarch64-linux ;;
+  'Linux x86_64') system=x86_64-linux ;;
+  *) exit 1 ;;
+esac
+[[ $(nix eval --offline --impure --raw --expr builtins.currentSystem) == "$system" ]]
 status=$(git status --porcelain)
-[[ -z $status && -d $evidence && ! -e $evidence/sources && ! -L $evidence/sources ]]
-consumer="git+file://$PWD?rev=$(git rev-parse HEAD)"
-export consumer
+[[ -z $status && ${evidence:?} == /* && -d $evidence && ! -L $evidence ]]
+contents=$(ls -Ab -- "$evidence")
+[[ -z $contents && ! -e $evidence/sources && ! -L $evidence/sources ]]
+rev=$(git rev-parse --verify 'HEAD^{commit}')
+export consumer="git+file://$PWD?rev=$rev"
 opts=(--offline --builders '' --max-jobs 1 --cores 1 --no-update-lock-file --no-write-lock-file --option substitute false)
-nix build "${opts[@]}" --out-link "$evidence/sources" "$consumer#workload-sources"
-expected=$(nix eval --offline --no-update-lock-file --raw "$consumer#lib.identity.workload.directory")
-test "$(readlink -e "$evidence/sources")" = "$expected"
-nix build "${opts[@]}" --no-link -L --json --impure --expr '
-  let
-    consumer = builtins.getFlake (builtins.getEnv "consumer");
-    recipes = consumer.inputs.recipes;
-  in import (recipes.outPath + "/tests/systemd-fleet/catalog.nix") { inherit consumer; }
-' >"$evidence/guest.json" 2>"$evidence/guest.log"
+recipes=$(nix eval --offline --impure --raw --expr '(builtins.getFlake (builtins.getEnv "consumer")).inputs.recipes.outPath')
+args=(--impure --arg consumer 'builtins.getFlake (builtins.getEnv "consumer")' --argstr system "$system")
+catalog=(-f "$recipes/tests/catalog.nix" "${args[@]}")
+guest=(-f "$recipes/tests/systemd-fleet/catalog.nix" "${args[@]}")
+nix build "${opts[@]}" --dry-run --no-link "${catalog[@]}" sources
 ```
 
-Use a checkout path without spaces or URL metacharacters. Require a successful **fresh execution**, not just a cached output; record the exact derivation and logs. The [catalog entry point](../tests/systemd-fleet/catalog.nix) checks the consumer's identities and sources, then reuses the [systemd drill](../tests/systemd-fleet/driver.py). It registers the two observed worker invocations with the controllers still unarmed, waits for the installed timers to advertise both routes, and requires both jobsets ready on each gateway. It discards the first 202 body, loses the accepting controller, recovers the original handle through the peer and requires one registration per lane. Check the staged derivations, selected names, winning worker invocations, independent settlement and both cold results. A wrong key must also fail **after** retention, with empty receipt output. Rehash the result after rejection and exact replay. This uses disposable PostgreSQL and Garage, not a hosted database or a provider-managed identity. It does not qualify other consumer workloads.
+**Stop for resource approval.** Realize and root the matching source closure before evaluating the VM systems. Save the architecture and the two actual inputs, not just the x86_64 site identity. Keep the root for the entire drill.
+
+```bash
+nix build "${opts[@]}" --out-link "$evidence/sources" "${catalog[@]}" sources
+nix eval --offline --json "${catalog[@]}" workload >"$evidence/workload.json"
+printf '%s\n' "$system" >"$evidence/system"
+actual=$(readlink -e "$evidence/sources")
+expected=$(jq -er '.directory | strings' "$evidence/workload.json")
+[[ -n $expected && $actual == "$expected" ]]
+nix build "${opts[@]}" --dry-run --no-link "${guest[@]}"
+```
+
+**Do not start a guest as part of routine checks.** Review the preview and reserve the [systemd fleet budget](#grouped-aws-guest-checks) on a separate, idle KVM machine of the selected architecture. Do not use an operator host. Only after explicit approval, in the same shell:
+
+```bash
+[[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]
+nix build "${opts[@]}" --no-link -L --json "${guest[@]}" >"$evidence/guest.json" 2>"$evidence/guest.log"
+```
+
+Use a checkout path without spaces or URL metacharacters. Require a successful **fresh execution**, not just a cached output; record the exact derivation and logs. The [catalog entry point](../tests/systemd-fleet/catalog.nix) checks the consumer's identities and sources, then reuses the [systemd drill](../tests/systemd-fleet/driver.py). It registers the two observed worker invocations with the controllers still unarmed, waits for the installed timers to advertise both routes, and requires both jobsets ready on each gateway. It discards the first 202 body, loses the accepting controller, recovers the original handle through the peer and requires one registration per lane. Check both worker launch scopes and staged derivation systems, selected names, winning worker invocations, independent settlement and both cold results. A wrong key must also fail **after** retention, with empty receipt output. Rehash the result after rejection and exact replay. This uses disposable PostgreSQL and Garage, not a hosted database or a provider-managed identity. It does not qualify other consumer workloads.
 
 ## Locked Hydra checks
 

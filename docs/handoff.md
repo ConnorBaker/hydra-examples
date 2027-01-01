@@ -9,7 +9,7 @@
 ## What to qualify next
 
 1. Check both spelling variants of the [catalog](consumer.md), the independent [site manifest](releases.md#private-site-manifest) and the [change review rehearsal](lifecycle.md#rehearse-with-the-catalog). Run the mock caller and all standalone suites. Preserve exact deployment lock identities; see the [pool opener compatibility constraint](upstream.md#known-compatibility-constraint-at-this-pin).
-2. Use the [opt-in reference drill](testing.md#catalog-qualification) on a separately approved x86_64 KVM builder. An evaluated target, synthetic status or signed local build is not a completed service run.
+2. Run the [opt-in reference drill](testing.md#native-catalog-guests) on a separately approved native KVM builder. Keep ARM development results separate from mandatory x86_64 qualification. An evaluated target, synthetic status or signed local build is not a completed service run.
 3. Qualify a disposable managed VM and Kubernetes site first, then each remaining combination [individually](qualification.md). Keep candidate status until there is independent provider, lifecycle, cost and release evidence. No hosted or signing environment is configured here.
 
 ## Ownership boundaries to preserve

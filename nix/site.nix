@@ -10,15 +10,10 @@ let
   inherit (nixpkgs) lib;
   inherit (hydra.lib) groupedPostgres groupedKubernetes;
   target = nixpkgs.legacyPackages.x86_64-linux;
-  compiled =
-    import ./workload.nix
-      {
-        inherit groupedPostgres;
-        pkgs = target;
-      }
-      (configuration {
-        pkgs = target;
-      });
+  compiled = recipes.lib.mkWorkload {
+    inherit configuration;
+    system = target.stdenv.hostPlatform.system;
+  };
   inherit (compiled)
     workload
     spec

@@ -89,6 +89,7 @@ manifest=$(nix --extra-experimental-features 'nix-command flakes' eval --json --
       operators = builtins.mapAttrs (_: app: app.program) (projectRoles site "apps");
     };
   in {
+    cli = repo.packages."'"$CLI_SYSTEM"'".recipes-manifest.outPath;
     schema = 1;
     status = "candidate";
     supported = [];
@@ -106,7 +107,6 @@ manifest=$(nix --extra-experimental-features 'nix-command flakes' eval --json --
         hydra-managed-warm-worker-postgres-pod hydra-managed-warm-issuer-postgres;
     };
   } // (if '"$site"' then {
-    cli = repo.packages."'"$CLI_SYSTEM"'".recipes-manifest.outPath;
     matches = builtins.toJSON (projection canonical) == builtins.toJSON (projection (project // {
       inherit (project.lib) identity lanes;
     }));
@@ -122,15 +122,13 @@ manifest=$(nix --extra-experimental-features 'nix-command flakes' eval --json --
     select(.source.rev == $rev and .source.lockSha256 == $lock and
            .inputs.hydra == ($hydra.locked | pin) and
            .inputs.nixpkgs == ($nodes[$hydra.inputs.nixpkgs].locked | pin)) |
-    if $siteRev != "" then
-      if .cli + "/bin/recipes-manifest" != $cli then error("recipes-manifest: wrong CLI")
-      elif .site.source.rev != $siteRev or .site.source.lockSha256 != $siteLock or
-           .site.recipes != (.source | pin) or .source.narHash != $siteNar
-      then error("recipes-manifest: wrong project or Recipes source")
-      elif .matches != true
-      then error("recipes-manifest: site identity or packages mismatch")
-      else del(.cli, .matches) end
-    else . end') || die 'evaluation or pin mismatch'
+    if .cli + "/bin/recipes-manifest" != $cli then error("recipes-manifest: wrong CLI")
+    elif $siteRev == "" then del(.cli)
+    elif .site.source.rev != $siteRev or .site.source.lockSha256 != $siteLock or
+         .site.recipes != (.source | pin) or .source.narHash != $siteNar
+    then error("recipes-manifest: wrong project or Recipes source")
+    elif .matches != true then error("recipes-manifest: site identity or packages mismatch")
+    else del(.cli, .matches) end') || die 'evaluation or pin mismatch'
 
 if [[ $1 == create* ]]; then
   printf '%s\n' "$manifest"

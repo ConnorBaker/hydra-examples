@@ -124,6 +124,11 @@ class ReceiverTest(unittest.TestCase):
         self.save_runs(self.runs)
         self.write('profiles', self.plan)
 
+    def reject_plan(self, target, change, error):
+        with self.subTest(change=change), patch.dict(target, change):
+            self.write('profiles', self.plan)
+            self.refuse(error)
+
     def test_workload_before_prepare(self):
         for key in (None, 'invalid', 'name:' + recover.OTHER_KEY):
             for profile in self.plan['profiles'].values():
@@ -133,15 +138,12 @@ class ReceiverTest(unittest.TestCase):
         for profile in self.plan['profiles'].values():
             profile['trustedPublicKey'] = KEY
         for change in (dict(workload=None), dict(workload=SITE), dict(site=SITE)):
-            self.write('profiles', self.plan | change)
-            self.refuse('workload')
+            self.reject_plan(self.plan, change, 'workload')
         q = self.plan['profiles']['b']['managedWarmQueue']
         for field, change in [(q['rule'], dict(name=['release', 'artifact'])),
                               (q['rule'], dict(profile='lane-a')),
                               (q['evaluator']['resourceLimits'][0], dict(maximum=3))]:
-            with patch.dict(field, change):
-                self.write('profiles', self.plan)
-                self.refuse('workload')
+            self.reject_plan(field, change, 'workload')
         self.custom()
         plain = dict(self.plan)
         del plain['workload']
@@ -158,9 +160,7 @@ class ReceiverTest(unittest.TestCase):
             (q['rule'], dict(profile='lane-a'), 'profile'),
             (q['evaluator']['resourceLimits'][0], dict(maximum=3.0), 'CPU'),
         ]:
-            with self.subTest(change=change), patch.dict(target, change):
-                self.write('profiles', self.plan)
-                self.refuse(error)
+            self.reject_plan(target, change, error)
         self.write('profiles', self.plan)
         self.runs['b']['path'] += '-other'
         self.save_runs(self.runs)
@@ -282,9 +282,7 @@ class ReceiverTest(unittest.TestCase):
         for allocation in [{'owner': 'lane-a', 'ranges': RANGES},
                            {'owner': 'lane-b', 'ranges': [RANGES[0], RANGES[1] | {'last': 2001}]},
                            {'owner': 'lane-b', 'ranges': [RANGES[0] | {'first': True}, RANGES[1]]}]:
-            with self.subTest(allocation=allocation), patch.dict(evaluator, invocationRange=allocation):
-                self.write('profiles', self.plan)
-                self.refuse('invocation range')
+            self.reject_plan(evaluator, dict(invocationRange=allocation), 'invocation range')
 
     def test_duplicate_publication(self):
         self.requests['a'] = self.requests['b']
@@ -295,9 +293,7 @@ class ReceiverTest(unittest.TestCase):
         for fields, error in [({'wireHistory': 'd' * 64}, 'foreign profile'),
                               ({'scope': 'd' * 64}, 'foreign profile'),
                               ({'evaluator': queue['evaluator'] | {'registry': {}, 'ledger': {}}}, 'unexpected database target')]:
-            with self.subTest(fields=fields), patch.dict(queue, fields):
-                self.write('profiles', self.plan)
-                self.refuse(error)
+            self.reject_plan(queue, fields, error)
 
     def test_negative_controls(self):
         recover.WORK.mkdir(mode=0o700)

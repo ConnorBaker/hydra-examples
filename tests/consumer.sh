@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 rev=$(git rev-parse HEAD)
 [[ -z $(git status --porcelain) && -f templates/project/project.nix ]]
-stock_lock=$PWD/flake.lock
+recipes=$PWD
 root=$(jq -rn --arg dir "$PWD" '$dir | split("/") | map(@uri) | join("/")')
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -17,48 +17,21 @@ cd "$work"
 sed -i "s|github:ConnorBaker/hydra-recipes|git+file://$root?rev=$rev|" flake.nix
 nix flake lock --offline
 nix eval --offline --no-update-lock-file --json .#lib.identity | jq -e --arg rev "$rev" \
-  --slurpfile stock "$stock_lock" --slurpfile project flake.lock '
+  --slurpfile stock "$recipes/flake.lock" --slurpfile project flake.lock '
   $stock[0].nodes.hydra.locked as $hydra | $project[0] as $p |
   $p.nodes[$p.nodes[$p.nodes[$p.root].inputs.recipes].inputs.hydra].locked == $hydra and
   .hydraRevision == $hydra.rev and .recipesRevision == $rev and
   .workload.project == "catalog" and .workload.jobs.b.cpu == 3' >/dev/null
 nix eval --offline --json .#lib.lanes | jq -e '. == {manual:"a",index:"b"}' >/dev/null
-# Test the local architecture without ever changing the x86 deployment.
-cat >check.nix <<'NIX'
-let
-  project = builtins.getFlake (toString ./.);
-  recipes = project.inputs.recipes;
-  system = builtins.currentSystem;
-  compile = system: recipes.lib.mkWorkload { inherit system; configuration = import ./project.nix; };
-  compiled = compile system;
-  deployed = compile "x86_64-linux";
-  package = project.packages.x86_64-linux.workload-sources;
-  identity = project.lib.identity.workload;
-  tools = recipes.inputs.hydra.packages.${system};
-  inherit (compiled) sources spec;
-  profiles = builtins.mapAttrs (slot: _: {
-    source = "${sources}/${slot}.nix";
-    inherit (spec) evaluationArgs;
-  }) spec.lanes;
-in
-assert package.drvPath == deployed.sources.drvPath && package.outPath == identity.directory;
-assert builtins.all (lane: (deployed.job lane).outPath == identity.inputs.${lane}) [ "a" "b" ];
-assert builtins.toJSON deployed.workload == builtins.toJSON identity;
-{
-  inherit sources;
-  inherit (tools) hydra-iets hydra-evaluator-worker;
-  journal = ((project.lib.mkKubernetes {}).bootstrapConfig {
-    sources = profiles;
-    iets = "${tools.hydra-iets}/bin/iets";
-  }).eval_a;
-}
-NIX
+# Only the native workload inputs and tools, never the guest derivation.
+catalog_args=(--impure -f "$recipes/tests/catalog.nix" --arg consumer 'builtins.getFlake (toString ./.)' --arg system 'builtins.currentSystem')
+system=$(nix eval --impure --raw --expr builtins.currentSystem)
 opts=(--offline --no-link --no-write-lock-file --no-update-lock-file --print-out-paths -j1 --cores 1 --builders '' --option substitute false)
-get() { nix build "${opts[@]}" --impure -f check.nix "$1"; }
+get() { nix build "${opts[@]}" "${catalog_args[@]}" "$1"; }
 sources=$(get sources)
 iets=$(get hydra-iets)
 worker=$(get hydra-evaluator-worker)
-nix eval --offline --impure --json -f check.nix journal >journal.json
+nix eval --offline --json "${catalog_args[@]}" journal >journal.json
 "$worker/bin/hydra-evaluator-worker" --validate-journal "$PWD/journal.json"
 jq -er '.profiles[0].evaluationArgs[]' journal.json >args
 mapfile -t args <args
@@ -69,6 +42,7 @@ for lane in a b; do
   source=$sources/$lane.nix
   drv=$(nix-instantiate --impure --add-root "$PWD/$lane.drv" "$source" -A ci.job)
   drv=$(realpath "$drv")
+  [[ $(nix-store -q --binding system "$drv") == "$system" ]]
   "$iets/bin/iets" eval-jobs "${args[@]}" --eval-store daemon --option allow-import-from-derivation false --max-jobs 0 "$source" >"$lane.report"
   jq -es --arg drv "$drv" 'length == 1 and (.[0] | .attrPath == ["release","artifact"] and
     .drvPath == $drv and (.outputs | keys) == ["out"])' "$lane.report" >/dev/null

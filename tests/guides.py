@@ -11,7 +11,6 @@ from markdown_it import MarkdownIt
 from markdown_it.tree import SyntaxTreeNode
 
 MARKDOWN = MarkdownIt('commonmark').enable('table')
-HISTORY = {Path('PLAN.md'), Path('WIP.md')}
 EC2 = runpy.run_path('modules/ec2/cli.py')
 PIN = runpy.run_path('tests/baseline/compare.py')['locked_pin']()['rev']
 
@@ -113,7 +112,7 @@ def parse_nix(code):
 
 
 def audit(targets):
-    pages = set(Path().rglob('*.md')) - HISTORY
+    pages = set(Path().rglob('*.md'))
     subprocess.run(['lychee', '--offline', '--include-fragments', '--no-progress', *sorted(pages)], check=True)
     todo, visited, apps = {Path('README.md')}, set(), set()
     while todo:

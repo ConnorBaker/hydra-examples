@@ -2,28 +2,22 @@
   hydra,
   settings,
   name,
+  group ? { },
   interface ? if settings ? provider then "eth0" else "ens5",
 }:
 { lib, pkgs, ... }:
 let
   members = lib.mapAttrs (_: node: node.ip) (
-    lib.filterAttrs (_: node: node.role == "database") settings.nodes
+    group.databases or (lib.filterAttrs (_: node: node.role == "database") settings.nodes)
   );
-  # Native deployments supply physical nodes only. Resolve evaluator HBA
-  # lanes with the same checked grouping used by the application modules.
+  # The guest fixture supplies clients (including any receiver) directly.
   clients =
-    if settings ? provider then
-      (import ../ec2/inventory.nix {
-        inherit lib;
-        inherit (hydra.lib) groupedPostgres;
-        deployment = settings;
-      }).inventory.hosts
-    else
-      lib.filterAttrs (_: node: node.role != "database") settings.nodes;
+    group.inventory.hosts or (
+      assert !(settings ? provider);
+      removeAttrs settings.nodes (builtins.attrNames members)
+    );
   inherit (clients) control1 control2;
-  # Keep the receiver out of the application inventory. The guest fixture
-  # supplies it directly as a client instead. Remove controls by name so
-  # the upstream distinct-address check still sees any IP aliases.
+  # Remove controls by name so the upstream check still sees IP aliases.
   extraClients =
     lib.attrValues (
       removeAttrs clients [

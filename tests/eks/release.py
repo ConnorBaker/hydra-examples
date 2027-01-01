@@ -18,13 +18,13 @@ assert os.environ['NIX_BUILD_TOP'] and Path(os.environ['KUBECONFIG']) == Path.cw
 command = ['kubectl', '--context', 'trial', '-n', 'hydra-fleet']
 control = runpy.run_path(script)
 kube, helm = control['clients'](command)
-fleet = json.loads(Path(profiles).read_text())[profile]
+trial = json.loads(Path(profiles).read_text())[profile]
+fleet, settings = trial['fleet'], trial['settings']
+os.environ['HYDRA_CONTROL'] = json.dumps(settings)
 capacity = json.loads(Path(budget).read_text())
 limits = {} if profile in ('fixed', 'regular') else capacity['maxReplicas']
 if profile == 'growth':
     limits = limits | capacity['listenerMax']
-os.environ['HYDRA_CONTROL'] = json.dumps({'control_cpu_targets': limits or None,
-                                        'listener_cpu_targets': capacity['listenerMax'] if profile == 'growth' else None})
 record = Path(os.environ['HYDRA_RECORD'])
 checkpoint = Path('worker-deployments.json')
 refuses = TestCase().assertRaisesRegex
@@ -239,6 +239,25 @@ def verify_readbacks():
     verify()
     print(profile, 'refused changed history, account, role, journal, mounts, routes and stale workload evidence')
 
+
+# The installer uses the presence of targets to select its scale limits. Check
+# the actual CPU policy separately, including missing, extra and duplicate HPAs.
+controls, listeners = settings['control_cpu_targets'], settings['listener_cpu_targets']
+assert (controls is None) == (profile in ('fixed', 'regular'))
+assert (listeners is not None) == (profile == 'growth')
+if controls is not None:
+    assert set(controls) == {'gateway', 'coordinator', 'highs'}
+if listeners is not None:
+    assert set(listeners) == {'eval-a', 'eval-b'}
+targets = (controls or {}) | (listeners or {})
+hpas = [o for o in items()['items'] if o['kind'] == 'HorizontalPodAutoscaler']
+assert sorted(o['metadata']['name'] for o in hpas) == sorted(targets)
+for hpa in hpas:
+    name, spec = hpa['metadata']['name'], hpa['spec']
+    assert spec['scaleTargetRef']['name'] == name and spec['maxReplicas'] == limits[name]
+    assert type(targets[name]) is int and 40 <= targets[name] <= 90
+    assert spec['metrics'] == [{'type': 'Resource', 'resource': {
+        'name': 'cpu', 'target': {'type': 'Utilization', 'averageUtilization': targets[name]}}}]
 
 cli('unstarted')
 if not limits:

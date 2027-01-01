@@ -126,6 +126,8 @@ def start_workers(nodes, data):
     for route in data["workers"].values():
         vm = nodes[route["host"]]
         vm.fail("systemctl is-active hydra-worker")
+        worker = runner.decode(vm.succeed(f"cat {RUNTIME}/worker.json"))
+        assert worker["launchScopes"] == [{"key": "builder", "systems": [data["system"]]}]
         vm.succeed("systemctl start hydra-worker")
         vm.wait_for_open_port(route["port"], timeout=timedelta(seconds=60))
         actors[vm.name] = vm.succeed("systemctl show -p InvocationID --value hydra-worker").strip()
@@ -201,11 +203,12 @@ def winner(peer, run, seats):
     return row["request"], row["generation"], str(grant["assignment"])
 
 
-def workload(admin, control, peer, workers, staging_url, history):
+def workload(admin, control, peer, workers, data, history):
     expected = {}
     for lane in "ab":
         drv = control.succeed(f"readlink -f {RUNTIME}/sources/{lane}.drv").strip()
         assert store_name(drv) == output_name(lane) + ".drv"
+        assert control.succeed(f"nix-store -q --binding system {drv}").strip() == data["system"]
         output = control.succeed(f"nix-store -q --outputs {drv}").strip()
         assert store_name(output) == output_name(lane)
         expected[lane] = drv, output
@@ -242,7 +245,7 @@ def workload(admin, control, peer, workers, staging_url, history):
     # their unchanged local HAProxy address, now backed only by the peer.
     for worker in workers:
         worker.wait_until_succeeds(
-            f"curl -fsS --max-time 5 {staging_url}/nix-cache-info", timeout=timedelta(seconds=45)
+            f"curl -fsS --max-time 5 {data['staging_url']}/nix-cache-info", timeout=timedelta(seconds=45)
         )
     peer.succeed("systemctl start hydra-reconcile-a", "hydra-fleet-ready")
     wait_for_lanes(peer)
@@ -323,7 +326,7 @@ def run(data, nodes, subtest):
         seats = start_workers(nodes, data)
     with subtest("Lose the accepting controller, replay on its peer and build both jobsets"):
         history = record["receipt_a"]["managedWarmQueue"]["wireHistory"]
-        runs = workload(admin, nodes["control"], nodes["peer"], workers, data["staging_url"], history)
+        runs = workload(admin, nodes["control"], nodes["peer"], workers, data, history)
         winners = {run.lane: winner(nodes["peer"], run, seats) for run in runs}
         assert winners["a"][0] != winners["b"][0]
     with subtest("Recover both signed outputs on a separate cold, read-only receiver"):

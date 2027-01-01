@@ -209,8 +209,11 @@ class OperatorTests(unittest.TestCase):
         self.io.calls.clear()
         for name in without:
             (self.inputs / name).unlink()
+        return self.progress.read_bytes()
 
-    def assert_inspections_only(self, *extra, since=0):
+    def assert_inspections_only(self, *extra, since=0, floor=None):
+        if floor is not None:
+            self.assertEqual(self.progress.read_bytes(), floor)
         self.assertFalse(self.io.alive)
         self.assertFalse({cmd for _, cmd in self.io.calls[since:]} - {'describe', 'installation', *extra})
 
@@ -325,8 +328,7 @@ class OperatorTests(unittest.TestCase):
         self.assert_roster_once()
 
     def test_completed_restore_cannot_rebind_or_lose_the_original_owner(self):
-        self.installed()
-        before = self.progress.read_bytes()
+        before = self.installed()
         original = op.load(self.preparing)
         with patch.object(self.io, 'owner', '000000000000'):
             for action in ('activate', 'checkpoint', 'verify', 'restore-controllers', 'reinstall'):
@@ -337,14 +339,12 @@ class OperatorTests(unittest.TestCase):
         self.refuse('verify', 'changed preparation')
         self.preparing.unlink()
         self.refuse('restore-services', 'missing original preparation')
-        self.assertEqual(self.progress.read_bytes(), before)
-        self.assert_inspections_only()
+        self.assert_inspections_only(floor=before)
 
     def test_completed_restore_requires_both_original_workload_bindings(self):
         self.io.inventory = dict(self.io.inventory, workload=WORKLOAD)
         self.record['bindings']['workload'] = WORKLOAD
-        self.installed()
-        floor = self.progress.read_bytes()
+        floor = self.installed()
         for path, reason in [(self.preparing, 'changed preparation'), (self.completed, 'changed installation workload')]:
             original = path.read_text()
             data = json.loads(original)
@@ -356,8 +356,7 @@ class OperatorTests(unittest.TestCase):
                 for action in ('restore-controllers', 'checkpoint', 'verify', 'reinstall'):
                     self.refuse(action, reason)
             path.write_text(original)
-        self.assert_inspections_only()
-        self.assertEqual(self.progress.read_bytes(), floor)
+        self.assert_inspections_only(floor=floor)
         self.io.calls.clear()
         with patch.object(self.io, 'pins', [['replacement']]):
             self.assert_restored('restore-controllers', ['c1', 'c2'])
@@ -496,8 +495,7 @@ class OperatorTests(unittest.TestCase):
         self.apply('checkpoint', 'verify')
 
     def test_installation_validity_does_not_imply_release(self):
-        self.installed()
-        frozen = self.progress.read_bytes()
+        frozen = self.installed()
         self.apply('verify-released', renderer='c2')
         for db, count in self.io.balances.items():
             for field in count:
@@ -505,8 +503,7 @@ class OperatorTests(unittest.TestCase):
                 self.apply('verify')
                 self.refuse('verify-released', 'outstanding ledger obligations: .*' + db)
                 count[field] = 0
-        self.assert_inspections_only()
-        self.assertEqual(self.progress.read_bytes(), frozen)
+        self.assert_inspections_only(floor=frozen)
 
     def test_no_false_zero_from_incomplete_or_malformed_balances(self):
         self.installed()
@@ -574,8 +571,7 @@ class OperatorTests(unittest.TestCase):
             self.refuse('verify-settled', 'progress regressed: source_a')
         self.io.balances['ledger_b']['held'] = 2
         self.refuse('verify-settled', 'outstanding ledger obligations: .*ledger_b')
-        self.assert_inspections_only()
-        self.assertEqual(self.progress.read_bytes(), frozen)
+        self.assert_inspections_only(floor=frozen)
 
     def shared_record(self):
         self.record.update(evaluationRouting='shared-v1', successors={'a': 'b', 'b': 'b'})
@@ -722,8 +718,7 @@ class OperatorTests(unittest.TestCase):
                     op.publish(path, self.record | {'version': True})
                     self.refuse(action, 'original')
                     path.write_bytes(original)
-                    self.assertEqual(self.progress.read_bytes(), floor)
-                    self.assert_inspections_only()
+                    self.assert_inspections_only(floor=floor)
             self.apply(action)
 
     def test_no_ingress_before_initial_progress_floor(self):
@@ -733,8 +728,7 @@ class OperatorTests(unittest.TestCase):
         self.io.facts['source_a'] = ['b' * 64]
         seed = self.progress.read_bytes()
         self.refuse('checkpoint', 'missing progress witness')
-        self.assert_inspections_only()
-        self.assertEqual(self.progress.read_bytes(), seed)
+        self.assert_inspections_only(floor=seed)
 
     def test_original_provisioner_required_until_completion(self):
         self.apply('prepare')
@@ -1132,16 +1126,14 @@ class OperatorTests(unittest.TestCase):
         self.assertTrue(all(c in ('describe', 'validKeys', 'check-inputs') for _, c in self.io.calls))
 
     def test_stale_service_password_does_not_partially_restore_earlier_roles(self):
-        self.installed(without=('artifacts', 'password-worker'))
+        before = self.installed(without=('artifacts', 'password-worker'))
         # Blank machines each check their own credentials on first receipt.
         # A correct observer password doesn't vouch for any of these logins.
-        before = self.progress.read_bytes()
         password = self.inputs / 'password-eval-b'
         password.write_text('stale-backup')
         self.refuse('restore-services', 'role login failed: eb')
         self.assertEqual(self.io.recipients('credentials'), [], 'partial restore of an invalid backup')
-        self.assert_inspections_only('expected', 'files', 'check-inputs')
-        self.assertEqual(before, self.progress.read_bytes())
+        self.assert_inspections_only('expected', 'files', 'check-inputs', floor=before)
         password.write_text('beta')
         self.apply('restore-services')
         self.assertEqual(self.io.recipients('credentials'), ['c1', 'c2', 'ea', 'eb'])
@@ -1157,8 +1149,7 @@ class OperatorTests(unittest.TestCase):
         self.assert_restored('restore-controllers', ['c1', 'c2'])
 
     def test_restore_refuses_ambiguous_backup_documents(self):
-        self.installed()
-        before = self.progress.read_bytes()
+        before = self.installed()
         for file, name in [(self.completed, 'history'), (self.state / 'public.json', 'artifact')]:
             original = file.read_text()
             field = json.dumps(name) + ':'
@@ -1166,8 +1157,7 @@ class OperatorTests(unittest.TestCase):
             with self.subTest(file=file.name):
                 file.write_text(original.replace(field, field + ' "other", ' + field))
                 self.assertRaisesRegex(ValueError, 'ambiguous JSON key', self.apply, 'restore-controllers')
-                self.assert_inspections_only()
-                self.assertEqual(self.progress.read_bytes(), before)
+                self.assert_inspections_only(floor=before)
             file.write_text(original)
         self.apply('restore-controllers')
         self.assertEqual(self.io.alive, ['c1', 'c2'])
@@ -1196,8 +1186,7 @@ class OperatorTests(unittest.TestCase):
     def assert_progress_regression(self, subject, floor):
         for action in ('checkpoint', 'verify', 'restore-controllers', 'restore-services', 'activate', 'reinstall'):
             self.refuse(action, 'progress regressed: ' + subject)
-        self.assertEqual(self.progress.read_bytes(), floor)
-        self.assert_inspections_only()
+        self.assert_inspections_only(floor=floor)
 
     def test_rollback_and_divergent_facts_before_any_transfer(self):
         self.installed(checkpoint=False)

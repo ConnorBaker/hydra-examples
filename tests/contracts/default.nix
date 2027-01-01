@@ -3,16 +3,10 @@
   apps,
   profiles,
   hydra,
+  renderer,
 }:
 let
   inherit (pkgs) lib;
-  inherit
-    (import ../../nix/eks-renderer.nix {
-      inherit lib;
-      inherit (hydra.lib) groupedPostgres groupedKubernetes;
-    })
-    renderer
-    ;
   # The two original profiles are independent of these installation replies.
   # Check their frozen hashes here even when building only fleet-contracts.
   hashes = lib.importJSON ../baseline/profiles.json;

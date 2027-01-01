@@ -10,7 +10,7 @@
 
 ## First reference trial
 
-Start with a [pinned catalog](consumer.md) on a fresh `managed-vm` site, then a separate `kubernetes` site. Verify the [private site manifest](releases.md#private-site-manifest), native plans, [local build and catalog guest](testing.md#catalog-qualification) and matching profile guests first. Record the inputs, expected `.drv` and output paths and independently expected bytes on the **target** system. Do not reuse evaluation or output paths from a different architecture. Qualify the other cells separately; neither the stock demo nor a second profile inherits the result.
+Start with a [pinned catalog](consumer.md) on a fresh `managed-vm` site, then a separate `kubernetes` site. Verify the [private site manifest](releases.md#private-site-manifest), native plans, [local build and catalog guest](testing.md#catalog-qualification) and matching profile guests first. Record the inputs, expected `.drv` and output paths and independently expected bytes on the **target** system. Do not reuse evaluation or output paths from a different architecture. A native [ARM catalog drill](testing.md#native-catalog-guests) can exercise the same service code, but cannot replace the required x86_64 runs. Qualify the other cells separately; neither the stock demo nor a second profile inherits the result.
 
 | Stage | What a pass establishes | What it leaves open |
 | --- | --- | --- |

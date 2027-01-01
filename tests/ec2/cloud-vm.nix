@@ -43,12 +43,33 @@ let
   group = mkCloudFleet deployment;
   inherit (group) summary;
   all = group.applicationSystems // group.databaseSystems;
+  # On every voter, check these roles exactly, including control1's probes.
+  grant =
+    db: role: ip:
+    "hostssl ${db} hydra_${role} ${ip}/32 scram-sha-256";
+  journal = lane: host: grant "journal_${lane}" "eval_${lane}" nodes.${host}.ip;
+  selected =
+    rule:
+    builtins.match "[^ ]+ [^ ]+ (postgres|replicator|hydra_(control|worker|observer)) .*" rule == null;
+  expected = [
+    (grant "postgres,managed" "admin" nodes.control1.ip)
+    (journal "a" "control1")
+    (journal "b" "control1")
+    (journal "a" "evaluator1")
+    (journal "b" "evaluator2")
+    (journal "a" "evaluator3")
+    (journal "b" "evaluator4")
+    (grant "source_a,source_b,ledger_a,ledger_b,managed" "receiver" plan.receiver_ipv4)
+  ];
   # Check each role alongside its own toplevel in the bounded harness.
   checked = builtins.mapAttrs (
     name: machine:
     let
       cfg = machine.config;
     in
+    assert
+      nodes.${name}.role != "database"
+      || builtins.filter selected cfg.services.patroni.settings.postgresql.pg_hba == expected;
     assert cfg.services.openssh.enable && !cfg.services.amazon-ssm-agent.enable;
     assert
       name != "control1"
@@ -78,6 +99,7 @@ assert lib.mapAttrs physical (summary.hosts // summary.databases) == nodes;
 assert summary.hosts.worker1.slot == "worker-a";
 assert summary.hosts.evaluator2.lane == "b";
 assert summary.databases == lib.filterAttrs (_: n: n.role == "database") nodes;
+assert builtins.attrNames all == builtins.attrNames nodes;
 assert !(builtins.hasAttr deployment.receiver_ipv4 summary.hostMap);
 assert lib.all rejected (
   [
