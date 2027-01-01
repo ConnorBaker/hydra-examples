@@ -495,7 +495,18 @@ class Capacity:
 
 def canary(io):
     """Submit one pair before opening traffic. Resume the exact pair after interruption."""
-    from runner import CURL_STATUS, DemoRun, canary_triggers, curl_reply, output_name, store_name
+    from runner import CURL_STATUS, PROJECT, DemoRun, canary_triggers, curl_reply, output_name, store_name
+
+    def require_ready():
+        # Aggregate readiness accepts a single jobset. Probe only GETs on
+        # controller loopback; all registrations and lookups use the guard.
+        for host in io.operator.controls:
+            for lane in 'ab':
+                path = f'/api/v1/jobsets/{PROJECT}/{lane}/ready'
+                cmd = f"curl -q --noproxy '*' -fsS --max-time 12 {CURL_STATUS} http://127.0.0.1:8080{path}"
+                require(matches(curl_reply(path, io.run(host, cmd, None)), {'ready': True}),
+                        f'{host}: jobset {lane} not ready')
+
     wire = io.checked()['wireHistory']
     require(digest(wire), 'invalid installation')
     intent = io.state / 'canary.json'
@@ -513,6 +524,7 @@ def canary(io):
         require(isinstance(progress, dict) and isinstance(progress.get('directory'), dict)
                 and progress == empty_progress() | {'directory': progress['directory']},
                 'not a fresh fleet; restore the original canary')
+        require_ready()
         require(io.admissions()['wireHistory'] == wire, 'wrong admission history')
         publish(intent, dict(wireHistory=wire, nonce=secrets.token_hex(10)))
     data = load(intent)
@@ -570,6 +582,8 @@ def canary(io):
     # A lost acknowledgement can leave a source registration without its
     # local witness. Confirm it by exact lookup, never by replaying a guess.
     runs = {lane: confirm(lane, lookup_only=True) for lane in triggers if lane in accepted}
+    if not fresh and len(runs) < 2:
+        require_ready()
     # No submissions or witness writes until the entire retained pair agrees.
     for lane in triggers:
         if lane in runs:

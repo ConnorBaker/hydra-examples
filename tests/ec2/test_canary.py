@@ -58,6 +58,13 @@ class Canary(unittest.TestCase):
 
         def run(controller, cmd, payload):
             url = cmd.split()[-1]
+            if url.endswith('/ready'):
+                self.assertIsNone(payload)
+                self.assertNotIn('--json', cmd)
+                if io.fault == (controller, url.split('/')[-2], 'ready'):
+                    raise TimeoutError('probe failed')
+                self.assertIn(url, [f'http://127.0.0.1:8080/api/v1/jobsets/{project}/{k}/ready' for k in 'ab'])
+                return io.override.pop((controller, url.split('/')[-2], 'ready'), '{"ready":true}\n200')
             base = f'http://127.0.0.1:8082/api/v1/jobsets/{project}/'
             self.assertTrue(url.startswith(base), url)
             lane, path = url.removeprefix(base).split('/', 1)
@@ -144,7 +151,9 @@ class Canary(unittest.TestCase):
         self.enterContext(patch.multiple(runner, PROJECT='catalog', WORKLOAD=workload, SELECTION=selection))
         io = self.fleet(project='catalog', selection=selection, names=names)
         self.interrupt(io, 'b', 'after')
-        result = d.canary(io)
+        # A lost B reply is not a missing registration. Lookup precedes replay.
+        with patch.object(io, 'fault', ('peer', 'b', 'ready')):
+            result = d.canary(io)
         self.assertTrue(result['runs']['b']['path'].endswith('-catalog-index'))
         self.assertEqual(result, d.canary(io))
         io.override = {('peer', 'b', 'build'): dict(reportedPath=result['runs']['a']['path'])}
@@ -153,6 +162,27 @@ class Canary(unittest.TestCase):
         io.complete.write_text(json.dumps(result))
         self.refuse(io, 'historical handle')
         self.assertFalse(io.lookups)
+
+    def test_unready_before_new_registration(self):
+        for host in ('ctl', 'peer'):
+            for lane in 'ab':
+                io = self.fleet()
+                io.override[host, lane, 'ready'] = '{"ready":false}\n200'
+                self.refuse(io, 'not ready')
+                self.assertFalse(io.intent.exists())
+        io = self.fleet()
+        self.interrupt(io, 'b', 'before')
+        intent = io.intent.read_bytes()
+        with patch.object(io, 'fault', ('peer', 'b', 'ready')):
+            self.refuse(io, 'probe failed')
+        for reply, error in [('{"ready":true}\n302', 'unexpected status 302'), ('{"ready":1}\n200', 'not ready')]:
+            io.override['peer', 'b', 'ready'] = reply
+            self.refuse(io, error)
+            self.assertEqual(io.lookups, [('ctl', 'a', 0), ('peer', 'a', 0)])
+            self.assertEqual(io.intent.read_bytes(), intent)
+        result = d.canary(io)
+        with patch.object(io, 'fault', ('peer', 'b', 'ready')):
+            self.assertEqual(d.canary(io), result)
 
     def test_interrupted_pair(self):
         for fault in [('a', 'before'), ('b', 'before'), ('b', 'after')]:

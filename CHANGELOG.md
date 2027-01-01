@@ -4,6 +4,7 @@
 
 - Pinned Hydra `56441ee33` for fresh candidates, including the launch-pool lock ordering fix and the upstream partial-WAL regression. [Keep older openers separate](docs/upstream.md#known-compatibility-constraint-at-this-pin); this is not a migration.
 
+- Check both jobsets on every VM controller before a new canary registration. Keep lookup and replay on the original guarded route. The systemd drill now tests registration before controller activation and timer-driven advertisement.
 - Verify the enabled capacity supervisor and unit in site manifests. Mock plans now use only their packaged source. Offline CI requires independent Hydra pin approval.
 - Added named jobsets with explicit physical lane bindings, retaining the original `jobs` input. See [workload configuration](docs/consumer.md#define-the-workload).
 - Added an opt-in [catalog fleet drill](docs/testing.md#catalog-qualification), cold local signature controls, a disposable OpenTofu caller and [site manifests](docs/releases.md#private-site-manifest).
