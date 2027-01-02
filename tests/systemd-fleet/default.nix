@@ -95,18 +95,6 @@ let
     AWS_CONFIG_FILE = "/dev/null";
     AWS_EC2_METADATA_DISABLED = "true";
   };
-  common = {
-    virtualisation = {
-      writableStore = true;
-      memorySize = 2048;
-      cores = 2;
-      diskSize = 6144;
-    };
-    nix.settings = {
-      substituters = lib.mkForce [ ];
-      experimental-features = [ "nix-command" ];
-    };
-  };
   roles = {
     control.environment.systemPackages = [
       pkgs.curl
@@ -142,10 +130,30 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "hydra-systemd-fleet" + lib.optionalString (workload != null) "-catalog";
+  # The driver can see the whole test closure; a cold worker must not. Give
+  # each guest only its own system, not the driver's inputs or peer stores.
+  includeTestScriptReferences = false;
+  qemu.forceAccel = true;
+  nodeDefaults = {
+    networking.useDHCP = false; # only the statically addressed test VLAN
+    virtualisation = {
+      qemu.networkingOptions = lib.mkForce [ ];
+      # Even infra must be able to register its paths at boot. Writes stay
+      # in the private overlay, never in the immutable store image.
+      useNixStoreImage = true;
+      writableStore = true;
+      memorySize = 2048;
+      cores = 2;
+      diskSize = 6144;
+    };
+    nix.settings = {
+      substituters = lib.mkForce [ ];
+      experimental-features = [ "nix-command" ];
+    };
+  };
   nodes =
     lib.mapAttrs (name: host: {
       imports = [
-        common
         (applicationRole name)
         roles.${host.role}
       ];
@@ -171,7 +179,6 @@ pkgs.testers.runNixOSTest {
         };
       };
       admin = {
-        imports = [ common ];
         environment.etc."recovery.nix".text = recovery;
         environment.systemPackages = [
           operator
@@ -179,7 +186,6 @@ pkgs.testers.runNixOSTest {
         ];
       };
       receiver = {
-        imports = [ common ];
         virtualisation.diskImage = null;
         systemd.tmpfiles.rules = [ "d /run/hydra-fleet 0700 root root -" ];
         environment = {

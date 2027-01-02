@@ -93,17 +93,42 @@ printf '%s\n' "$system" >"$evidence/system"
 actual=$(readlink -e "$evidence/sources")
 expected=$(jq -er '.directory | strings' "$evidence/workload.json")
 [[ -n $expected && $actual == "$expected" ]]
-nix build "${opts[@]}" --dry-run --no-link "${guest[@]}"
 ```
 
-**Do not start a guest as part of routine checks.** Review the preview and reserve the [systemd fleet budget](#grouped-aws-guest-checks) on a separate, idle KVM machine of the selected architecture. Do not use an operator host. Only after explicit approval, in the same shell:
+**Prepare the driver separately.** `driver` is the NixOS test's existing output. It builds the launcher and system closures, type-checks and lints the test script, but starts no VMs. Review its dry run and provision any missing dependencies separately under the site's normal cache trust policy. A cold offline preview can include a toolchain bootstrap. Do not authorize that implicitly or enable substitution for the actual test.
+
+```bash
+nix build "${opts[@]}" --dry-run --no-link "${guest[@]}" driver
+```
+
+With approval for the reviewed prerequisites only:
+
+```bash
+nix build "${opts[@]}" --out-link "$evidence/driver" "${guest[@]}" driver
+nix build "${opts[@]}" --dry-run --no-link "${guest[@]}" 2>"$evidence/preview.log"
+cat "$evidence/preview.log"
+```
+
+Stop unless the only pending build is `vm-test-run-hydra-systemd-fleet-catalog`. An already realized test output does not demonstrate a fresh run. Keep both roots until the trial ends. Never invoke the driver outside the Nix sandbox to bypass a failed preflight.
+
+**Do not start a guest as part of routine checks.** Reserve the [systemd fleet budget](#grouped-aws-guest-checks) on a separate, idle KVM machine of the selected architecture. Do not use an operator host. There are nine guests (18 virtual CPUs and 26 GiB of configured RAM). Budget for QEMU, filesystem cache and host headroom too. The eight 6 GiB sparse disks and nine temporary read-only store images live in the builder's scratch space, not the evidence directory. This catalog's ARM image inputs totaled about 16.4 GiB before filesystem overhead. Reserve at least 80 GiB temporary disk and recheck for the exact inputs. The test requires hardware acceleration, uses only the private test VLAN and gives each machine a separate Nix store overlay. All fixture credentials are disposable; keep diagnostic logs private.
+
+Only after explicit approval for the execution itself, in the same shell:
 
 ```bash
 [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]
+[[ $(nix config show sandbox) == true ]]
 nix build "${opts[@]}" --no-link -L --json "${guest[@]}" >"$evidence/guest.json" 2>"$evidence/guest.log"
 ```
 
-Use a checkout path without spaces or URL metacharacters. Require a successful **fresh execution**, not just a cached output; record the exact derivation and logs. The [catalog entry point](../tests/systemd-fleet/catalog.nix) checks the consumer's identities and sources, then reuses the [systemd drill](../tests/systemd-fleet/driver.py). It registers the two observed worker invocations with the controllers still unarmed, waits for the installed timers to advertise both routes, and requires both jobsets ready on each gateway. It discards the first 202 body, loses the accepting controller, recovers the original handle through the peer and requires one registration per lane. Check both worker launch scopes and staged derivation systems, selected names, winning worker invocations, independent settlement and both cold results. A wrong key must also fail **after** retention, with empty receipt output. Rehash the result after rejection and exact replay. This uses disposable PostgreSQL and Garage, not a hosted database or a provider-managed identity. It does not qualify other consumer workloads.
+Use a checkout path without spaces or URL metacharacters. Record the exact derivation, build exit, fresh execution logs and cleanup. The [catalog entry point](../tests/systemd-fleet/catalog.nix) checks the consumer's identities and sources and reuses the [systemd drill](../tests/systemd-fleet/driver.py). Require all of the following:
+
+- Both worker invocations are challenged before the controllers are armed. The installed timers advertise both routes; both jobsets must be ready on both gateways.
+- The accepting controller is lost after the first HTTP 202 body is discarded. Before any retry or lookup, the surviving controller and independent observer must verify one registration in A and none in B. The same A fact must survive replay and settlement, with one final registration per lane.
+- Neither worker starts with the catalog data, derivations or results. Check the native launch scopes, staged derivations, winning worker invocations, registered catalog input, exact output bytes and independent settlement.
+- Anonymous reads of both published `.narinfo` objects fail. The separate reader recovers both signed results cold. A wrong key must also fail **after** retention, with empty receipt output. Rehash after rejection and exact replay.
+
+The drill uses disposable PostgreSQL and Garage, not a hosted database or a provider-managed identity. It does not qualify other consumer workloads.
 
 ## Locked Hydra checks
 

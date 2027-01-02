@@ -4,6 +4,7 @@ import json
 import re
 import shlex
 from datetime import timedelta
+from pathlib import Path
 
 import assignment
 import host_identity
@@ -188,7 +189,7 @@ def contents(lane, path):
     return f"test -f {path} && test ! -L {path} && printf '%s\\n' {lines} | cmp - {path}"
 
 
-def winner(peer, run, seats):
+def winner(peer, run, seats, catalog):
     schedule = f"{RUNTIME}/lane-{run.lane}-schedule.json"
     row = runner.decode(peer.succeed(
         f"timeout 30 hydra-scheduler-postgres inspect-assignment-managed-warm-group "
@@ -199,12 +200,15 @@ def winner(peer, run, seats):
     operation, actor, worker = seats[grant["claimant"]]
     assert grant["operation"] == operation and grant["actor"] == actor and not grant["held"]
     assert grant["launch"] == "retired-claimed" and grant["quiet"] == "whole-action-joined"
+    if catalog is not None:
+        worker.succeed(f"nix-store --check-validity {catalog}", f"test -f {catalog}")
     worker.succeed(contents(run.lane, run.output))
     return row["request"], row["generation"], str(grant["assignment"])
 
 
 def workload(admin, control, peer, workers, data, history):
     expected = {}
+    catalog = None
     for lane in "ab":
         drv = control.succeed(f"readlink -f {RUNTIME}/sources/{lane}.drv").strip()
         assert store_name(drv) == output_name(lane) + ".drv"
@@ -212,8 +216,17 @@ def workload(admin, control, peer, workers, data, history):
         output = control.succeed(f"nix-store -q --outputs {drv}").strip()
         assert store_name(output) == output_name(lane)
         expected[lane] = drv, output
-        for worker in workers:
+        if runner.WORKLOAD is not None:
+            data_path = control.succeed(f"nix-store -q --binding catalog {drv}").strip()
+            assert store_name(data_path) == "catalog.json" and catalog in (None, data_path)
+            catalog = data_path
+    for worker in workers:
+        for drv, output in expected.values():
             worker.succeed(f"test ! -e {drv}", f"test ! -e {output}")
+        if catalog is not None:
+            # A shared store could expose a path even without registering it.
+            worker.succeed(f"test ! -e {catalog} && test ! -L {catalog}")
+            worker.fail(f"nix-store --check-validity {catalog}")
 
     # Delimit the fault by deployment actions, not private SQL or timing:
     # accept on control, and let only the surviving peer process the request.
@@ -237,6 +250,11 @@ def workload(admin, control, peer, workers, data, history):
     control.crash()
     assert process is not None and process.poll() is not None
     gateway = peer
+    # Establish persistence independently, before any lookup or replay can
+    # mask a lost registration. The later checkpoint must retain this fact.
+    admin.succeed(OPERATOR + "checkpoint --controller peer")
+    accepted = runner.decode(admin.succeed(f"cat {STATE}/progress.json"))["facts"]
+    assert len(accepted["source_a"]) == 1 and accepted["source_b"] == []
     wait_for_lanes(peer)
     if runner.WORKLOAD is not None:
         first = DemoRun(send, "a", trigger, force=True, lookup_only=True)
@@ -265,8 +283,8 @@ def workload(admin, control, peer, workers, data, history):
     admin.wait_until_succeeds(OPERATOR + "verify-released --controller peer", timeout=timedelta(seconds=120))
     admin.succeed(OPERATOR + "checkpoint --controller peer", OPERATOR + "verify-settled --controller peer")
     facts = runner.decode(admin.succeed(f"cat {STATE}/progress.json"))["facts"]
-    assert len(facts["source_a"]) == len(facts["source_b"]) == 1
-    return first, second
+    assert facts["source_a"] == accepted["source_a"] and len(facts["source_b"]) == 1
+    return (first, second), catalog
 
 
 def recover(receiver, record, profiles, output, lane, trigger, coordinates):
@@ -315,6 +333,7 @@ def run(data, nodes, subtest):
     applications = [nodes[name] for name in data["applications"]]
     workers = [nodes[route["host"]] for route in data["workers"].values()]
     with subtest("Bootstrap PostgreSQL over TLS and pin all application SSH hosts"):
+        infra.wait_for_unit("register-nix-paths.service", timeout=timedelta(seconds=120))
         start_storage(infra, data["garagePort"])
         for vm in applications:
             vm.start()
@@ -326,8 +345,8 @@ def run(data, nodes, subtest):
         seats = start_workers(nodes, data)
     with subtest("Lose the accepting controller, replay on its peer and build both jobsets"):
         history = record["receipt_a"]["managedWarmQueue"]["wireHistory"]
-        runs = workload(admin, nodes["control"], nodes["peer"], workers, data, history)
-        winners = {run.lane: winner(nodes["peer"], run, seats) for run in runs}
+        runs, catalog = workload(admin, nodes["control"], nodes["peer"], workers, data, history)
+        winners = {run.lane: winner(nodes["peer"], run, seats, catalog) for run in runs}
         assert winners["a"][0] != winners["b"][0]
     with subtest("Recover both signed outputs on a separate cold, read-only receiver"):
         infra.succeed("su - postgres -c 'psql -Xq -v ON_ERROR_STOP=1 -f /etc/receiver-grants.sql'")
@@ -340,5 +359,7 @@ def run(data, nodes, subtest):
             f"test ! -e {RUNTIME}/input-key",
         )
         for run in runs:
+            narinfo = Path(run.output).name[:32] + ".narinfo"
+            infra.succeed(f"hydra-k3s-garage check-anonymous {shlex.quote(narinfo)}")
             receiver.succeed(f"test ! -e {run.output} && test ! -L {run.output}")
             recover(receiver, record, profiles, run.output, run.lane, run.trigger_id, winners[run.lane])

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Isolate systemd guests with KVM-only launchers, a private VLAN and per-machine Nix stores. [Prepare the driver separately](docs/testing.md#native-catalog-guests); verify durable registration before recovery lookup and private cache reads after publication.
+
 - Share catalog preflight with an opt-in native ARM Linux guest. Cloud targets and the x86_64 release gates are unchanged. Check all active guides on either Linux host.
 - Require the original manifest executable for stock checks as well as site checks. Reuse the checked VM inventory on every Patroni voter and test journal and receiver access on each provider.
 
